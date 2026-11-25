@@ -19,7 +19,7 @@
 //!
 //! Le quote sono in metri × `per_metre`; i punti in unità del disegno.
 
-use kernel::geom2d::{distance_to, triangulate_rings, Curve, Line};
+use ocs_geom::geom2d::{distance_to, triangulate_rings, Curve, Line};
 
 use super::mass3d::{Cell, CellKind, VanoRing};
 use super::report::Notice;
@@ -295,7 +295,7 @@ mod tests {
     use crate::bim::units::DrawingUnit;
     use crate::bim::walls::{faces as wall_faces, rect_from_axis_thickness, wall_set_without_rooms};
     use document::Handle;
-    use kernel::geom2d::signed_area;
+    use ocs_geom::geom2d::signed_area;
     use rustc_hash::FxHashMap;
 
     use crate::scene::BoundarySource;

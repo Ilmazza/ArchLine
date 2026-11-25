@@ -70,6 +70,31 @@ impl ModalKind {
             _ => ToolScope::Document,
         }
     }
+
+    /// A question or a notice: its window is the size of its content and
+    /// cannot be resized (#3241). Stretching it only adds empty space, and
+    /// shrinking it clips the buttons.
+    pub(crate) fn fixed_size(self) -> bool {
+        use ModalKind as K;
+        match self {
+            K::Unsaved
+            | K::BlockEditChanges
+            | K::SaveDialog
+            | K::AssocPrompt
+            | K::RecoveryPrompt
+            | K::ConversionLoss
+            | K::AecDropWarning
+            | K::IfccadAlphaWarning
+            | K::LayerDeleteWarning
+            | K::TableCellWarning
+            | K::TableCellEntry
+            | K::PdfPassword
+            | K::DataExtractionUnsaved => true,
+            #[cfg(not(target_arch = "wasm32"))]
+            K::FileInUse | K::ExternalChange => true,
+            _ => false,
+        }
+    }
 }
 
 /// One open tool dialog.
@@ -262,6 +287,10 @@ impl OpenCADStudio {
     /// The update iced runs: one message, then open tools parked again.
     pub fn update_root(&mut self, msg: Message) -> Task<Message> {
         let msg = self.route_tool_keyboard(msg);
+        // A wasm build aborts on a panic, so there is nothing to catch.
+        #[cfg(not(target_arch = "wasm32"))]
+        let task = self.update_guarded(msg);
+        #[cfg(target_arch = "wasm32")]
         let task = self.update(msg);
         let settled = self.settle_tool_windows();
         Task::batch([task, settled])
@@ -1024,13 +1053,20 @@ impl OpenCADStudio {
                 // A remembered size never makes the dialog smaller than its
                 // content needs: one saved before the dialog grew would hide
                 // what the dialog has added since (its buttons, a full page).
-                .map(|placement| WindowPlacement {
-                    w: placement.w.max(natural_w),
-                    h: placement.h.max(natural_h),
-                    ..placement
+                // The text editor's windows share one key, so its remembered
+                // size belongs to whichever of them was last open: they keep
+                // only its place.
+                .map(|placement| {
+                    let shared = kind == ModalKind::MTextDialog || kind.fixed_size();
+                    WindowPlacement {
+                        w: if shared { natural_w } else { placement.w.max(natural_w) },
+                        h: if shared { natural_h } else { placement.h.max(natural_h) },
+                        ..placement
+                    }
                 })
                 .filter(|placement| fits(placement.w, placement.h))
                 .unwrap_or_else(|| {
+                    let resize = if kind.fixed_size() { Vector::ZERO } else { resize };
                     let w = natural_w + resize.x;
                     let h = natural_h + resize.y;
                     let (w, h) = if fits(w, h) {
@@ -1048,7 +1084,12 @@ impl OpenCADStudio {
                 });
             // A dialog opened from another dialog's window comes up in front
             // of it, not behind the window that was clicked (#2750).
-            let (id, open) = open_window(placement, self.modal_title_for(kind), true);
+            let (id, open) = open_window(
+                placement,
+                self.modal_title_for(kind),
+                true,
+                !kind.fixed_size(),
+            );
             if let Some(tool) = self.tool_windows.iter_mut().find(|tool| tool.kind == kind) {
                 tool.window = Some(id);
             }
@@ -1080,7 +1121,7 @@ impl OpenCADStudio {
                     h: h.max(PALLET_WINDOW_MIN_H) + HEADER_H,
                 };
             }
-            let (id, open) = open_window(placement, panel.title().to_string(), false);
+            let (id, open) = open_window(placement, panel.title().to_string(), false, true);
             self.os_windows
                 .push(OsWindow::new(id, Detached::Panel(panel), placement, None));
             tasks.push(open);
@@ -1211,17 +1252,30 @@ fn window_content(windows: &[OsWindow], id: iced::window::Id) -> Option<Detached
 /// sends an open dialog behind it. Back to normal once another app is in
 /// front, so they do not float over it.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn float_os_windows(windows: &[OsWindow], app_focused: bool) -> Task<Message> {
+pub(crate) fn float_os_windows(
+    windows: &[OsWindow],
+    app_focused: bool,
+    focused: Option<iced::window::Id>,
+) -> Task<Message> {
     let level = if app_focused {
         iced::window::Level::AlwaysOnTop
     } else {
         iced::window::Level::Normal
     };
-    Task::batch(
-        windows
-            .iter()
-            .map(|window| iced::window::set_level(window.id, level)),
-    )
+    // Setting a level raises the window, so the order is the stacking order:
+    // one after the other (a batch runs them in any order), openers before
+    // the dialogs they opened (the order they were opened in), the focused
+    // window last. Otherwise a dialog opened from Options could end up
+    // behind it (#3170).
+    let (last, rest): (Vec<_>, Vec<_>) = windows
+        .iter()
+        .map(|window| window.id)
+        .partition(|id| Some(*id) == focused);
+    rest.into_iter()
+        .chain(last)
+        .fold(Task::none(), |task, id| {
+            task.chain(iced::window::set_level(id, level))
+        })
 }
 
 /// Open a window of its own at `placement` (centred when it has no place).
@@ -1230,6 +1284,7 @@ fn open_window(
     placement: WindowPlacement,
     _title: String,
     focus: bool,
+    resizable: bool,
 ) -> (iced::window::Id, Task<Message>) {
     // The main window's scale is the best guess before the window exists;
     // `os_window_scale` puts it right once it knows its own.
@@ -1243,6 +1298,7 @@ fn open_window(
         size: Size::new(placement.w.max(240.0), placement.h.max(160.0)),
         position,
         min_size: Some(Size::new(240.0, 160.0)),
+        resizable,
         exit_on_close_request: false,
         // Opened from the app, which has the focus: above the main window.
         level: iced::window::Level::AlwaysOnTop,
@@ -1828,6 +1884,42 @@ mod tests {
         assert!(app.os_windows.is_empty());
         assert!(!app.dock.is_separate(PanelId::QuickCalc));
         assert!(app.dock.float_rect(PanelId::QuickCalc).is_some());
+    }
+
+    #[test]
+    fn plot_commit_from_its_window_closes_the_plot_tool() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let _ = app.update_root(Message::PlotDialogOpen);
+        assert!(app.tool_open(ModalKind::Plot));
+        app.plot_dialog.to_file = true;
+        app.plot_dialog.file_svg = false;
+        app.plot_dialog.area = "Layout".into();
+        app.plot_dialog.style_missing = false;
+        press_in_tools(&mut app, "Export PDF");
+        assert!(!app.tool_open(ModalKind::Plot), "Export PDF reached the dialog");
+    }
+
+    #[test]
+    fn plot_blocked_by_a_missing_style_table_says_so_in_the_dialog() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let _ = app.update_root(Message::PlotDialogOpen);
+        app.plot_dialog.to_file = true;
+        app.plot_dialog.file_svg = false;
+        app.plot_dialog.style_name = "missing.ctb".into();
+        app.plot_dialog.style_missing = true;
+        app.plot_dialog.apply_plot_styles = true;
+        app.plot_dialog.style_error = None;
+        press_in_tools(&mut app, "Export PDF");
+        assert!(app.tool_open(ModalKind::Plot));
+        assert!(
+            app.plot_dialog
+                .style_error
+                .as_deref()
+                .is_some_and(|e| e.contains("missing.ctb")),
+            "the dialog shows why nothing was exported"
+        );
     }
 
     #[test]

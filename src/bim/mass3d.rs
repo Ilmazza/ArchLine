@@ -25,7 +25,7 @@
 //! Distanze in unità del disegno, quote in metri.
 
 use document::{EntityType, Handle};
-use kernel::geom2d::{contains, distance_to, signed_area, Tolerance};
+use ocs_geom::geom2d::{contains, distance_to, signed_area, Tolerance};
 use rustc_hash::FxHashMap;
 
 use super::height::{Height, HeightState};

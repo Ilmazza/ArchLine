@@ -144,7 +144,7 @@ mod tests {
     use crate::bim::zone::{ensure_layers, zone_hatch, Zone, ZoneOrigin, ZoneState};
     use crate::bim::MAX_WALL_THICKNESS_M;
     use crate::scene::Scene;
-    use kernel::geom2d::signed_area;
+    use ocs_geom::geom2d::signed_area;
 
     const M: DrawingUnit = DrawingUnit::Metri;
     const TOL: f64 = 1e-6;

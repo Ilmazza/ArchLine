@@ -15,6 +15,17 @@ use crate::ui::style::common::muted_style;
 use crate::ui::style::form::{button_style, dialog_button, dialog_button_styled_opt, field_style};
 use crate::ui::window::pdf_dialogs::{card, well_style, PageThumb};
 
+/// Which read of an import window (3D Studio Import, DGN Import, Import
+/// PDF) a result belongs to: its number, and whether its window was open
+/// when it started (Change… or Browse). The window takes only the result of
+/// its newest read, and a read started from the window only while the
+/// window is still open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadTicket {
+    pub id: u64,
+    pub from_window: bool,
+}
+
 /// One edit in the Import File or DGN Import window.
 #[derive(Debug, Clone)]
 pub enum ImportDialogMsg {
@@ -61,7 +72,108 @@ pub enum ImportDialogMsg {
     TdsMatPick(usize),
     TdsMatRemember(bool),
     TdsMatApply,
+    /// A 3D Studio file read off the UI thread for the 3D Studio Import
+    /// window: the read's ticket, the file, and its model (none when it is
+    /// no 3D Studio file).
+    TdsRead(
+        ReadTicket,
+        String,
+        Option<std::sync::Arc<crate::io::tds_import::TdsScene>>,
+    ),
+    /// A 3D Studio import converted off the UI thread: the tab it was
+    /// started for, that document's generation, the import's choices, the
+    /// file's model, and the conversion.
+    TdsConverted(
+        u64,
+        u64,
+        Box<crate::modules::insert::tds_import::TdsImportRequest>,
+        std::sync::Arc<crate::io::tds_import::TdsScene>,
+        Box<crate::io::tds_import::TdsImport>,
+    ),
+    /// A file read off the UI thread for the DGN Import window: the read's
+    /// ticket, the file, what was read (none when it is no DGN model), and
+    /// where the read started (which says where an error goes).
+    DgnRead(
+        ReadTicket,
+        String,
+        Option<std::sync::Arc<DgnWindowRead>>,
+        DgnReadFrom,
+    ),
+    /// IMPORT with FILEDIA off: whether the file is a DGN model, checked off
+    /// the UI thread; the error to show when it is not.
+    DgnChecked(String, bool, String),
+    /// The file named at the -DGNIMPORT prompt, read off the UI thread: the
+    /// tab of the command, the file, and its models or the error.
+    DgnPromptRead(u64, String, Result<Vec<String>, String>),
+    /// A model read off the UI thread again after the window chose a model
+    /// or a code page: the file, the model, the code page and the model
+    /// (none when it cannot be read).
+    DgnDecoded(
+        String,
+        String,
+        Option<u16>,
+        Option<std::sync::Arc<crate::scene::model::underlay_vector::DgnImport>>,
+    ),
+    /// The automation `dgn_import` operation's read off the UI thread: the
+    /// tab it was started for, that document's generation, and the request
+    /// with its prepared import, or why it failed.
+    DgnOpPrepared(
+        u64,
+        u64,
+        Box<
+            Result<
+                (
+                    crate::modules::insert::dgn_import::DgnImportRequest,
+                    crate::modules::insert::dgn_import::PreparedImport,
+                ),
+                crate::modules::insert::dgn_import::DgnImportError,
+            >,
+        >,
+    ),
+    /// A DGN import read and converted off the UI thread: the tab it was
+    /// started for, that document's generation, the import's choices, and
+    /// what was read.
+    DgnPrepared(
+        u64,
+        u64,
+        Box<crate::modules::insert::dgn_import::DgnImportRequest>,
+        Box<
+            Result<
+                crate::modules::insert::dgn_import::PreparedImport,
+                crate::modules::insert::dgn_import::DgnImportError,
+            >,
+        >,
+    ),
     Help(&'static str),
+}
+
+/// Where a read for the DGN Import window started, and thus where its
+/// error goes when the file is no DGN model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DgnReadFrom {
+    /// DGNIMPORT or "Change…": the command line says the file is invalid.
+    DgnImport,
+    /// IMPORT on the command line or from a script: this error on the
+    /// command line.
+    Import(String),
+    /// OK in the Import File window: this error in that window.
+    ImportFileWindow(String),
+}
+
+/// What the DGN Import window shows of a file, read off the UI thread:
+/// the design models, the first model, and a thumbnail of each model.
+pub struct DgnWindowRead {
+    pub models: Vec<String>,
+    pub import: crate::scene::model::underlay_vector::DgnImport,
+    pub thumbs: Vec<PageThumb>,
+}
+
+impl std::fmt::Debug for DgnWindowRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DgnWindowRead")
+            .field("models", &self.models)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The colour of a format that is read in part or only written.
@@ -207,6 +319,8 @@ pub struct TdsImportState {
     pub layers: usize,
     /// 0 always ask, 1 split by material, 2 first material, 3 no material.
     pub multi: usize,
+    /// The file's model, read once when the window opened.
+    pub scene: std::sync::Arc<crate::io::tds_import::TdsScene>,
 }
 
 /// A 3D Studio import set to ask: the meshes with several materials still to
@@ -227,6 +341,8 @@ pub struct TdsMaterialState {
     pub list_open: bool,
     /// The choice answers the remaining meshes too.
     pub remember: bool,
+    /// The file's model, read once when the 3D Studio Import window opened.
+    pub scene: std::sync::Arc<crate::io::tds_import::TdsScene>,
 }
 
 /// The windows' working copies and the files imported this session.
@@ -1341,7 +1457,7 @@ pub fn view_dgn_import<'a>(
 #[cfg(test)]
 mod dgn_dialog_view_tests {
     use super::*;
-    use iced::advanced::widget::{self, Operation};
+    use iced::advanced::widget;
 
     /// A generated DGN Import dialog must keep its Ok/Cancel bar visible at
     /// the dialog's capped height and at clamped window heights: the body

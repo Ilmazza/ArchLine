@@ -619,7 +619,7 @@ impl MeasureGeomCommand {
             bulges.push(0.0);
         }
         if bulges.iter().all(|bulge| *bulge == 0.0) {
-            return AreaCommand::point_measurement(&points, true);
+            return AreaCommand::plane_measurement(self.plane, &points);
         }
         // Arcs: measured exactly as a closed bulged polyline in the plane.
         let mut polyline = LwPolyline::new();
@@ -635,7 +635,7 @@ impl MeasureGeomCommand {
             })
             .collect();
         AreaCommand::entity_measurement(&EntityType::LwPolyline(polyline))
-            .unwrap_or_else(|| AreaCommand::point_measurement(&points, true))
+            .unwrap_or_else(|| AreaCommand::plane_measurement(self.plane, &points))
     }
 
     fn area_message(measurement: AreaMeasurement, circle: bool) -> String {
@@ -715,9 +715,9 @@ impl MeasureGeomCommand {
             EntityType::Body(body) => &body.acis_data,
             _ => return None,
         };
-        crate::scene::convert::solid3d_tess::kernel_acis_body(acis)
-            .and_then(|body| kernel::brep::mass_properties(&body))
-            .map(|properties| properties.volume.abs())
+        crate::scene::convert::solid3d_tess::acis_record(acis)
+            .and_then(|body| ocs_solid::model::volume(&body).ok())
+            .map(f64::abs)
     }
 
     /// eXit at the first-corner prompt: Add / Subtract print the total once
@@ -2049,7 +2049,7 @@ mod measurement_tests {
     #[test]
     fn region_radius_uses_the_hovered_and_picked_boundary() {
         units();
-        use kernel::geom2d::{Circle as KernelCircle, Curve};
+        use ocs_geom::geom2d::{Circle as KernelCircle, Curve};
         let region = crate::scene::model::presspull_model::region_from_loops(
             &[
                 vec![Curve::Circle(KernelCircle {

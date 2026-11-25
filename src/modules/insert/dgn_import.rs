@@ -137,7 +137,7 @@ pub enum ExistingReference {
 
 /// The objects of an import: layers (name, colour), text styles (name, font
 /// file), blocks (name, objects) and the model's objects, in file order.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Converted {
     pub layers: Vec<(String, Color)>,
     /// Layers that come in turned off.
@@ -148,6 +148,140 @@ pub struct Converted {
     pub dim_styles: Vec<(String, Option<DimStyle>)>,
     pub blocks: Vec<(String, Vec<EntityType>)>,
     pub entities: Vec<EntityType>,
+}
+
+/// What an import reads from its files, made off the UI thread
+/// ([`prepare_import`]): the model, its objects converted, and the
+/// reference attachments that are placed.
+#[derive(Clone)]
+pub struct PreparedImport {
+    pub import: DgnImport,
+    pub converted: Converted,
+    pub references: Vec<PreparedReference>,
+}
+
+impl std::fmt::Debug for PreparedImport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedImport")
+            .field("entities", &self.converted.entities.len())
+            .field("references", &self.references.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A reference attachment that is placed: the attachment, the file it
+/// names as found beside the host file, and the model it shows. For a
+/// translation, `converted` is the model to write as "<file>-<model>.dwg";
+/// none when the drawing is already there and is kept. `drawing` is that
+/// drawing written and read on the import's worker, or why it could not
+/// be written; none when nothing read it there yet.
+#[derive(Clone)]
+pub struct PreparedReference {
+    pub reference: crate::scene::model::underlay_vector::DgnReference,
+    pub file: std::path::PathBuf,
+    pub model: String,
+    pub converted: Option<Converted>,
+    pub drawing: Option<Result<crate::io::xref::XrefRead, String>>,
+}
+
+/// The drawing a translated reference is written to, beside its file.
+pub fn reference_drawing(file: &std::path::Path, model: &str) -> std::path::PathBuf {
+    let stem = file
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // The model name comes from the file: made a plain file name so the
+    // drawing is written in the reference's folder.
+    file.with_file_name(format!("{stem}-{}.dwg", symbol_name(model)))
+}
+
+/// Reads and converts what an import places, without the app: the
+/// request's model, then each reference attachment the request keeps.
+/// This is the part of DGNIMPORT that reads files, so it runs on a worker.
+pub fn prepare_import(request: &DgnImportRequest) -> Result<PreparedImport, DgnImportError> {
+    let Some(import) = crate::scene::model::underlay_vector::dgn_import(
+        &request.path,
+        &request.model,
+        request.code_page,
+    ) else {
+        return Err(DgnImportError::InvalidDgn);
+    };
+    prepare_read(request, import)
+}
+
+/// [`prepare_import`] after the model is read: the model converted, then
+/// its reference attachments.
+fn prepare_read(
+    request: &DgnImportRequest,
+    import: DgnImport,
+) -> Result<PreparedImport, DgnImportError> {
+    let converted = convert(&import, request.sub_units, request.explode_text_nodes);
+    let no_references = request.references == ReferenceMode::Ignore || import.references.is_empty();
+    if converted.entities.is_empty() && no_references {
+        return Err(DgnImportError::EmptyModel);
+    }
+    let references = if request.references == ReferenceMode::Ignore {
+        Vec::new()
+    } else {
+        import
+            .references
+            .iter()
+            .filter_map(|reference| prepare_reference(request, reference))
+            .collect()
+    };
+    Ok(PreparedImport {
+        import,
+        converted,
+        references,
+    })
+}
+
+/// One reference attachment for [`prepare_import`]; none when its file is
+/// not found, names no model, or (for a translation that writes the
+/// drawing) cannot be read.
+fn prepare_reference(
+    request: &DgnImportRequest,
+    reference: &crate::scene::model::underlay_vector::DgnReference,
+) -> Option<PreparedReference> {
+    use crate::scene::model::underlay_vector::{dgn_import, dgn_import_models};
+    let host_dir = std::path::Path::new(&request.path)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    // A relative name is beside the host file; failing that, the file
+    // of that name in the host's folder.
+    let named = std::path::Path::new(&reference.file.replace('\\', "/")).to_path_buf();
+    let joined = host_dir.join(&named);
+    let file = if joined.is_file() {
+        joined
+    } else {
+        host_dir.join(named.file_name().unwrap_or_default())
+    };
+    let path = file.to_string_lossy().into_owned();
+    crate::scene::model::pdf_raster::source_bytes(&path)?;
+    let model = if reference.model.is_empty() {
+        dgn_import_models(&path).and_then(|m| m.into_iter().next())?
+    } else {
+        reference.model.clone()
+    };
+    let mut converted = None;
+    if request.references != ReferenceMode::Underlay {
+        // ponytail: "Prompt to overwrite" asks nothing and keeps the existing
+        // drawing, like "Do not overwrite"; add a confirmation if wanted.
+        let write = !reference_drawing(&file, &model).is_file()
+            || request.existing_reference == ExistingReference::Overwrite;
+        if write {
+            let source = dgn_import(&path, &model, request.code_page)?;
+            converted = Some(convert(&source, false, request.explode_text_nodes));
+        }
+    }
+    Some(PreparedReference {
+        reference: reference.clone(),
+        file,
+        model,
+        converted,
+        drawing: None,
+    })
 }
 
 /// A DGN weight (0-31) as a lineweight (1/100 mm), as the Standard mapping
@@ -1283,19 +1417,35 @@ impl<'a> Converter<'a> {
         name
     }
 
-    /// Every colour index a cell draws with, through the cells it places.
-    fn cell_colors(&self, name: &str, depth: usize, out: &mut Vec<u32>) {
-        let Some(def) = self.defs.get(&name.to_ascii_uppercase()) else {
-            return;
-        };
-        for e in def.iter() {
-            if let By::Own(c) = e.color {
-                out.push(c.index);
+    /// Every colour index a cell draws with, through the cells it places
+    /// down to eight levels. Each cell is read once, at the shallowest level
+    /// that reaches it, so the colours are the same as following every
+    /// placement, which for a cell placing itself n times takes n⁸ steps.
+    fn cell_colors(&self, name: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut read = HashSet::new();
+        let mut level = vec![name.to_ascii_uppercase()];
+        for _ in 0..=8 {
+            let mut next = Vec::new();
+            for name in level {
+                if !read.insert(name.clone()) {
+                    continue;
+                }
+                let Some(def) = self.defs.get(&name) else {
+                    continue;
+                };
+                for e in def.iter() {
+                    if let By::Own(c) = e.color {
+                        out.push(c.index);
+                    }
+                    if let DgnGeom::Cell { name, .. } = &e.geom {
+                        next.push(name.to_ascii_uppercase());
+                    }
+                }
             }
-            if let (DgnGeom::Cell { name, .. }, true) = (&e.geom, depth < 8) {
-                self.cell_colors(name, depth + 1, out);
-            }
+            level = next;
         }
+        out
     }
 
     /// The block a V7 instance of `cell` inserts: a copy of the definition
@@ -1312,8 +1462,7 @@ impl<'a> Converter<'a> {
         let Some(def) = self.defs.get(&cell.to_ascii_uppercase()).copied() else {
             return name;
         };
-        let mut colors = Vec::new();
-        self.cell_colors(cell, 0, &mut colors);
+        let colors = self.cell_colors(cell);
         let copy = CellCopy {
             active: true,
             color_by_block: colors.windows(2).all(|w| w[0] == w[1]),
@@ -2036,6 +2185,12 @@ pub fn parse_mapping_token(text: &str) -> Result<(String, Option<u16>), String> 
     parse_mapping(text).map_err(|error| error.to_string())
 }
 
+/// The read of a file named at the -DGNIMPORT prompt: its models, checked
+/// by a read of the first; or the error to report.
+pub fn read_models_for_prompt(path: &str) -> Result<Vec<String>, String> {
+    import_models(path).map_err(|error| error.to_string())
+}
+
 /// Read the same design-model list, and apply the same first-model readability
 /// check, as the command's filename step.
 fn import_models(path: &str) -> Result<Vec<String>, DgnImportError> {
@@ -2150,6 +2305,8 @@ impl DgnImportRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Path,
+    /// The file named at the prompt is read off the UI thread.
+    Reading,
     Model,
     ListModels,
     Conversion,
@@ -2165,6 +2322,8 @@ pub struct DgnImportCommand {
     sub_units: bool,
     /// The effective V7 text code page (None: 1252), resolved at mapping.
     code_page: Option<u16>,
+    /// The file read off the UI thread.
+    reading: Option<String>,
 }
 
 impl Default for DgnImportCommand {
@@ -2182,6 +2341,7 @@ impl DgnImportCommand {
             model: String::new(),
             sub_units: false,
             code_page: None,
+            reading: None,
         }
     }
 
@@ -2190,9 +2350,17 @@ impl DgnImportCommand {
         if path.is_empty() {
             return CmdResult::NeedPoint;
         }
-        let models = match import_models(&path) {
+        self.step = Step::Reading;
+        self.reading = Some(path.clone());
+        CmdResult::ReadDgnForImport(path)
+    }
+
+    /// The command goes on with what the read of the file named at the
+    /// prompt found: the model prompt, or the error.
+    fn take_models(&mut self, path: String, read: Result<Vec<String>, String>) -> CmdResult {
+        let models = match read {
             Ok(models) => models,
-            Err(error) => return CmdResult::ReportError(error.to_string()),
+            Err(error) => return CmdResult::ReportError(error),
         };
         self.path = path;
         self.model = models[0].clone();
@@ -2269,6 +2437,7 @@ impl CadCommand for DgnImportCommand {
     fn prompt(&self) -> String {
         match self.step {
             Step::Path => "Enter filename for DGN import:".to_string(),
+            Step::Reading => "Reading the file…".to_string(),
             Step::Model => format!("Enter name of model or [?] <{}>:", self.models[0]),
             Step::ListModels => "Enter model(s) to list <*>:".to_string(),
             Step::Conversion => "Specify conversion units [Master/Sub] <Master>:".to_string(),
@@ -2287,7 +2456,7 @@ impl CadCommand for DgnImportCommand {
 
     fn input_kind(&self) -> InputKind {
         match self.step {
-            Step::Path | Step::Model => InputKind::FreeText,
+            Step::Path | Step::Reading | Step::Model => InputKind::FreeText,
             _ => InputKind::SingleToken,
         }
     }
@@ -2299,6 +2468,8 @@ impl CadCommand for DgnImportCommand {
     fn on_text_input(&mut self, text: &str) -> Option<CmdResult> {
         Some(match self.step {
             Step::Path => self.accept_path(text),
+            // Input waits until the read ends.
+            Step::Reading => CmdResult::NeedPoint,
             Step::Model => self.accept_model(text),
             Step::ListModels => {
                 let models = self.models.clone();
@@ -2314,6 +2485,24 @@ impl CadCommand for DgnImportCommand {
                 other => other,
             },
         })
+    }
+
+    fn waits_for_read(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    fn on_dgn_import_read(
+        &mut self,
+        path: &str,
+        read: Result<Vec<String>, String>,
+    ) -> Option<CmdResult> {
+        // `reading` is set only with the Reading step, and taken here.
+        if self.reading.as_deref() != Some(path) {
+            return None;
+        }
+        let path = self.reading.take()?;
+        self.step = Step::Path;
+        Some(self.take_models(path, read))
     }
 
     fn on_enter(&mut self) -> CmdResult {
@@ -2570,3 +2759,155 @@ mod request_resolution_tests {
         set_settings(previous);
     }
 }
+
+#[cfg(test)]
+mod cell_color_tests {
+    use super::*;
+    use crate::scene::model::underlay_vector::{By, DgnColor, DgnElement, DgnGeom, DgnImport};
+
+    fn element(color: u32, geom: DgnGeom) -> DgnElement {
+        DgnElement {
+            level: 1,
+            color: By::Own(DgnColor {
+                index: color,
+                table: [8, 8, 8],
+                rgb: [8, 8, 8],
+            }),
+            weight: By::Own(1),
+            style: By::Own(0),
+            geom,
+            filled: false,
+            construction: false,
+        }
+    }
+
+    fn line(color: u32) -> DgnElement {
+        element(color, DgnGeom::Line([0.0; 3], [10.0, 10.0, 0.0]))
+    }
+
+    /// An instance of the shared cell `name`, drawn in colour 3.
+    fn place(name: &str) -> DgnElement {
+        element(
+            3,
+            DgnGeom::Cell {
+                name: name.to_string(),
+                m: [1.0, 0.0, 0.0, 1.0],
+                origin: [0.0; 3],
+                z_scale: 1.0,
+            },
+        )
+    }
+
+    /// A V7 model whose shared cells are `cells` and which places `A` once.
+    fn v7(cells: Vec<(&str, Vec<DgnElement>)>) -> DgnImport {
+        DgnImport {
+            elements: vec![place("A")],
+            cells: cells
+                .into_iter()
+                .map(|(name, elements)| (name.to_string(), elements))
+                .collect(),
+            levels: [(1, ("Level 1".into(), None))].into(),
+            level_order: vec![1],
+            sub_per_master: 1.0,
+            unit_names: ("m".into(), "mm".into()),
+            v7: true,
+            ..Default::default()
+        }
+    }
+
+    /// `f`'s result, run on its own thread, so that a conversion that never
+    /// ends fails the test instead of stopping the run.
+    fn within_ten_seconds<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()));
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the conversion did not end")
+    }
+
+    /// Whether the line in the block the model's insert of `A` uses takes
+    /// its colour from the insert (the whole cell is one colour).
+    fn line_by_block(import: &DgnImport) -> bool {
+        let c = convert(import, false, false);
+        let Some(EntityType::Insert(insert)) = c.entities.first() else {
+            panic!("no insert in model space: {:?}", c.entities.len());
+        };
+        let (_, entities) = c
+            .blocks
+            .iter()
+            .find(|(name, _)| *name == insert.block_name)
+            .expect("the inserted block");
+        let line = entities
+            .iter()
+            .find_map(|e| match e {
+                EntityType::Line(line) => Some(line),
+                _ => None,
+            })
+            .expect("the cell's line");
+        line.common.color == Color::ByBlock
+    }
+
+    /// A cell that places itself is read once, not once per placement: ten
+    /// placements took about 10⁸ steps before, a hundred never ended.
+    #[test]
+    fn a_cell_that_places_itself_converts_in_bounded_time() {
+        for (n, with_line) in [(10, true), (100, false)] {
+            let mut a: Vec<DgnElement> = (0..n).map(|_| place("A")).collect();
+            if with_line {
+                a.insert(0, line(3));
+            }
+            let import = v7(vec![("A", a)]);
+            let blocks = within_ten_seconds(move || convert(&import, false, false).blocks.len());
+            assert!(blocks > 0, "n = {n}");
+        }
+    }
+
+    /// A cell's colours are read through the cells it places down to eight
+    /// levels: a second colour at the eighth makes the cell keep its own
+    /// colours, one at the ninth does not count.
+    #[test]
+    fn colours_count_through_eight_levels_of_placed_cells() {
+        let chain = |other_at: usize| {
+            let names: Vec<String> = (0..=9).map(|k| format!("C{k}")).collect();
+            let mut cells = vec![("A", vec![line(3), place("C1")])];
+            for k in 1..=9 {
+                let mut def = vec![line(if k == other_at { 5 } else { 3 })];
+                if k < 9 {
+                    def.push(place(&names[k + 1]));
+                }
+                cells.push((names[k].as_str(), def));
+            }
+            line_by_block(&v7(cells))
+        };
+        assert!(!chain(8));
+        assert!(chain(9));
+    }
+
+    /// A cell reached first by a long path and again by a short one is read
+    /// at the short one's level, so the cells it places still count.
+    #[test]
+    fn a_cell_reached_by_two_paths_counts_from_the_shorter() {
+        let names: Vec<String> = (1..=7).map(|k| format!("C{k}")).collect();
+        // A places C1 (the long way: C1 … C7, then D at level 8) and then D
+        // itself (level 1); D places E (level 2), which has the other colour.
+        let mut cells = vec![("A", vec![line(3), place("C1"), place("D")])];
+        for k in 0..7 {
+            let next = if k + 1 < 7 {
+                names[k + 1].as_str()
+            } else {
+                "D"
+            };
+            cells.push((names[k].as_str(), vec![line(3), place(next)]));
+        }
+        cells.push(("D", vec![line(3), place("E")]));
+        cells.push(("E", vec![line(5)]));
+        assert!(!line_by_block(&v7(cells)));
+    }
+}
+
+#[cfg(test)]
+#[path = "dgn_import_test_files.rs"]
+pub(crate) mod test_files;
+
+#[cfg(test)]
+#[path = "dgn_import_prepare_tests.rs"]
+mod prepare_tests;

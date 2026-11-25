@@ -17,7 +17,7 @@
 
 use document::{EntityType, Handle};
 use glam::DVec3;
-use kernel::geom2d::{distance_to, Curve};
+use ocs_geom::geom2d::{distance_to, Curve};
 use rustc_hash::FxHashMap;
 
 use crate::command::{CadCommand, CmdOption, CmdResult, InputKind};

@@ -14,7 +14,7 @@ use document::entities::Insert;
 use document::objects::{ObjectType, SpatialFilter};
 use document::types::{Handle, Transform, Vector3};
 use document::Document;
-use kernel::geom2d::{contains, Curve, Line, Tolerance};
+use ocs_geom::geom2d::{contains, Curve, Line, Tolerance};
 
 use crate::scene::model::wire_model::{
     decode_pattern_station_map, encode_pattern_stations, pattern_station_values, WireModel,
@@ -491,7 +491,7 @@ pub fn clip_wires(wires: &mut Vec<WireModel>, poly: &[[f64; 2]]) {
                     if !hi[0].is_finite() || !hi[1].is_finite() {
                         return NAN3;
                     }
-                    let lo = w.points_low.get(i).copied().unwrap_or([0.0; 3]);
+                    let lo = w.points_low.get(i).unwrap_or([0.0; 3]);
                     let a = abs(hi, lo);
                     [(a[0] - rx) as f32, (a[1] - ry) as f32, a[2] as f32]
                 })
@@ -523,7 +523,7 @@ pub fn clip_wires(wires: &mut Vec<WireModel>, poly: &[[f64; 2]]) {
                 lo.push([lx, ly, lz]);
             }
             w.points = hi;
-            w.points_low = lo;
+            w.points_low = lo.into();
             w.dash_closure = Default::default();
             if let Some(source_length) = source_length {
                 w.pattern_stations = encode_pattern_stations(
@@ -639,8 +639,6 @@ pub fn frame_wire(
     WireModel {
         bg_adapt: None,
         point_marker: None,
-        taper_widths: Vec::new(),
-        pattern_stations: Vec::new(),
         world_width: 0.0,
         depth_override: None,
         display_visible: true,
@@ -650,27 +648,27 @@ pub fn frame_wire(
         fill_is_2d_solid: false,
         solid_normal: None,
         render_instance: None,
-        pick_tris: Vec::new(),
-        pick_tris_low: Vec::new(),
         dash_from_start: false,
-        text_verts: Vec::new(),
         name,
-        points: hi,
-        points_low: lo,
         color,
         selected,
         aci: 0,
         pattern_length: 0.0,
         pattern: [0.0; 8],
         line_weight_px,
-        snap_pts: vec![],
-        tangent_geoms: vec![],
-        key_vertices: vec![],
         aabb: WireModel::UNBOUNDED_AABB,
         plinegen: true,
-        fill_tris: vec![],
-        fill_tris_low: Vec::new(),
-
+        geom: std::sync::Arc::new(crate::scene::WireGeom {
+            taper_widths: Vec::new(),
+            pattern_stations: Vec::new(),
+            text_verts: Vec::new(),
+            points: hi,
+            points_low: lo.into(),
+            snap_pts: vec![],
+            tangent_geoms: vec![],
+            key_vertices: vec![],
+            ..crate::scene::WireGeom::default()
+        }),
         ..Default::default()
     }
 }
@@ -968,7 +966,7 @@ fn clip_segment_params(p0: [f32; 3], p1: [f32; 3], poly: &[[f32; 2]]) -> Vec<(f3
         }
         j = i;
     }
-    ts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    ts.sort_by(|a, b| a.total_cmp(b));
     ts.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
 
     let point = |t: f32| {
@@ -1199,8 +1197,11 @@ mod tests {
 
         // A polyline half inside, half outside the 0..10 square.
         let mut wires = vec![WireModel {
-            text_verts: Vec::new(),
-            points: vec![[5.0, 5.0, 0.0], [15.0, 5.0, 0.0]],
+            geom: std::sync::Arc::new(crate::scene::WireGeom {
+                text_verts: Vec::new(),
+                points: vec![[5.0, 5.0, 0.0], [15.0, 5.0, 0.0]],
+                ..crate::scene::WireGeom::default()
+            }),
             ..Default::default()
         }];
         clip_wires(&mut wires, &poly);

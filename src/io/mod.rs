@@ -5,11 +5,14 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod edit_lock;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod connection_workers;
 // Same split as web_session/web_autosave: the save-routing decision (and
 // its tests) is pure and compiles everywhere; the showSaveFilePicker half
 // inside is wasm-only.
 pub mod brep_build;
 pub mod crs;
+pub mod dwf_export;
 pub mod fbx;
 pub mod file_association;
 pub mod font_repo;
@@ -27,6 +30,7 @@ pub mod ole_embed;
 pub mod paper_catalog;
 pub mod patterns;
 pub mod pdf_export;
+pub mod picture_import;
 pub mod plot;
 pub mod plot_device;
 pub mod publish;
@@ -71,8 +75,10 @@ pub mod windows_media;
 pub mod xref;
 pub mod xref_model;
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::io::plot_style::PlotStyleTableExt as _;
+#[cfg(all(test, feature = "performance-audit"))]
+#[path = "save_audit.rs"]
+mod performance_audit;
+
 use crate::scene::DerivedCaches;
 use document::entities::EntityType;
 // The path-based readers are native-only; web parsing runs through the
@@ -373,10 +379,22 @@ pub type OpenedDrawing = (
     Option<ocs_save::IfccadSession>,
 );
 
-fn is_ifccad_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(ocs_save::is_ifccad_extension)
+/// Whether `path` holds IFCCAD content. A `.bak`/`.sv$` copy is judged by its
+/// leading bytes (`bytes`, or the file itself when they are not at hand).
+fn is_ifccad_path(path: &Path, bytes: Option<&[u8]>) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    if !(ext.eq_ignore_ascii_case("bak") || ext.eq_ignore_ascii_case("sv$")) {
+        return ocs_save::is_ifccad_extension(ext);
+    }
+    match bytes {
+        Some(bytes) => sniff_dwg_or_dxf_bytes(bytes) == "ifccad",
+        #[cfg(not(target_arch = "wasm32"))]
+        None => sniff_dwg_or_dxf(path) == "ifccad",
+        #[cfg(target_arch = "wasm32")]
+        None => false,
+    }
 }
 
 /// Load a CAD file from a known path. Parsing and cache building run on a
@@ -502,13 +520,18 @@ async fn open_path_with_phase_attempt(
                             recoverable: false,
                         }
                     })?;
-                    let (outcome, ifccad_session) = if is_ifccad_path(&path2) {
+                    let (outcome, ifccad_session) = if is_ifccad_path(&path2, None) {
                         let bytes = std::fs::read(&path2).map_err(|error| error.to_string())?;
                         let (outcome, session) = ocs_save::read_ifccad_for_edit(&bytes)?;
                         (finalize_loaded_outcome(&path2, outcome)?, session)
                     } else {
                         (
-                            load_file_for_open(&path2, Some(parser_progress), &attempt)?,
+                            load_file_for_open(
+                                &path2,
+                                Some(parser_progress),
+                                &attempt,
+                                crate::cli::low_memory_viewing(),
+                            )?,
                             None,
                         )
                     };
@@ -828,7 +851,8 @@ async fn load_web_bytes(
     mut initial_stats: Option<document::ReadStats>,
 ) -> Result<OpenedDrawing, OpenLoadError> {
     progress.set(crate::app::OPEN_PHASE_PARSING, 1000, 0, 1);
-    let (outcome, mut source_sha256, ifccad_session) = if is_ifccad_path(Path::new(name)) {
+    let is_ifccad = is_ifccad_path(Path::new(name), Some(bytes));
+    let (outcome, mut source_sha256, ifccad_session) = if is_ifccad {
         let (outcome, session) =
             ocs_save::read_ifccad_for_edit(bytes).map_err(OpenLoadError::from)?;
         (outcome, None, session)
@@ -1039,6 +1063,11 @@ pub fn load_bytes(name: &str, bytes: Vec<u8>) -> Result<Document, String> {
     } else {
         ext.as_str()
     };
+    // Share the converter route used by GUI/worker opening, including IFCCAD.
+    // Headless automation must not reject a format the application supports.
+    if let Some(converter) = ocs_save::external_format(format) {
+        return ocs_save::read_external(converter, &bytes).map(|outcome| outcome.document);
+    }
     match format {
         // Templates (.dwt) and standards (.dws) are drawings in the DWG format.
         "dwg" | "dwt" | "dws" => {
@@ -1087,13 +1116,14 @@ pub fn load_bytes_finalized(path: &Path, bytes: Vec<u8>) -> Result<Document, Str
 }
 
 /// Load a DWG or DXF file directly from a path (auto-detect by extension).
-/// Peek at a file's leading bytes to tell a DWG (version tag "AC10xx") from a
-/// DXF. Used for `.bak` copies, whose extension hides the real format.
+/// Peek at a file's leading bytes to tell a DWG (version tag "AC10xx") or an
+/// IFCCAD drawing (JSON or Zstd) from a DXF. Used for `.bak` copies, whose
+/// extension hides the real format.
 /// Native-only: the web reads registered bytes instead of the filesystem.
 #[cfg(not(target_arch = "wasm32"))]
 fn sniff_dwg_or_dxf(path: &Path) -> String {
     use std::io::Read;
-    let mut buf = [0u8; 6];
+    let mut buf = [0u8; 64];
     if let Ok(mut f) = std::fs::File::open(path) {
         let _ = f.read(&mut buf);
     }
@@ -1103,6 +1133,15 @@ fn sniff_dwg_or_dxf(path: &Path) -> String {
 fn sniff_dwg_or_dxf_bytes(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"AC10") {
         "dwg"
+    } else if bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+        || bytes
+            .strip_prefix(b"\xEF\xBB\xBF")
+            .unwrap_or(bytes)
+            .trim_ascii_start()
+            .starts_with(b"{")
+    {
+        // IFCCAD: IFCX JSON, or one Zstd frame around its CBOR envelope.
+        "ifccad"
     } else {
         "dxf"
     }
@@ -1145,12 +1184,12 @@ pub(crate) fn load_file_with_progress(
 ) -> Result<document::ReadOutcome, String> {
     // Headless reads (--export, xrefs, imports) have no recovery prompt:
     // fall back to the recovery read as soon as the strict one fails.
-    match load_file_for_open(path, progress.clone(), &OpenAttempt::Strict) {
+    match load_file_for_open(path, progress.clone(), &OpenAttempt::Strict, false) {
         Ok(outcome) => Ok(outcome),
         Err(failure) if failure.recoverable => {
             let attempt = OpenAttempt::Recovery(failure.message, failure.read_stats);
             let mut outcome =
-                load_file_for_open(path, progress, &attempt).map_err(|failure| failure.message)?;
+                load_file_for_open(path, progress, &attempt, false).map_err(|failure| failure.message)?;
             repair_drawing(&mut outcome.document);
             Ok(outcome)
         }
@@ -1163,11 +1202,12 @@ fn load_file_for_open(
     path: &Path,
     progress: Option<Arc<dyn Fn(u16) + Send + Sync>>,
     attempt: &OpenAttempt,
+    low_memory_viewing: bool,
 ) -> Result<document::ReadOutcome, OpenAttemptFailure> {
     let outcome = match attempt {
         OpenAttempt::Strict => {
             let outcome =
-                read_file_attempt(path, progress, false).map_err(|failure| OpenAttemptFailure {
+                read_file_attempt(path, progress, false, low_memory_viewing).map_err(|failure| OpenAttemptFailure {
                     message: failure.message,
                     read_stats: None,
                     recoverable: failure.recoverable,
@@ -1201,7 +1241,7 @@ fn load_file_for_open(
         }
         OpenAttempt::Recovery(initial_error, initial_stats) => {
             let mut outcome =
-                read_file_attempt(path, progress, true).map_err(|failure| OpenAttemptFailure {
+                read_file_attempt(path, progress, true, low_memory_viewing).map_err(|failure| OpenAttemptFailure {
                     message: format!(
                         "initial read failed: {initial_error}; recovery read failed: {}",
                         failure.message
@@ -1316,6 +1356,7 @@ fn read_file_attempt(
     path: &Path,
     progress: Option<Arc<dyn Fn(u16) + Send + Sync>>,
     failsafe: bool,
+    low_memory_viewing: bool,
 ) -> Result<document::ReadOutcome, ReaderFailure> {
     let ext = path
         .extension()
@@ -1331,7 +1372,7 @@ fn read_file_attempt(
     };
 
     match effective.as_str() {
-        "dwg" | "dwt" | "dws" => read_dwg_path(path, progress, failsafe),
+        "dwg" | "dwt" | "dws" => read_dwg_path(path, progress, failsafe, low_memory_viewing),
         "dxf" => read_dxf_path(path, failsafe),
         other => match ocs_save::external_format(other) {
             Some(format) => std::fs::read(path)
@@ -1379,11 +1420,17 @@ fn read_dwg_path(
     path: &Path,
     progress: Option<Arc<dyn Fn(u16) + Send + Sync>>,
     failsafe: bool,
+    low_memory_viewing: bool,
 ) -> Result<document::ReadOutcome, ReaderFailure> {
     let options = if failsafe {
         DwgReadOptions::failsafe()
     } else {
         DwgReadOptions::default()
+    };
+    let options = if low_memory_viewing {
+        options.without_roundtrip_data()
+    } else {
+        options
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -2403,12 +2450,13 @@ pub async fn pick_linetype_file() -> Option<(Option<std::path::PathBuf>, String)
         .map(|file| (file.dir, file.source))
 }
 
-pub async fn pick_plot_style() -> Result<Option<plot_style::PlotStyleTable>, String> {
+pub async fn pick_plot_style() -> Result<Option<plot_style::PickedPlotStyle>, String> {
     let dialog = crate::sys::file_dialog()
         .set_title(crate::t!("Load Plot Style Table").as_ref())
-        .add_filter(crate::t!("Plot Style Tables").as_ref(), &["ctb", "CTB"])
-        .add_filter(crate::t!("CTB Files").as_ref(), &["ctb", "CTB"])
-        .add_filter(crate::t!("All Files").as_ref(), &["*"]);
+        .add_filter(
+            crate::t!("Plot Style Tables").as_ref(),
+            &["ctb", "CTB", "stb", "STB"],
+        );
     #[cfg(not(target_arch = "wasm32"))]
     let dialog = match plot_style::ensure_plot_styles_dir() {
         Ok(dir) => dialog.set_directory(dir),
@@ -2417,39 +2465,13 @@ pub async fn pick_plot_style() -> Result<Option<plot_style::PlotStyleTable>, Str
     let Some(handle) = dialog.pick_file().await else {
         return Ok(None);
     };
+    let name = handle.file_name();
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let path = crate::sys::handle_path(&handle);
-        let table = plot_style::PlotStyleTable::load(&path)?;
-        if let (Ok(dir), Some(file_name)) = (plot_style::ensure_plot_styles_dir(), path.file_name())
-        {
-            let destination = dir.join(file_name);
-            let same_place = path.parent().is_some_and(|parent| {
-                parent
-                    .canonicalize()
-                    .ok()
-                    .zip(dir.canonicalize().ok())
-                    .is_some_and(|(a, b)| a == b)
-            });
-            if !same_place && !destination.exists() {
-                let _ = std::fs::copy(&path, &destination);
-            }
-        }
-        Ok(Some(table))
-    }
-    // Web: read the picked file's bytes now — the name-only path has nothing
-    // behind it — parse them, and remember them in the session registry so
-    // `load_named` resolves the name afterwards. There is no plot-styles
-    // folder on the web, so registration lasts for the session.
+    let bytes =
+        std::fs::read(crate::sys::handle_path(&handle)).map_err(|error| error.to_string())?;
     #[cfg(target_arch = "wasm32")]
-    {
-        let name = handle.file_name();
-        let bytes: std::sync::Arc<Vec<u8>> = std::sync::Arc::new(handle.read().await);
-        let table =
-            plot_style::PlotStyleTable::from_bytes(&name, &bytes).map_err(|e| e.to_string())?;
-        plot_style::register_session_table(&name, bytes);
-        Ok(Some(table))
-    }
+    let bytes = handle.read().await;
+    plot_style::PickedPlotStyle::from_bytes(name, bytes).map(Some)
 }
 
 // ── Image file picker ─────────────────────────────────────────────────────
@@ -2518,28 +2540,43 @@ pub fn image_file_size(path: PathBuf) -> Result<(PathBuf, u32, u32), String> {
 }
 
 /// INSERTOBJ: the system Insert Object window, then the file it names is
-/// prepared for embedding. A picture from a file is what can be embedded;
-/// elsewhere than Windows the file picker stands in for the window.
+/// prepared for embedding: a picture as it is, any other file as an OLE
+/// package. Elsewhere than Windows the file picker stands in for the window;
+/// the web embeds pictures only.
+#[cfg(target_arch = "wasm32")]
+pub async fn pick_insert_object() -> Result<ole_embed::EmbeddedImage, String> {
+    pick_embedded_image_file().await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn pick_insert_object() -> Result<ole_embed::EmbeddedImage, String> {
     #[cfg(target_os = "windows")]
-    {
+    let path = {
         let (tx, rx) = iced::futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let _ = tx.send(ole_embed::insert_object_dialog());
         });
-        let path = rx.await.map_err(|_| "Cancelled".to_string())??;
-        ole_embed::EmbeddedImage::from_file(&path).map_err(|_| {
-            format!(
-                "\"{}\" {}",
-                path.display(),
-                crate::tr!("ole-props", "not-embeddable")
-            )
-        })
-    }
+        rx.await.map_err(|_| "Cancelled".to_string())??
+    };
     #[cfg(not(target_os = "windows"))]
-    {
-        pick_embedded_image_file().await
-    }
+    let path = crate::sys::file_dialog()
+        .set_title(crate::t!("Select File").as_ref())
+        .add_filter(crate::t!("All Files").as_ref(), &["*"])
+        .pick_file()
+        .await
+        .ok_or_else(|| "Cancelled".to_string())?
+        .path()
+        .to_path_buf();
+    // A picture embeds as it is; any other file is packaged whole, its
+    // picture drawn by LibreOffice off the executor.
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let embedded = ole_embed::EmbeddedImage::from_file(&path)
+            .or_else(|_| ole_embed::EmbeddedImage::from_document(&path))
+            .map_err(|e| format!("\"{}\" {e}", path.display()));
+        let _ = tx.send(embedded);
+    });
+    rx.await.map_err(|_| "Cancelled".to_string())?
 }
 
 /// Pick an image file and prepare it for embedding (IMAGEEMBED). The bytes
@@ -2690,7 +2727,7 @@ where
         .unwrap_or_default();
     if let Some(session) = ifccad_session {
         session
-            .check_destination(&ext)
+            .check_destination(&doc, &ext)
             .map_err(SaveFailure::other)?;
     }
     let write_started = iced::time::Instant::now();
@@ -2943,6 +2980,45 @@ pub fn save_to_bytes(
 pub fn prepare_document_for_save(mut doc: Document, version: document::DxfVersion) -> Document {
     let perf = crate::perf::enabled();
     doc.version = version;
+    for object in doc.objects.values_mut() {
+        if let document::objects::ObjectType::Layout(layout) = object {
+            if !layout.name.eq_ignore_ascii_case("Model")
+                && crate::scene::Scene::place_centred_window_sheet(layout)
+            {
+                layout.raw_plot_settings_codes = None;
+            }
+        }
+    }
+    // A drawing file numbers a layout's viewports in their order, and the
+    // first is the sheet's own. A layout can hold viewports onto the model
+    // and no sheet yet (a script, a plugin or an automation request added
+    // them before the layout was first opened); written like that, the first
+    // of them came back as the sheet and was sized to the page. Such a layout
+    // gets its sheet in the copy that is saved.
+    let without_sheet: Vec<String> = doc
+        .objects
+        .values()
+        .filter_map(|object| match object {
+            document::objects::ObjectType::Layout(layout)
+                if !layout.name.eq_ignore_ascii_case("Model")
+                    && crate::scene::Scene::layout_sheet_viewport_handle(&doc, layout)
+                        .is_null()
+                    && doc.entities().any(|entity| {
+                        matches!(
+                            entity,
+                            document::EntityType::Viewport(viewport)
+                                if viewport.common.owner_handle == layout.block_record
+                        )
+                    }) =>
+            {
+                Some(layout.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    for layout in without_sheet {
+        crate::scene::Scene::ensure_layout_sheet_viewport(&mut doc, &layout);
+    }
     let styles_started = perf.then(iced::time::Instant::now);
     sync_current_styles_on_save(&mut doc);
     let styles_ms = crate::perf::elapsed_ms(styles_started);
@@ -2985,6 +3061,7 @@ pub fn prepare_document_for_save(mut doc: Document, version: document::DxfVersio
         }
     }
     let attributes_ms = crate::perf::elapsed_ms(attributes_started);
+    sync_justified_text_insertion(&mut doc);
     if perf {
         crate::perf_record!(
             "[perf] save-prepare styles={:.1} dimensions={:.1} attributes={:.1} entities={} objects={}",
@@ -2996,6 +3073,56 @@ pub fn prepare_document_for_save(mut doc: Document, version: document::DxfVersio
         );
     }
     doc
+}
+
+/// A justified TEXT is drawn from its alignment point, but readers that do not
+/// lay text out (viewers, DWG consumers) draw it from the insertion point,
+/// which must be the left end of the baseline. Text placed here kept the
+/// alignment point in both, so it showed left-aligned elsewhere (#3130).
+/// Only that stale case is filled in; a computed insertion point is kept.
+fn sync_justified_text_insertion(doc: &mut Document) {
+    use document::entities::{TextHorizontalAlignment as HA, TextVerticalAlignment as VA};
+    let stale: Vec<(document::Handle, [f64; 2])> = doc
+        .entities()
+        .filter_map(|entity| {
+            let document::EntityType::Text(t) = entity else {
+                return None;
+            };
+            if matches!(t.horizontal_alignment, HA::Aligned | HA::Fit)
+                || matches!(
+                    (t.horizontal_alignment, t.vertical_alignment),
+                    (HA::Left, VA::Baseline)
+                )
+            {
+                return None;
+            }
+            let a = t.alignment_point?;
+            let same = (a.x - t.insertion_point.x).hypot(a.y - t.insertion_point.y) <= 1e-9;
+            let origin = crate::entities::text::text_run_placement_at_scale(t, doc, 1.0).origin;
+            let moved = (origin[0] - a.x).hypot(origin[1] - a.y) > 1e-9;
+            (same && moved && origin.iter().all(|v| v.is_finite()))
+                .then(|| (t.common.handle, origin))
+        })
+        .collect();
+    for (handle, [x, y]) in stale {
+        if let Some(document::EntityType::Text(t)) = doc.get_entity_mut(handle) {
+            t.insertion_point.x = x;
+            t.insertion_point.y = y;
+        }
+    }
+}
+
+/// Prepare captured save snapshots on demand. Keep the original capture point
+/// (including documents whose tabs are later edited or closed), but only bake
+/// the next document's styles/dimension blocks when its writer is ready.
+/// Callers should finish writing and drop each prepared document before asking
+/// for the next one; collecting this iterator would retain all baked copies.
+pub fn prepare_save_batch<T>(
+    snapshots: impl IntoIterator<Item = (T, Document, document::DxfVersion)>,
+) -> impl Iterator<Item = (T, Document)> {
+    snapshots
+        .into_iter()
+        .map(|(context, document, version)| (context, prepare_document_for_save(document, version)))
 }
 
 /// Web SAVE/AUTOSAVE: offload the DWG/DXF writer pass to the browser worker.
@@ -3012,7 +3139,7 @@ pub async fn serialize_prepared_document(
     ifccad_session: Option<&ocs_save::IfccadSession>,
 ) -> Result<Vec<u8>, String> {
     if let Some(session) = ifccad_session {
-        session.check_destination(ext)?;
+        session.check_destination(prepared, ext)?;
     }
     // A converter writes inline: the worker only carries the DWG/DXF writers,
     // and the user's "Save anyway" lives on this side.
@@ -3901,6 +4028,76 @@ mod prepare_save_tests {
     use document::tables::TextStyle;
     use document::types::Vector3;
 
+    fn batch_dimension_document(x: f64) -> (Document, document::Handle) {
+        let mut doc = Document::new();
+        crate::io::linetypes::populate_document(&mut doc);
+        let mut dim =
+            DimensionLinear::new(Vector3::new(x, 0.0, 0.0), Vector3::new(x + 10.0, 0.0, 0.0));
+        dim.definition_point = Vector3::new(x + 5.0, 7.0, 0.0);
+        dim.base.common.handle = doc.allocate_handle();
+        let handle = dim.base.common.handle;
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))))
+            .unwrap();
+        (doc, handle)
+    }
+
+    #[test]
+    fn save_batch_prepares_only_the_next_snapshot_and_releases_pending_ones_on_drop() {
+        let (first, first_handle) = batch_dimension_document(0.0);
+        let (second, second_handle) = batch_dimension_document(20.0);
+        let first_image = std::sync::Arc::downgrade(&first.get_entity_arc(first_handle).unwrap());
+        let second_image =
+            std::sync::Arc::downgrade(&second.get_entity_arc(second_handle).unwrap());
+        let mut pending = prepare_save_batch(vec![
+            ("first", first, document::DxfVersion::AC1027),
+            ("second", second, document::DxfVersion::AC1032),
+        ]);
+        assert_eq!(first_image.strong_count(), 1);
+        assert_eq!(second_image.strong_count(), 1);
+        let (name, prepared) = pending.next().unwrap();
+        assert_eq!(name, "first");
+        assert_eq!(prepared.version, document::DxfVersion::AC1027);
+        assert!(
+            prepared.entities().count() > 1,
+            "dimension geometry was baked"
+        );
+        assert_eq!(
+            first_image.strong_count(),
+            0,
+            "the first dimension image was replaced"
+        );
+        assert_eq!(
+            second_image.strong_count(),
+            1,
+            "the queued snapshot is still unprepared"
+        );
+        drop(prepared);
+        drop(pending);
+        assert_eq!(second_image.strong_count(), 0);
+    }
+
+    #[test]
+    fn save_batch_preserves_captured_contents_and_matches_eager_writer_output() {
+        let (mut live, handle) = batch_dimension_document(0.0);
+        let captured = live.clone();
+        let expected = prepare_document_for_save(captured.clone(), document::DxfVersion::AC1027);
+        live.remove_entity(handle);
+        drop(live); // Closing or editing the tab cannot alter the captured copy.
+        let (context, actual) =
+            prepare_save_batch(vec![(7, captured, document::DxfVersion::AC1027)])
+                .next()
+                .unwrap();
+        assert_eq!(context, 7);
+        assert!(actual.get_entity(handle).is_some());
+        for ext in ["dxf", "dwg"] {
+            assert_eq!(
+                ocs_save::serialize_document(&actual, ext).unwrap(),
+                ocs_save::serialize_document(&expected, ext).unwrap(),
+                "{ext} output changed"
+            );
+        }
+    }
+
     // The live document must never observe the save preparation: version
     // stamp, style sync and dimension baking all happen on the clone only.
     #[test]
@@ -4220,6 +4417,7 @@ mod ole_save_loss_tests {
             pixel_width: 1,
             pixel_height: 1,
             name: "synthetic.png".into(),
+            source: None,
         };
         let built = super::ole_embed::build_embedded_ole(
             &image,

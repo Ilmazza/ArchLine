@@ -67,6 +67,10 @@ pub enum RibbonMenuMsg {
     TogglePanel(String),
     Reset,
     TogglePanelTitles,
+    /// Center the tabs and panels (`true`), or put them at the left edge.
+    SetCentered(bool),
+    /// Let the mouse wheel over the ribbon step through the tabs, or not.
+    SetWheelTabs(bool),
     /// Show or hide the menu bar (handled by the app).
     ShowMenuBar(bool),
     /// Show the ribbon (`true`) or close it (handled by the app).
@@ -80,6 +84,8 @@ pub enum RibbonMenuMsg {
     QatSeparatorAfter(usize),
     /// Show the Quick Access Toolbar below the ribbon (`true`) or above.
     QatBelow(bool),
+    /// Put this command on the My Tools tab, or take it off.
+    MyToolsToggle(String),
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +162,11 @@ impl Ribbon {
                 self.layout.qat_below = below;
                 true
             }
+            RibbonMenuMsg::MyToolsToggle(command) => {
+                self.menu = None;
+                self.my_tools_toggle(&command);
+                true
+            }
             RibbonMenuMsg::Close => {
                 self.menu = None;
                 false
@@ -197,6 +208,16 @@ impl Ribbon {
             RibbonMenuMsg::TogglePanelTitles => {
                 self.menu = None;
                 self.layout.show_panel_titles ^= true;
+                true
+            }
+            RibbonMenuMsg::SetCentered(centered) => {
+                self.menu = None;
+                self.set_centered(centered);
+                true
+            }
+            RibbonMenuMsg::SetWheelTabs(on) => {
+                self.menu = None;
+                self.set_wheel_switches_tabs(on);
                 true
             }
         }
@@ -347,6 +368,26 @@ impl Ribbon {
                 },
                 None,
             )),
+            Some((
+                Row {
+                    label: crate::tr!("ribbon-menu", "center-ribbon"),
+                    checked: self.layout.centered,
+                    enabled: true,
+                    reason: None,
+                    action: RibbonMenuMsg::SetCentered(!self.layout.centered),
+                },
+                None,
+            )),
+            Some((
+                Row {
+                    label: crate::tr!("ribbon-menu", "wheel-switches-tabs"),
+                    checked: self.layout.wheel_switches_tabs,
+                    enabled: true,
+                    reason: None,
+                    action: RibbonMenuMsg::SetWheelTabs(!self.layout.wheel_switches_tabs),
+                },
+                None,
+            )),
             None,
             Some((
                 Row {
@@ -396,7 +437,21 @@ impl Ribbon {
                 } else {
                     crate::tr!("ribbon-menu", "add-to-qat")
                 };
-                let mut rows = vec![plain(label, RibbonMenuMsg::QatToggle(item.clone())), None];
+                let mut rows = vec![plain(label, RibbonMenuMsg::QatToggle(item.clone()))];
+                // A dropdown goes on My Tools as its default command.
+                if let QatItem::Command(command) = item {
+                    let command = self
+                        .ribbon_dropdown(command)
+                        .map_or(command.as_str(), |(_, _, _, default)| default)
+                        .to_string();
+                    let label = if self.my_tools_has(&command) {
+                        crate::tr!("ribbon-menu", "remove-from-my-tools")
+                    } else {
+                        crate::tr!("ribbon-menu", "add-to-my-tools")
+                    };
+                    rows.push(plain(label, RibbonMenuMsg::MyToolsToggle(command)));
+                }
+                rows.push(None);
                 rows.extend(ribbon_rows);
                 rows
             }
@@ -1044,6 +1099,18 @@ mod tests {
         assert!(ribbon.on_menu(modify.action));
         assert!(ribbon.layout.floating.is_empty());
         assert!(ribbon.layout.panel_hidden("draw", "Modify"));
+    }
+
+    #[test]
+    fn reset_keeps_the_centering_and_the_wheel_option() {
+        let mut ribbon = Ribbon::default();
+        ribbon.on_menu(RibbonMenuMsg::SetCentered(true));
+        ribbon.on_menu(RibbonMenuMsg::SetWheelTabs(false));
+        ribbon.on_menu(RibbonMenuMsg::TogglePanelTitles);
+        assert!(ribbon.on_menu(RibbonMenuMsg::Reset));
+        assert!(ribbon.layout.show_panel_titles, "the layout is reset");
+        assert!(ribbon.layout.centered, "the preferences stay");
+        assert!(!ribbon.layout.wheel_switches_tabs);
     }
 
     #[test]

@@ -33,7 +33,7 @@
 //!   escono con le righe di progetto, come in `AL_ESTRAI`.
 
 use document::{Document, Handle};
-use kernel::geom2d::{contains, distance_to, Curve, Tolerance};
+use ocs_geom::geom2d::{contains, distance_to, Curve, Tolerance};
 use rustc_hash::FxHashMap;
 
 use crate::scene::BoundarySource;

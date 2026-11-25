@@ -12,11 +12,11 @@
 
 use document::entities::{BoundaryEdge, BoundaryPath, Hatch, HatchStyleType};
 use document::{Document, EntityType, Handle};
-use kernel::geom2d::{
+use ocs_geom::geom2d::{
     contains, distance_to, segment_crossing, signed_area, Curve, Line, SegmentCrossing, Tolerance,
     Transform,
 };
-use kernel::tessellation::DEFAULT_ANGLE;
+use ocs_geom::tessellation::DEFAULT_ANGLE;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::command::WorkingPlane;

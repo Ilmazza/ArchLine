@@ -367,6 +367,7 @@ pub struct WireGpu {
     pub is_3d_mesh_edge: bool,
     /// Per-wire constants for this chunk (group 1); packed instances carry them inline.
     pub const_bind_group: Option<std::sync::Arc<wgpu::BindGroup>>,
+    pub(super) const_buffer: Option<wgpu::Buffer>,
 }
 
 #[repr(C)]
@@ -594,8 +595,8 @@ pub(crate) fn wire_distances(wire: &WireModel) -> WireDashes {
                 }
                 dists[i] = acc as f32;
             } else {
-                let pl = wire.points_low.get(i - 1).copied().unwrap_or([0.0; 3]);
-                let ql = wire.points_low.get(i).copied().unwrap_or([0.0; 3]);
+                let pl = wire.points_low.get(i - 1).unwrap_or([0.0; 3]);
+                let ql = wire.points_low.get(i).unwrap_or([0.0; 3]);
                 let dx = (q[0] as f64 - p[0] as f64) + (ql[0] as f64 - pl[0] as f64);
                 let dy = (q[1] as f64 - p[1] as f64) + (ql[1] as f64 - pl[1] as f64);
                 let dz = (q[2] as f64 - p[2] as f64) + (ql[2] as f64 - pl[2] as f64);
@@ -817,7 +818,7 @@ fn band_miters(wire: &WireModel, normal: [f32; 4]) -> Vec<[f32; 2]> {
     }
     let at = |i: usize| -> Option<glam::DVec3> {
         let h = wire.points[i];
-        let l = wire.points_low.get(i).copied().unwrap_or([0.0; 3]);
+        let l = wire.points_low.get(i).unwrap_or([0.0; 3]);
         finite3(h).then(|| {
             glam::DVec3::new(
                 h[0] as f64 + l[0] as f64,
@@ -935,7 +936,7 @@ pub(crate) fn emit_wire_packed(
     };
     let (marker_origin_high, marker_origin_low, marker_normal_scale) = marker_metadata(wire);
     let miters = band_miters(wire, marker_normal_scale);
-    let low = |i: usize| -> [f32; 3] { wire.points_low.get(i).copied().unwrap_or([0.0; 3]) };
+    let low = |i: usize| -> [f32; 3] { wire.points_low.get(i).unwrap_or([0.0; 3]) };
     let is_tapered = !wire.taper_widths.is_empty();
     let tw = |i: usize| -> f32 {
         if is_tapered {
@@ -1039,7 +1040,7 @@ pub(crate) fn emit_wire_native(
     if seg_count == 0 {
         return (Vec::new(), cst);
     }
-    let low = |i: usize| -> [f32; 3] { wire.points_low.get(i).copied().unwrap_or([0.0; 3]) };
+    let low = |i: usize| -> [f32; 3] { wire.points_low.get(i).unwrap_or([0.0; 3]) };
     let snorm = |v: f32| -> i16 { (v.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16 };
     let taper_ratio = |i: usize| -> i16 {
         if !is_tapered || wire.world_width <= 0.0 {
@@ -1811,7 +1812,7 @@ pub(crate) fn relative_points(wire: &WireModel) -> (Vec<[f32; 3]>, f32) {
         .iter()
         .enumerate()
         .map(|(index, point)| {
-            let low = wire.points_low.get(index).copied().unwrap_or([0.0; 3]);
+            let low = wire.points_low.get(index).unwrap_or([0.0; 3]);
             let mut relative = [0.0f32; 3];
             for axis in 0..3 {
                 let absolute = point[axis] as f64 + low[axis] as f64;
@@ -1926,7 +1927,7 @@ pub(super) fn build_const_bind_group(
     queue: &wgpu::Queue,
     bgl: &wgpu::BindGroupLayout,
     consts: &[WireConst],
-) -> std::sync::Arc<wgpu::BindGroup> {
+) -> (std::sync::Arc<wgpu::BindGroup>, wgpu::Buffer) {
     // wgpu rejects zero-sized buffers; pad with one zeroed record when empty.
     let one = [<WireConst as bytemuck::Zeroable>::zeroed()];
     let data: &[WireConst] = if consts.is_empty() { &one } else { consts };
@@ -1945,7 +1946,7 @@ pub(super) fn build_const_bind_group(
             resource: buf.as_entire_binding(),
         }],
     });
-    std::sync::Arc::new(bg)
+    (std::sync::Arc::new(bg), buf)
 }
 
 impl WireGpu {
@@ -1977,7 +1978,8 @@ impl WireGpu {
             debug_assert!(items
                 .iter()
                 .all(|item| (item.wire_id as usize) < constants.len()));
-            let bind_group = build_const_bind_group(device, queue, const_bgl, constants);
+            let (bind_group, const_buffer) =
+                build_const_bind_group(device, queue, const_bgl, constants);
             for chunk in items.chunks(max_instances) {
                 out.push(Self {
                     instance_buffer: instance_buffer(device, queue, label, chunk),
@@ -1985,6 +1987,7 @@ impl WireGpu {
                     instance_count: chunk.len() as u32,
                     is_3d_mesh_edge: mesh_edge,
                     const_bind_group: Some(bind_group.clone()),
+                    const_buffer: Some(const_buffer.clone()),
                 });
             }
         }
@@ -2055,6 +2058,7 @@ impl WireGpu {
                 instance_count: chunk.len() as u32,
                 is_3d_mesh_edge: false,
                 const_bind_group: None,
+                const_buffer: None,
             })
             .collect()
     }
@@ -2099,6 +2103,7 @@ impl WireGpu {
                     instance_count: chunk.len() as u32,
                     is_3d_mesh_edge: mesh_edge,
                     const_bind_group: None,
+                    const_buffer: None,
                 })
                 .collect();
         };
@@ -2222,6 +2227,7 @@ impl WireGpu {
                     instance_count: chunk.len() as u32,
                     is_3d_mesh_edge: mesh_edge,
                     const_bind_group: None,
+                    const_buffer: None,
                 }
             })
             .collect()
@@ -2293,6 +2299,7 @@ impl WireGpu {
                     instance_count: chunk.len() as u32,
                     is_3d_mesh_edge: false,
                     const_bind_group: None,
+                    const_buffer: None,
                 }
             })
             .collect()

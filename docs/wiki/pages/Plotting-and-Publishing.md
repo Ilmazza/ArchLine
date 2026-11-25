@@ -20,6 +20,10 @@
 
 **Preview** shows the result on the sheet before you print. **Save changes to layout** keeps the settings with the layout.
 
+When **What to plot** is **Layout**, Studio applies any saved X and Y plot
+offset from the printable corner. The drawing moves within the same printable
+area. Negative offsets can move drawing content past a margin.
+
 Other ways to print:
 
 | Command | What it does |
@@ -62,5 +66,6 @@ From the Sheet Set Manager you can open sheets, add layouts from drawings, renum
 ## Exporting other formats
 
 - `EXPORTSVG` saves the drawing as SVG.
+- `EXPORTDWF` saves the drawing as DWF, one sheet for each layout.
 - `EXPORT` lists every export format.
 - 3D exports (STL, STEP) are on [3D Modelling](3D-Modelling#exporting).

@@ -2029,17 +2029,36 @@ impl OpenCADStudio {
                     .iter_mut()
                     .find(|row| row.field == height_field)
                 {
+                    let fixed_tooltip = match &row.value {
+                        crate::scene::model::object::PropValue::ReadOnlyWithTooltip {
+                            tooltip,
+                            ..
+                        } => Some(tooltip.clone()),
+                        _ => None,
+                    };
                     let editable = !aligned
                         && !matches!(
                             row.value,
                             crate::scene::model::object::PropValue::ReadOnly(_)
+                                | crate::scene::model::object::PropValue::ReadOnlyWithTooltip { .. }
                         );
-                    *row = crate::entities::common::num_prop(
-                        t!("Paper text height").as_ref(),
-                        height_field,
-                        paper_height,
-                        editable,
-                    );
+                    *row = if let Some(tooltip) = fixed_tooltip {
+                        crate::scene::model::object::Property {
+                            label: t!("Paper text height").into_owned(),
+                            field: height_field,
+                            value: crate::scene::model::object::PropValue::ReadOnlyWithTooltip {
+                                value: crate::entities::common::format_length(paper_height),
+                                tooltip,
+                            },
+                        }
+                    } else {
+                        crate::entities::common::num_prop(
+                            t!("Paper text height").as_ref(),
+                            height_field,
+                            paper_height,
+                            editable,
+                        )
+                    };
                 }
             }
             insert_row_after(
@@ -2313,6 +2332,30 @@ impl OpenCADStudio {
         })
     }
 
+    /// Selection-commit callers go through this: below the aggregate cap the
+    /// panel rebuilds inline (cheap, and immediate for automation tests); over
+    /// it — where the build can cost ~100 ms on a 186 k-entity selection — the
+    /// rebuild is deferred to the next frame so the committing click or box
+    /// release is not blocked behind it.
+    pub(super) fn queue_properties_refresh(&mut self, i: usize) {
+        if self.tabs[i].scene.selected.len() > MAX_PROP_AGGREGATE {
+            self.properties_refresh_pending = Some(i);
+            return;
+        }
+        self.refresh_properties();
+    }
+
+    /// Runs the deferred Properties rebuild queued by
+    /// [`Self::queue_properties_refresh`].
+    pub(super) fn on_properties_refresh_tick(&mut self) -> iced::Task<super::Message> {
+        if let Some(i) = self.properties_refresh_pending.take() {
+            if i < self.tabs.len() {
+                self.refresh_properties();
+            }
+        }
+        iced::Task::none()
+    }
+
     pub(super) fn refresh_properties(&mut self) {
         // A 186 468-entity selection spends ~112 ms in here. Split it into the
         // three phases that can own that: resolving the selected handles,
@@ -2357,33 +2400,8 @@ impl OpenCADStudio {
             crate::entities::common::set_fixed_text_heights(&self.tabs[i].scene.document);
         }
 
-        let layer_names: Vec<String> = self.tabs[i]
-            .scene
-            .document
-            .layers
-            .iter()
-            .map(|l| l.name.clone())
-            // The reference's hidden system layers (`*ADSK_CONSTRAINTS`) stay out.
-            .filter(|name| !name.starts_with('*'))
-            .collect();
-        let linetype_items: Vec<ui::properties::LinetypeItem> = self.tabs[i]
-            .scene
-            .document
-            .line_types
-            .iter()
-            .map(|lt| {
-                let name = if lt.name.is_empty() {
-                    "ByLayer".to_string()
-                } else {
-                    lt.name.clone()
-                };
-                let art = linetypes::extract_pattern(&lt.description);
-                ui::properties::LinetypeItem { name, art }
-            })
-            .chain(super::layers::catalog_linetype_items(
-                &self.tabs[i].scene.document,
-            ))
-            .collect();
+        let layer_names = property_layer_names(&self.tabs[i].scene.document);
+        let linetype_items = property_linetype_items(&self.tabs[i].scene.document);
         let text_style_names: Vec<String> = self.tabs[i]
             .scene
             .document
@@ -3763,8 +3781,8 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
     /// Drive the Home-ribbon Layer / Color / Linetype / Lineweight dropdowns
     /// from the current entity selection. With no selection the ribbon falls
     /// back to the active creation defaults (per-tab active_layer + ByLayer).
-    /// Mixed selections keep the prior value (we'd need a UI "*Varies*"
-    /// marker to do better).
+    /// A selection on several layers shows *VARIES* in the layer combo; mixed colors,
+    /// linetypes and lineweights keep the prior value.
     pub(super) fn sync_ribbon_from_selection(&mut self) {
         let i = self.active_tab;
         self.ribbon.mixed = Default::default();
@@ -3857,10 +3875,13 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             linetype: linetype_mixed,
             lineweight: lineweight_mixed,
         };
-        if !layer_mixed {
-            if let Some(l) = layer {
-                self.ribbon.active_layer = l;
-            }
+        if layer_mixed {
+            // Different layers: *VARIES* (as in Properties), not the current
+            // layer's name. A layer name cannot hold '*', so no layer matches.
+            // (The classic Layers bar leaves the field empty: `ribbon.mixed`.)
+            self.ribbon.active_layer = VARIES_LABEL.to_string();
+        } else if let Some(l) = layer {
+            self.ribbon.active_layer = l;
         }
         if !color_mixed {
             if let Some(c) = color {
@@ -4182,6 +4203,14 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
                 annotation_scale_handle,
             );
         }
+        if let document::EntityType::MText(mtext) = contextual.as_ref() {
+            if let Some(grips) = crate::entities::mtext::grips_on_drawn_box(
+                mtext,
+                &self.tabs[i].scene.document,
+            ) {
+                entity_grips = grips;
+            }
+        }
         if crate::scene::model::solid_history::has_specialized_primitive_properties(
             &self.tabs[i].scene.document,
             handle,
@@ -4346,9 +4375,40 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
         self.invalidate_property_targets_with_driven(i, handles, &[]);
     }
 
-    /// Invalidate property targets incrementally when all handles are in top-level
-    /// spaces, falling back to `bump_geometry()` if any handle belongs to a block
-    /// definition (whose assembled cache and references must rebuild).
+    /// Prepare per-handle derived caches before publishing an incremental
+    /// property invalidation (dimension picture blocks, annotation context,
+    /// fills, and solid/mesh colors).
+    fn prepare_property_target_caches(&mut self, i: usize, handles: &[Handle]) {
+        let mut context_object_changed = false;
+        for &handle in handles {
+            // A dimension is drawn from the block holding its picture, and that
+            // picture was made under the settings just edited. Drop it so the
+            // dimension is drawn afresh — otherwise the edit changes the stored
+            // variables and nothing on screen.
+            if matches!(
+                self.tabs[i].scene.document.get_entity(handle),
+                Some(document::EntityType::Dimension(_))
+            ) {
+                self.tabs[i].scene.invalidate_dim_block_recorded(handle);
+            }
+            context_object_changed |= self.tabs[i].scene.sync_displayed_annotation_context(handle);
+            // Hatch / SOLID fills render from prebuilt cached models; rebuild
+            // them or pattern edits (scale, background, …) stay invisible
+            // (#415).
+            self.tabs[i].scene.refresh_fill_model(handle);
+        }
+        if context_object_changed {
+            self.tabs[i].scene.poison_undo_recording();
+        }
+        // Solid (ACIS) meshes bake their colour into the mesh, so a colour /
+        // layer change needs an explicit recolour — re-tessellating wires
+        // alone wouldn't update them.
+        self.tabs[i].scene.recolor_meshes_for_handles(handles);
+    }
+
+    /// Invalidate property targets incrementally for both top-level spaces
+    /// and block-definition members (scoping block invalidation to touched
+    /// definitions and their dependent references).
     pub(super) fn invalidate_property_targets_or_blocks(&mut self, i: usize, handles: &[Handle]) {
         if handles.is_empty() {
             return;
@@ -4359,7 +4419,13 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             .map(|h| (h, crate::scene::ChangeKind::Modified))
             .collect();
         if self.tabs[i].scene.changes_touch_block_definition(&changes) {
-            self.tabs[i].scene.bump_geometry();
+            for &handle in handles {
+                self.tabs[i].scene.reseed_derived_caches(handle);
+            }
+            self.prepare_property_target_caches(i, handles);
+            self.tabs[i]
+                .scene
+                .bump_entities_with_block_deps(&changes, &[], &[], false);
         } else {
             self.invalidate_property_targets(i, handles);
         }
@@ -4387,31 +4453,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
         retain_size: bool,
         retained_originals: &[(Handle, document::EntityType)],
     ) {
-        let mut context_object_changed = false;
-        for &handle in handles {
-            // A dimension is drawn from the block holding its picture, and that
-            // picture was made under the settings just edited. Drop it so the
-            // dimension is drawn afresh — otherwise the edit changes the stored
-            // variables and nothing on screen.
-            if matches!(
-                self.tabs[i].scene.document.get_entity(handle),
-                Some(document::EntityType::Dimension(_))
-            ) {
-                self.tabs[i].scene.invalidate_dim_block_recorded(handle);
-            }
-            context_object_changed |= self.tabs[i].scene.sync_displayed_annotation_context(handle);
-            // Hatch / SOLID fills render from prebuilt cached models; rebuild
-            // them or pattern edits (scale, background, …) stay invisible
-            // (#415).
-            self.tabs[i].scene.refresh_fill_model(handle);
-        }
-        if context_object_changed {
-            self.tabs[i].scene.poison_undo_recording();
-        }
-        // Solid (ACIS) meshes bake their colour into the mesh, so a colour /
-        // layer change needs an explicit recolour — re-tessellating wires
-        // alone wouldn't update them.
-        self.tabs[i].scene.recolor_meshes_for_handles(handles);
+        self.prepare_property_target_caches(i, handles);
         let changes: Vec<_> = handles
             .iter()
             .map(|&handle| (handle, crate::scene::ChangeKind::Modified))
@@ -6587,10 +6629,11 @@ mod chprop_integration_tests {
     /// Converting the site to `apply_property_op` moved the snapshot
     /// to *before* the mutation. This test exercises the command end
     /// to end and asserts that undo actually restores the prior colour.
-    #[ignore = "CLI CHPROP dispatch via run_command_line / automation-run does not mutate the entity in this test setup; the undo-ordering fix in the converted CLI site is covered at the helper level by `apply_property_op_tests::applies_to_each_handle_sets_dirty_and_mutates` and the strengthened `missing_entity_does_not_abort_loop`."]
     #[test]
     fn cli_chprop_undo_restores_previous_state() {
         let mut app = OpenCADStudio::new_for_test();
+        // The command line refuses a command while no drawing is open.
+        let _ = app.automation_op(r#"{"op":"new"}"#);
         let i = app.active_tab;
         let h = line_handle(&mut app);
         let original = app.tabs[i]
@@ -6884,7 +6927,7 @@ mod grip_limit_tests {
         app.show_viewcube = false;
         app.show_ucs_icon = false;
         app.ucs_icon_at_origin = false;
-        app.selection_cycling = true;
+        app.selection_cycling = 2;
 
         let saved = app.current_settings();
         let mut restored = OpenCADStudio::new_for_test();
@@ -6893,7 +6936,7 @@ mod grip_limit_tests {
         assert!(!restored.show_viewcube, "the ViewCube must stay off");
         assert!(!restored.show_ucs_icon);
         assert!(!restored.ucs_icon_at_origin);
-        assert!(restored.selection_cycling);
+        assert_eq!(restored.selection_cycling, 2);
     }
 
     /// The Options card writes these four straight onto the app and relies on
@@ -6904,7 +6947,8 @@ mod grip_limit_tests {
     fn the_selection_settings_survive_a_save_and_load() {
         let mut app = OpenCADStudio::new_for_test();
         app.pick_add = false;
-        app.pick_drag_rect = true;
+        app.pick_drag_mode = 1;
+        app.pick_auto = 1;
         app.pick_box = 11;
         app.grip_object_limit = 0;
 
@@ -6913,7 +6957,8 @@ mod grip_limit_tests {
         restored.apply_settings(&saved);
 
         assert!(!restored.pick_add);
-        assert!(restored.pick_drag_rect);
+        assert_eq!(restored.pick_drag_mode, 1);
+        assert_eq!(restored.pick_auto, 1);
         assert_eq!(restored.pick_box, 11);
         assert_eq!(
             restored.grip_object_limit, 0,
@@ -7016,6 +7061,32 @@ mod aggregation_tests {
         let layer = row(&sections, "layer").expect("a layer row");
         assert!(format!("{:?}", layer.value).contains("WALLS"));
     }
+
+    // Objects on two layers: the toolbar layer combo shows *VARIES* instead of
+    // showing the current layer (0) as if both were on it.
+    #[test]
+    fn a_selection_on_two_layers_shows_varies_in_the_toolbar_layer_combo() {
+        let mut app = crate::app::OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        assert!(!app.tabs[i].is_start);
+        let a = app.tabs[i].scene.add_entity(line("WALLS", 1));
+        let b = app.tabs[i].scene.add_entity(line("DOORS", 1));
+        app.tabs[i].scene.select_entity(a, true);
+        app.sync_ribbon_from_selection();
+        assert_eq!(app.ribbon.active_layer, "WALLS");
+        app.tabs[i].scene.select_entity(b, false);
+        app.sync_ribbon_from_selection();
+        assert_eq!(app.ribbon.active_layer, "*VARIES*");
+        // Back to one layer, and to nothing selected: the current layer.
+        app.tabs[i].scene.deselect_all();
+        app.tabs[i].scene.select_entity(b, true);
+        app.sync_ribbon_from_selection();
+        assert_eq!(app.ribbon.active_layer, "DOORS");
+        app.tabs[i].scene.deselect_all();
+        app.sync_ribbon_from_selection();
+        assert_eq!(app.ribbon.active_layer, "0");
+    }
 }
 
 #[cfg(test)]
@@ -7101,4 +7172,33 @@ mod custom_class_title_tests {
         let (_, title) = app.entity_property_sections(i, handle, source, &Vec::new(), None, 0);
         assert_eq!(title, "Line");
     }
+}
+
+/// The layers a Layer row offers: the reference's hidden system layers
+/// (`*ADSK_CONSTRAINTS`) stay out.
+pub(crate) fn property_layer_names(doc: &document::Document) -> Vec<String> {
+    doc.layers
+        .iter()
+        .map(|l| l.name.clone())
+        .filter(|name| !name.starts_with('*'))
+        .collect()
+}
+
+/// The linetypes a Linetype row offers: the drawing's, then the catalog's.
+pub(crate) fn property_linetype_items(
+    doc: &document::Document,
+) -> Vec<ui::properties::LinetypeItem> {
+    doc.line_types
+        .iter()
+        .map(|lt| {
+            let name = if lt.name.is_empty() {
+                "ByLayer".to_string()
+            } else {
+                lt.name.clone()
+            };
+            let art = linetypes::extract_pattern(&lt.description);
+            ui::properties::LinetypeItem { name, art }
+        })
+        .chain(super::layers::catalog_linetype_items(doc))
+        .collect()
 }

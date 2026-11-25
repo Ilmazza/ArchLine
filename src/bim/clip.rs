@@ -14,7 +14,7 @@
 //! deve convertire nulla: l'elemento `k` di `removed` riguarda la curva `k` di
 //! `BoundarySource.curves` e il suo intervallo è il parametro normalizzato
 //! 0..1 *di quella curva*, nel verso e con la parametrizzazione che la curva
-//! ha, cioè ciò che restituisce `kernel::geom2d::inside_spans(&zona, &curva,
+//! ha, cioè ciò che restituisce `ocs_geom::geom2d::inside_spans(&zona, &curva,
 //! tolleranza)` (coppie `[t0, t1]` già in 0..1 per una curva limitata; vedi
 //! `kernel_curve_intervals_are_taken_as_they_are` e le prove con
 //! `inside_spans`). Qui dentro si fa l'eventuale inversione.
@@ -89,7 +89,7 @@
 
 use document::entities::{Arc, Line, LwPolyline, LwVertex, Polyline2D, Vertex2D};
 use document::{EntityType, Handle, Vector2, Vector3};
-use kernel::geom2d::{arc_span, normalize_angle, BulgeArc};
+use ocs_geom::geom2d::{arc_span, normalize_angle, BulgeArc};
 
 /// Lunghezza minima di un tratto, relativa alla lunghezza dell'intera
 /// entità: sotto, il tratto è rumore e non conta (vedi «Lunghezze
@@ -105,7 +105,7 @@ pub const MIN_PIECE_REL: f64 = 1.0e-9;
 /// l'intervallo da togliere nel parametro normalizzato 0..1 **di quella
 /// curva**, nel suo verso e nella sua parametrizzazione: lineare nella
 /// lunghezza su un segmento dritto, lineare nell'angolo su un arco, ossia
-/// esattamente le coppie di `kernel::geom2d::inside_spans` su quella curva. Il
+/// esattamente le coppie di `ocs_geom::geom2d::inside_spans` su quella curva. Il
 /// chiamante passa gli intervalli del kernel così come sono; se il verso della
 /// curva è opposto a quello dell'entità (bulge negativo, normale −Z) lo
 /// rovescia questa funzione. Dettagli, identità dei pezzi e lunghezze
@@ -577,7 +577,7 @@ mod tests {
     use document::entities::{Arc, EntityCommon, Line, LwPolyline, LwVertex, Polyline2D, Vertex2D};
     use document::types::{Color, LineWeight, Transparency};
     use document::{Handle, Vector2, Vector3};
-    use kernel::geom2d::{inside_spans, Curve, Line as KernelLine, Tolerance};
+    use ocs_geom::geom2d::{inside_spans, Curve, Line as KernelLine, Tolerance};
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
     const TOL: f64 = 1.0e-9;

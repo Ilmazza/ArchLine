@@ -18,7 +18,7 @@ use document::entities::hatch::BoundaryPathFlags;
 use document::entities::{BoundaryEdge, BoundaryPath, Hatch, HatchStyleType, PolylineEdge};
 use document::{EntityType, Handle, Vector2};
 use glam::DVec3;
-use kernel::geom2d::{
+use ocs_geom::geom2d::{
     distance_to, segment_crossing, signed_area, Curve, Line, SegmentCrossing, Tolerance,
 };
 use rustc_hash::FxHashMap;

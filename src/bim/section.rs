@@ -18,7 +18,7 @@
 //!
 //! Distanze in unità del disegno, dal primo punto del taglio.
 
-use kernel::geom2d::{contains, Tolerance};
+use ocs_geom::geom2d::{contains, Tolerance};
 
 use super::aperture::ApertureKind;
 use super::height::{Height, HeightState};

@@ -235,6 +235,7 @@ impl OpenCADStudio {
     /// Open the Field dialog for `target`.
     pub(in crate::app) fn open_field_dialog(&mut self, target: FieldTarget) {
         let mut state = FieldDialogState::new(target);
+        state.set_number_format(&self.field_number_format);
         if matches!(target, FieldTarget::AttdefDefault | FieldTarget::AttdefEdit) {
             state.placeholder_block = self.tabs[self.active_tab]
                 .active_block_edit_session()
@@ -282,10 +283,25 @@ impl OpenCADStudio {
         else {
             return false;
         };
-        self.open_field_dialog(FieldTarget::EditText(host));
+        self.open_field_dialog_on(FieldTarget::EditText(host), &code, &objects);
+        true
+    }
+
+    /// Open the Field dialog for `target` on the field `code` with its
+    /// `objects`: its name, settings and the object property it reads.
+    pub(in crate::app) fn open_field_dialog_on(
+        &mut self,
+        target: FieldTarget,
+        code: &str,
+        objects: &[document::Handle],
+    ) {
+        let i = self.active_tab;
+        self.open_field_dialog(target);
         let document = &self.tabs[i].scene.document;
         if let Some(state) = self.field_dialog.as_mut() {
-            let property = state.seed_from_code(&code, &objects);
+            // An existing field shows its own format, not the remembered one.
+            state.set_number_format(&Default::default());
+            let property = state.seed_from_code(code, objects);
             let object = objects
                 .first()
                 .and_then(|handle| document.get_entity(*handle));
@@ -305,7 +321,6 @@ impl OpenCADStudio {
         }
         self.fill_named_objects();
         self.refresh_field_preview();
-        true
     }
 
     fn field_value(&self, code: &str, objects: &[document::Handle]) -> String {
@@ -335,8 +350,13 @@ impl OpenCADStudio {
         } else {
             String::new()
         };
+        let document = &self.tabs[self.active_tab].scene.document;
         if let Some(state) = self.field_dialog.as_mut() {
             state.preview = preview;
+            state.operand_labels = crate::ui::formula_input::operand_spans(&state.formula)
+                .into_iter()
+                .map(|span| operand_label(&state.formula[span], document))
+                .collect();
         }
     }
 
@@ -574,6 +594,9 @@ impl OpenCADStudio {
         let (code, objects) = state.code();
         let value = state.preview.clone();
         let field = Some((code, objects));
+        if let Some(format) = state.number_format() {
+            self.field_number_format = format;
+        }
         match state.target {
             FieldTarget::NewText => {
                 self.close_active_modal();
@@ -641,6 +664,10 @@ impl OpenCADStudio {
                 }
                 self.active_modal = Some(crate::app::ModalKind::AttDefEdit);
             }
+            FieldTarget::AttrEditor => {
+                self.field_dialog = None;
+                self.attr_editor_field_back(field, value);
+            }
             FieldTarget::EditorInsert => {
                 self.close_active_modal();
                 let (code, objects) = field.expect("set above");
@@ -680,6 +707,9 @@ impl OpenCADStudio {
             Some(FieldTarget::AttdefEdit) if self.attdef_edit.is_some() => {
                 Some(crate::app::ModalKind::AttDefEdit)
             }
+            Some(FieldTarget::AttrEditor) if self.attr_editor_session.is_some() => {
+                Some(crate::app::ModalKind::AttributeEditor)
+            }
             _ => None,
         };
     }
@@ -697,6 +727,41 @@ pub(super) fn column_letters(mut column: usize) -> String {
     }
     letters.reverse();
     String::from_utf8(letters).unwrap_or_default()
+}
+
+/// The short name a formula operand shows as in the formula box: its
+/// object's type and property ("Polyline Area"), the object a reference
+/// reads (a table), or the field's own name.
+fn operand_label(operand: &str, document: &document::Document) -> String {
+    let inner = operand
+        .strip_prefix("%<")
+        .and_then(|inner| inner.strip_suffix(">%"))
+        .unwrap_or(operand)
+        .trim();
+    let object = inner.find("\\_ObjId ").and_then(|at| {
+        let hex = inner[at + "\\_ObjId ".len()..]
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .next()?;
+        let handle = document::Handle::new(u64::from_str_radix(hex, 16).ok()?);
+        let entity = document.get_entity(handle)?;
+        Some(crate::t!(crate::entities::names::ui_name(entity)).into_owned())
+    });
+    let (evaluator, rest) = inner.split_once(' ').unwrap_or((inner, ""));
+    let rest = rest.split(" \\f").next().unwrap_or_default().trim();
+    if evaluator == "\\_ObjId" {
+        object.unwrap_or_else(|| crate::t!("Object").into_owned())
+    } else if evaluator.starts_with("\\AcObjProp") {
+        let property = rest.rsplit_once(").").map_or("", |(_, property)| property.trim());
+        format!("{} {}", object.unwrap_or_default(), crate::t!(property))
+            .trim()
+            .to_string()
+    } else if evaluator.starts_with("\\AcExpr") {
+        crate::t!("Formula").into_owned()
+    } else if rest.is_empty() {
+        evaluator.trim_start_matches('\\').to_string()
+    } else {
+        rest.to_string()
+    }
 }
 
 /// The Field dialog's text cases: (none), Uppercase, Lowercase, First capital, Title case.
@@ -829,7 +894,7 @@ mod tests {
             "4.0",
         );
 
-        let _ = app.begin_text_edit(text);
+        assert!(app.open_field_edit(text));
         let state = app.field_dialog.as_ref().expect("the Field dialog opens");
         assert_eq!(state.target, FieldTarget::EditText(text));
         assert_eq!((state.name, state.object_prop), ("Object", Some("Area")));
@@ -872,7 +937,7 @@ mod tests {
             "+3.50",
         );
 
-        let _ = app.begin_text_edit(text);
+        assert!(app.open_field_edit(text));
         assert!(app.field_dialog.is_some(), "the Field dialog opens");
         let _ = app.on_field_dialog(FieldDialogMsg::Ok);
         let (written, objects) =
@@ -904,7 +969,7 @@ mod tests {
             Some((code.to_string(), vec![object])),
             "",
         );
-        let _ = app.begin_text_edit(text);
+        assert!(app.open_field_edit(text));
         assert!(app.field_dialog.is_some(), "the Field dialog opens");
         (app, text, object)
     }
@@ -1044,6 +1109,27 @@ mod tests {
         assert_eq!(formula.preview, "8.000000");
     }
 
+    /// A hatch has no boundary wire, so Select object must hit-test fills
+    /// (as HATCHEDIT does): a click inside a hatch picks it.
+    #[test]
+    fn select_object_picks_a_hatch_by_a_click_inside_it() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        app.open_field_dialog(FieldTarget::NewText);
+        let _ = app.on_field_dialog(FieldDialogMsg::Name("Object"));
+        let _ = app.on_field_dialog(FieldDialogMsg::SelectObject);
+        let pick = app.tabs[i]
+            .active_cmd
+            .as_ref()
+            .expect("the object pick runs");
+        assert!(pick.needs_entity_pick());
+        assert!(
+            pick.entity_pick_includes_fills(),
+            "a click inside a hatch must pick it"
+        );
+    }
+
     #[test]
     fn closing_the_inserted_field_returns_to_the_formula_unchanged() {
         let (mut app, _) = formula_dialog("2*");
@@ -1080,7 +1166,7 @@ mod tests {
             "7",
         );
 
-        let _ = app.begin_text_edit(text);
+        assert!(app.open_field_edit(text));
         let state = app.field_dialog.as_ref().expect("the Field dialog opens");
         assert_eq!(state.name, "Formula");
         assert_eq!(

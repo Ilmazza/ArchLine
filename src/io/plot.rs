@@ -164,10 +164,9 @@ pub struct PlotContent {
     /// Legacy handle-based layer fallback. Per-occurrence `effective_layer`
     /// metadata takes precedence for expanded block and xref content.
     pub entity_layers: std::collections::HashMap<document::Handle, String>,
-    /// Named plot style of each plotted entity (ByLayer and ByBlock already
-    /// resolved), keyed like `entity_layers`; a named (STB) table plots each
-    /// entity with this style.
-    pub entity_plot_styles: std::collections::HashMap<document::Handle, String>,
+    /// Effective STB style keyed by the plotted object and optional block member.
+    pub entity_plot_styles:
+        std::collections::HashMap<(document::Handle, Option<document::Handle>), String>,
 }
 
 /// Owned geometry and settings for one plot page.
@@ -181,6 +180,10 @@ pub struct PlotPage {
     pub offset_x: f64,
     pub offset_y: f64,
     pub rotation_deg: i32,
+    /// Counter-clockwise turn (radians) of the offset content before scale
+    /// and page rotation: a model plot of a twisted view comes out as seen on
+    /// screen. `clip` is in the turned space.
+    pub content_rotation: f64,
     pub scale: f32,
     pub clip: Option<(f32, f32, f32, f32)>,
     pub options: PlotOptions,
@@ -188,6 +191,52 @@ pub struct PlotPage {
     /// Explicit model-space GeoPDF registration. Plot-file export may consume
     /// this; preview and ordinary printing always ignore it.
     pub geopdf: Option<crate::io::geopdf_export::GeoPdfFrame>,
+}
+
+/// Bounds of the rectangle `[x0, y0, x1, y1]` turned counter-clockwise by
+/// `angle` radians about the origin.
+pub fn turned_bounds(angle: f64, [x0, y0, x1, y1]: [f64; 4]) -> [f64; 4] {
+    if angle == 0.0 {
+        return [x0, y0, x1, y1];
+    }
+    let (sin, cos) = angle.sin_cos();
+    let mut out = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+        let (tx, ty) = (cos * x - sin * y, sin * x + cos * y);
+        out = [out[0].min(tx), out[1].min(ty), out[2].max(tx), out[3].max(ty)];
+    }
+    out
+}
+
+impl PlotPage {
+    pub(crate) fn validate_plot_styles(
+        &self,
+        fallback: Option<&PlotStyleTable>,
+    ) -> Result<(), String> {
+        let Some(table) = self
+            .plot_style
+            .as_ref()
+            .or(fallback)
+            .filter(|table| table.is_stb)
+        else {
+            return Ok(());
+        };
+        for ((handle, member), style) in &self.content.entity_plot_styles {
+            let matches = table
+                .named_entries
+                .keys()
+                .filter(|entry| entry.eq_ignore_ascii_case(style))
+                .count();
+            if matches != 1 {
+                let object = member.unwrap_or(*handle);
+                return Err(format!(
+                    "Table {:?}, object {object}: style {style:?} has {matches} matches.",
+                    table.name,
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for PlotOptions {
@@ -236,7 +285,17 @@ pub(crate) fn wire_arc_beziers(wire: &WireModel, view_h: f64) -> Option<Vec<[gla
     if !points.iter().all(|point| point.is_finite()) {
         return None;
     }
+    circle_beziers(&points)
+}
+
+/// The one circle through `points`, turning one way at most once round it:
+/// `(centre, radius, start angle, signed sweep)`.
+fn fit_circle(points: &[glam::DVec2]) -> Option<(glam::DVec2, f64, f64, f64)> {
+    use glam::DVec2;
     let n = points.len();
+    if n < 3 {
+        return None;
+    }
     let (a, b, c) = (points[0], points[n / 3], points[2 * n / 3]);
     let (ab, ac) = (b - a, c - a);
     let det = 2.0 * ab.perp_dot(ac);
@@ -266,9 +325,17 @@ pub(crate) fn wire_arc_beziers(wire: &WireModel, view_h: f64) -> Option<Vec<[gla
     if sweep == 0.0 || sweep.abs() > std::f64::consts::TAU + 1.0e-6 {
         return None;
     }
-    let start = (a - center).to_angle();
+    Some((center, radius, (a - center).to_angle(), sweep))
+}
+
+/// Points on one circle as cubic Bézier spans of at most a quarter turn.
+fn circle_beziers(points: &[glam::DVec2]) -> Option<Vec<[glam::DVec2; 4]>> {
+    use glam::DVec2;
+    let (center, radius, start, sweep) = fit_circle(points)?;
     // A full turn sums to a hair over 2π; that is still four quarters.
-    let pieces = (sweep.abs() / std::f64::consts::FRAC_PI_2 - 1.0e-9).ceil().max(1.0) as usize;
+    let pieces = (sweep.abs() / std::f64::consts::FRAC_PI_2 - 1.0e-9)
+        .ceil()
+        .max(1.0) as usize;
     let step = sweep / pieces as f64;
     let handle = 4.0 / 3.0 * (step / 4.0).tan();
     let at = |t: f64| center + radius * DVec2::from_angle(t);
@@ -276,7 +343,10 @@ pub(crate) fn wire_arc_beziers(wire: &WireModel, view_h: f64) -> Option<Vec<[gla
     Some(
         (0..pieces)
             .map(|piece| {
-                let (t0, t1) = (start + step * piece as f64, start + step * (piece + 1) as f64);
+                let (t0, t1) = (
+                    start + step * piece as f64,
+                    start + step * (piece + 1) as f64,
+                );
                 [
                     at(t0),
                     at(t0) + handle * tangent(t0),
@@ -286,6 +356,94 @@ pub(crate) fn wire_arc_beziers(wire: &WireModel, view_h: f64) -> Option<Vec<[gla
             })
             .collect(),
     )
+}
+
+/// Index ranges `start..=end` of a fill ring whose points walk one circle —
+/// the arcs of a hatch boundary, sampled into chords when it was built
+/// (#3076). A run is at least four points turning under 20° a step, so the
+/// corners of a rectangle or hexagon on a common circle stay corners.
+// ponytail: a regular polygon of 18+ sides plots round; carry the boundary
+// edges through the viewport projection if that ever matters.
+fn ring_arc_runs(ring: &[glam::DVec2]) -> Vec<(usize, usize)> {
+    const MAX_STEP: f64 = 20.0 * std::f64::consts::PI / 180.0;
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start + 3 < ring.len() {
+        let Some((center, radius, _, sweep)) = fit_circle(&ring[start..start + 3]) else {
+            start += 1;
+            continue;
+        };
+        let mut end = start;
+        while end + 1 < ring.len() {
+            let next = ring[end + 1];
+            let turn = (ring[end] - center).angle_to(next - center);
+            if (next.distance(center) - radius).abs() > radius * 1.0e-3
+                || turn * sweep <= 0.0
+                || turn.abs() > MAX_STEP
+            {
+                break;
+            }
+            end += 1;
+        }
+        if end - start >= 3 && fit_circle(&ring[start..=end]).is_some() {
+            runs.push((start, end));
+            start = end;
+        } else {
+            start += 1;
+        }
+    }
+    runs
+}
+
+/// A fill ring as a path of `(point, is_control_point)`: the chords it holds,
+/// with every arc run among them replaced by its Bézier spans.
+pub(crate) fn curved_ring(ring: &[glam::DVec2]) -> Vec<(glam::DVec2, bool)> {
+    let mut path = Vec::with_capacity(ring.len());
+    let mut next = 0;
+    for (start, end) in ring_arc_runs(ring) {
+        path.extend(ring[next..=start].iter().map(|&point| (point, false)));
+        for [_, c1, c2, point] in circle_beziers(&ring[start..=end]).unwrap_or_default() {
+            path.extend([(c1, true), (c2, true), (point, false)]);
+        }
+        next = end + 1;
+    }
+    path.extend(ring.get(next..).unwrap_or_default().iter().map(|&point| (point, false)));
+    path
+}
+
+/// The hatch with each arc run of its boundary resampled at one degree, so
+/// plotted pattern lines end on the curve rather than on its chords.
+pub(crate) fn hatch_with_fine_arcs(hatch: &HatchModel) -> Option<HatchModel> {
+    use glam::DVec2;
+    let origin = DVec2::from(hatch.world_origin);
+    let mut boundary = Vec::with_capacity(hatch.boundary.len());
+    let mut changed = false;
+    for ring in hatch.boundary.split(|p| p[0].is_nan() || p[1].is_nan()) {
+        if !boundary.is_empty() {
+            boundary.push([f32::NAN, f32::NAN]);
+        }
+        let points: Vec<DVec2> =
+            ring.iter().map(|&[x, y]| DVec2::new(x as f64, y as f64) + origin).collect();
+        let mut next = 0;
+        for (start, end) in ring_arc_runs(&points) {
+            let (center, radius, from, sweep) = fit_circle(&points[start..=end])?;
+            boundary.extend_from_slice(&ring[next..start]);
+            let steps = (sweep.abs().to_degrees().ceil() as usize).max(1);
+            boundary.extend((0..steps).map(|step| {
+                let point = center
+                    + radius * DVec2::from_angle(from + sweep * step as f64 / steps as f64)
+                    - origin;
+                [point.x as f32, point.y as f32]
+            }));
+            next = end;
+            changed = true;
+        }
+        boundary.extend_from_slice(&ring[next..]);
+    }
+    changed.then(|| HatchModel {
+        boundary: std::sync::Arc::new(boundary),
+        ..hatch.clone()
+    })
 }
 
 #[cfg(test)]
@@ -309,18 +467,21 @@ mod tests {
     fn arc_wire(sweep: f64, segments: usize) -> WireModel {
         let (center, radius) = ([1000.0, 2000.0], 5.0);
         WireModel {
-            points: (0..=segments)
-                .map(|i| {
-                    let t = 0.3 + sweep * i as f64 / segments as f64;
-                    let x = center[0] + radius * t.cos();
-                    let y = center[1] + radius * t.sin();
-                    [x as f32, y as f32, 0.0]
-                })
-                .collect(),
-            tangent_geoms: vec![TangentGeom::Circle {
-                center: [1000.0, 2000.0, 0.0],
-                radius: 5.0,
-            }],
+            geom: std::sync::Arc::new(crate::scene::WireGeom {
+                points: (0..=segments)
+                    .map(|i| {
+                        let t = 0.3 + sweep * i as f64 / segments as f64;
+                        let x = center[0] + radius * t.cos();
+                        let y = center[1] + radius * t.sin();
+                        [x as f32, y as f32, 0.0]
+                    })
+                    .collect(),
+                tangent_geoms: vec![TangentGeom::Circle {
+                    center: [1000.0, 2000.0, 0.0],
+                    radius: 5.0,
+                }],
+                ..crate::scene::WireGeom::default()
+            }),
             ..Default::default()
         }
     }
@@ -329,7 +490,10 @@ mod tests {
     fn circles_and_arcs_plot_as_curves() {
         for sweep in [1.0, -2.5, std::f64::consts::TAU] {
             let spans = super::wire_arc_beziers(&arc_wire(sweep, 48), 1.0).unwrap();
-            assert_eq!(spans.len(), (sweep.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize);
+            assert_eq!(
+                spans.len(),
+                (sweep.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize
+            );
             let center = glam::DVec2::new(1000.0, 2000.0);
             for [p0, c1, c2, p3] in &spans {
                 // The curve's midpoint lies on the circle.
@@ -344,5 +508,22 @@ mod tests {
         let mut polygon = arc_wire(std::f64::consts::TAU, 6);
         polygon.tangent_geoms.clear();
         assert!(super::wire_arc_beziers(&polygon, 1.0).is_none());
+    }
+
+    #[test]
+    fn hatch_ring_arcs_plot_as_curves() {
+        use glam::DVec2;
+        // A half disc: the diameter, then the arc back sampled at 7.5°.
+        let mut ring: Vec<DVec2> = (0..=24)
+            .map(|i| 10.0 * DVec2::from_angle(std::f64::consts::PI * i as f64 / 24.0))
+            .collect();
+        ring.insert(0, DVec2::new(-10.0, 0.0));
+        let path = super::curved_ring(&ring);
+        assert_eq!(path.iter().filter(|(_, control)| *control).count(), 4);
+        assert!(path.last().unwrap().0.distance(ring[25]) < 1.0e-9);
+        // A rectangle keeps its corners.
+        let square = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]
+            .map(DVec2::from);
+        assert!(super::curved_ring(&square).iter().all(|(_, control)| !control));
     }
 }

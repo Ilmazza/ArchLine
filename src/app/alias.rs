@@ -86,8 +86,8 @@ const WEB_ALIAS_KEY: &str = "opencadstudio.aliases";
 /// (SPELL); version 14 the multileader set (MLE, LEAD; LE and MLA retargeted,
 /// MLR / MLAL / QL dropped); version 15 TS (TABLESTYLE) and CT (CTABLESTYLE);
 /// version 16 dropped WO (WIPEOUT has no alias); version 17 DDLTYPE
-/// (LINETYPE).
-const DEFAULT_ALIASES_VERSION: u32 = 18;
+/// (LINETYPE); version 19 DST, DDIM and DIMSTY (DIMSTYLE).
+const DEFAULT_ALIASES_VERSION: u32 = 19;
 
 #[cfg(target_arch = "wasm32")]
 const WEB_ALIAS_VERSION_KEY: &str = "opencadstudio.aliases.version";
@@ -126,6 +126,7 @@ fn introduced_at(version: u32) -> &'static [(&'static str, &'static str)] {
         14 => &[("MLE", "MLEADEREDIT"), ("LEAD", "LEADER")],
         15 => &[("TS", "TABLESTYLE"), ("CT", "CTABLESTYLE")],
         17 => &[("DDLTYPE", "LINETYPE")],
+        19 => &[("DST", "DIMSTYLE"), ("DDIM", "DIMSTYLE"), ("DIMSTY", "DIMSTYLE")],
         _ => &[],
     }
 }
@@ -328,10 +329,40 @@ pub(super) fn save_map(map: &FxHashMap<String, String>) -> std::io::Result<()> {
     }
 }
 
+/// Workbook rows (alias, command) as PGP lines; Export's header row is left out.
+fn alias_rows_as_pgp(rows: &[Vec<String>]) -> String {
+    let header = |cell: &str, english: &str, local: &str| {
+        cell.eq_ignore_ascii_case(english) || cell == local
+    };
+    let (alias, command) = (crate::t!("Alias"), crate::t!("Command"));
+    let mut text = String::new();
+    for (i, row) in rows.iter().enumerate() {
+        let cell = |k: usize| row.get(k).map_or("", |c| c.trim());
+        if i == 0 && header(cell(0), "Alias", &alias) && header(cell(1), "Command", &command) {
+            continue;
+        }
+        text.push_str(&format!("{},*{}\n", cell(0), cell(1)));
+    }
+    text
+}
+
 impl OpenCADStudio {
     /// Merge into the working buffer only. Apply persists; closing can discard.
     pub(super) fn import_alias_pgp(&mut self, bytes: &[u8]) {
-        let parsed = pgp::parse(&pgp::decode(bytes));
+        // A workbook is the two columns Export writes (#3444): read its rows
+        // as PGP lines so they pass the same checks.
+        let text = if bytes.starts_with(b"PK\x03\x04") {
+            match crate::app::annotation_data::workbook_first_sheet_rows(bytes) {
+                Ok(rows) => alias_rows_as_pgp(&rows),
+                Err(error) => {
+                    self.command_line.push_error(&format!("PGP: {error}"));
+                    return;
+                }
+            }
+        } else {
+            pgp::decode(bytes)
+        };
+        let parsed = pgp::parse(&text);
         let known = crate::command::all_registered_command_names();
         let mut rows: FxHashMap<String, String> = self
             .alias_editor_rows
@@ -380,17 +411,27 @@ impl OpenCADStudio {
     /// unchanged. Keyed uppercase so lowercase aliases from scripts/plugins
     /// (which bypass the command line's verb-uppercasing) still resolve.
     pub(super) fn resolve_alias(&self, cmd: &str) -> Option<String> {
-        if self.command_aliases.is_empty() {
-            return None;
-        }
         let (verb, rest) = match cmd.split_once(char::is_whitespace) {
             Some((v, r)) => (v, Some(r)),
             None => (cmd, None),
         };
-        let canon = self.command_aliases.get(&verb.to_uppercase())?;
+        let upper = verb.to_uppercase();
+        let canon = match self.command_aliases.get(&upper) {
+            Some(canon) => canon.clone(),
+            // Localized command names (LINEA, CIRCULO, -CAPA…) type straight in,
+            // keeping any `_` / `.` prefix for the dispatch below.
+            None => {
+                let name = upper.trim_start_matches(['_', '.']);
+                let english = pgp::canonical(name);
+                if english == name {
+                    return None;
+                }
+                format!("{}{english}", &upper[..upper.len() - name.len()])
+            }
+        };
         Some(match rest {
             Some(r) => format!("{canon} {r}"),
-            None => canon.clone(),
+            None => canon,
         })
     }
 

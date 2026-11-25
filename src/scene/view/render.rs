@@ -21,7 +21,10 @@ use crate::scene::{
     SceneLight, Uniforms, ViewportInstance, WireModel,
 };
 
-const DISPLAY_STYLE_CACHE_LIMIT: usize = if cfg!(target_arch = "wasm32") { 4 } else { 24 };
+/// Floor for the display plot style caches. Each entry is a styled copy of a
+/// whole wire set, so the cap follows what one frame draws: a floor of 24 kept
+/// a copy per layout visited until memory ran out (#3260).
+const DISPLAY_STYLE_CACHE_LIMIT: usize = 4;
 const MM_TO_PX: f32 = 96.0 / 25.4;
 
 // ── Camera hover state (shader::Program::State) ───────────────────────────
@@ -127,6 +130,13 @@ pub struct ViewportData {
     /// in the previous shader Primitive prevented the next UI event from
     /// splicing a changed entity in place and forced a full rebuild.
     pub(in crate::scene) wires: std::sync::Weak<Vec<WireModel>>,
+    /// Keeps `wires` alive when they are a copy made for display (the set
+    /// without its 3D faces, recoloured by a plot style, the sheet's own)
+    /// and not the resident set. Only a bounded cache owns such a copy, and
+    /// it can let the copy go while the frame's other viewports are built:
+    /// the viewport was then left out of the frame and kept showing the
+    /// image it had.
+    pub(in crate::scene) _wires_copy: Option<Arc<Vec<WireModel>>>,
     /// This content viewport's non-rectangular clip boundary (paper layouts
     /// only), as a polygon already projected into the viewport's render-target
     /// NDC. The GPU stamps it into the stencil so content is clipped to the
@@ -186,6 +196,7 @@ pub struct ViewportData {
     /// N/E/S/W stay aligned to world even as the cube reorients with the UCS.
     pub(in crate::scene) compass_rotation: Mat4,
     pub(in crate::scene) hover_region: Option<usize>,
+    pub(in crate::scene) viewcube_opacity: f32,
     pub(in crate::scene) show_viewcube: bool,
     /// Set when REDRAW/REDRAWALL requested a forced re-rasterize of this
     /// viewport this frame — bypasses the scene-render cache even if the
@@ -220,6 +231,8 @@ pub struct ViewportData {
     /// occluded by closer geometry are culled by the LessEqual depth
     /// test on the wire passes that follow.
     pub(in crate::scene) hidden_line: bool,
+    /// HiddenLine draws the edges behind faces dashed.
+    pub(in crate::scene) occluded_edges: bool,
     /// Interaction LOD: when true the (per-pixel, GPU-dominating) hatch pass is
     /// skipped this frame because the view is actively being navigated. Folded
     /// into the render signature so the settle frame re-renders hatches once and
@@ -249,6 +262,11 @@ pub struct ViewportData {
     /// Bumped on selection / hover change. Paired with `wire_content_id` to
     /// decide when the xray overlay batch needs rebuilding.
     pub(in crate::scene) selection_generation: u64,
+    /// Bumped on hover / box-preview / constraint / filter changes only. Lets
+    /// the xray overlay rebuild its (small) hover half on a rollover without
+    /// re-emitting the committed selection's GPU buffers.
+    pub(in crate::scene) hover_generation: u64,
+    separate_wire_highlights: bool,
     /// Signature of the *selected set* only (not hover). Gates the static-buffer
     /// re-upload (hatch tint, issue #71) so a hover doesn't re-upload every
     /// hatch / face3d buffer on hatch-heavy drawings.
@@ -263,6 +281,7 @@ pub struct ViewportData {
 
 #[derive(Debug)]
 pub struct Primitive {
+    pub(in crate::scene) scene_owner: std::sync::Weak<()>,
     /// One entry per viewport drawn this frame (≥1).
     pub(in crate::scene) viewports: Vec<ViewportData>,
     /// Background color used to clear each viewport's MSAA buffer.
@@ -377,6 +396,13 @@ impl shader::Primitive for Primitive {
         bounds: &Rectangle,
         viewport: &Viewport,
     ) {
+        let closed = pipeline.release_closed_slots(device);
+        if self.viewports.is_empty() {
+            if closed > 0 {
+                report_gpu_live(pipeline);
+            }
+            return;
+        }
         let nav_prepare_started = iced::time::Instant::now();
         let mut stages = crate::perf::StageClock::new();
         if let Some(gap_ms) = crate::perf::take_view_to_prepare_ms() {
@@ -385,7 +411,39 @@ impl shader::Primitive for Primitive {
             }
         }
         let errors_at_entry = crate::scene::pipeline::gpu_errors_seen();
-        let recovering = pipeline.gpu_error_epoch != errors_at_entry;
+        let mut recovering = pipeline.gpu_error_epoch != errors_at_entry;
+        if recovering {
+            pipeline.gpu_error_streak = pipeline.gpu_error_streak.saturating_add(1);
+            pipeline.gpu_clean_frames = 0;
+        } else {
+            // Not every prepare is followed by a draw that can fail, so one
+            // clean prepare does not end a run of failing frames.
+            pipeline.gpu_clean_frames = pipeline.gpu_clean_frames.saturating_add(1);
+            if pipeline.gpu_clean_frames >= 8 {
+                pipeline.gpu_error_streak = 0;
+            }
+        }
+        // Rebuilding the caches answers a rejected allocation. When the
+        // frame keeps failing after that, the fault is in the draw itself:
+        // rebuilding again only re-uploads the whole scene every frame, and
+        // that memory piles up until the system runs out (#3189). Keep the
+        // caches then, and retry the rebuild only now and then.
+        const REBUILD_TRIES: u32 = 4;
+        const RETRY_EVERY: u32 = 256;
+        let streak = pipeline.gpu_error_streak;
+        if streak > REBUILD_TRIES && streak % RETRY_EVERY != 0 {
+            static REPORTED: std::sync::Once = std::sync::Once::new();
+            REPORTED.call_once(|| {
+                eprintln!(
+                    "[gpu] every frame fails the same way; keeping GPU caches instead of rebuilding them each frame"
+                );
+            });
+            pipeline.gpu_error_epoch = errors_at_entry;
+            for inner in &mut pipeline.inners {
+                inner.absorb_gpu_errors(errors_at_entry);
+            }
+            recovering = false;
+        }
         if recovering {
             pipeline.wire_buffer_cache.clear();
             pipeline.mesh_batch_cache.clear();
@@ -413,6 +471,7 @@ impl shader::Primitive for Primitive {
             // the surviving viewport's text/geometry vanish.
             if inner.slot_id != vp.instance_id {
                 inner.slot_id = vp.instance_id;
+                inner.slot_owner = self.scene_owner.clone();
                 inner.forget_cached_keys();
             }
             // Round texture coverage, retaining fractional raster placement.
@@ -503,7 +562,15 @@ impl shader::Primitive for Primitive {
                 inner.preview_overlay_direct = false;
             }
             stages.mark("preview-wires");
-            let sig = render_signature(vp, &placement, inner.preview_overlay_direct);
+            // Mesh tint is drawn with the mesh passes even in 2D wireframe.
+            let hover_changes_base = !vp.separate_wire_highlights
+                || inner.has_hovered_mesh(&vp.meshes, &vp.hover_handles);
+            let sig = render_signature(
+                vp,
+                &placement,
+                inner.preview_overlay_direct,
+                hover_changes_base,
+            );
             // REDRAW bypass: pin render_sig to force a full pass this frame
             // even if the signature is otherwise unchanged. The request is
             // one-shot per viewport (consumed by the builder that produced
@@ -524,13 +591,29 @@ impl shader::Primitive for Primitive {
             // Interaction LOD: skip the hatch draw this frame while navigating.
             inner.skip_hatch_frame = vp.skip_hatch;
             inner.skip_background = vp.skip_background;
+            inner.occluded_edges = vp.occluded_edges;
             if skip {
+                if !hover_changes_base
+                    && inner.cached_hover_generation != Some(vp.hover_generation)
+                {
+                    if let (Some(wires), Some(depths)) =
+                        (vp.wires.upgrade(), vp.draw_depths.upgrade())
+                    {
+                        self.prepare_wire_highlights(inner, device, queue, vp, &wires, &depths);
+                        inner.prepare_wire_highlight_overlay(device, true, true);
+                    } else {
+                        inner.prepare_wire_highlight_overlay(device, false, false);
+                    }
+                } else {
+                    inner.prepare_wire_highlight_overlay(device, vp.separate_wire_highlights, false);
+                }
                 if vp.show_viewcube {
                     inner.viewcube.upload(
                         queue,
                         vp.cam_rotation,
                         vp.compass_rotation,
                         vp.hover_region,
+                        vp.viewcube_opacity,
                         self.viewcube_text_color,
                     );
                 }
@@ -1227,71 +1310,10 @@ retained_contributors={}",
                     );
                 }
             }
-            // Selection xray overlay — rebuilt when the selection changes or the
-            // underlying wires changed. A pick bumps only selection_generation,
-            // so this refreshes without re-tessellating or re-uploading the main
-            // wire buffers.
             stages.mark("wires");
-            let sel_key = (vp.wire_content_id, vp.selection_generation);
-            let highlighted_geometry_unchanged = vp.selected_handles.is_empty()
-                && vp.hover_handles.is_empty()
-                || vp.wire_patch.as_ref().is_some_and(|(previous, patch)| {
-                    *previous == inner.cached_selection.0
-                        && patch.changes.iter().all(|(handle, _)| {
-                            !vp.selected_handles.contains(handle)
-                                && !vp.hover_handles.contains(handle)
-                        })
-                });
-            let selection_changed = inner.cached_selection.1 != vp.selection_generation;
-            let highlighted_geometry_changed =
-                inner.cached_selection.0 != vp.wire_content_id && !highlighted_geometry_unchanged;
-            let annotation_context_changed = inner
-                .cached_annotation_highlight_source
-                .as_ref()
-                .map_or(!vp.annotation_context_wires.is_empty(), |previous| {
-                    !(previous.is_empty() && vp.annotation_context_wires.is_empty())
-                        && !Arc::ptr_eq(previous, &vp.annotation_context_wires)
-                });
-            let selected_annotation_changed = inner
-                .cached_selected_annotation_source
-                .as_ref()
-                .map_or(!vp.selected_annotation_context_wires.is_empty(), |previous| {
-                    !(previous.is_empty() && vp.selected_annotation_context_wires.is_empty())
-                        && !Arc::ptr_eq(previous, &vp.selected_annotation_context_wires)
-                });
-            if selection_changed
-                || highlighted_geometry_changed
-                || annotation_context_changed
-                || selected_annotation_changed
-            {
-                inner.prepare_highlight_wire_cache(vp.wire_content_id, vp.draw_depth_generation);
-                let sel_color = if self.selection_effect {
-                    Some(self.selection_color)
-                } else {
-                    None
-                };
-                inner.upload_split_highlights(
-                    device,
-                    queue,
-                    &vp_wires[..],
-                    &vp.selected_handles,
-                    &vp.hover_handles,
-                    &vp.selected_annotation_context_wires,
-                    &vp.annotation_context_wires,
-                    &draw_depths,
-                    sel_color,
-                    vp.wire_content_id,
-                    vp.draw_depth_generation,
-                );
-                inner.cached_annotation_highlight_source =
-                    Some(Arc::clone(&vp.annotation_context_wires));
-                inner.cached_selected_annotation_source =
-                    Some(Arc::clone(&vp.selected_annotation_context_wires));
-            }
-            // Advance the content id even when an unrelated entity patch kept
-            // the existing overlay valid, so future deltas compare to the
-            // arena generation actually on screen.
-            inner.cached_selection = sel_key;
+            let (selected_annotation_changed, annotation_context_changed) =
+                self.prepare_wire_highlights(inner, device, queue, vp, &vp_wires, &draw_depths);
+            inner.prepare_wire_highlight_overlay(device, vp.separate_wire_highlights, true);
             // Batched solid meshes stay resident while unrelated entity
             // categories change.
             if inner
@@ -1314,6 +1336,7 @@ retained_contributors={}",
                 inner.cached_mesh_source = Some(Arc::clone(&vp.meshes));
             }
             inner.cached_mesh_content_id = vp.wire_content_id;
+            inner.select_mesh_lods();
             // Selection / hover highlight overlay — tinted copies of just the
             // picked solids, rebuilt only when the highlight set (or geometry)
             // changes. Drawn over the static batch so the base never re-packs.
@@ -1322,6 +1345,7 @@ retained_contributors={}",
                 vp.selection_generation,
             );
             if hl_key != inner.cached_highlight_key
+                || inner.cached_mesh_hover_generation != Some(vp.hover_generation)
                 || selected_annotation_changed
                 || annotation_context_changed
             {
@@ -1332,6 +1356,7 @@ retained_contributors={}",
                     &vp.selected_annotation_context_wires,
                 );
                 inner.cached_highlight_key = hl_key;
+                inner.cached_mesh_hover_generation = Some(vp.hover_generation);
             }
             // Live overlay (command preview / interim / grip drag) — small and
             // refreshed every frame it's present, so a drag never re-uploads
@@ -1448,6 +1473,7 @@ retained_contributors={}",
                     vp.cam_rotation,
                     vp.compass_rotation,
                     vp.hover_region,
+                    vp.viewcube_opacity,
                     self.viewcube_text_color,
                 );
             }
@@ -1510,6 +1536,9 @@ retained_contributors={}",
         target: &iced::wgpu::TextureView,
         clip: &Rectangle<u32>,
     ) {
+        if self.viewports.is_empty() {
+            return;
+        }
         let nav_render_started = iced::time::Instant::now();
         pipeline
             .frame_rendered
@@ -1590,6 +1619,106 @@ retained_contributors={}",
     }
 }
 
+impl Primitive {
+    fn prepare_wire_highlights(
+        &self,
+        inner: &mut crate::scene::pipeline::Pipeline,
+        device: &iced::wgpu::Device,
+        queue: &iced::wgpu::Queue,
+        vp: &ViewportData,
+        wires: &[WireModel],
+        draw_depths: &rustc_hash::FxHashMap<u64, [f32; 2]>,
+    ) -> (bool, bool) {
+        // Selection xray overlay — split into two independently cached
+        // halves. The committed-selection half re-emits only when the
+        // selection (or the wires under it) changed: a pick bumps
+        // selection_generation and refreshes the overlay without
+        // re-tessellating or re-uploading the main wire buffers. The
+        // hover half re-emits on rollover / marquee ticks (hover_generation)
+        // and on selection changes, because the hover overlay is
+        // `hovered − selected`.
+        let sel_key = (vp.wire_content_id, vp.selection_generation);
+        let highlighted_geometry_unchanged = vp.selected_handles.is_empty()
+            && vp.hover_handles.is_empty()
+            || vp.wire_patch.as_ref().is_some_and(|(previous, patch)| {
+                *previous == inner.cached_selection.0
+                    && patch.changes.iter().all(|(handle, _)| {
+                        !vp.selected_handles.contains(handle)
+                            && !vp.hover_handles.contains(handle)
+                    })
+            });
+        let selection_changed = inner.cached_selection.1 != vp.selection_generation;
+        let hover_changed = inner.cached_hover_generation != Some(vp.hover_generation);
+        let highlighted_geometry_changed =
+            inner.cached_selection.0 != vp.wire_content_id && !highlighted_geometry_unchanged;
+        let annotation_context_changed = inner
+            .cached_annotation_highlight_source
+            .as_ref()
+            .map_or(!vp.annotation_context_wires.is_empty(), |previous| {
+                !(previous.is_empty() && vp.annotation_context_wires.is_empty())
+                    && !Arc::ptr_eq(previous, &vp.annotation_context_wires)
+            });
+        let selected_annotation_changed = inner
+            .cached_selected_annotation_source
+            .as_ref()
+            .map_or(!vp.selected_annotation_context_wires.is_empty(), |previous| {
+                !(previous.is_empty() && vp.selected_annotation_context_wires.is_empty())
+                    && !Arc::ptr_eq(previous, &vp.selected_annotation_context_wires)
+            });
+        let refresh_selected =
+            selection_changed || highlighted_geometry_changed || selected_annotation_changed;
+        let refresh_hover = hover_changed
+            || selection_changed
+            || highlighted_geometry_changed
+            || annotation_context_changed;
+        if refresh_selected || refresh_hover {
+            inner.prepare_highlight_wire_cache(vp.wire_content_id, vp.draw_depth_generation);
+            let sel_color = if self.selection_effect {
+                Some(self.selection_color)
+            } else {
+                None
+            };
+            // Identity of the hover half's inputs for the text-upload
+            // cache: generations + wire content + depth generation mix,
+            // plus the hover-annotation source pointer (the Arc content
+            // is immutable, so pointer equality is content equality).
+            let hover_key = (
+                vp.hover_generation
+                    ^ vp.selection_generation.rotate_left(32)
+                    ^ vp.wire_content_id.rotate_left(16)
+                    ^ vp.draw_depth_generation.rotate_left(48),
+                std::sync::Arc::as_ptr(&vp.annotation_context_wires) as usize as u64,
+            );
+            inner.upload_split_highlights(
+                device,
+                queue,
+                wires,
+                &vp.selected_handles,
+                &vp.hover_handles,
+                &vp.selected_annotation_context_wires,
+                &vp.annotation_context_wires,
+                draw_depths,
+                sel_color,
+                vp.wire_content_id,
+                vp.draw_depth_generation,
+                refresh_selected,
+                refresh_hover,
+                hover_key,
+            );
+            inner.cached_annotation_highlight_source =
+                Some(Arc::clone(&vp.annotation_context_wires));
+            inner.cached_selected_annotation_source =
+                Some(Arc::clone(&vp.selected_annotation_context_wires));
+        }
+        // Advance the content id even when an unrelated entity patch kept
+        // the existing overlay valid, so future deltas compare to the
+        // arena generation actually on screen.
+        inner.cached_selection = sel_key;
+        inner.cached_hover_generation = Some(vp.hover_generation);
+        (selected_annotation_changed, annotation_context_changed)
+    }
+}
+
 /// Hash of everything that determines one viewport's rendered scene image.
 /// Two consecutive frames with the same signature are pixel-identical, so the
 /// second may skip the geometry passes and re-blit the resolve texture (see the
@@ -1603,6 +1732,7 @@ fn render_signature(
     vp: &ViewportData,
     placement: &PhysicalViewport,
     direct_wire_preview: bool,
+    hover_changes_base: bool,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = rustc_hash::FxHasher::default();
@@ -1634,12 +1764,24 @@ fn render_signature(
         std::sync::Arc::as_ptr(&vp.point_clouds)
     }
     .hash(&mut h);
+    // The rasters drawn in the view. A zoom step has one drawn again with
+    // no change of geometry (`Scene::apply_reseed`), so the epoch below
+    // does not tell it: each raster is told by its pixel buffer.
+    vp.images.len().hash(&mut h);
+    for image in vp.images.iter() {
+        (std::sync::Arc::as_ptr(&image.pixels) as usize).hash(&mut h);
+    }
     vp.point_cloud_light.map(f32::to_bits).hash(&mut h);
     for plane in &vp.point_cloud_clip {
         plane.map(f64::to_bits).hash(&mut h);
     }
     vp.geometry_epoch.hash(&mut h);
     vp.selection_generation.hash(&mut h);
+    vp.separate_wire_highlights.hash(&mut h);
+    hover_changes_base.hash(&mut h);
+    if hover_changes_base {
+        vp.hover_generation.hash(&mut h);
+    }
     vp.selected_sig.hash(&mut h);
     vp.wire_content_id.hash(&mut h);
     vp.fill_mode.hash(&mut h);
@@ -1649,6 +1791,7 @@ fn render_signature(
     vp.show_3d_edges.hash(&mut h);
     vp.display_silhouette.hash(&mut h);
     vp.hidden_line.hash(&mut h);
+    vp.occluded_edges.hash(&mut h);
     // ViewCube visibility is excluded from the *scene* signature elsewhere only
     // for the live-hover pass; here it MUST invalidate the cache so toggling the
     // cube (NAVVCUBE) re-renders and actually clears the last cube frame
@@ -1783,7 +1926,8 @@ fn hash_preview_wires(wires: &[WireModel], h: &mut impl std::hash::Hasher) {
     wires.len().hash(h);
     for w in wires {
         w.name.hash(h);
-        for data in [&w.points, &w.points_low, &w.fill_tris, &w.fill_tris_low] {
+        w.points_low.hash_into(h);
+        for data in [&w.points, &w.fill_tris, &w.fill_tris_low] {
             bytemuck::cast_slice::<_, u8>(data).hash(h);
         }
         for data in [
@@ -1934,6 +2078,31 @@ fn physical_viewport(rect: Rectangle, window: Size<u32>) -> PhysicalViewport {
 }
 
 #[cfg(test)]
+impl Primitive {
+    /// The signature `prepare` takes of each viewport's frame when the
+    /// canvas is `bounds` in a window of its own size at scale 1, with no
+    /// preview drawn over the scene and nothing hovered.
+    pub(in crate::scene) fn frame_signatures(&self, bounds: Rectangle) -> Vec<u64> {
+        let window = Size::new(bounds.width.ceil() as u32, bounds.height.ceil() as u32);
+        self.viewports
+            .iter()
+            .map(|vp| {
+                let placement = physical_viewport(
+                    Rectangle {
+                        x: bounds.x + vp.screen_rect.x * bounds.width,
+                        y: bounds.y + vp.screen_rect.y * bounds.height,
+                        width: vp.screen_rect.width * bounds.width,
+                        height: vp.screen_rect.height * bounds.height,
+                    },
+                    window,
+                );
+                render_signature(vp, &placement, false, !vp.separate_wire_highlights)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
 mod preview_signature_tests {
     use super::*;
     use std::hash::Hasher;
@@ -1977,7 +2146,7 @@ mod preview_signature_tests {
         assert!(!Arc::ptr_eq(&wires, &rebuilt));
         assert_eq!(signature(&wires), signature(&rebuilt));
         // Sub-f32 motion must still invalidate at large world coordinates.
-        Arc::make_mut(&mut rebuilt)[0].points_low[1][0] += 0.001;
+        Arc::make_mut(&mut rebuilt)[0].points_low.dense_mut()[1][0] += 0.001;
         assert_ne!(signature(&wires), signature(&rebuilt));
         let mut style = wires.as_ref().clone();
         style[0].color = WireModel::WHITE;
@@ -2435,6 +2604,11 @@ fn solar_direction(
 /// numbers move a handful of times. RSS is deliberately not used — the
 /// allocator and the driver both retain high-water memory that RSS cannot tell
 /// apart from live resources.
+#[cfg(all(test, feature = "performance-audit"))]
+pub(crate) fn performance_audit_report_gpu_live(pipeline: &crate::scene::pipeline::MultiPipeline) {
+    report_gpu_live(pipeline);
+}
+
 fn report_gpu_live(pipeline: &crate::scene::pipeline::MultiPipeline) {
     use std::cell::Cell;
     if !crate::perf::enabled() {
@@ -2461,6 +2635,17 @@ text_atlas={:.1} wire_arena={:.1} block_geometry={:.1}",
             mib(now.text_atlas),
             mib(now.wire_arena),
             mib(now.block_geometry),
+        );
+        // Exact byte counts for automated comparisons. The human-readable
+        // diagnostic above remains compatible with existing traces.
+        crate::perf_record!(
+            "[perf] gpu-live-json {}",
+            serde_json::json!({
+                "schema": 1,
+                "scope": "logical live resources; excludes driver heaps/alignment, staging, iced and ViewCube; Depth24Plus estimated",
+                "total_bytes": now.total(),
+                "categories": now,
+            })
         );
     });
 }
@@ -3568,7 +3753,7 @@ impl Scene {
         // read as "not editable" (they stay visible and snappable).
         let adapted = adapt_to_bg(color, bg);
         let final_color = if layer_locked(&self.document, e) {
-            crate::scene::cache::block_cache::fade_toward_bg(adapted, bg)
+            crate::scene::cache::block_cache::layer_lock_fade(adapted, bg)
         } else {
             adapted
         };
@@ -3582,6 +3767,24 @@ impl Scene {
     /// off.
     pub(crate) fn lineweights_on_screen(&self) -> bool {
         self.document.header.lineweight_display
+    }
+
+    /// How many wire sets one frame of the shown layout draws at most: the
+    /// sheet's and one for every content viewport, each of which can have a
+    /// set of its own (a scale, a set of frozen layers). A cache of the
+    /// copies made from those sets has to hold that many, or it empties and
+    /// fills again on every frame, as the resident sets did (#1769).
+    pub(in crate::scene) fn frame_wire_set_count(&self) -> usize {
+        if self.current_layout == "Model" {
+            1
+        } else {
+            self.paper_viewport_handles().2.len() + 1
+        }
+    }
+
+    /// Entries the display plot style caches hold before they are emptied.
+    fn display_style_cache_limit(&self) -> usize {
+        DISPLAY_STYLE_CACHE_LIMIT.max(self.frame_wire_set_count() + 1)
     }
 
     fn display_plot_style(&self) -> Option<Arc<crate::io::plot_style::PlotStyleTable>> {
@@ -3660,15 +3863,17 @@ impl Scene {
                 if let Some(mm) = style.resolve_lineweight(wire.aci) {
                     wire.line_weight_px = (mm * MM_TO_PX).max(1.0);
                 }
+                let aci = wire.aci;
                 for vertex in &mut wire.text_verts {
-                    self.apply_display_plot_style(&mut vertex.color, wire.aci, &style);
+                    self.apply_display_plot_style(&mut vertex.color, aci, &style);
                 }
             }
         }
         let wires = Arc::new(wires);
         let gen = crate::scene::WIRE_CONTENT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let limit = self.display_style_cache_limit();
         let mut cache = self.styled_wire_cache.borrow_mut();
-        if cache.len() >= DISPLAY_STYLE_CACHE_LIMIT {
+        if cache.len() >= limit {
             cache.clear();
         }
         cache.insert(key, (gen, Arc::clone(&wires)));
@@ -3727,9 +3932,10 @@ impl Scene {
             hatches.extend(wire_fills.iter().cloned());
         }
         let hatches = Arc::new(hatches);
+        let limit = self.display_style_cache_limit() * 2;
         let mut cache = self.styled_hatch_cache.borrow_mut();
         cache.retain(|(epoch, _, _, _, _), _| *epoch == self.geometry_epoch);
-        if cache.len() >= DISPLAY_STYLE_CACHE_LIMIT * 2 {
+        if cache.len() >= limit {
             cache.clear();
         }
         cache.insert(key, Arc::clone(&hatches));
@@ -3818,8 +4024,9 @@ impl Scene {
             }
         }
         let hatches = Arc::new(hatches);
+        let limit = self.display_style_cache_limit();
         let mut cache = self.styled_wire_fill_cache.borrow_mut();
-        if cache.len() >= DISPLAY_STYLE_CACHE_LIMIT {
+        if cache.len() >= limit {
             cache.clear();
         }
         cache.insert(key, Arc::clone(&hatches));
@@ -4397,8 +4604,9 @@ pub(crate) fn resolve_colors_for_bg(wires: &mut [WireModel], bg: [f32; 4]) {
         } else {
             adapt_to_bg(adapt.raw_color, contrast)
         };
-        if !adapt.preserve_color {
-            for (vertex, raw) in wire.text_verts.iter_mut().zip(&adapt.text_raw_colors) {
+        if !adapt.preserve_color && !wire.text_verts.is_empty() {
+            let geom = std::sync::Arc::make_mut(&mut wire.geom);
+            for (vertex, raw) in geom.text_verts.iter_mut().zip(&adapt.text_raw_colors) {
                 vertex.color = adapt_to_bg(*raw, contrast);
             }
         }
@@ -4508,7 +4716,7 @@ impl Scene {
         verts
     }
 
-    fn annotation_context_highlight_wires(
+    pub(in crate::scene) fn annotation_context_highlight_wires(
         &self,
         inst: &ViewportInstance,
         selected_part: bool,
@@ -4561,13 +4769,44 @@ impl Scene {
             self.paper_bg_color
         };
         let all_visible = self.annotation_all_visible();
+        // The outline of a solid is built for the size its edges show at, so
+        // in a drawing that has solids the wires follow the steps of this
+        // view's scale. A perspective view shows an edge at more than one
+        // size and outlines the solids in full.
+        let interaction_meshes = self.interaction_meshes_arc();
+        let outline_step = (!interaction_meshes.is_empty()
+            && inst.camera.projection == crate::scene::view::camera::Projection::Orthographic)
+            .then(|| {
+                crate::scene::outline_detail::step(
+                    (inst.screen_rect.height * 0.5 / inst.camera.ortho_size() * device_scale())
+                        as f64,
+                )
+            })
+            .flatten();
+        // While the view is being zoomed the outlines stay the ones it had:
+        // they are built again once it rests, not at every step it crosses.
+        let outline_step = {
+            let mut steps = self.outline_steps.borrow_mut();
+            let view = (inst.handle, inst.tile_idx);
+            match (outline_step, steps.get(&view)) {
+                (Some(_), Some(kept)) if self.navigating_lod() => *kept,
+                _ => {
+                    steps.insert(view, outline_step);
+                    outline_step
+                }
+            }
+        };
 
         let mut key = 0xcbf2_9ce4_8422_2325_u64;
         let mut mix =
             |value: u64| key = key.rotate_left(17) ^ value.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         mix(self.geometry_epoch);
+        mix(outline_step.map_or(u64::MAX, |step| step as u32 as u64));
         if !selected_part {
+            // The hover part is `hovered − selected`: it changes on a rollover
+            // or marquee tick (hover_generation) and on a selection change.
             mix(self.selection_generation);
+            mix(self.hover_generation);
         }
         mix(target_block.value());
         mix(annotation_scale_handle.map_or(0, |handle| handle.value()));
@@ -4610,7 +4849,6 @@ impl Scene {
         highlighted.sort_unstable_by_key(|(handle, _)| handle.value());
 
         let empty_selection = rustc_hash::FxHashSet::default();
-        let interaction_meshes = self.interaction_meshes_arc();
         // Avoid rescanning every mesh for every highlighted entity. A large
         // cumulative selection contains mostly non-mesh entities, so index
         // the comparatively small mesh set once for this rebuild.
@@ -4621,6 +4859,8 @@ impl Scene {
             }
         }
         let mut wires = Vec::new();
+        let mut edge_prototypes = rustc_hash::FxHashMap::default();
+        let mut outline_detail = OutlineDetail::new(outline_step);
         for (handle, selected) in highlighted {
             let Some(entity) = self.document.get_entity(handle) else {
                 continue;
@@ -4653,35 +4893,29 @@ impl Scene {
                 continue;
             }
             for set in meshes_by_handle.get(&handle).into_iter().flatten() {
-                let (edges, edges_low) = set.geometry_edges();
+                let name = format!("mesh-edge:{}", handle.value());
+                let level = outline_detail.step_of(set);
+                if let Some(stub) = moved_edge_outline(
+                    set,
+                    &mut edge_prototypes,
+                    &mut outline_detail,
+                    level,
+                    &name,
+                    tint,
+                    selected,
+                ) {
+                    wires.push(stub);
+                    continue;
+                }
+                let (edges, _) = set.geometry_edges();
                 if edges.len() < 2 {
                     continue;
                 }
-                let mut points = Vec::with_capacity(edges.len() / 2 * 3);
-                for pair_start in (0..edges.len() - 1).step_by(2) {
-                    for index in [pair_start, pair_start + 1] {
-                        let high = edges[index];
-                        let low = edges_low.get(index).copied().unwrap_or([0.0; 3]);
-                        let local = document::types::Vector3::new(
-                            high[0] as f64 + low[0] as f64,
-                            high[1] as f64 + low[1] as f64,
-                            high[2] as f64 + low[2] as f64,
-                        );
-                        let world = set
-                            .instance_transform
-                            .map_or(local, |transform| transform.apply(local));
-                        points.push([world.x, world.y, world.z]);
-                    }
-                    points.push([f64::NAN; 3]);
-                }
-                let mut edge_wire = WireModel::solid_f64(
-                    format!("mesh-edge:{}", handle.value()),
-                    points,
-                    tint,
-                    selected,
+                let points = placed_edge_points(
+                    &outline_detail.edges(set, level),
+                    set.instance_transform.as_ref(),
                 );
-                edge_wire.line_weight_px = 2.0;
-                wires.push(edge_wire);
+                wires.push(edge_outline(name, points, tint, selected));
             }
 
             if matches!(entity, EntityType::Hatch(_)) {
@@ -4860,6 +5094,7 @@ impl Scene {
             sample
         });
         Primitive {
+            scene_owner: std::sync::Arc::downgrade(&self.render_lifetime),
             viewports,
             bg_color,
             viewcube_text_color,
@@ -4893,6 +5128,7 @@ impl Scene {
         let tiles = self.model_tiles.borrow();
         let Some(tile) = tiles.get(tile_idx) else {
             return Primitive {
+                scene_owner: std::sync::Arc::downgrade(&self.render_lifetime),
                 viewports: vec![],
                 bg_color,
                 viewcube_text_color,
@@ -4956,6 +5192,7 @@ impl Scene {
             sample
         });
         Primitive {
+            scene_owner: std::sync::Arc::downgrade(&self.render_lifetime),
             viewports,
             bg_color,
             viewcube_text_color,
@@ -5136,10 +5373,15 @@ impl Scene {
                         (Arc::new(Vec::new()), None)
                     }
                 };
-                let mut c = self.split_cache.borrow_mut();
                 // Ids change on rebuild, so old keys die naturally; the cap
-                // just bounds pathological churn.
-                if c.len() > 8 {
+                // just bounds pathological churn. It stays above what one
+                // frame draws: below it, the cache emptied on every frame.
+                // Each entry splits a whole set, so no fixed floor beyond
+                // that: other layouts' splits held memory until it ran out
+                // (#3260).
+                let cap = self.frame_wire_set_count() + 1;
+                let mut c = self.split_cache.borrow_mut();
+                if c.len() > cap {
                     c.clear();
                 }
                 c.insert(base_wire_content_id, (fa.clone(), oa.clone()));
@@ -5208,28 +5450,31 @@ impl Scene {
         } else {
             (Vec::new(), Vec::new())
         };
+        let (interim_wire, command_preview) = self.shown_rubber_band();
         let mut preview_wires = if !show_live_overlay
-            || (self.interim_wire.is_none()
-                && self.preview_wires.is_empty()
+            || (interim_wire.is_none()
+                && command_preview.is_empty()
                 && self.constraint_hover_wires.is_empty()
                 && self.ducs_face_wires.is_empty()
+                && self.cv_net_wires.is_empty()
                 && cloud_2d_wires.is_empty()
                 && indicator_wires.is_empty())
         {
             Arc::new(Vec::new())
         } else {
             let mut v: Vec<WireModel> = Vec::with_capacity(
-                self.preview_wires.len()
+                command_preview.len()
                     + self.constraint_hover_wires.len()
                     + cloud_2d_wires.len()
                     + 1,
             );
-            if let Some(iw) = &self.interim_wire {
+            if let Some(iw) = interim_wire {
                 v.push(iw.clone());
             }
-            v.extend(self.preview_wires.iter().cloned());
+            v.extend(command_preview.iter().cloned());
             v.extend(self.constraint_hover_wires.iter().cloned());
             v.extend(self.ducs_face_wires.iter().cloned());
+            v.extend(self.cv_net_wires.values().flatten().cloned());
             v.extend(cloud_2d_wires);
             v.extend(indicator_wires);
             Arc::new(v)
@@ -5423,6 +5668,7 @@ impl Scene {
         } else {
             self.images_for_viewport(inst.handle, &vp_frozen)
         };
+        vp_mark("images");
         // The paper sheet shows the layout's own 2-D content (fills, borders,
         // annotation) — never the model's 3-D solids. Those are drawn inside
         // the floating content viewports, whose model camera + per-viewport
@@ -5440,6 +5686,7 @@ impl Scene {
             &vp_frozen,
             inst.paper_sheet || wireframe_2d,
         );
+        vp_mark("meshes-clouds");
 
         // SDF text quads (behind OCS_TEXT_SDF). The glyph quads ride on each
         // entity's own wire (produced by the tessellator, transformed for
@@ -5549,10 +5796,16 @@ impl Scene {
                 second.y, second.z, 0.0,
             ]
         };
+        // Cached per (selection, hover) generation: rebuilding the two sets
+        // and the signature every frame per viewport scaled with the selection
+        // size even while idle.
+        let (interaction_selected, interaction_hover, interaction_sig) =
+            self.cached_viewport_interaction_sets(show_interaction);
         Some(ViewportData {
             instance_id,
             force_rasterize,
             wires: Arc::downgrade(&all_wires),
+            _wires_copy: (!self.is_resident_wire_set(&all_wires)).then(|| Arc::clone(&all_wires)),
             clip_boundary_ndc,
             preview_wires,
             annotation_context_wires,
@@ -5582,6 +5835,7 @@ impl Scene {
             compass_rotation: inst.camera.view_rotation_mat(),
             // Only the active viewport gets the hovered-region highlight.
             hover_region: if inst.active { hover_region } else { None },
+            viewcube_opacity: self.viewcube_opacity.get(),
             // The cube shows only on the active viewport, and only while the
             // caller (the widget) says there is room for it beside the render
             // bar — so it hides adaptively when the viewport gets narrow.
@@ -5591,13 +5845,22 @@ impl Scene {
             show_2d_solid_fills: flags.show_2d_solid_fills,
             mesh_fill: flags.mesh_fill,
             show_3d_edges: flags.show_3d_edges,
+            // The wireframe styles show silhouettes by DISPSILH alone; the
+            // style's silhouette edges apply to the shaded and hidden ones.
             display_silhouette: flags.hidden_line
-                || display
-                    .visual_style
-                    .as_ref()
-                    .is_some_and(|style| style.silhouette_width > 0 && style.edges_visible())
-                || self.document.header.display_silhouette,
+                || self.document.header.display_silhouette
+                || (!view_wireframe
+                    && display.visual_style.as_ref().is_some_and(|style| {
+                        style.silhouette_width > 0 && style.edges_visible()
+                    })),
             hidden_line: flags.hidden_line,
+            // VSOCCLUDEDEDGES, or the style's obscured edge flag (4).
+            occluded_edges: flags.hidden_line
+                && (self.occluded_edges
+                    || display
+                        .visual_style
+                        .as_ref()
+                        .is_some_and(|style| style.edge_style & 4 != 0)),
             // Interaction LOD: suppress the costly hatch pass while the view is
             // actively moving; the scene-render cache holds the full-quality
             // (hatched) frame once it settles. Only applied to the on-screen
@@ -5612,34 +5875,21 @@ impl Scene {
             camera_generation: self.camera_generation,
             wire_content_id,
             wire_patch,
-            selected_handles: Arc::new(if show_interaction {
-                // A partly picked polyline lights only its picked segments,
-                // drawn with the highlight wires.
-                // A table whose cells are picked draws plain under its labels.
-                let cells = self.table_cells_handle();
-                self.selected
-                    .iter()
-                    .copied()
-                    .filter(|handle| self.picked_segments(*handle).is_none())
-                    .filter(|handle| Some(*handle) != cells)
-                    .collect()
-            } else {
-                rustc_hash::FxHashSet::default()
-            }),
-            hover_handles: Arc::new(if show_interaction {
-                self.hover_highlight_handles()
-            } else {
-                rustc_hash::FxHashSet::default()
-            }),
+            selected_handles: interaction_selected,
+            hover_handles: interaction_hover,
             selection_generation: self
                 .selection_generation
                 .wrapping_mul(2)
                 .wrapping_add(u64::from(!show_interaction)),
-            selected_sig: if show_interaction {
-                self.selected_set_sig()
-            } else {
-                0
-            },
+            hover_generation: self
+                .hover_generation
+                .wrapping_mul(2)
+                .wrapping_add(u64::from(!show_interaction)),
+            separate_wire_highlights: self.current_layout == "Model"
+                && wireframe_2d
+                && !flags.mesh_fill
+                && !flags.hidden_line,
+            selected_sig: interaction_sig,
             screen_rect,
         })
     }
@@ -6203,4 +6453,161 @@ static DEVICE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// Device pixels per logical pixel of the drawing viewport.
 pub fn device_scale() -> f32 {
     f32::from_bits(DEVICE_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The edges of a solid in its own coordinates: the two ends of each pair,
+/// one after the other.
+fn local_edge_points(edges: &[[f32; 3]], edges_low: &[[f32; 3]]) -> Vec<[f64; 3]> {
+    let mut points = Vec::with_capacity(edges.len());
+    for pair_start in (0..edges.len().saturating_sub(1)).step_by(2) {
+        for index in [pair_start, pair_start + 1] {
+            let high = edges[index];
+            let low = edges_low.get(index).copied().unwrap_or([0.0; 3]);
+            points.push([
+                high[0] as f64 + low[0] as f64,
+                high[1] as f64 + low[1] as f64,
+                high[2] as f64 + low[2] as f64,
+            ]);
+        }
+    }
+    points
+}
+
+/// The edge outline of a highlighted solid: its edge pairs as one line broken
+/// between pairs, placed by `transform` when the solid is a block's.
+fn placed_edge_points(
+    pairs: &[[f64; 3]],
+    transform: Option<&document::types::Transform>,
+) -> Vec<[f64; 3]> {
+    let mut points = Vec::with_capacity(pairs.len() / 2 * 3);
+    for pair in pairs.chunks_exact(2) {
+        for local in pair {
+            let local = document::types::Vector3::new(local[0], local[1], local[2]);
+            let world = transform.map_or(local, |transform| transform.apply(local));
+            points.push([world.x, world.y, world.z]);
+        }
+        points.push([f64::NAN; 3]);
+    }
+    points
+}
+
+/// What the outlines of one build share: the step of the view's scale they
+/// are built for, and the edges of each solid geometry as thinned for a step
+/// (see [`crate::scene::outline_detail`]).
+struct OutlineDetail {
+    step: Option<i32>,
+    edges: rustc_hash::FxHashMap<(usize, Option<i32>), Arc<Vec<[f64; 3]>>>,
+}
+
+impl OutlineDetail {
+    fn new(step: Option<i32>) -> Self {
+        Self {
+            step,
+            edges: rustc_hash::FxHashMap::default(),
+        }
+    }
+
+    /// The step of the scale `set` shows at: the view's, and what its
+    /// reference stretches it by. `None` outlines it in full.
+    fn step_of(&self, set: &crate::scene::model::mesh_model::MeshLodSet) -> Option<i32> {
+        let step = self.step?;
+        // The longest a unit of the solid gets where the reference places it.
+        let stretch = set.instance_transform.as_ref().map_or(1.0, |transform| {
+            let m = &transform.matrix.m;
+            (0..3)
+                .map(|column| (0..3).map(|row| m[row][column].powi(2)).sum::<f64>())
+                .fold(0.0, f64::max)
+                .sqrt()
+        });
+        Some(step + crate::scene::outline_detail::step(stretch)?)
+    }
+
+    /// The edges of `set` for the scale of `step`, in its own coordinates.
+    /// References of one block share their edges, and so the answer.
+    fn edges(
+        &mut self,
+        set: &crate::scene::model::mesh_model::MeshLodSet,
+        step: Option<i32>,
+    ) -> Arc<Vec<[f64; 3]>> {
+        let (edges, edges_low) = set.geometry_edges();
+        let key = (edges.as_ptr() as usize, step);
+        if let Some(found) = self.edges.get(&key) {
+            return Arc::clone(found);
+        }
+        let whole = local_edge_points(edges, edges_low);
+        let shown = Arc::new(match step {
+            Some(step) => crate::scene::outline_detail::simplified(
+                &whole,
+                crate::scene::outline_detail::small_line(step),
+            ),
+            None => whole,
+        });
+        self.edges.insert(key, Arc::clone(&shown));
+        shown
+    }
+}
+
+fn edge_outline(name: String, points: Vec<[f64; 3]>, tint: [f32; 4], selected: bool) -> WireModel {
+    let mut wire = WireModel::solid_f64(name, points, tint, selected);
+    wire.line_weight_px = 2.0;
+    wire
+}
+
+/// The edge outline of a solid that a block reference only moves: the block's
+/// own outline, built once for every reference that shares its geometry, and
+/// a stub that moves it. The GPU draws such stubs as instances of the one
+/// outline, as it draws the references themselves, instead of each reference
+/// carrying a copy of every edge point (#1872). `None` when the solid is not
+/// a block's, or the reference turns, scales or mirrors it.
+fn moved_edge_outline(
+    set: &crate::scene::model::mesh_model::MeshLodSet,
+    prototypes: &mut rustc_hash::FxHashMap<(usize, bool, Option<i32>), Arc<Vec<WireModel>>>,
+    detail: &mut OutlineDetail,
+    level: Option<i32>,
+    name: &str,
+    tint: [f32; 4],
+    selected: bool,
+) -> Option<WireModel> {
+    let source = set.instance_source.as_ref()?;
+    let delta = translation_only(set.instance_transform.as_ref()?)?;
+    if source.edge_verts.len() < 2 {
+        return None;
+    }
+    let prototype = prototypes
+        // The tint follows `selected`, so a hovered and a selected
+        // reference of one block each get their own shape; so does each
+        // step of scale.
+        .entry((Arc::as_ptr(source) as usize, selected, level))
+        .or_insert_with(|| {
+            let points = placed_edge_points(&detail.edges(set, level), None);
+            let mut outline = edge_outline(name.to_string(), points, tint, selected);
+            outline.render_instance = Some(crate::scene::model::instance_model::RenderInstance {
+                source_id: crate::scene::model::instance_model::next_source_id(),
+                translation: [0.0; 3],
+            });
+            Arc::new(vec![outline])
+        });
+    let mut stub = WireModel::solid_f64(name.to_string(), Vec::new(), tint, selected);
+    stub.line_weight_px = 2.0;
+    stub.stub = Some(Arc::new(
+        crate::scene::model::instance_model::InstanceStub {
+            prototype: Arc::clone(prototype),
+            delta,
+            depth_delta: 0.0,
+        },
+    ));
+    Some(stub)
+}
+
+/// The move of a transform that only moves.
+fn translation_only(transform: &document::types::Transform) -> Option<[f64; 3]> {
+    let m = &transform.matrix.m;
+    let identity = (0..3).all(|row| {
+        (0..3).all(|column| {
+            let expected = if row == column { 1.0 } else { 0.0 };
+            (m[row][column] - expected).abs() <= 1e-12
+        })
+    }) && m[3] == [0.0, 0.0, 0.0, 1.0];
+    let delta = [m[0][3], m[1][3], m[2][3]];
+    (identity && delta.iter().all(|value| value.is_finite())).then_some(delta)
 }

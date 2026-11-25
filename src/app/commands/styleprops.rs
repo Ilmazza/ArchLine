@@ -195,7 +195,12 @@ impl OpenCADStudio {
                 let describe = |c: &Color| match c {
                     Color::ByLayer => "ByLayer".to_string(),
                     Color::ByBlock => "ByBlock".to_string(),
-                    Color::Index(n) => crate::tf!("index {n}").into_owned(),
+                    // 1-7 by their (translated) names, the rest by number.
+                    Color::Index(n @ 1..=7) => crate::t!(
+                        crate::ui::window::attman_dialog::COLORS[*n as usize + 1]
+                    )
+                    .into_owned(),
+                    Color::Index(n) => n.to_string(),
                     _ => "(custom)".to_string(),
                 };
                 let arg = if cmd == "BYLAYER" {
@@ -382,6 +387,7 @@ impl OpenCADStudio {
                     "MLINESTYLES" | "M" => kinds[pk::MLINE_STYLES] = true,
                     "GROUPS" | "G" => kinds[pk::GROUPS] = true,
                     "MATERIALS" | "MA" => kinds[pk::MATERIALS] = true,
+                    "REGAPPS" | "R" => kinds[pk::REGAPPS] = true,
                     "ZEROLENGTH" | "Z" => kinds[pk::ZERO_LENGTH] = true,
                     "EMPTYTEXT" | "E" => kinds[pk::EMPTY_TEXT] = true,
                     _ => {
@@ -456,6 +462,7 @@ impl OpenCADStudio {
                                         pk::LAYERS => doc.layers.remove(n).is_some(),
                                         pk::TEXT_STYLES => doc.text_styles.remove(n).is_some(),
                                         pk::LINETYPES => doc.line_types.remove(n).is_some(),
+                                        pk::REGAPPS => doc.app_ids.remove(n).is_some(),
                                         pk::GROUPS | pk::MATERIALS => {
                                             let handle =
                                                 doc.objects.values().find_map(|o| match o {
@@ -490,6 +497,9 @@ impl OpenCADStudio {
                     if gone.iter().sum::<usize>() == 0 {
                         break;
                     }
+                }
+                if removed[pk::GROUPS] > 0 {
+                    self.tabs[i].scene.bump_groups_epoch();
                 }
 
                 // Remove draw-order tables whose owning blocks are gone.
@@ -879,79 +889,6 @@ impl OpenCADStudio {
                     );
                 }
             }
-            // ── PICKADD / PICKDRAG — selection UX (#226, app settings) ───
-            // Bare form reports; `<name> 0|1` sets and persists. Defaults keep
-            // today's behaviour (PICKADD 1, PICKDRAG 0).
-            "PICKADD" | "PICKDRAG" => {
-                use crate::command::ValuePromptCommand;
-                let (name, prompt) = if cmd == "PICKADD" {
-                    ("PICKADD", "PICKADD  1 = click adds to selection (default), 0 = click replaces  <Enter reports>:")
-                } else {
-                    ("PICKDRAG", "PICKDRAG  0 = press-drag lassoes (default), 1 = press-drag draws a rectangle  <Enter reports>:")
-                };
-                let c = ValuePromptCommand::new(name, prompt);
-                self.command_line.push_info(&c.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(c));
-            }
-            cmd if cmd.starts_with("PICKADD ") || cmd.starts_with("PICKDRAG ") => {
-                let is_add = cmd.starts_with("PICKADD");
-                let arg = cmd.split_once(' ').map(|x| x.1).unwrap_or("").trim();
-                if arg.is_empty() {
-                    let v = if is_add {
-                        u8::from(self.pick_add)
-                    } else {
-                        u8::from(self.pick_drag_rect)
-                    };
-                    self.command_line.push_output(
-                        crate::tf!("{} = {v}", if is_add { "PICKADD" } else { "PICKDRAG" })
-                            .as_ref(),
-                    );
-                } else {
-                    match arg {
-                        "0" | "1" => {
-                            let on = arg == "1";
-                            if is_add {
-                                self.pick_add = on;
-                                self.command_line.push_output(
-                                    crate::tf!(
-                                        "PICKADD = {} ({})",
-                                        arg,
-                                        if on {
-                                            "click adds to selection"
-                                        } else {
-                                            "click replaces selection, Shift toggles"
-                                        }
-                                    )
-                                    .as_ref(),
-                                );
-                            } else {
-                                self.pick_drag_rect = on;
-                                self.command_line.push_output(
-                                    crate::tf!(
-                                        "PICKDRAG = {} ({})",
-                                        arg,
-                                        if on {
-                                            "press-drag draws a rectangle"
-                                        } else {
-                                            "press-drag lassoes"
-                                        }
-                                    )
-                                    .as_ref(),
-                                );
-                            }
-                            self.persist_settings_if_changed();
-                        }
-                        _ => self.command_line.push_error(
-                            crate::tf!(
-                                "{}: expected 0 or 1.",
-                                if is_add { "PICKADD" } else { "PICKDRAG" }
-                            )
-                            .as_ref(),
-                        ),
-                    }
-                }
-            }
-
             // ── COMMANDLINEFADETIME — command-line history fade time ───
             // How long history lines stay visible above the command window,
             // in ms (0–60000, default 3000). Bare form prompts for a value
@@ -986,11 +923,16 @@ impl OpenCADStudio {
                     | "QUADWIDTH"
                     | "QUADCOMMANDLAUNCH"
                     | "CURSORSIZE"
+                    | "PICKADD"
+                    | "PICKAUTO"
                     | "PICKBOX"
+                    | "PICKDRAG"
+                    | "PICKFIRST"
                     | "APERTURE"
                     | "HPASSOC"
                     | "HPGAPTOL"
                     | "COMMANDLINEOPACITY"
+                    | "NAVVCUBEOPACITY"
                     | "MENUBAR"
                     | "CURSORTYPE"
                     | "SNAPANG"
@@ -1083,6 +1025,7 @@ impl OpenCADStudio {
                     | "UCSORTHO"
                     | "UCSVIEW"
                     | "LAYOUTCREATEVIEWPORT"
+                    | "PICKLOCKED"
                     | "PDFIMPORTMODE"
                     | "PDFIMPORTFILTER"
                     | "PDFIMPORTLAYERS"
@@ -1091,6 +1034,7 @@ impl OpenCADStudio {
                     | "PDFSHXBESTFONT"
                     | "PDFSHXTEXTSETTINGS"
                     | "XDWGFADECTL"
+                    | "LAYLOCKFADECTL"
                     | "POINTCLOUDCLIPFRAME"
                     | "POINTCLOUDDENSITY"
                     | "POINTCLOUDPOINTSIZE"
@@ -1134,6 +1078,7 @@ impl OpenCADStudio {
                     | "SELECTIONEFFECTCOLOR"
                     | "VSEDGECOLOR"
                     | "VSEDGESMOOTH"
+                    | "VSOCCLUDEDEDGES"
                     | "COMPARECOLORADDED"
                     | "COMPARECOLORREMOVED"
                     | "COMPARECOLORMODIFIED"
@@ -1157,6 +1102,9 @@ impl OpenCADStudio {
                     | "DYNCONSTRAINTDISPLAY"
                     | "CCONSTRAINTFORM"
                     | "DYNMODE"
+                    | "DYNPIFORMAT"
+                    | "DYNPICOORDS"
+                    | "DYNPIVIS"
                     | "TXT2MTXTCOMBINEMTEXT"
                     | "TXT2MTXTTEXTORDER"
                     | "TXT2MTXTWORDWRAP"
@@ -1189,6 +1137,9 @@ impl OpenCADStudio {
                     self.command_line
                         .push_info(&super::plotvars::setvar_listing());
                     self.command_line.push_info("SETVAR (view): UCSFOLLOW");
+                    self.command_line.push_info(
+                        "SETVAR (selection): PICKADD PICKAUTO PICKDRAG PICKFIRST SELECTIONCYCLING",
+                    );
                     self.command_line
                         .push_info(&super::blockvars::setvar_listing());
                     self.command_line
@@ -1284,30 +1235,31 @@ impl OpenCADStudio {
                         }
                         return Some(self.finish_dispatch(cmd));
                     }
-                    if name == "XDWGFADECTL" {
-                        let current = crate::scene::cache::block_cache::xref_fade_ctl();
+                    if name == "XDWGFADECTL" || name == "LAYLOCKFADECTL" {
+                        let locked = name == "LAYLOCKFADECTL";
+                        let current = if locked {
+                            crate::scene::cache::block_cache::layer_lock_fade_ctl()
+                        } else {
+                            crate::scene::cache::block_cache::xref_fade_ctl()
+                        };
                         if let Some(value) = &value {
                             match value.parse::<i32>().ok().filter(|v| (-90..=90).contains(v)) {
+                                Some(fade) if locked => self.set_layer_lock_fade(fade),
                                 Some(fade) => self.set_xref_fade(fade),
                                 // Refused: say why and ask again.
                                 None => {
                                     self.command_line
                                         .push_rejection("Requires an integer between -90 and 90.");
                                     self.command_line.push_output(
-                                        &crate::ui::command_line::value_prompt(
-                                            "XDWGFADECTL",
-                                            &current,
-                                        ),
+                                        &crate::ui::command_line::value_prompt(&name, &current),
                                     );
                                     self.pending_setvar = Some(name.clone());
                                 }
                             }
                         } else {
-                            self.command_line
-                                .push_output(&crate::ui::command_line::value_prompt(
-                                    "XDWGFADECTL",
-                                    &current,
-                                ));
+                            self.command_line.push_output(
+                                &crate::ui::command_line::value_prompt(&name, &current),
+                            );
                             self.pending_setvar = Some(name.clone());
                         }
                         return Some(self.finish_dispatch(cmd));
@@ -1474,13 +1426,15 @@ impl OpenCADStudio {
                         }
                         return Some(self.finish_dispatch(cmd));
                     }
-                    if name == "LAYOUTCREATEVIEWPORT" {
+                    if matches!(name.as_str(), "LAYOUTCREATEVIEWPORT" | "PICKLOCKED") {
                         // A profile switch shown and taken as ON / OFF or 1 / 0.
-                        let current = if crate::scene::layout_create_viewport() {
-                            "ON"
+                        let pick_locked = name == "PICKLOCKED";
+                        let is_on = if pick_locked {
+                            crate::scene::pick_locked()
                         } else {
-                            "OFF"
+                            crate::scene::layout_create_viewport()
                         };
+                        let current = if is_on { "ON" } else { "OFF" };
                         let parsed = value.as_deref().map(|v| {
                             match v
                                 .trim()
@@ -1495,8 +1449,26 @@ impl OpenCADStudio {
                         });
                         match parsed {
                             Some(Some(on)) => {
-                                if crate::scene::layout_create_viewport() != on {
-                                    crate::scene::set_layout_create_viewport(on);
+                                if is_on != on {
+                                    if pick_locked {
+                                        crate::scene::set_pick_locked(on);
+                                        // What is already selected on a locked
+                                        // layer leaves the selection with it.
+                                        if !on {
+                                            for tab in &mut self.tabs {
+                                                let locked: Vec<_> = tab
+                                                    .scene
+                                                    .selected_entities()
+                                                    .into_iter()
+                                                    .map(|(handle, _)| handle)
+                                                    .filter(|&h| tab.scene.is_layer_locked(h))
+                                                    .collect();
+                                                tab.scene.deselect_entities(&locked);
+                                            }
+                                        }
+                                    } else {
+                                        crate::scene::set_layout_create_viewport(on);
+                                    }
                                     self.save_config();
                                 }
                             }
@@ -1876,24 +1848,21 @@ impl OpenCADStudio {
                         return Some(self.finish_dispatch(cmd));
                     }
                     if name == "SELECTIONCYCLING" {
-                        // 1 and 2 both turn cycling on; the candidate list
-                        // always shows.
-                        let current = if self.selection_cycling { 2 } else { 0 };
+                        let current = self.selection_cycling;
                         let prompt =
                             crate::ui::command_line::value_prompt("SELECTIONCYCLING", &current);
                         match value
                             .as_deref()
-                            .map(|v| v.trim().parse::<i16>().ok().filter(|v| (0..=2).contains(v)))
+                            .map(|v| v.trim().parse::<i16>().ok().filter(|v| (-2..=2).contains(v)))
                         {
                             Some(Some(mode)) => {
-                                if self.selection_cycling != (mode != 0) {
-                                    self.selection_cycling = mode != 0;
-                                    self.cycle_candidates = None;
+                                if self.selection_cycling != mode {
+                                    self.set_selection_cycling(mode);
                                     self.persist_settings_if_changed();
                                 }
                             }
                             Some(None) => {
-                                let (min, max) = (0, 2);
+                                let (min, max) = (-2, 2);
                                 self.command_line.push_rejection(&crate::tf!(
                                     "Requires an integer between {min} and {max}."
                                 ));
@@ -2322,6 +2291,7 @@ impl OpenCADStudio {
                         .then(|| value.as_deref()?.parse::<i16>().ok())
                         .flatten()
                         .filter(|value| (0..=3).contains(value));
+                    let units_before = self.tabs[i].scene.document.header.insertion_units;
                     let outcome: Result<(String, bool), String> = {
                         let h = &mut self.tabs[i].scene.document.header;
                         match name.as_str() {
@@ -2429,6 +2399,31 @@ impl OpenCADStudio {
                                 },
                                 None => Ok((format!("DYNMODE = {}", self.dyn_mode), false)),
                             },
+                            // Pointer input for second points: polar or
+                            // cartesian, relative or absolute; and whether its
+                            // tooltip waits for typing (0) or the prompt (1).
+                            "DYNPIFORMAT" | "DYNPICOORDS" | "DYNPIVIS" => {
+                                let flag = match name.as_str() {
+                                    "DYNPIFORMAT" => &mut self.dyn_pointer_cartesian,
+                                    "DYNPICOORDS" => &mut self.dyn_pointer_absolute,
+                                    _ => &mut self.dyn_pointer_on_type,
+                                };
+                                // DYNPIVIS is 1 by default, so its flag reads inverted.
+                                let inverted = name == "DYNPIVIS";
+                                match &value {
+                                    Some(v) => match v.trim() {
+                                        "0" | "1" => {
+                                            *flag = (v.trim() == "1") != inverted;
+                                            self.dyn_coord_absolute = self.dyn_pointer_absolute;
+                                            Ok((format!("{name} = {}", v.trim()), true))
+                                        }
+                                        _ => Err("SETVAR: 0 or 1 required.".into()),
+                                    },
+                                    None => {
+                                        Ok((format!("{name} = {}", (*flag != inverted) as i32), false))
+                                    }
+                                }
+                            }
                             "ZOOMWHEEL" => match &value {
                                 Some(v) => match parse_bool(v) {
                                     Some(reversed) => {
@@ -2580,6 +2575,41 @@ impl OpenCADStudio {
                                 },
                                 None => Ok((format!("CURSORSIZE = {}", self.cursor_size), false)),
                             },
+                            "PICKADD" | "PICKAUTO" | "PICKDRAG" | "PICKFIRST" => {
+                                let (current, max) = match name.as_str() {
+                                    "PICKADD" => (
+                                        if self.pick_add {
+                                            1 + u8::from(self.pick_add_retains)
+                                        } else {
+                                            0
+                                        },
+                                        2,
+                                    ),
+                                    "PICKAUTO" => (self.pick_auto, 7),
+                                    "PICKDRAG" => (self.pick_drag_mode, 2),
+                                    _ => (u8::from(self.pick_first), 1),
+                                };
+                                match &value {
+                                    None => Ok((format!("{name} = {current}"), false)),
+                                    Some(value) => match value.parse::<u8>() {
+                                        Ok(value) if value <= max => {
+                                            match name.as_str() {
+                                                "PICKADD" => {
+                                                    self.pick_add = value != 0;
+                                                    self.pick_add_retains = value == 2;
+                                                }
+                                                "PICKAUTO" => self.pick_auto = value,
+                                                "PICKDRAG" => self.pick_drag_mode = value,
+                                                _ => self.set_pick_first(value != 0),
+                                            }
+                                            Ok((format!("{name} = {value}"), true))
+                                        }
+                                        _ => Err(format!(
+                                            "{name}: integer from 0 to {max} required."
+                                        )),
+                                    },
+                                }
+                            }
                             "PICKBOX" => match &value {
                                 Some(v) => match v.parse::<i32>() {
                                     Ok(size) if (0..=50).contains(&size) => {
@@ -2896,6 +2926,23 @@ impl OpenCADStudio {
                                     false,
                                 )),
                             },
+                            // Edges behind faces in the Hidden style: 0 off,
+                            // 1 dashed.
+                            "VSOCCLUDEDEDGES" => match value.as_deref().map(str::trim) {
+                                Some(v @ ("0" | "1")) => {
+                                    self.model_space.occluded_edges = v == "1";
+                                    self.sync_model_space_theme(false);
+                                    Ok((format!("VSOCCLUDEDEDGES = {v}"), true))
+                                }
+                                Some(_) => Err("SETVAR: 0 or 1 required.".into()),
+                                None => Ok((
+                                    format!(
+                                        "VSOCCLUDEDEDGES = {}",
+                                        u8::from(self.model_space.occluded_edges)
+                                    ),
+                                    false,
+                                )),
+                            },
                             // COMPARE's overlay colours: an index, a
                             // colour name or R,G,B.
                             "COMPARECOLORADDED"
@@ -3154,6 +3201,22 @@ impl OpenCADStudio {
                                         "COMMANDLINEOPACITY = {}",
                                         self.command_line.opacity_percent()
                                     ),
+                                    false,
+                                )),
+                            },
+                            "NAVVCUBEOPACITY" => match &value {
+                                Some(v) => match v.parse::<u8>() {
+                                    Ok(n) if n <= 100 => {
+                                        self.navvcube_opacity = n;
+                                        for tab in &self.tabs {
+                                            tab.scene.viewcube_opacity.set(f32::from(n) / 100.0);
+                                        }
+                                        Ok((format!("NAVVCUBEOPACITY = {n}"), true))
+                                    }
+                                    _ => Err("SETVAR: integer from 0 to 100 required.".into()),
+                                },
+                                None => Ok((
+                                    format!("NAVVCUBEOPACITY = {}", self.navvcube_opacity),
                                     false,
                                 )),
                             },
@@ -3773,9 +3836,12 @@ impl OpenCADStudio {
                                 self.delete_objects = value;
                             }
                             if changed {
+                                if name == "PICKSTYLE" {
+                                    self.ribbon.group_selection =
+                                        self.tabs[i].scene.document.header.pick_style & 1 != 0;
+                                }
                                 if name == "INSUNITS" {
-                                    self.tabs[i].scene.sync_annotation_scale_from_header();
-                                    self.tabs[i].scene.invalidate_annotation_dependencies();
+                                    self.tabs[i].scene.insertion_units_changed(units_before);
                                 }
                                 if matches!(
                                     name.as_str(),
@@ -3787,11 +3853,16 @@ impl OpenCADStudio {
                                         | "QUADWIDTH"
                                         | "QUADCOMMANDLAUNCH"
                                         | "CURSORSIZE"
+                                        | "PICKADD"
+                                        | "PICKAUTO"
                                         | "PICKBOX"
+                                        | "PICKDRAG"
+                                        | "PICKFIRST"
                                         | "APERTURE"
                                         | "HPASSOC"
                                         | "HPGAPTOL"
                                         | "COMMANDLINEOPACITY"
+                                        | "NAVVCUBEOPACITY"
                                         | "MENUBAR"
                                         | "CURSORTYPE"
                                         | "SNAPANG"
@@ -3823,6 +3894,9 @@ impl OpenCADStudio {
                                         // modified instead of persisting.
                                         | "TEXTFILL"
                                         | "DYNMODE"
+                                        | "DYNPIFORMAT"
+                                        | "DYNPICOORDS"
+                                        | "DYNPIVIS"
                                 ) {
                                     self.persist_settings_if_changed();
                                 } else {
@@ -4122,7 +4196,8 @@ impl OpenCADStudio {
             cmd if cmd.starts_with("RENAME ") => {
                 // Usage: RENAME <type> <old_name> <new_name>
                 // Types: LAYER BLOCK STYLE DIMSTYLE LINETYPE UCS VIEW
-                let parts: Vec<&str> = cmd.split_whitespace().collect();
+                // Quoted names may hold spaces; RenameCommand quotes them too.
+                let parts = dash::split_quoted(cmd);
                 let type_str = parts.get(1).map(|s| s.to_uppercase()).unwrap_or_default();
                 let old_name = parts.get(2).map(|s| s.trim()).unwrap_or("").to_string();
                 let new_name = parts.get(3).map(|s| s.trim()).unwrap_or("").to_string();
@@ -4823,7 +4898,7 @@ impl OpenCADStudio {
             false
         };
         if ok {
-            if type_str != "LAYER" {
+            if type_str != "LAYER" && !block {
                 self.tabs[i].scene.bump_geometry_no_blocks();
             }
             if type_str == "BLOCK" {
@@ -4879,7 +4954,13 @@ fn command_color(arg: &str) -> Option<document::types::Color> {
         "BLUE" => Some(Color::Index(5)),
         "MAGENTA" => Some(Color::Index(6)),
         "WHITE" => Some(Color::Index(7)),
-        index => index.parse::<i16>().ok().map(Color::from_index),
+        index => index.parse::<i16>().ok().map(Color::from_index).or_else(|| {
+            // The colour names as the prompt shows them in the UI language.
+            let colors = &crate::ui::window::attman_dialog::COLORS;
+            (2..colors.len())
+                .find(|&n| crate::t!(colors[n]).to_uppercase() == index.to_uppercase())
+                .map(|n| Color::Index(n as u8 - 1))
+        }),
     }
 }
 
@@ -5507,6 +5588,18 @@ impl OpenCADStudio {
             )
             .as_ref(),
         );
+    }
+
+    /// LAYLOCKFADECTL: store it in the profile and redraw every tab.
+    pub(in crate::app) fn set_layer_lock_fade(&mut self, fade: i32) {
+        crate::scene::cache::block_cache::set_layer_lock_fade_ctl(fade);
+        self.save_config();
+        for tab in &mut self.tabs {
+            if !tab.is_start {
+                tab.scene.recolor_meshes();
+                tab.scene.bump_geometry();
+            }
+        }
     }
 
     /// XDWGFADECTL: store it in the profile, show it on the ribbon and redraw

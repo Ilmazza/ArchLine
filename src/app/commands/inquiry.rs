@@ -5,7 +5,7 @@ impl OpenCADStudio {
     fn align_selected_bounds(&mut self, i: usize, command: &str) {
         use crate::command::EntityTransform;
         use glam::DVec3;
-        use kernel::space::BoundsAlignment;
+        use ocs_geom::space::BoundsAlignment;
 
         let (alignment, label) = match command {
             "ALIGNLEFT" => (BoundsAlignment::Left, "Align Left"),
@@ -66,7 +66,7 @@ impl OpenCADStudio {
         }
 
         let extents: Vec<_> = bounds.iter().map(|(_, bounds)| *bounds).collect();
-        let offsets = kernel::space::align_aabbs_2d(&extents, alignment)
+        let offsets = ocs_geom::space::align_aabbs_2d(&extents, alignment)
             .expect("validated at least two finite bounds");
         let pending = self.begin_undo(i, label, handles.len(), true);
         for ((unit, _), [dx, dy]) in bounds.iter().zip(offsets) {
@@ -221,22 +221,29 @@ impl OpenCADStudio {
 
             // ── SELECT — a selection set for the next command ─────────────
             // Objects already selected are taken as they are; otherwise the
-            // prompt gathers them. Either way they stay selected and become
-            // the Previous set.
-            "SELECT" | "PSELECT" => {
-                let found = self.tabs[i].scene.selected.len();
-                if found == 0 {
-                    use crate::modules::draw::select::SelectObjectsCommand;
-                    let cmd = SelectObjectsCommand::routed("SELECT", "_SELECT_DONE");
-                    self.command_line.push_info(&cmd.prompt());
-                    self.tabs[i].active_cmd = Some(Box::new(cmd));
-                    return Some(Task::none());
+            // prompt gathers them. PICKADD=2 also leaves them selected.
+            "SELECT" | "PSELECT" | "_SELECT_DONE" => {
+                if cmd != "_SELECT_DONE" {
+                    let found = self.tabs[i].scene.selected.len();
+                    if found == 0 {
+                        use crate::modules::draw::select::SelectObjectsCommand;
+                        let cmd = SelectObjectsCommand::routed("SELECT", "_SELECT_DONE");
+                        self.command_line.push_info(&cmd.prompt());
+                        self.tabs[i].active_cmd = Some(Box::new(cmd));
+                        return Some(Task::none());
+                    }
+                    self.command_line
+                        .push_output(crate::tf!("{found} found").as_ref());
                 }
-                self.command_line
-                    .push_output(crate::tf!("{found} found").as_ref());
-                self.tabs[i].prev_selection = self.tabs[i].scene.selected.iter().copied().collect();
+                let tab = &mut self.tabs[i];
+                tab.scene.remember_selection_set();
+                tab.prev_selection = tab.scene.selected.iter().copied().collect();
+                if !self.pick_add_retains {
+                    tab.scene.deselect_all();
+                    self.queue_properties_refresh(i);
+                }
             }
-            "_SELECT_DONE" => {
+            crate::modules::draw::select::IMPLIED_PATH_DONE => {
                 self.tabs[i].prev_selection = self.tabs[i].scene.selected.iter().copied().collect();
             }
 
@@ -545,8 +552,23 @@ impl OpenCADStudio {
             // editor dialog. If a single block with attributes is already
             // selected it opens on that block; otherwise the pick command runs
             // and the editor opens once a block is chosen (see `command_driver`).
-            "ATTEDIT" | "EATTEDIT" => {
+            "EATTEDIT" => {
                 self.open_attedit_dialog();
+            }
+            // ATTEDIT edits the values in the attribute value form.
+            "ATTEDIT" => {
+                self.start_attedit_pick(
+                    crate::modules::draw::modify::attedit::AtteditKind::Classic,
+                    None,
+                );
+            }
+            "_EATTEDIT_VALUE" => {
+                self.tabs[i].active_cmd = None;
+                self.attr_editor_value_back();
+            }
+            "_ATTEDIT_FORM_VALUE" => {
+                self.tabs[i].active_cmd = None;
+                self.attribute_form_value_back();
             }
 
             "BEDIT" => {
@@ -758,6 +780,18 @@ impl OpenCADStudio {
                 self.tabs[i].active_cmd = Some(Box::new(cmd));
             }
 
+            "ADDVERTEX" => {
+                let cmd = crate::modules::draw::modify::vertex_edit::AddVertexCommand::new();
+                self.command_line.push_info(&cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(cmd));
+            }
+
+            "DELVERTEX" => {
+                let cmd = crate::modules::draw::modify::vertex_edit::DelVertexCommand::new();
+                self.command_line.push_info(&cmd.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(cmd));
+            }
+
             "DIVIDE" => {
                 use crate::modules::draw::inquiry::divide::DivideCommand;
                 let cmd = DivideCommand::new().with_blocks(self.tabs[i].scene.custom_block_names());
@@ -799,17 +833,20 @@ impl OpenCADStudio {
             "MASSPROP" => {
                 let selected = self.tabs[i].scene.selected_entities();
                 if selected.is_empty() {
-                    self.command_line.push_error(
-                        crate::t!("MASSPROP: no entities selected. Select entities first.")
-                            .as_ref(),
-                    );
+                    // Without a selection, ask for the objects first.
+                    use crate::modules::draw::select::SelectObjectsCommand;
+                    let cmd = SelectObjectsCommand::new("MASSPROP");
+                    self.command_line.push_info(&cmd.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(cmd));
+                    return Some(Task::none());
                 } else {
                     for (handle, _) in &selected {
                         if let Some(entity) = self.tabs[i].scene.document.get_entity(*handle) {
                             use crate::entities::traits::EntityTypeOps;
-                            // A solid's properties come from its B-rep: exact
-                            // where the kernel knows the shape, a fine mesh
-                            // otherwise — not the display mesh.
+                            // A solid's properties come from its B-rep:
+                            // integrated over its faces to about ten digits,
+                            // a fine mesh only where a trim cannot be
+                            // followed — not the display mesh.
                             let acis = match entity {
                                 document::EntityType::Solid3D(solid) => Some(&solid.acis_data),
                                 document::EntityType::Body(body) => Some(&body.acis_data),
@@ -817,8 +854,9 @@ impl OpenCADStudio {
                             };
                             if let Some(acis) = acis {
                                 let properties =
-                                    crate::scene::convert::solid3d_tess::kernel_acis_body(acis)
-                                        .and_then(|body| kernel::brep::mass_properties(&body));
+                                    crate::scene::convert::solid3d_tess::acis_record(acis)
+                                        .and_then(|body| ocs_solid::model::mass_properties(&body).ok())
+                                        .map(|estimate| crate::scene::model::mass::MassProperties::from_estimate(&estimate));
                                 let Some(p) = properties else {
                                     self.command_line.push_error(
                                         crate::tf!(
@@ -1018,6 +1056,9 @@ impl OpenCADStudio {
             "FIND" => {
                 return Some(Task::done(Message::FindReplaceOpen));
             }
+            "FIND_OBJECTS_GATHERED" => {
+                self.find_objects_gathered(i);
+            }
             "FINDALL" => {
                 use crate::command::ValuePromptCommand;
                 let c = ValuePromptCommand::new(
@@ -1198,8 +1239,8 @@ impl OpenCADStudio {
         self.visibility_popup = None;
         self.table_popup = None;
         // Entering BEDIT changes which block is assembled, not the
-        // cached geometry of that block's entities.
-        self.tabs[i].scene.bump_geometry_no_blocks();
+        // cached geometry of that block's entities or Model space.
+        self.tabs[i].scene.bump_active_space();
         // Frame the camera on the block's own geometry (block-local, near
         // origin) — fit_all() goes through current_layout_block_handle so
         // it already scopes to the edited block. Without this the view
@@ -1635,37 +1676,6 @@ fn entity_list_details(entity: &document::EntityType) -> String {
     }
 }
 
-impl OpenCADStudio {
-    /// Open the attribute editor. If a single block with attributes is already
-    /// selected it opens directly on that block; otherwise it starts the
-    /// block-pick command and opens once a block is chosen (see
-    /// `command_driver`). Shared by ATTEDIT and its command aliases
-    /// ATTMAN / BATTMAN.
-    pub(in crate::app) fn open_attedit_dialog(&mut self) {
-        let i = self.active_tab;
-        let selected_attr_insert = {
-            let sel = self.tabs[i].scene.selected_entities();
-            if sel.len() == 1 {
-                let (h, e) = sel[0];
-                match e {
-                    document::EntityType::Insert(ins) if !ins.attributes.is_empty() => Some(h),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(handle) = selected_attr_insert {
-            self.open_attribute_editor(handle);
-        } else {
-            use crate::modules::draw::modify::attedit::AtteditCommand;
-            let cmd_obj = AtteditCommand::new();
-            self.command_line.push_info(&cmd_obj.prompt());
-            self.tabs[i].active_cmd = Some(Box::new(cmd_obj));
-        }
-    }
-}
-
 #[cfg(test)]
 mod align_selected_bounds_tests {
     use super::*;
@@ -1803,14 +1813,30 @@ mod find_replace_command_tests {
     /// taken from a case-mapped copy.
     #[test]
     fn find_replace_accepts_search_text_whose_case_mapping_changes_length() {
-        for cmd in [
-            "FIND ı REPLACE x",
-            "FINDALL ﬁ REPLACE fi",
-            "FIND ŉ replace n",
+        use crate::entities::traits::EntityTypeOps;
+        for (cmd, search, replacement) in [
+            ("FIND ı REPLACE x", "ı", "x"),
+            ("FINDALL ﬁ REPLACE fi", "ﬁ", "fi"),
+            ("FIND ŉ replace n", "ŉ", "n"),
         ] {
             let mut app = OpenCADStudio::new_for_test();
             let i = app.active_tab;
+            let mut text = document::entities::Text::new();
+            text.value = search.into();
+            let handle = app.tabs[i]
+                .scene
+                .add_entity(document::EntityType::Text(text));
             let _ = app.dispatch_inquiry(cmd, i);
+            let entity = app.tabs[i]
+                .scene
+                .document
+                .get_entity(handle)
+                .expect("the text is still there");
+            assert_eq!(
+                entity.text_content().as_deref(),
+                Some(replacement),
+                "{cmd}"
+            );
         }
     }
 

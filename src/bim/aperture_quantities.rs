@@ -27,7 +27,7 @@
 //!   progetto le esistenti e le nuove.
 
 use document::{Document, Handle};
-use kernel::geom2d::distance_to;
+use ocs_geom::geom2d::distance_to;
 
 use super::aperture::{apertures_in, Aperture, ApertureGeom, ApertureKind, ApertureState};
 use super::abaco_render::height_state;

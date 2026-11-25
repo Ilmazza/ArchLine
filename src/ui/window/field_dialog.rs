@@ -30,6 +30,8 @@ pub enum FieldTarget {
     FormulaOperand,
     /// The caret of the open text editor.
     EditorInsert,
+    /// The selected value of the enhanced attribute editor.
+    AttrEditor,
 }
 
 /// The categories the dialog offers, with their fields (only the ones the
@@ -564,6 +566,8 @@ pub struct FieldDialogState {
     /// evaluator (`AcObjProp.16.2`); `None` for a new field.
     pub object_versioned: Option<bool>,
     pub formula: String,
+    /// What each `%<…>%` operand of the formula shows as in the formula box.
+    pub operand_labels: Vec<String>,
     /// Indexes into codec FORMULA_FORMATS and FORMULA_PRECISIONS.
     pub formula_format: usize,
     pub formula_precision: usize,
@@ -614,7 +618,43 @@ pub struct FieldDialogState {
     pub examples: Vec<String>,
 }
 
+/// The number format of a formula or object property field. A new field
+/// starts from the one the last numeric field was placed with (#3288).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NumberFormat {
+    format: usize,
+    precision: usize,
+    conversion: String,
+    prefix: String,
+    suffix: String,
+    decimal_separator: usize,
+    thousands_separator: usize,
+}
+
 impl FieldDialogState {
+    /// The number format chosen, or `None` for a field that has none.
+    pub fn number_format(&self) -> Option<NumberFormat> {
+        matches!(self.name, "Formula" | "Object").then(|| NumberFormat {
+            format: self.formula_format,
+            precision: self.formula_precision,
+            conversion: self.conversion.clone(),
+            prefix: self.prefix.clone(),
+            suffix: self.suffix.clone(),
+            decimal_separator: self.decimal_separator,
+            thousands_separator: self.thousands_separator,
+        })
+    }
+
+    pub fn set_number_format(&mut self, format: &NumberFormat) {
+        self.formula_format = format.format;
+        self.formula_precision = format.precision;
+        self.conversion = format.conversion.clone();
+        self.prefix = format.prefix.clone();
+        self.suffix = format.suffix.clone();
+        self.decimal_separator = format.decimal_separator;
+        self.thousands_separator = format.thousands_separator;
+    }
+
     /// The rows of the field list: the category's fields, and under Document
     /// the drawing's custom properties after them, in stored order.
     pub fn entries(&self) -> Vec<(String, bool, FieldDialogMsg)> {
@@ -657,6 +697,7 @@ impl FieldDialogState {
             object_prop: None,
             object_versioned: None,
             formula: String::new(),
+            operand_labels: Vec::new(),
             formula_format: 0,
             formula_precision: 0,
             conversion: String::new(),
@@ -1866,12 +1907,12 @@ pub fn view<'a>(
             card(
                 t!("Formula").into_owned(),
                 column![
-                    text_input("(12+3)*2", &state.formula)
-                        .size(12)
-                        .padding([8, 8])
-                        .font(iced::Font::MONOSPACE)
-                        .style(field_style)
-                        .on_input(|v| msg(FieldDialogMsg::Formula(v))),
+                    crate::ui::formula_input::formula_input(
+                        &state.formula,
+                        &state.operand_labels,
+                        "(12+3)*2",
+                        |v| msg(FieldDialogMsg::Formula(v)),
+                    ),
                     row![
                         table_button(t!("Average").into_owned(), "Average"),
                         table_button(t!("Sum").into_owned(), "Sum"),

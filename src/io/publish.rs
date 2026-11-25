@@ -123,6 +123,7 @@ mod tests {
             options: PdfPlotOptions::default(),
             plot_style: None,
             geopdf: None,
+            content_rotation: 0.0,
         }
     }
 

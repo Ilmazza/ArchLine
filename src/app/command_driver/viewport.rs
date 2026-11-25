@@ -333,7 +333,7 @@ impl OpenCADStudio {
         self.on_layout_switch(layout)
     }
 
-    pub(super) fn handle_vp_layer_update(
+    pub(crate) fn handle_vp_layer_update(
         &mut self,
         vp_handle: Handle,
         freeze: Vec<String>,
@@ -411,6 +411,8 @@ impl OpenCADStudio {
         if frozen_count > 0 || thawed_count > 0 {
             self.push_undo_snapshot(i, "VPLAYER");
             self.tabs[i].dirty = true;
+            // Per-viewport visibility lives in the resident assembly.
+            self.tabs[i].scene.bump_geometry_no_blocks();
             if frozen_count > 0 {
                 self.command_line.push_info(
                     crate::tf!("VPLAYER: {frozen_count} layer(s) frozen in viewport.").as_ref(),
@@ -666,7 +668,13 @@ impl OpenCADStudio {
         let i = self.active_tab;
         let layout_name = self.tabs[i].scene.current_layout.clone();
         if layout_name == "Model" {
-            // Model space: remember the window (world X/Y) for the plot dialog.
+            // Model space: remember the window, in the view's own axes, for
+            // the plot dialog.
+            let (sin, cos) = (-self.model_plot_twist()).sin_cos();
+            let turn = |p: glam::DVec3| {
+                glam::DVec2::new(cos * p.x - sin * p.y, sin * p.x + cos * p.y)
+            };
+            let (p1, p2) = (turn(p1), turn(p2));
             let x0 = p1.x.min(p2.x);
             let y0 = p1.y.min(p2.y);
             let x1 = p1.x.max(p2.x);
@@ -741,7 +749,7 @@ fn clip_boundary_extents(
         .document
         .get_entity(clip)
         .and_then(crate::entities::curve::entity_curve_xy)
-        .and_then(|curve| kernel::geom2d::analytic_curve_bounds(&[curve]));
+        .and_then(|curve| ocs_geom::geom2d::analytic_curve_bounds(&[curve]));
     if exact.is_some() {
         return exact;
     }

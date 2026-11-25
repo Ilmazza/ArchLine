@@ -457,6 +457,9 @@ pub fn view_window<'a>(
         delete_in_use: false,
         on_context: None,
         context_menu: None,
+        list: None,
+        extra_actions: Vec::new(),
+        list_title: None,
         editor,
     })
 }

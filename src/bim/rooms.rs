@@ -105,7 +105,7 @@
 //!    muri (R50), [`Notice::LocaleNonChiuso`] con il nome «(senza nome)». Il punto
 //!    interno si prende sulla faccia come regione, cioè meno i suoi figli
 //!    diretti (`walls::face_regions`, la regola di `region_at`): il
-//!    baricentro del triangolo più grande di `kernel::geom2d::triangulate`, o
+//!    baricentro del triangolo più grande di `ocs_geom::geom2d::triangulate`, o
 //!    del primo, in ordine di area, che cada davvero dentro (a più di `tol`
 //!    dagli anelli); se `triangulate` non ne dà, quelli di
 //!    `triangulate_rings`. Sull'anello nudo del contorno esterno dell'edificio
@@ -117,7 +117,7 @@
 use document::entities::{AttachmentPoint, EntityCommon, LwPolyline, LwVertex, MText};
 use document::xdata::{ExtendedDataRecord, XDataValue};
 use document::{Document, EntityType, Handle, Vector2, Vector3};
-use kernel::geom2d::{
+use ocs_geom::geom2d::{
     contains, distance_to, segment_crossing, signed_area, triangulate, triangulate_rings, Curve,
     Line, SegmentCrossing, Tolerance,
 };
@@ -1627,7 +1627,7 @@ mod tests {
 
     use document::entities::{Arc, AttachmentPoint, Line as LineEntity, LwPolyline, LwVertex, MText};
     use document::{Vector2, Vector3};
-    use kernel::geom2d::{signed_area, triangulate};
+    use ocs_geom::geom2d::{signed_area, triangulate};
 
     use crate::bim::fixtures::{case_a, pilastro, scene_with, Form, LAYER_MURI};
     use crate::bim::project::project_geometry;

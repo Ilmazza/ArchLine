@@ -10,7 +10,7 @@ use document::entities::{LeaderLine, MultiLeader};
 use document::types::Vector3;
 use document::{EntityType, Handle};
 use glam::{DVec3, Vec3};
-use kernel::geom2d::{closest_point, Curve, Line};
+use ocs_geom::geom2d::{closest_point, Curve, Line};
 
 use crate::command::{CadCommand, CmdOption, CmdResult, InputKind};
 use crate::modules::{IconKind, ModuleEvent, ToolDef};
@@ -884,8 +884,6 @@ fn preview_wire(pts: &[Vec3]) -> WireModel {
     WireModel {
         bg_adapt: None,
         point_marker: None,
-        taper_widths: Vec::new(),
-        pattern_stations: Vec::new(),
         world_width: 0.0,
         depth_override: None,
         display_visible: true,
@@ -895,27 +893,27 @@ fn preview_wire(pts: &[Vec3]) -> WireModel {
         fill_is_2d_solid: false,
         solid_normal: None,
         render_instance: None,
-        pick_tris: Vec::new(),
-        pick_tris_low: Vec::new(),
         dash_from_start: false,
-        text_verts: Vec::new(),
         name: "mleader_edit_preview".into(),
-        points: pts.iter().map(|p| [p.x, p.y, p.z]).collect(),
-        points_low: Vec::new(),
         color: WireModel::CYAN,
         selected: false,
         pattern_length: 0.0,
         pattern: [0.0; 8],
         line_weight_px: 1.0,
-        snap_pts: vec![],
-        tangent_geoms: vec![],
         aci: 0,
-        key_vertices: vec![],
         aabb: WireModel::UNBOUNDED_AABB,
         plinegen: true,
-        fill_tris: vec![],
-        fill_tris_low: Vec::new(),
-
+        geom: std::sync::Arc::new(crate::scene::WireGeom {
+            taper_widths: Vec::new(),
+            pattern_stations: Vec::new(),
+            text_verts: Vec::new(),
+            points: pts.iter().map(|p| [p.x, p.y, p.z]).collect(),
+            points_low: Default::default(),
+            snap_pts: vec![],
+            tangent_geoms: vec![],
+            key_vertices: vec![],
+            ..crate::scene::WireGeom::default()
+        }),
         ..Default::default()
     }
 }

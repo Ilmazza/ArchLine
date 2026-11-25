@@ -12,7 +12,7 @@ fn fade_if_locked(
     bg: [f32; 4],
 ) -> [f32; 4] {
     if view::render::layer_locked(document, e) {
-        crate::scene::cache::block_cache::fade_toward_bg(color, bg)
+        crate::scene::cache::block_cache::layer_lock_fade(color, bg)
     } else {
         color
     }
@@ -277,7 +277,7 @@ fn walk_mline_element(
     let path: Vec<[f64; 3]> = (0..wire.points.len())
         .map(|index| {
             let p = wire.points[index];
-            let low = wire.points_low.get(index).copied().unwrap_or([0.0; 3]);
+            let low = wire.points_low.get(index).unwrap_or([0.0; 3]);
             [
                 p[0] as f64 + low[0] as f64,
                 p[1] as f64 + low[1] as f64,
@@ -302,8 +302,8 @@ fn walk_mline_element(
         piece.aci = wire.aci;
     }
     // The element's first wire carries the entity's snaps and vertices.
-    pieces[0].snap_pts = wire.snap_pts;
-    pieces[0].key_vertices = wire.key_vertices;
+    pieces[0].snap_pts = wire.snap_pts.clone();
+    pieces[0].key_vertices = wire.key_vertices.clone();
     pieces
 }
 
@@ -751,7 +751,7 @@ fn section_symbol_wires(
     // Lines (ticks + shafts + glyphs): a fill-free wire so the strokes render.
     let (lp, lp_low) = convert::tessellate::points_to_ds(lines);
     let mut lw = WireModel::solid(h.value().to_string(), lp, color, sel);
-    lw.points_low = lp_low;
+    lw.points_low = lp_low.into();
     lw.line_weight_px = lw_px;
     wires.push(lw);
     // Filled arrowheads: a separate wire carrying only triangles.
@@ -867,7 +867,7 @@ fn proxy_preview_wires(
         let (color, aci, pattern_length, pattern, lw_px) = resolve(style);
         let (pts, pts_low) = convert::tessellate::points_to_ds(lines);
         let mut w = WireModel::solid(name.clone(), pts, color, sel);
-        w.points_low = pts_low;
+        w.points_low = pts_low.into();
         let (tris, tris_low) = convert::tessellate::points_to_ds(tris);
         w.fill_tris = tris;
         w.fill_tris_low = tris_low;
@@ -1400,8 +1400,6 @@ fn tessellate_entity_inner(
         return vec![WireModel {
             bg_adapt: None,
             point_marker: None,
-            taper_widths: Vec::new(),
-            pattern_stations: Vec::new(),
             world_width: 0.0,
             depth_override: None,
             display_visible: true,
@@ -1411,27 +1409,33 @@ fn tessellate_entity_inner(
             fill_is_2d_solid: false,
             solid_normal: None,
             render_instance: None,
-            pick_tris,
-            pick_tris_low,
             dash_from_start: false,
-            text_verts: Vec::new(),
             name: h.value().to_string(),
-            points,
-            points_low: Vec::new(),
             color: WireModel::SELECTED,
             selected: sel,
             aci: 0,
             pattern_length: 0.0,
             pattern: [0.0; 8],
             line_weight_px: 1.0,
-            snap_pts: vec![],
-            tangent_geoms: vec![],
-            key_vertices: vec![[x0, y0, 0.0], [x1, y1, 0.0]],
             aabb: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
             plinegen: true,
-            fill_tris: vec![],
-            fill_tris_low: Vec::new(),
-
+            geom: std::sync::Arc::new(crate::scene::WireGeom {
+                taper_widths: Vec::new(),
+                pattern_stations: Vec::new(),
+                text_verts: Vec::new(),
+                points,
+                points_low: Default::default(),
+                snap_pts: vec![],
+                tangent_geoms: vec![],
+                key_vertices: vec![[x0, y0, 0.0], [x1, y1, 0.0]],
+                surfaces: crate::scene::model::wire_model::WireSurfaces {
+                    pick_tris,
+                    pick_tris_low,
+                    ..Default::default()
+                }
+                .into_optional(),
+                ..crate::scene::WireGeom::default()
+            }),
             ..Default::default()
         }];
     }
@@ -1656,8 +1660,6 @@ fn tessellate_entity_inner(
         let marker = WireModel {
             bg_adapt: None,
             point_marker: None,
-            taper_widths: Vec::new(),
-            pattern_stations: Vec::new(),
             world_width: 0.0,
             depth_override: None,
             display_visible: true,
@@ -1667,27 +1669,27 @@ fn tessellate_entity_inner(
             fill_is_2d_solid: false,
             solid_normal: None,
             render_instance: None,
-            pick_tris: Vec::new(),
-            pick_tris_low: Vec::new(),
             dash_from_start: false,
-            text_verts: Vec::new(),
             name: h.value().to_string(),
-            points: vec![],
-            points_low: Vec::new(),
             color: entity_color,
             selected: sel,
             aci: 0,
             pattern_length: 0.0,
             pattern: [0.0; 8],
             line_weight_px: 1.0,
-            snap_pts: vec![(ip, model::wire_model::SnapHint::Insertion)],
-            tangent_geoms: vec![],
-            key_vertices: vec![],
             aabb: WireModel::UNBOUNDED_AABB,
             plinegen: true,
-            fill_tris: vec![],
-            fill_tris_low: Vec::new(),
-
+            geom: std::sync::Arc::new(crate::scene::WireGeom {
+                taper_widths: Vec::new(),
+                pattern_stations: Vec::new(),
+                text_verts: Vec::new(),
+                points: vec![],
+                points_low: Default::default(),
+                snap_pts: vec![(ip, model::wire_model::SnapHint::Insertion)],
+                tangent_geoms: vec![],
+                key_vertices: vec![],
+                ..crate::scene::WireGeom::default()
+            }),
             ..Default::default()
         };
 
@@ -1814,7 +1816,7 @@ fn tessellate_entity_inner(
         for piece in crate::scene::model::pdf_vector::underlay_snap_geometry(underlay, document) {
             let (points, points_low) = convert::tessellate::points_to_ds(piece.points);
             let mut wire = WireModel::solid(h.value().to_string(), points, entity_color, sel);
-            wire.points_low = points_low;
+            wire.points_low = points_low.into();
             wire.display_visible = false;
             wire.plot_visible = false;
             // Snaps find it; a click on the page does not select the underlay.
@@ -1898,7 +1900,7 @@ fn tessellate_entity_inner(
                         if p[0].is_nan() {
                             return [f64::NAN; 3];
                         }
-                        let l = base.points_low.get(i).copied().unwrap_or([0.0; 3]);
+                        let l = base.points_low.get(i).unwrap_or([0.0; 3]);
                         [
                             p[0] as f64 + l[0] as f64,
                             p[1] as f64 + l[1] as f64,
@@ -2108,8 +2110,6 @@ fn lod_stub_wire(
     WireModel {
         bg_adapt: None,
         point_marker: None,
-        taper_widths: Vec::new(),
-        pattern_stations: Vec::new(),
         world_width: 0.0,
         depth_override: None,
         display_visible: true,
@@ -2119,32 +2119,32 @@ fn lod_stub_wire(
         fill_is_2d_solid: false,
         solid_normal: None,
         render_instance: None,
-        pick_tris: Vec::new(),
-        pick_tris_low: Vec::new(),
         dash_from_start: false,
-        text_verts: Vec::new(),
         name,
-        // Diagonal of the entity's 3D AABB so depth tests against
-        // shaded / hidden-line geometry are correct — the stub doesn't
-        // flatten to z=0 and pop in front of objects that sit at a
-        // different elevation. 2D entities (text fallbacks) pass
-        // z_min = z_max = 0 to keep the historical behaviour.
-        points: vec![[ax, ay, z_min], [bx, by, z_max]],
-        points_low: Vec::new(),
         color: stored_color,
         selected,
         aci,
         pattern_length: 0.0,
         pattern: [0.0; 8],
         line_weight_px: 1.0,
-        snap_pts: vec![],
-        tangent_geoms: vec![],
-        key_vertices: vec![[cx as f64, cy as f64, cz as f64]],
         aabb,
         plinegen: true,
-        fill_tris: vec![],
-        fill_tris_low: Vec::new(),
-
+        geom: std::sync::Arc::new(crate::scene::WireGeom {
+            taper_widths: Vec::new(),
+            pattern_stations: Vec::new(),
+            text_verts: Vec::new(),
+            // Diagonal of the entity's 3D AABB so depth tests against
+            // shaded / hidden-line geometry are correct — the stub doesn't
+            // flatten to z=0 and pop in front of objects that sit at a
+            // different elevation. 2D entities (text fallbacks) pass
+            // z_min = z_max = 0 to keep the historical behaviour.
+            points: vec![[ax, ay, z_min], [bx, by, z_max]],
+            points_low: Default::default(),
+            snap_pts: vec![],
+            tangent_geoms: vec![],
+            key_vertices: vec![[cx as f64, cy as f64, cz as f64]],
+            ..crate::scene::WireGeom::default()
+        }),
         ..Default::default()
     }
 }
@@ -2207,8 +2207,6 @@ fn lod_stub_wire_3d(
     WireModel {
         bg_adapt: None,
         point_marker: None,
-        taper_widths: Vec::new(),
-        pattern_stations: Vec::new(),
         world_width: 0.0,
         depth_override: None,
         display_visible: true,
@@ -2218,30 +2216,30 @@ fn lod_stub_wire_3d(
         fill_is_2d_solid: false,
         solid_normal: None,
         render_instance: None,
-        pick_tris: Vec::new(),
-        pick_tris_low: Vec::new(),
         dash_from_start: false,
-        text_verts: Vec::new(),
         name,
-        points,
-        points_low: Vec::new(),
         color: stored_color,
         selected,
         aci,
         pattern_length: 0.0,
         pattern: [0.0; 8],
         line_weight_px: 1.0,
-        snap_pts: vec![],
-        tangent_geoms: vec![],
-        // No `key_vertices` — Face3DGpu requires 4 corners to emit a
-        // fill quad, and we don't want this stub painted as a solid
-        // face. The wire pass still draws its 12 edges.
-        key_vertices: vec![],
         aabb,
         plinegen: true,
-        fill_tris: vec![],
-        fill_tris_low: Vec::new(),
-
+        geom: std::sync::Arc::new(crate::scene::WireGeom {
+            taper_widths: Vec::new(),
+            pattern_stations: Vec::new(),
+            text_verts: Vec::new(),
+            points,
+            points_low: Default::default(),
+            snap_pts: vec![],
+            tangent_geoms: vec![],
+            // No `key_vertices` — Face3DGpu requires 4 corners to emit a
+            // fill quad, and we don't want this stub painted as a solid
+            // face. The wire pass still draws its 12 edges.
+            key_vertices: vec![],
+            ..crate::scene::WireGeom::default()
+        }),
         ..Default::default()
     }
 }
@@ -2261,7 +2259,7 @@ pub(crate) fn wire_points_aabb(w: &WireModel) -> [f32; 4] {
     let mut max = [f32::NEG_INFINITY; 2];
     let mut any = false;
     for (i, p) in w.points.iter().enumerate() {
-        let lo = w.points_low.get(i).copied().unwrap_or([0.0; 3]);
+        let lo = w.points_low.get(i).unwrap_or([0.0; 3]);
         let (x, y) = (p[0] + lo[0], p[1] + lo[1]);
         if x.is_finite() && y.is_finite() {
             min[0] = min[0].min(x);
@@ -2309,7 +2307,7 @@ pub(crate) fn set_wire_aabb(w: &mut WireModel, entity_box: [f32; 4]) {
     };
 
     for (i, &p) in w.points.iter().enumerate() {
-        extend(p, w.points_low.get(i).copied().unwrap_or([0.0; 3]));
+        extend(p, w.points_low.get(i).unwrap_or([0.0; 3]));
     }
     for (i, &p) in w.pick_tris.iter().enumerate() {
         extend(p, w.pick_tris_low.get(i).copied().unwrap_or([0.0; 3]));
@@ -2338,8 +2336,8 @@ pub(crate) fn set_wire_aabb(w: &mut WireModel, entity_box: [f32; 4]) {
 pub(crate) fn entity_bounds(e: &document::EntityType) -> ([f64; 3], [f64; 3]) {
     if let document::EntityType::Region(region) = e {
         if region.wires.is_empty() {
-            if let Some(bounds) = super::solid3d_tess::kernel_region_body(region)
-                .and_then(|body| kernel::brep::body_bounds(&body))
+            if let Some(bounds) = super::solid3d_tess::region_record(region)
+                .and_then(|body| ocs_solid::model::aabb(&body))
             {
                 return (bounds.min, bounds.max);
             }

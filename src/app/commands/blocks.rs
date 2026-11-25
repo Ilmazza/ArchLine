@@ -47,6 +47,16 @@ impl OpenCADStudio {
             crate::io::xref::XrefStatus::Loaded => {
                 self.command_line
                     .push_output(crate::tf!("XREF  Reloaded \"{}\"", info.name).as_ref());
+                if info.other_drawing {
+                    self.command_line.push_warning(
+                        crate::tf!(
+                            "XREF  \"{}\" now loads a different drawing ({})",
+                            info.name,
+                            info.path
+                        )
+                        .as_ref(),
+                    );
+                }
             }
             crate::io::xref::XrefStatus::Recovered => {
                 self.command_line.push_error(
@@ -593,9 +603,9 @@ impl OpenCADStudio {
                     }
                     match self.tabs[i]
                         .scene
-                        .define_block_from_owned_entities(entities, &name, base)
+                        .define_block_from_owned_entities_unbumped(entities, &name, base)
                     {
-                        Ok(entity_handles) => {
+                        Ok((br_handle, entity_handles)) => {
                             let remaps: Vec<_> = ext_roots
                                 .iter()
                                 .filter_map(|(&idx, &root)| {
@@ -620,12 +630,21 @@ impl OpenCADStudio {
                                     -base,
                                 );
                             }
-                            scene.bump_geometry();
+                            let changes: Vec<(document::Handle, crate::scene::ChangeKind)> =
+                                entity_handles
+                                    .iter()
+                                    .copied()
+                                    .map(|h| (h, crate::scene::ChangeKind::Added))
+                                    .collect();
+                            scene.bump_entities_restyled_with_block_deps(
+                                &changes,
+                                &[br_handle],
+                                std::slice::from_ref(&name),
+                            );
                             // Block defined; now place it interactively so the
                             // user picks the drop point (insertion uses the
                             // clipboard lower-left corner as the block's base). The
                             // clipboard wires rubber-band under the cursor.
-                            self.tabs[i].scene.populate_meshes_from_document();
                             self.tabs[i].dirty = true;
                             let wires = self.tabs[i].scene.wires_for_entities(&self.clipboard);
                             use crate::modules::insert::insert_block::InsertBlockCommand;
@@ -840,34 +859,9 @@ impl OpenCADStudio {
                 }
             }
 
-            // ADCENTER / CONTENTBROWSER — report the drawing's named content
-            // (blocks and layers) from the command line in place of the browser
-            // panel.
-            "ADCENTER" | "CONTENTBROWSER" => {
-                let blocks = self.tabs[i].scene.custom_block_names();
-                let layers: Vec<String> = self.tabs[i]
-                    .scene
-                    .document
-                    .layers
-                    .names()
-                    .map(|s| s.to_string())
-                    .collect();
-                self.command_line.push_output(
-                    crate::tf!(
-                        "Blocks ({}): {}",
-                        blocks.len(),
-                        if blocks.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            blocks.join(", ")
-                        }
-                    )
-                    .as_ref(),
-                );
-                self.command_line.push_output(
-                    crate::tf!("Layers ({}): {}", layers.len(), layers.join(", ")).as_ref(),
-                );
-            }
+            // ADCENTER / CONTENTBROWSER — browse another drawing's named
+            // content and add it to this one.
+            "ADCENTER" | "CONTENTBROWSER" => self.open_design_center(),
 
             // BLOCKSPALETTE opens the Blocks palette; BLOCKSPALETTECLOSE
             // closes it. `_BLOCKSPALETTE <tab>` opens it on a tab.
@@ -1972,7 +1966,7 @@ impl OpenCADStudio {
                     if after.is_empty() {
                         return Some(Task::done(Message::XAttachPick));
                     }
-                    self.start_xref_attach(
+                    return Some(self.start_xref_attach(
                         i,
                         crate::modules::insert::xattach::XrefAttachRequest {
                             path: after.trim_matches('"').to_string(),
@@ -1981,7 +1975,7 @@ impl OpenCADStudio {
                         },
                         crate::modules::insert::xattach::XrefPlacement::on_screen(),
                         "-XREF",
-                    );
+                    ));
                 } else {
                     self.command_line.push_error(crate::tf!(
                         "XREF: unknown option '{}'. Options: ? Reload Unload Detach Path Pathtype Bind Overlay Attach",

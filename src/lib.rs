@@ -1,6 +1,11 @@
 #![allow(non_snake_case)]
 #![recursion_limit = "512"]
 
+// Match the application allocator in opt-in release audit tests.
+#[cfg(all(test, feature = "performance-audit", not(target_arch = "wasm32")))]
+#[global_allocator]
+static AUDIT_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod app;
 pub mod bim;
 
@@ -14,6 +19,20 @@ pub(crate) use app::QuadOptionMsg;
 pub(crate) fn headless_ui_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Runs a test that lays out or renders a large view (the whole ribbon,
+/// say): one at a time under `headless_ui_lock`, on a thread with the stack
+/// such a view needs.
+#[cfg(test)]
+pub(crate) fn with_headless_ui(test: impl FnOnce() + Send + 'static) {
+    let _guard = headless_ui_lock();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(test)
+        .expect("spawn UI test")
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
@@ -56,3 +75,4 @@ pub mod sys;
 pub mod sysinfo;
 pub mod ui;
 pub mod videos;
+pub(crate) mod xml_depth;

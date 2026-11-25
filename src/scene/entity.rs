@@ -262,6 +262,18 @@ impl Scene {
         true
     }
 
+    fn block_def_owner_if_not_model(&self, owner: Handle) -> Option<Handle> {
+        if owner.is_null() || owner == self.model_space_block_handle() {
+            return None;
+        }
+        let layout_blocks = self.layout_block_handles();
+        self.document
+            .block_records
+            .iter()
+            .find(|r| r.handle == owner && Self::is_block_definition_record(r, &layout_blocks))
+            .map(|r| r.handle)
+    }
+
     pub fn add_entity(&mut self, entity: EntityType) -> Handle {
         self.add_entity_internal(entity, true)
     }
@@ -272,24 +284,41 @@ impl Scene {
     pub fn add_entities(&mut self, entities: Vec<EntityType>) -> Vec<Handle> {
         let mut handles = Vec::with_capacity(entities.len());
         let mut changes = Vec::with_capacity(entities.len());
-        let mut needs_geometry_bump = false;
+        let mut block_owners = Vec::new();
+        let in_bedit = self.block_edit_block.is_some();
 
         for entity in entities {
             let affects_blocks = matches!(&entity, EntityType::Block(_) | EntityType::BlockEnd(_));
+            let explicit_owner = entity.common().owner_handle;
+            let explicit_block_owner = if !affects_blocks && !in_bedit {
+                self.block_def_owner_if_not_model(explicit_owner)
+            } else {
+                None
+            };
             let handle = self.add_entity_internal(entity, false);
             handles.push(handle);
             if handle.is_null() {
                 continue;
             }
+            changes.push((handle, ChangeKind::Added));
             if affects_blocks {
-                needs_geometry_bump = true;
-            } else {
-                changes.push((handle, ChangeKind::Added));
+                if !explicit_owner.is_null() {
+                    block_owners.push(explicit_owner);
+                } else if let Some(owner) = self
+                    .document
+                    .get_entity(handle)
+                    .map(|e| e.common().owner_handle)
+                    .filter(|oh| !oh.is_null())
+                {
+                    block_owners.push(owner);
+                }
+            } else if let Some(br) = explicit_block_owner {
+                block_owners.push(br);
             }
         }
 
-        if needs_geometry_bump {
-            self.bump_geometry();
+        if !block_owners.is_empty() {
+            self.bump_entities_restyled_with_block_deps(&changes, &block_owners, &[]);
         } else if !changes.is_empty() {
             self.bump_entities(&changes);
         }
@@ -436,6 +465,11 @@ impl Scene {
         // the block cache. A top-level INSERT merely references an existing
         // definition, so adding it can patch just that new render handle.
         let affects_blocks = matches!(&entity, EntityType::Block(_) | EntityType::BlockEnd(_));
+        let explicit_block_owner = if !affects_blocks && self.block_edit_block.is_none() {
+            self.block_def_owner_if_not_model(entity.common().owner_handle)
+        } else {
+            None
+        };
         // INSERT invalidates rendered block instances, but it does not mutate
         // the referenced block definition. Only block sentinels require a
         // structure image for undo; ordinary owner membership is intrinsic add
@@ -610,7 +644,31 @@ impl Scene {
             }
             if bump {
                 if affects_blocks {
-                    self.bump_geometry();
+                    let owner = self
+                        .document
+                        .get_entity(handle)
+                        .map(|e| e.common().owner_handle)
+                        .filter(|oh| !oh.is_null());
+                    if let Some(br) = owner {
+                        self.bump_entities_restyled_with_block_deps(
+                            &[(handle, ChangeKind::Added)],
+                            &[br],
+                            &[],
+                        );
+                    } else {
+                        self.bump_entities_restyled_with_block_deps(
+                            &[(handle, ChangeKind::Added)],
+                            &[],
+                            &[],
+                        );
+                    }
+                } else if let Some(br) = explicit_block_owner {
+                    self.bump_entities_with_block_deps(
+                        &[(handle, ChangeKind::Added)],
+                        &[br],
+                        &[],
+                        false,
+                    );
                 } else {
                     // Plain top-level add: name the new handle so every derived cache
                     // patches in just this one entity instead of rebuilding.
@@ -684,15 +742,21 @@ impl Scene {
             b.name = new.to_string();
         }
         // Repoint every INSERT reference so all instances keep resolving.
+        let mut repointed = Vec::new();
         for e in self.document.entities_mut() {
             if let EntityType::Insert(ins) = e {
                 if ins.block_name.eq_ignore_ascii_case(old) {
                     ins.block_name = new.to_string();
+                    repointed.push((ins.common.handle, ChangeKind::Modified));
                 }
             }
         }
         self.invalidate_dependency_index();
-        self.bump_geometry();
+        self.bump_entities_restyled_with_block_deps(
+            &repointed,
+            &[record],
+            &[old.to_string(), new.to_string()],
+        );
         true
     }
 
@@ -740,7 +804,7 @@ impl Scene {
     ) -> usize {
         let mut moved = 0usize;
         let mut changed = Vec::with_capacity(updates.len());
-        let mut block_change = false;
+        let mut block_owners = Vec::new();
         for entity in updates {
             if !allow_reference_only
                 && (self.is_reference_only(entity.common().handle)
@@ -748,22 +812,26 @@ impl Scene {
             {
                 continue;
             }
-            if self.update_entity_impl(entity, &mut changed, &mut block_change) {
+            if self.update_entity_impl(entity, &mut changed, &mut block_owners) {
                 moved += 1;
             }
         }
-        if !changed.is_empty() || block_change {
-            self.publish_entity_updates(changed, block_change);
+        if !changed.is_empty() || !block_owners.is_empty() {
+            self.publish_entity_updates(changed, block_owners);
         }
         moved
     }
 
     /// One geometry bump for a set of slot writes already reflected in
-    /// `changed` / `block_change`.
-    fn publish_entity_updates(&mut self, changed: Vec<(Handle, ChangeKind)>, block_change: bool) {
-        if block_change {
-            self.bump_geometry();
-        } else {
+    /// `changed` / `block_owners`.
+    fn publish_entity_updates(
+        &mut self,
+        changed: Vec<(Handle, ChangeKind)>,
+        block_owners: Vec<Handle>,
+    ) {
+        if !block_owners.is_empty() {
+            self.bump_entities_with_block_deps(&changed, &block_owners, &[], false);
+        } else if !changed.is_empty() {
             self.bump_entities(&changed);
         }
     }
@@ -775,7 +843,7 @@ impl Scene {
         &mut self,
         mut entity: EntityType,
         changed: &mut Vec<(Handle, ChangeKind)>,
-        block_change: &mut bool,
+        block_owners: &mut Vec<Handle>,
     ) -> bool {
         let handle = entity.common().handle;
         if self.is_layer_locked(handle) {
@@ -788,13 +856,16 @@ impl Scene {
         // entities). Preserve them when replacing a clone from a plugin.
         entity.preserve_storage_data_from(existing);
         // The caller edited a snapshot copy; keep the live entity in its block.
-        entity.common_mut().owner_handle = existing.common().owner_handle;
+        let owner_handle = existing.common().owner_handle;
+        entity.common_mut().owner_handle = owner_handle;
 
-        // Replacing (or becoming) a block sentinel forces a full block-cache
-        // rebuild. INSERT edits (including retargeting to another existing
-        // definition) only change that top-level render handle.
         let affects_blocks = matches!(existing, EntityType::Block(_) | EntityType::BlockEnd(_))
             || matches!(&entity, EntityType::Block(_) | EntityType::BlockEnd(_));
+        let touched_block_owner = if affects_blocks && !owner_handle.is_null() {
+            Some(owner_handle)
+        } else {
+            self.block_def_owner_if_not_model(owner_handle)
+        };
 
         // A plugin edit may retarget the entity to a novel layer; register it
         // so the edited entity keeps that layer on save instead of collapsing
@@ -901,13 +972,11 @@ impl Scene {
 
         if affects_blocks {
             self.mark_entity_dirty(handle);
-            *block_change = true;
-        } else {
-            // One entity changed in place: report just this handle so every
-            // derived cache patches it instead of rebuilding (bump_entities also
-            // drops it from the tessellation memos).
-            changed.push((handle, ChangeKind::Modified));
         }
+        if let Some(br) = touched_block_owner {
+            block_owners.push(br);
+        }
+        changed.push((handle, ChangeKind::Modified));
         true
     }
 
@@ -925,9 +994,29 @@ impl Scene {
             .filter(|entity| matches!(entity, EntityType::Underlay(_)))
             .map(|entity| entity.common().handle)
             .collect();
-        for handle in &handles {
-            self.reseed_derived_caches(*handle);
-        }
+        // The bump draws each picture again (its loop over the modified
+        // image-bearing objects): drawing it here first too made every
+        // zoom step cost two renders of each picture.
+        let changes: Vec<_> = handles
+            .iter()
+            .map(|handle| (*handle, crate::scene::ChangeKind::Modified))
+            .collect();
+        self.bump_entities(&changes);
+    }
+
+    /// Rebuild every OLE picture's raster, after the view scale it follows
+    /// moved.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn reseed_ole_frames(&mut self) {
+        let handles: Vec<Handle> = self
+            .document
+            .entities()
+            .filter(|entity| matches!(entity, EntityType::Ole2Frame(_)))
+            .map(|entity| entity.common().handle)
+            .collect();
+        // The bump draws each picture again (its loop over the modified
+        // image-bearing objects): drawing it here first too made every
+        // zoom step cost two renders of each picture.
         let changes: Vec<_> = handles
             .iter()
             .map(|handle| (*handle, crate::scene::ChangeKind::Modified))
@@ -969,9 +1058,11 @@ impl Scene {
 
     pub fn restore_solid_models(&mut self, handles: &[Handle]) {
         /// The box around a body's surface, from a coarse tessellation.
-        fn body_box(body: &kernel::brep::Body) -> Option<([f64; 3], [f64; 3])> {
-            let tolerance = kernel::brep::mesh::TessellationTolerance::new(0.5, 1e-3);
-            let mesh = kernel::brep::mesh::tessellate(body, tolerance).mesh;
+        fn body_box(body: &ocs_solid::model::Brep) -> Option<([f64; 3], [f64; 3])> {
+            if let Ok(found) = ocs_solid::model::bounds(body) {
+                return Some(found);
+            }
+            let mesh = crate::scene::model::solid_model::tessellate(body, crate::scene::model::solid_model::DisplayTolerance::new(0.5))?;
             let mut points = mesh.positions.iter().copied();
             let first = points.next()?;
             Some(points.fold((first, first), |(lo, hi), p| {
@@ -983,7 +1074,7 @@ impl Scene {
         }
         /// Whether two bodies fill the same box, to a hundredth of its size
         /// (the coarse tessellation cuts curved sides differently).
-        fn same_place(a: &kernel::brep::Body, b: &kernel::brep::Body) -> bool {
+        fn same_place(a: &ocs_solid::model::Brep, b: &ocs_solid::model::Brep) -> bool {
             let (Some((alo, ahi)), Some((blo, bhi))) = (body_box(a), body_box(b)) else {
                 return true;
             };
@@ -992,24 +1083,24 @@ impl Scene {
             (0..3).all(|k| (alo[k] - blo[k]).abs() <= slack && (ahi[k] - bhi[k]).abs() <= slack)
         }
 
-        let bodies: Vec<(Handle, kernel::brep::Body)> = handles
+        let bodies: Vec<(Handle, ocs_solid::model::Brep)> = handles
             .iter()
             .filter(|handle| !self.solid_models.contains_key(handle))
             .filter_map(|&handle| {
                 let tree = self.document.solid_history_tree(handle);
                 let rebuilt = || {
                     tree.as_ref()
-                        .and_then(|tree| ocs_acis::rebuild_history_tree(tree).ok())
+                        .and_then(|tree| ocs_solid::rebuild_history_tree(tree).ok())
                 };
                 let stored = || match self.document.get_entity(handle) {
                     Some(EntityType::Solid3D(solid)) => {
-                        crate::scene::convert::solid3d_tess::kernel_body(solid)
+                        crate::scene::convert::solid3d_tess::solid_record(solid)
                     }
                     Some(EntityType::Region(region)) => {
-                        crate::scene::convert::solid3d_tess::kernel_region_body(region)
+                        crate::scene::convert::solid3d_tess::region_record(region)
                     }
                     Some(EntityType::Surface(surface)) => {
-                        crate::scene::convert::solid3d_tess::kernel_surface_body(surface)
+                        crate::scene::convert::solid3d_tess::surface_record(surface)
                     }
                     _ => None,
                 };
@@ -1156,14 +1247,18 @@ impl Scene {
 
     /// The definitions an operator can place by name. Generated records
     /// (`*U`, `*D`, …) are not definitions anybody authored, so listing them
-    /// would advertise a block nobody made.
+    /// would advertise a block nobody made. Sorted by name, ignoring case,
+    /// as the block lists show them.
     pub fn custom_block_names(&self) -> Vec<String> {
-        self.document
+        let mut names: Vec<String> = self
+            .document
             .block_records
             .iter()
             .filter(|br| !br.is_standard() && !br.is_layout() && !br.is_anonymous())
             .map(|br| br.name.clone())
-            .collect()
+            .collect();
+        names.sort_by_cached_key(|name| name.to_lowercase());
+        names
     }
 
     pub fn create_block_from_entities(
@@ -1218,6 +1313,7 @@ impl Scene {
             .get(name)
             .map(|br| (br.handle, br.block_entity_handle));
 
+        let mut member_changes: Vec<(Handle, ChangeKind)> = Vec::new();
         let (br_handle, block_handle, stale_end) =
             if let Some((existing_br_h, existing_blk_h)) = existing {
                 if !options.redefine {
@@ -1236,6 +1332,8 @@ impl Scene {
                 for h in owned {
                     self.remove_image_definition_reactor(h);
                     self.document.remove_entity(h);
+                    self.clear_derived_caches_for(h);
+                    member_changes.push((h, ChangeKind::Removed));
                 }
                 // Update existing BlockRecord fields
                 if let Some(br) = self.document.block_records.get_mut(name) {
@@ -1321,6 +1419,7 @@ impl Scene {
             };
             // An image draws from its cached model, not the entity (#2149).
             self.reseed_derived_caches(handle);
+            member_changes.push((handle, ChangeKind::Added));
             if options.mode != crate::ui::window::block_definition::BlockObjectMode::Retain {
                 self.erase_entities(&[old_handle]);
             }
@@ -1371,8 +1470,12 @@ impl Scene {
             br.preview_data = thumbnail;
         }
 
-        // Advance the block epoch so all consumers and viewport renderers re-tessellate
-        self.bump_geometry();
+        // Advance the block epoch for the touched definition and any consumers.
+        self.bump_entities_restyled_with_block_deps(
+            &member_changes,
+            &[br_handle],
+            &[name.to_string()],
+        );
         Ok(insert_handle)
     }
 
@@ -1693,12 +1796,44 @@ impl Scene {
         }
     }
 
+    pub(crate) fn clear_derived_caches_for(&mut self, handle: Handle) {
+        self.hatches.remove(&handle);
+        self.images.remove(&handle);
+        self.meshes.remove(&handle);
+        self.block_meshes.remove(&handle);
+        self.solid_models.remove(&handle);
+    }
+
+    /// Create a block definition from already-owned entities (no source
+    /// entities in the document are read or erased). Entities are translated by
+    /// `-base` into block-local coordinates, added into the new block record,
+    /// and sealed with a BlockEnd terminator.
     pub fn define_block_from_owned_entities(
         &mut self,
         entities: Vec<EntityType>,
         name: &str,
         base: glam::DVec3,
     ) -> Result<Vec<Handle>, String> {
+        let (_, handles) = self.define_block_from_owned_entities_with_bump(entities, name, base, true)?;
+        Ok(handles)
+    }
+
+    pub(crate) fn define_block_from_owned_entities_unbumped(
+        &mut self,
+        entities: Vec<EntityType>,
+        name: &str,
+        base: glam::DVec3,
+    ) -> Result<(Handle, Vec<Handle>), String> {
+        self.define_block_from_owned_entities_with_bump(entities, name, base, false)
+    }
+
+    fn define_block_from_owned_entities_with_bump(
+        &mut self,
+        entities: Vec<EntityType>,
+        name: &str,
+        base: glam::DVec3,
+        bump: bool,
+    ) -> Result<(Handle, Vec<Handle>), String> {
         let name = name.trim();
         if name.is_empty() {
             return Err("Block name cannot be empty.".into());
@@ -1763,10 +1898,21 @@ impl Scene {
         // Solids, surfaces and meshes of a definition draw through their
         // instanced block meshes, which only a tessellation pass creates.
         self.refresh_meshes_for_handles(&entity_handles);
-        // Block defns don't render on their own, but the geometry cache must
-        // pick up the new definition so the interactive insert can preview it.
-        self.bump_geometry();
-        Ok(entity_handles)
+        if bump {
+            let changes: Vec<(Handle, ChangeKind)> = entity_handles
+                .iter()
+                .copied()
+                .map(|h| (h, ChangeKind::Added))
+                .collect();
+            // Block defns don't render on their own, but the geometry cache must
+            // pick up the new definition so the interactive insert can preview it.
+            self.bump_entities_restyled_with_block_deps(
+                &changes,
+                &[br_handle],
+                &[name.to_string()],
+            );
+        }
+        Ok((br_handle, entity_handles))
     }
 
     /// Recreate a block definition verbatim — the entities are already in
@@ -1838,7 +1984,16 @@ impl Scene {
         Self::sync_attribute_flag(&mut self.document, name);
         self.refresh_meshes_for_handles(&added);
         if bump {
-            self.bump_geometry();
+            let changes: Vec<(Handle, ChangeKind)> = added
+                .iter()
+                .copied()
+                .map(|h| (h, ChangeKind::Added))
+                .collect();
+            self.bump_entities_restyled_with_block_deps(
+                &changes,
+                &[br_handle],
+                &[name.to_string()],
+            );
         }
     }
 
@@ -1897,23 +2052,32 @@ impl Scene {
         for h in &owned {
             self.remove_image_definition_reactor(*h);
             self.document.remove_entity(*h);
+            self.clear_derived_caches_for(*h);
         }
         if let Some(EntityType::Block(block)) = self.document.get_entity_mut(block_handle) {
             block.base_point = base_point;
         }
         // The old contents' meshes go with them; the new ones are built.
-        let mut changed = owned;
+        let mut added = Vec::with_capacity(entities.len());
+        let mut changes: Vec<(Handle, ChangeKind)> = owned
+            .iter()
+            .copied()
+            .map(|h| (h, ChangeKind::Removed))
+            .collect();
         for mut entity in entities {
             Self::reset_clone_subhandles(&mut self.document, &mut entity);
             entity.common_mut().handle = Handle::NULL;
             entity.common_mut().owner_handle = br_handle;
             self.ensure_image_definition(&mut entity);
-            changed.extend(self.document.add_entity(entity).ok());
+            if let Ok(h) = self.document.add_entity(entity) {
+                added.push(h);
+                changes.push((h, ChangeKind::Added));
+            }
         }
         self.close_block_definition(name, br_handle, stale_end)?;
         Self::sync_attribute_flag(&mut self.document, name);
-        self.refresh_meshes_for_handles(&changed);
-        self.bump_geometry();
+        self.refresh_meshes_for_handles(&added);
+        self.bump_entities_restyled_with_block_deps(&changes, &[br_handle], &[name.to_string()]);
         Ok(())
     }
 
@@ -2848,7 +3012,7 @@ impl Scene {
         wo: &document::entities::Wipeout,
     ) -> ([f64; 2], Vec<[f32; 2]>) {
         let origin = [wo.insertion_point.x, wo.insertion_point.y];
-        let plane = kernel::space::Plane::from_axes(
+        let plane = ocs_geom::space::Plane::from_axes(
             [
                 wo.insertion_point.x,
                 wo.insertion_point.y,
@@ -2913,7 +3077,7 @@ impl Scene {
         ];
         let x_axis = [wipeout.u_vector.x, wipeout.u_vector.y, wipeout.u_vector.z];
         let y_axis = [wipeout.v_vector.x, wipeout.v_vector.y, wipeout.v_vector.z];
-        kernel::space::Plane::from_axes(origin, x_axis, y_axis).normal()?;
+        ocs_geom::space::Plane::from_axes(origin, x_axis, y_axis).normal()?;
         let boundary = Self::wipeout_local_boundary(wipeout)
             .into_iter()
             .map(|point| [point[0] as f32, point[1] as f32])
@@ -2933,7 +3097,7 @@ impl Scene {
         world_origin: [f64; 2],
         boundary: &[[f32; 2]],
     ) -> Option<Vec<[f32; 2]>> {
-        let plane = kernel::space::Plane::from_axes(plane.origin, plane.x_axis, plane.y_axis);
+        let plane = ocs_geom::space::Plane::from_axes(plane.origin, plane.x_axis, plane.y_axis);
         boundary
             .iter()
             .map(|point| {
@@ -2990,7 +3154,7 @@ impl Scene {
             let mut edge_polys: Vec<Vec<[f64; 2]>> = Vec::new();
             for edge in &path.edges {
                 if let Some(curve) = crate::entities::hatch::edge_curve(edge) {
-                    edge_polys.push(curve.tessellate_angle(kernel::tessellation::DEFAULT_ANGLE));
+                    edge_polys.push(curve.tessellate_angle(ocs_geom::tessellation::DEFAULT_ANGLE));
                 }
             }
             let mut local_ring = chain_path_edges(edge_polys);
@@ -3024,7 +3188,7 @@ impl Scene {
         // hundreds of thousands of folded-back segments into minutes per
         // hatch while opening.
         let depths = if rings.len() > 1 {
-            kernel::geom2d::ring_nesting_depths(&rings)
+            ocs_geom::geom2d::ring_nesting_depths(&rings)
         } else {
             vec![0]
         };
@@ -3318,7 +3482,7 @@ impl Scene {
                     .filter_map(crate::entities::hatch::edge_curve)
                     .collect()
             };
-            if let Some(refined) = kernel::geom2d::refine_spline_boundary(&ring, curves, project) {
+            if let Some(refined) = ocs_geom::geom2d::refine_spline_boundary(&ring, curves, project) {
                 if boundary.len() - range.len() + refined.len() > MAX_HATCH_MODEL_VERTS {
                     continue;
                 }
@@ -3569,43 +3733,40 @@ impl Scene {
     ) -> Option<ImageModel> {
         match entity {
             EntityType::RasterImage(img) => ImageModel::from_raster_image(img),
-            EntityType::Ole2Frame(ole) => ImageModel::from_ole2frame(ole),
-            EntityType::Underlay(u) => match self.document.objects.get(&u.definition_handle) {
-                Some(document::objects::ObjectType::UnderlayDefinition(def)) => {
-                    // A paper-space underlay adjusts to the sheet, not the canvas.
-                    let owner = u.common.owner_handle;
-                    let background = if owner.is_null() || owner == self.model_space_block_handle()
-                    {
-                        self.bg_color
-                    } else {
-                        self.paper_bg_color
-                    };
-                    ImageModel::from_underlay_in_view(
-                        u,
-                        def,
-                        background,
-                        self.underlay_world_per_pixel,
-                        self.underlay_view,
-                    )
-                    .map(|(model, sharp)| {
-                        if sharp {
-                            self.underlay_region_used.set(true);
-                        }
-                        model
-                    })
-                }
-                _ => None,
-            },
+            EntityType::Ole2Frame(_) | EntityType::Underlay(_) => {
+                let input = self.raster_input_for(entity)?;
+                self.render_raster_input(&input)
+            }
             _ => None,
         }
     }
 
-    /// A PDF underlay's image for a plot, drawn at print resolution; `None`
-    /// for anything else, which plots as it is shown.
+    /// A PDF underlay's image for a plot, drawn at print resolution, a DWF
+    /// underlay's whole, and an OLE picture's at its own size, not the
+    /// view's; `None` for anything else, which plots as it is shown.
     pub(super) fn print_underlay_image(
         &self,
         entity: &document::entities::EntityType,
     ) -> Option<ImageModel> {
+        if let EntityType::Ole2Frame(ole) = entity {
+            // Only a metafile drawn for the view in sight differs from its
+            // own size; anything else plots the raster already shown.
+            let sized_to_view = self.ole_scale.world_per_pixel.is_some()
+                && ole.common.owner_handle == self.current_layout_block_handle();
+            if !sized_to_view {
+                return None;
+            }
+            let picture = crate::scene::model::ole_pres::picture(&ole.encoded_payload())?;
+            if !picture.is_metafile() {
+                return None;
+            }
+            let shown = self.images.get(&ole.common.handle)?;
+            return ImageModel::from_ole2frame(ole).map(|model| ImageModel {
+                render_instance: shown.render_instance.clone(),
+                draw_depth: shown.draw_depth,
+                ..model
+            });
+        }
         let EntityType::Underlay(u) = entity else {
             return None;
         };
@@ -3614,7 +3775,7 @@ impl Scene {
         else {
             return None;
         };
-        if def.underlay_type != document::entities::UnderlayType::Pdf {
+        if def.underlay_type == document::entities::UnderlayType::Dgn {
             return None;
         }
         let owner = u.common.owner_handle;
@@ -4184,12 +4345,12 @@ mod gradient_fill_tests {
     /// The model a click inside a 10 x 10 square makes.
     fn model() -> HatchModel {
         let ring = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
-        let segments: Vec<kernel::geom2d::Line> = ring
+        let segments: Vec<ocs_geom::geom2d::Line> = ring
             .iter()
             .copied()
             .zip(ring.iter().copied().cycle().skip(1))
             .take(ring.len())
-            .map(|(start, end)| kernel::geom2d::Line { start, end })
+            .map(|(start, end)| ocs_geom::geom2d::Line { start, end })
             .collect();
         let mut sources = rustc_hash::FxHashMap::default();
         sources.insert(
@@ -4198,7 +4359,7 @@ mod gradient_fill_tests {
                 curves: segments
                     .iter()
                     .cloned()
-                    .map(kernel::geom2d::Curve::Line)
+                    .map(ocs_geom::geom2d::Curve::Line)
                     .collect(),
                 segments,
             },
@@ -5204,4 +5365,10 @@ pub(crate) fn wire_thumbnail_bgra(wires: &[WireModel], size: usize) -> Option<Ve
         }
     }
     Some(pixels)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The image rasters drawn on this thread, for the tests that count them.
+    pub(super) static IMAGE_SEEDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

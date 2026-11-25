@@ -36,13 +36,15 @@ fn stand_in_note(name: &str) -> String {
 }
 
 /// The prompt: one row per missing font with the stand-in to draw it with, the
-/// OK that remembers the choices, a skip and — only online — the download.
+/// OK that remembers the choices, a skip that can turn the prompt off for good
+/// and — only online — the download.
 pub fn view_window<'a>(
     fonts: &'a [String],
     picks: &'a HashMap<String, Substitute>,
     font_source: &'a str,
     downloading: bool,
     online: bool,
+    silence: bool,
     sizing: crate::ui::modal::ModalSizing,
 ) -> Element<'a, Message> {
     let content_width = if matches!(sizing.width, Length::Fill) {
@@ -90,6 +92,11 @@ pub fn view_window<'a>(
         button::primary,
     );
     let mut actions = row![
+        crate::ui::window::block_definition::labeled_checkbox(
+            crate::tr!("gpu", "silence"),
+            silence,
+            Message::MissingFontsSilence,
+        ),
         Space::new().width(content_width),
         dialog_button_styled_opt(
             crate::t!("Skip"),

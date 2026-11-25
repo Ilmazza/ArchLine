@@ -143,7 +143,7 @@ impl OpenCADStudio {
         self.axis_lock_dir = None;
         self.angle_override = None;
         self.dyn_user_reshaped = false;
-        self.dyn_coord_absolute = false;
+        self.dyn_coord_absolute = self.dyn_pointer_absolute;
         self.grip_hover = None;
         self.grip_popup = None;
         self.grip_pending = None;
@@ -252,9 +252,10 @@ impl OpenCADStudio {
             .iter()
             .filter_map(|&handle| {
                 let mut objects = self.tabs[i].scene.solid_history_objects(handle);
-                if let Some(entity @ document::EntityType::Insert(_)) =
-                    self.tabs[i].scene.document.get_entity(handle)
-                {
+                // An annotative object's per-scale context records follow the
+                // grip too (INSERT attributes, a dimension's points), so the
+                // undo has to put them back with the entity (#3102).
+                if let Some(entity) = self.tabs[i].scene.document.get_entity(handle) {
                     objects.extend(
                         crate::scene::annotative::annotation_context_objects_for_entity(
                             &self.tabs[i].scene.document,
@@ -291,6 +292,7 @@ impl OpenCADStudio {
         // Grip-menu toggles live only as long as the gesture.
         self.tabs[i].grip_copy = false;
         self.tabs[i].grip_base_pending = false;
+        self.tabs[i].scene.table_fill_fields = None;
         let had_grip = self.tabs[i].active_grip.take().is_some()
             || had_plugin_grip
             || self.grip_add_provisional.is_some()
@@ -857,15 +859,17 @@ impl OpenCADStudio {
     /// belongs to other geometry, so it leaves the UCS alone.
     /// Dynamic UCS: outline the solid face under the cursor while a command
     /// that would align to it waits for its first point.
+    /// `UCS FACE`'s pick outlines the face it would take the same way.
     pub(in crate::app) fn refresh_ducs_face_highlight(&mut self, i: usize, cursor: iced::Point) {
-        let wanted = self.dynamic_ucs
+        let command = self.tabs[i].active_cmd.as_ref();
+        let ucs_face_pick = command.is_some_and(|command| {
+            command.name() == "UCS" && command.entity_pick_uses_surface_point()
+        });
+        let dynamic = self.dynamic_ucs
             && self.dynamic_ucs_restore.is_none()
             && self.last_point.is_none()
-            && self.tabs[i].editing_model_space()
-            && self.tabs[i]
-                .active_cmd
-                .as_ref()
-                .is_some_and(|command| dynamic_ucs_applies(command.name()));
+            && command.is_some_and(|command| dynamic_ucs_applies(command.name()));
+        let wanted = self.tabs[i].editing_model_space() && (ucs_face_pick || dynamic);
         let at = wanted.then(|| {
             let (vw, vh) = self.tabs[i].scene.selection.borrow().view.vp_size;
             let bounds = self.tabs[i].scene.active_model_tile_bounds(vw, vh);
@@ -1013,7 +1017,7 @@ impl OpenCADStudio {
             };
             self.last_point = Some(*point);
             self.dyn_user_reshaped = false;
-            self.dyn_coord_absolute = false;
+            self.dyn_coord_absolute = self.dyn_pointer_absolute;
             self.sync_dyn_fields();
             self.reset_tracking_after_point();
             self.push_ucs_to_cmd(i);
@@ -1137,7 +1141,11 @@ impl OpenCADStudio {
         if let Some(handle) = picked_handle {
             self.record_dimension_entity_points(i, None, handle, Vec::new());
         }
-        self.sync_dimension_snaps(i);
+        // A committed dimension still needs the snaps its command just let
+        // go of (DIM resets its inner command); the commit resyncs (#3203).
+        if !matches!(result, Some(CmdResult::CommitDimension { .. })) {
+            self.sync_dimension_snaps(i);
+        }
         if is_escape {
             self.tabs[i].pending_pause_tokens = None;
         }
@@ -1169,6 +1177,15 @@ impl OpenCADStudio {
         let mut tasks = Vec::new();
         while !tokens.is_empty() {
             if self.tabs[tab_idx].active_cmd.is_none() {
+                break;
+            }
+            // A command that waits for a read takes the rest when it ends.
+            if self.tabs[tab_idx]
+                .active_cmd
+                .as_ref()
+                .is_some_and(|command| command.waits_for_read())
+            {
+                self.tabs[tab_idx].pending_pause_tokens = Some(tokens);
                 break;
             }
             let token = tokens.remove(0);
@@ -1259,7 +1276,15 @@ impl OpenCADStudio {
         if !self.suppress_plugin_dispatch && crate::plugin::try_dispatch(self, i, cmd) {
             self.tabs[i].last_cmd = Some(cmd.to_string());
             self.command_line.record_recent(cmd);
-            if cmd.trim().starts_with('(') {
+            // The plugin read the whole line, so its words were that command's
+            // arguments. A prompt the command opened is waiting for the user:
+            // feeding it those words and the line's Enter would answer or
+            // cancel it before it is shown.
+            let plugin_prompt_open = self.tabs[i]
+                .active_cmd
+                .as_ref()
+                .is_some_and(|command| command.name() == "PLUGIN");
+            if cmd.trim().starts_with('(') || plugin_prompt_open {
                 return self.finish_dispatch(cmd);
             }
             let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
@@ -1365,6 +1390,9 @@ impl OpenCADStudio {
             // ATTSYNC <block> names its block on the line; a bare ATTSYNC
             // still asks its [?/Name/Select] question.
             || (tokens[0].eq_ignore_ascii_case("ATTSYNC") && tokens.len() > 1)
+            // COUNT C counts the preselection; probing the verb alone would
+            // install the area-asking command and swallow the answer.
+            || tokens[0].eq_ignore_ascii_case("COUNT")
         {
             return self.dispatch_command(cmd);
         }
@@ -1474,6 +1502,22 @@ impl OpenCADStudio {
             }
             tasks.push(self.feed_active_cmd(unquote(tok)));
             consumed += 1;
+            // A command that waits for a read takes the rest of the line
+            // when the read ends, as after a PAUSE.
+            if self.tabs[i]
+                .active_cmd
+                .as_ref()
+                .is_some_and(|command| command.waits_for_read())
+            {
+                let mut remainder: Vec<String> = tokens[1 + idx + 1..].to_vec();
+                if finish {
+                    remainder.push("ENTER".to_string());
+                }
+                self.tabs[i].pending_pause_tokens = Some(remainder);
+                consumed = tokens.len();
+                paused = true;
+                break;
+            }
         }
         if !editor_was_open && self.text_inline.is_some() && consumed < tokens.len() {
             // Fill the editor the same way `Message::TextInlineInput` does, then
@@ -1799,6 +1843,119 @@ impl OpenCADStudio {
             .map(|(h, _)| h)
             .collect();
         Some(self.feed_command(StepInput::SelectionComplete(handles)))
+    }
+
+    /// The prompt a box clicked in empty space shows while it waits for its
+    /// opposite corner: the corner, or a Fence / WPolygon / CPolygon that
+    /// starts from the clicked point.
+    pub(in crate::app) fn push_box_corner_prompt(&mut self) {
+        self.command_line.push_info(&Self::box_corner_prompt());
+    }
+
+    fn box_corner_prompt() -> String {
+        crate::t!("Specify opposite corner or [Fence/WPolygon/CPolygon]:").into_owned()
+    }
+
+    /// Whether a clicked box waits for its opposite corner where a Fence,
+    /// WPolygon or CPolygon may still take its place: with no command
+    /// running, or in the generic object gathering. A box opened by a typed
+    /// corner offers none, and a command with a Fence of its own (TRIM) reads
+    /// the word itself.
+    pub(in crate::app) fn box_corner_prompt_pending(&self) -> bool {
+        if self.typed_window_corner.is_some() {
+            return false;
+        }
+        let tab = &self.tabs[self.active_tab];
+        let open = {
+            let selection = tab.scene.selection.borrow();
+            let gesture = &selection.gesture;
+            gesture.box_anchor.is_some()
+                && gesture.box_anchor_world.is_some()
+                && !gesture.poly_active
+        };
+        open && match tab.active_cmd.as_ref() {
+            None => true,
+            Some(command) => command.name() == "SELECT" && command.is_selection_gathering(),
+        }
+    }
+
+    /// The prompt and the options of that box, for the command line to pin
+    /// and to show as it does a command step's: the three paths as buttons,
+    /// their shortcuts marked.
+    pub(in crate::app) fn box_corner_step(
+        &self,
+    ) -> Option<(String, Vec<crate::command::CmdOption>)> {
+        use crate::command::CmdOption;
+        self.box_corner_prompt_pending().then(|| {
+            (
+                Self::box_corner_prompt(),
+                vec![
+                    CmdOption::new(crate::t!("Fence").as_ref(), "F"),
+                    CmdOption::new(crate::t!("WPolygon").as_ref(), "WP"),
+                    CmdOption::new(crate::t!("CPolygon").as_ref(), "CP"),
+                ],
+            )
+        })
+    }
+
+    /// Fence / WPolygon / CPolygon typed while a clicked box waits for its
+    /// opposite corner: the box goes and the path starts at the clicked
+    /// point, the next clicks adding its vertices and Enter applying it, as
+    /// the reference does. With no command running the path is picked by a
+    /// SELECT that ends with it, so the objects stay selected as a box would
+    /// leave them. `None` when no clicked box is open or the token is none of
+    /// the three; a box opened by a typed corner refuses them, as the
+    /// reference does.
+    pub(in crate::app) fn try_box_path_keyword(&mut self) -> Option<Task<Message>> {
+        use crate::modules::draw::select::{SelectObjectsCommand, IMPLIED_PATH_DONE};
+        let i = self.active_tab;
+        let word = self
+            .command_line
+            .input
+            .trim()
+            .trim_start_matches('_')
+            .to_ascii_uppercase();
+        if !matches!(
+            word.as_str(),
+            "F" | "FENCE" | "WP" | "WPOLYGON" | "CP" | "CPOLYGON"
+        ) || !self.box_corner_prompt_pending()
+        {
+            return None;
+        }
+        let anchor = self.tabs[i]
+            .scene
+            .selection
+            .borrow()
+            .gesture
+            .box_anchor_world?;
+        let implied = self.tabs[i].active_cmd.is_none();
+        let mut command: Box<dyn crate::command::CadCommand> = match self.tabs[i].active_cmd.take()
+        {
+            Some(command) => command,
+            None => Box::new(SelectObjectsCommand::routed("SELECT", IMPLIED_PATH_DONE)),
+        };
+        let started = command.on_text_input(&word).is_some() && !command.is_selection_gathering();
+        if !started {
+            if !implied {
+                self.tabs[i].active_cmd = Some(command);
+            }
+            return None;
+        }
+        let _ = command.on_point(anchor);
+        self.tabs[i].active_cmd = Some(command);
+        self.tabs[i]
+            .scene
+            .selection
+            .borrow_mut()
+            .gesture
+            .clear_left();
+        self.last_point = Some(anchor);
+        self.command_line.input.clear();
+        self.command_line.answer_last_prompt(&word);
+        if let Some(prompt) = self.tabs[i].active_cmd.as_ref().map(|c| c.prompt()) {
+            self.command_line.push_info(&prompt);
+        }
+        Some(Task::none())
     }
 
     /// A typed coordinate in world space: relative to the last point when it

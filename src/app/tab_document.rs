@@ -173,6 +173,11 @@ pub(super) struct DocumentTab {
     /// Monotonic committed-edit/undo/redo revision. Background save completion
     /// uses it with scene epochs so an older snapshot never clears newer work.
     pub(super) edit_revision: u64,
+    /// Bumped whenever a whole document replaces this tab's content. Work
+    /// started against the old document (a model import being read off the UI
+    /// thread) checks it before touching the drawing: the tab keeps its id,
+    /// the document does not.
+    pub(super) document_generation: u64,
     /// A whole document replaced this tab's content (file open, template new,
     /// system open) and native plugins have not been told yet: the
     /// message boundary (`OpenCADStudio::notify_plugins_document_opened`,
@@ -331,6 +336,8 @@ pub(super) struct DocumentTab {
     pub(super) ole_frames: std::collections::HashMap<u64, crate::entities::ole2frame::FrameState>,
     /// Node graph shown by the command line's graph button.
     pub(super) graph: crate::ui::node_graph::Graph,
+    /// The files that the graph's nodes read, read off the UI thread.
+    pub(super) graph_files: crate::app::node_graph::files::GraphFiles,
     /// Currently active UCS. `None` means WCS (identity transform).
     pub(super) active_ucs: Option<Ucs>,
     /// Open sketch, if CREATESKETCH is in effect. `None` is the normal
@@ -514,10 +521,88 @@ impl DocumentTab {
         }
     }
 
+    /// Take the exact categorized document boundary (API v27): the scene
+    /// journal's coalesced per-handle changes between the last published
+    /// epoch (`plugin_dirty_epoch`) and the tab's current geometry epoch,
+    /// classified into added/modified/deleted, folded with the drained
+    /// legacy region sets. The legacy sets keep their degrade-to-empty
+    /// semantics (`DocumentChangedRegions`, byte-identical stream for pre-27
+    /// plugins); the journal is the delta's honesty source — `None` (a gap,
+    /// eviction past the cap, or a whole-document/`full` bump) forces
+    /// `full_refresh_required` instead of a plausible but incomplete claim.
+    /// `snapshot_failed` (a failed V4 publication at this boundary) likewise
+    /// forces the flag and withdraws the snapshot claim: never cite a
+    /// snapshot that was not published. Desktop-only: the wasm32 build has
+    /// no plugin-host surface, and `ocs_plugin_api::host` does not exist
+    /// there.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn take_document_boundary(
+        &mut self,
+        snapshot: Option<ocs_plugin_api::host::DocumentDeltaSnapshot>,
+        snapshot_failed: bool,
+    ) -> crate::plugin::v4_support::DocumentBoundary {
+        // The journal anchor must be captured BEFORE the drain resets it:
+        // these are the changes since the last published boundary.
+        let anchor = self.plugin_dirty_epoch;
+        let replay = self.scene.replay_since(anchor);
+        let (legacy_entities, records) = self.take_plugin_dirty();
+        let (mut added, mut modified, mut deleted) = (Vec::new(), Vec::new(), Vec::new());
+        let mut full_refresh_required = snapshot_failed;
+        match replay {
+            Some(changes) => {
+                for (handle, kind) in changes {
+                    match kind {
+                        crate::scene::ChangeKind::Added => added.push(handle),
+                        crate::scene::ChangeKind::Modified => modified.push(handle),
+                        crate::scene::ChangeKind::Removed => deleted.push(handle),
+                    }
+                }
+                // Deterministic wire shape: ascending handles, deduplicated
+                // (the replay already coalesces per handle; the sort fixes
+                // only the map-iteration order).
+                for list in [&mut added, &mut modified, &mut deleted] {
+                    list.sort_unstable();
+                    list.dedup();
+                }
+            }
+            None => {
+                full_refresh_required = true;
+            }
+        }
+        crate::plugin::v4_support::DocumentBoundary {
+            added,
+            modified,
+            deleted,
+            records,
+            legacy_entities,
+            snapshot: if snapshot_failed { None } else { snapshot },
+            full_refresh_required,
+        }
+    }
+
     /// The active WCS↔UCS converter for this tab — identity when no UCS is set.
     /// Every consumer that needs UCS-relative coordinates goes through this.
     pub(super) fn ucs_xform(&self) -> super::helpers::UcsXform {
         super::helpers::UcsXform::from_active(self.active_ucs.as_ref())
+    }
+
+    /// Rectangle width/height frame `(corner, width_axis, height_axis)` the
+    /// dynamic W/H boxes measure in: a rectangle grip's frame, or a command's
+    /// `RectSides` step whose `ref_point` gives a rotated width direction.
+    pub(super) fn dyn_rect_frame(&self) -> Option<(glam::DVec3, glam::DVec3, glam::DVec3)> {
+        if let Some(grip) = self.active_grip.as_ref() {
+            return grip.rectangle_frame;
+        }
+        if self.dyn_guide != crate::command::DynGuide::RectSides {
+            return None;
+        }
+        let (anchor, reference) = (self.dyn_anchor?, self.dyn_ref?);
+        let width_axis = (reference - anchor).normalize_or_zero();
+        if width_axis == glam::DVec3::ZERO {
+            return None;
+        }
+        let normal = self.ucs_xform().vec_to_wcs(glam::DVec3::Z);
+        Some((anchor, width_axis, normal.cross(width_axis).normalize_or_zero()))
     }
 
     /// World-space UCS origin in full f64 precision (stored f64 in the header /
@@ -805,6 +890,13 @@ impl DocumentTab {
         (origin, xf.rotation_mat())
     }
 
+    /// The document as a save writes it, with this session's xref load state.
+    pub(super) fn document_for_save(&self) -> document::Document {
+        let mut document = self.scene.document_for_save();
+        self.xref_unloaded.write_flags(&mut document);
+        document
+    }
+
     pub(super) fn new_drawing(n: usize) -> Self {
         let mut scene = Scene::new();
         scene.populate_new_drawing_defaults();
@@ -824,6 +916,7 @@ impl DocumentTab {
             ifccad_alpha_acknowledged: false,
             ifccad_session: None,
             edit_revision: 0,
+            document_generation: 0,
             document_opened_pending: true,
             prev_selection: Vec::new(),
             tab_title: format!("Drawing{}", n),
@@ -887,6 +980,7 @@ impl DocumentTab {
             props_asym_scale: std::collections::HashSet::new(),
             ole_frames: std::collections::HashMap::new(),
             graph: Default::default(),
+            graph_files: Default::default(),
             active_ucs: None,
             sketch_session: None,
             sketch_count: 0,
@@ -943,8 +1037,16 @@ impl DocumentTab {
         // gone, and its coordinates are not the new document's.
         crate::modules::draw::draw::attdef::session().forget_place_of(self.id);
         crate::modules::annotate::text::forget_place_of(self.id);
+        self.document_generation = self.document_generation.wrapping_add(1);
         self.ifccad_session = ifccad_session;
         self.document_opened_pending = true;
+    }
+
+    /// A fresh drawing replaced this tab's content in place, without a file
+    /// load to announce (CLEAR and its ribbon tool): work started against the
+    /// cleared drawing sees the new generation and drops its result.
+    pub(super) fn note_drawing_cleared(&mut self) {
+        self.document_generation = self.document_generation.wrapping_add(1);
     }
 
     pub(super) fn tab_display_name(&self) -> String {
@@ -1095,10 +1197,8 @@ impl HistorySnapshot {
         }
     }
 
-    /// Approximate retained history memory. Entity images are shared through
-    /// `Arc`; the estimate conservatively budgets their payloads and optional
-    /// structure state to keep pathological histories bounded.
-    pub(super) fn estimated_bytes(&self) -> usize {
+    #[cfg(all(test, feature = "performance-audit"))]
+    pub(super) fn performance_audit_legacy_bytes(&self) -> usize {
         match self {
             HistorySnapshot::Delta(d) => d
                 .entities
@@ -1152,6 +1252,80 @@ impl HistorySnapshot {
                 .saturating_mul(16)
                 .saturating_add(v.label.estimated_bytes()),
         }
+    }
+
+    /// Snapshot-owned bookkeeping and structural estimates. Shared entity
+    /// images and raw records are charged separately across both history stacks.
+    pub(super) fn estimated_overhead_bytes(&self) -> usize {
+        let bytes = match self {
+            HistorySnapshot::Delta(d) => d
+                .entities
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(
+                    Handle,
+                    Option<Arc<EntityType>>,
+                    Option<Arc<EntityType>>,
+                )>())
+                .saturating_add(std::mem::size_of::<DeltaSnapshot>())
+                .saturating_add(d.current_layout_before.capacity())
+                .saturating_add(d.current_layout_after.capacity())
+                .saturating_add(
+                    d.structure
+                        .as_ref()
+                        .map_or(0, StructureSnapshot::estimated_bytes),
+                )
+                .saturating_add(
+                    d.selected_before
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Handle>()),
+                )
+                .saturating_add(
+                    d.selected_after
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Handle>()),
+                )
+                .saturating_add(d.active_layer.as_ref().map_or(0, |(before, after)| {
+                    before.len().saturating_add(after.len())
+                }))
+                .saturating_add(
+                    d.parametric_constraints
+                        .iter()
+                        .map(|entry| {
+                            entry
+                                .before
+                                .constraints
+                                .len()
+                                .saturating_add(entry.after.constraints.len())
+                        })
+                        .sum::<usize>()
+                        .saturating_mul(96),
+                )
+                .saturating_add(d.named_parameters.as_ref().map_or(0, |(before, after)| {
+                    before.len().saturating_add(after.len()).saturating_mul(128)
+                }))
+                .saturating_add(d.visibility_states.as_ref().map_or(0, |(before, after)| {
+                    (before.len() + after.len()).saturating_mul(32)
+                }))
+                .saturating_add(d.reference_designations.len().saturating_mul(16))
+                .saturating_add(d.reference_session.as_ref().map_or(0, |(before, after)| {
+                    before
+                        .estimated_bytes()
+                        .saturating_add(after.estimated_bytes())
+                }))
+                .saturating_add(d.label.estimated_bytes()),
+            HistorySnapshot::ObjectVisibility(v) => v
+                .before
+                .hidden
+                .len()
+                .saturating_add(v.before.keep.as_ref().map_or(0, rustc_hash::FxHashSet::len))
+                .saturating_add(v.after.hidden.len())
+                .saturating_add(v.after.keep.as_ref().map_or(0, rustc_hash::FxHashSet::len))
+                .saturating_add(v.selected_before.len())
+                .saturating_add(v.selected_after.len())
+                .saturating_mul(16)
+                .saturating_add(v.label.estimated_bytes()),
+        };
+        bytes.saturating_add(std::mem::size_of::<Self>())
     }
 }
 
@@ -1338,8 +1512,9 @@ pub(super) struct ReferenceDesignationDelta {
 
 #[derive(Default)]
 pub(super) struct HistoryState {
-    pub(super) undo_stack: Vec<HistorySnapshot>,
-    pub(super) redo_stack: Vec<HistorySnapshot>,
+    pub(super) undo_stack: super::history::memory::HistoryStack,
+    pub(super) redo_stack: super::history::memory::HistoryStack,
+    pub(super) budget: Option<super::history::memory::HistoryBudget>,
     pub(super) pending: Option<PendingHistorySnapshot>,
 }
 

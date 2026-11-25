@@ -22,7 +22,7 @@
 //!   piccola. Angoli e incroci a T non si correggono e non avvisano.
 
 use document::Handle;
-use kernel::geom2d::{signed_area, triangulate_rings};
+use ocs_geom::geom2d::{signed_area, triangulate_rings};
 
 use super::height::{resolve, resolve_varco, Height};
 use super::report::Notice;

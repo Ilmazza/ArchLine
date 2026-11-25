@@ -108,8 +108,6 @@ impl CadCommand for RayCommand {
         Some(WireModel {
             bg_adapt: None,
             point_marker: None,
-            taper_widths: Vec::new(),
-            pattern_stations: Vec::new(),
             world_width: 0.0,
             depth_override: None,
             display_visible: true,
@@ -119,27 +117,27 @@ impl CadCommand for RayCommand {
             fill_is_2d_solid: false,
             solid_normal: None,
             render_instance: None,
-            pick_tris: Vec::new(),
-            pick_tris_low: Vec::new(),
             dash_from_start: false,
-            text_verts: Vec::new(),
             name: "ray_preview".into(),
-            points: vec![[base.x, base.y, base.z], [far.x, far.y, far.z]],
-            points_low: Vec::new(),
             color: WireModel::CYAN,
             selected: false,
             pattern_length: 0.0,
             pattern: [0.0; 8],
             line_weight_px: 1.0,
-            snap_pts: vec![],
-            tangent_geoms: vec![],
             aci: 0,
-            key_vertices: vec![],
             aabb: WireModel::UNBOUNDED_AABB,
             plinegen: true,
-            fill_tris: vec![],
-            fill_tris_low: Vec::new(),
-
+            geom: std::sync::Arc::new(crate::scene::WireGeom {
+                taper_widths: Vec::new(),
+                pattern_stations: Vec::new(),
+                text_verts: Vec::new(),
+                points: vec![[base.x, base.y, base.z], [far.x, far.y, far.z]],
+                points_low: Default::default(),
+                snap_pts: vec![],
+                tangent_geoms: vec![],
+                key_vertices: vec![],
+                ..crate::scene::WireGeom::default()
+            }),
             ..Default::default()
         })
     }
@@ -199,7 +197,7 @@ impl XLineCommand {
                 let base = self.base?;
                 let first = self.reference?.1;
                 let last = (pt - base).try_normalize()?;
-                let direction = kernel::space::curve::angle_bisector(
+                let direction = ocs_geom::space::curve::angle_bisector(
                     first.to_array(),
                     last.to_array(),
                     self.plane.z.to_array(),
@@ -368,7 +366,7 @@ impl CadCommand for XLineCommand {
             }
             XLineMode::OffsetDistance => {
                 let distance =
-                    kernel::space::Vec3::from(cursor.to_array()).distance(origin.to_array().into());
+                    ocs_geom::space::Vec3::from(cursor.to_array()).distance(origin.to_array().into());
                 (distance.is_finite() && distance > 0.0).then_some(distance)
             }
             _ => None,
@@ -469,8 +467,6 @@ impl CadCommand for XLineCommand {
         Some(WireModel {
             bg_adapt: None,
             point_marker: None,
-            taper_widths: Vec::new(),
-            pattern_stations: Vec::new(),
             world_width: 0.0,
             depth_override: None,
             display_visible: true,
@@ -480,30 +476,30 @@ impl CadCommand for XLineCommand {
             fill_is_2d_solid: false,
             solid_normal: None,
             render_instance: None,
-            pick_tris: Vec::new(),
-            pick_tris_low: Vec::new(),
             dash_from_start: false,
-            text_verts: Vec::new(),
             name: "xline_preview".into(),
-            points: vec![
-                [far_neg.x, far_neg.y, far_neg.z],
-                [far_pos.x, far_pos.y, far_pos.z],
-            ],
-            points_low: Vec::new(),
             color: WireModel::CYAN,
             selected: false,
             pattern_length: 0.0,
             pattern: [0.0; 8],
             line_weight_px: 1.0,
-            snap_pts: vec![],
-            tangent_geoms: vec![],
             aci: 0,
-            key_vertices: vec![],
             aabb: WireModel::UNBOUNDED_AABB,
             plinegen: true,
-            fill_tris: vec![],
-            fill_tris_low: Vec::new(),
-
+            geom: std::sync::Arc::new(crate::scene::WireGeom {
+                taper_widths: Vec::new(),
+                pattern_stations: Vec::new(),
+                text_verts: Vec::new(),
+                points: vec![
+                    [far_neg.x, far_neg.y, far_neg.z],
+                    [far_pos.x, far_pos.y, far_pos.z],
+                ],
+                points_low: Default::default(),
+                snap_pts: vec![],
+                tangent_geoms: vec![],
+                key_vertices: vec![],
+                ..crate::scene::WireGeom::default()
+            }),
             ..Default::default()
         })
     }

@@ -13,6 +13,11 @@
 //! - `{"op":"entities"}`                     — summary count by entity type
 //! - `{"op":"save","path":"out.dwg"}`        — write the document (path optional
 //!                                             once opened/saved)
+//! - `{"op":"civil_station_offset",...}`     — the point at an alignment's
+//!                                             station, offset_distance across
+//!                                             it (read)
+//! - `{"op":"civil_surface_stats",...}`      — a TIN surface's elevation
+//!                                             bounds and counts (read)
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::io::line_read::{lines_capped, MAX_LINE_BYTES};
@@ -300,8 +305,8 @@ pub(crate) fn constraint_records_json(
                 .iter()
                 .find(|(id, _)| *id == constraint.id)
                 .map(|(_, kind)| match kind {
-                    kernel_constraints::diagnosis::RedundancyKind::Redundant => "Redundant",
-                    kernel_constraints::diagnosis::RedundancyKind::Conflicting => "Conflicting",
+                    ocs_constraints::diagnosis::RedundancyKind::Redundant => "Redundant",
+                    ocs_constraints::diagnosis::RedundancyKind::Conflicting => "Conflicting",
                 });
             // A dimensional constraint's form lives on the dimension it
             // draws; a geometric constraint has none.
@@ -332,6 +337,15 @@ pub(crate) fn entity_type_matches(entity: &document::EntityType, requested: &str
     let record_name = crate::entities::names::dxf_name(entity);
     if record_name != "ENTITY" && record_name.eq_ignore_ascii_case(requested) {
         return true;
+    }
+    // A civil / AEC Extended entity's identity is its class record's dxf_name
+    // ("AECC_ALIGNMENT", "AECC_COGO_POINT"), which `dxf_name()` hides behind
+    // the "ENTITY" blacklisted above. Compare the class name too, so scripts
+    // can query these by class instead of only via `where /data/Arch/...`.
+    if let document::EntityType::Extended(extended) = entity {
+        if extended.class_name().eq_ignore_ascii_case(requested) {
+            return true;
+        }
     }
     // The node library's object names ("Construction Line", "2D Solid").
     use crate::ui::node_graph::{ObjectKind, OBJECTS};
@@ -496,6 +510,20 @@ pub(crate) fn entity_json(
             map.insert("leader_count".into(), json!(leaders.len()));
             map.insert("leaders".into(), json!(leaders));
         }
+        E::Dimension(dimension) => {
+            map.insert("measurement".into(), json!(dimension.measurement()));
+            map.insert("style".into(), json!(dimension.base().style_name));
+            // A text override replaces the measured value in the display;
+            // reporting it lets a caller tell an edited dimension from a
+            // plain one without reading the entity record.
+            let text = &dimension.base().text;
+            if !text.is_empty() {
+                map.insert(
+                    "text".into(),
+                    json!(crate::entities::text_support::resolve_dxf_special_chars(text)),
+                );
+            }
+        }
         _ => {}
     }
     if matches!(e, E::Hatch(_)) {
@@ -560,7 +588,7 @@ fn request_point(req: &Value, key: &str) -> Option<[f64; 2]> {
     (x.is_finite() && y.is_finite()).then_some([x, y])
 }
 
-fn request_handle(value: &Value) -> Option<document::Handle> {
+pub(super) fn request_handle(value: &Value) -> Option<document::Handle> {
     value
         .as_str()
         .and_then(|value| {
@@ -1009,6 +1037,10 @@ impl OpenCADStudio {
                         let i = self.active_tab;
                         self.tabs[i].scene.clear();
                         self.tabs[i].scene.document = doc;
+                        self.tabs[i].xref_unloaded =
+                            crate::io::xref_model::UnloadSet::from_document(
+                                &self.tabs[i].scene.document,
+                            );
                         self.tabs[i].scene.sync_annotation_scale_from_header();
                         self.tabs[i].scene.bump_layout_epoch();
                         self.tabs[i].scene.bump_scale_epoch();
@@ -1100,6 +1132,18 @@ impl OpenCADStudio {
             "entities" => self.entity_summary(),
             "audit" => self.document_audit(&req),
             "query" => self.entity_query(self.active_tab, &req),
+            "civil_station_offset" => {
+                crate::app::civil_query::civil_station_offset(
+                    &self.tabs[self.active_tab].scene.document,
+                    &req,
+                )
+            }
+            "civil_surface_stats" => {
+                crate::app::civil_query::civil_surface_stats(
+                    &self.tabs[self.active_tab].scene.document,
+                    &req,
+                )
+            }
             "text_search" => self.automation_text_search(&req),
             "text_audit" => self.automation_text_audit(&req),
             "text_replace" => self.automation_text_replace(&req),
@@ -1316,6 +1360,7 @@ impl OpenCADStudio {
                 };
                 if let Some(session) = &self.tabs[i].ifccad_session {
                     if let Err(error) = session.check_destination(
+                        &self.tabs[i].scene.document,
                         path.extension()
                             .and_then(|ext| ext.to_str())
                             .unwrap_or_default(),
@@ -1335,7 +1380,7 @@ impl OpenCADStudio {
                         path.file_name().unwrap().to_string_lossy()
                     ));
                     self.tabs[i].scene.update_fields(2, None);
-                    let document = self.tabs[i].scene.document_for_save();
+                    let document = self.tabs[i].document_for_save();
                     if let Err(e) = crate::io::save(&document, &scratch) {
                         return err(format!("save: {e}"));
                     }
@@ -1436,6 +1481,21 @@ impl OpenCADStudio {
         Ok(())
     }
 
+    /// The first message that `task` gives, not yet given to `update`: a
+    /// test can change what a worker's result meets before it arrives.
+    #[cfg(test)]
+    pub(in crate::app) fn first_task_message(task: iced::Task<super::Message>) -> super::Message {
+        use iced::futures::StreamExt;
+        let mut stream = iced_runtime::task::into_stream(task).expect("a task");
+        loop {
+            match iced::futures::executor::block_on(stream.next()) {
+                Some(iced_runtime::Action::Output(message)) => return message,
+                Some(_) => {}
+                None => panic!("the task ended without a message"),
+            }
+        }
+    }
+
     /// Query entities by identity, metadata and exact plane-curve relationships.
     pub(super) fn entity_query(&self, i: usize, req: &Value) -> Value {
         let tab = &self.tabs[i];
@@ -1461,10 +1521,10 @@ impl OpenCADStudio {
             let Some(second_curve) = crate::entities::curve::entity_curve_xy(second_entity) else {
                 return err("query intersections second entity is not a planar curve");
             };
-            let crossings = kernel::geom2d::intersect(
+            let crossings = ocs_geom::geom2d::intersect(
                 &first_curve,
                 &second_curve,
-                kernel::geom2d::Tolerance::default(),
+                ocs_geom::geom2d::Tolerance::default(),
             );
             return json!({
                 "ok":true,
@@ -1665,10 +1725,10 @@ impl OpenCADStudio {
                 let Some(curve) = curve.as_ref().filter(|curve| curve.is_closed()) else {
                     continue;
                 };
-                if !kernel::geom2d::contains(
+                if !ocs_geom::geom2d::contains(
                     std::slice::from_ref(curve),
                     point,
-                    kernel::geom2d::Tolerance::default(),
+                    ocs_geom::geom2d::Tolerance::default(),
                 ) {
                     continue;
                 }
@@ -1676,7 +1736,7 @@ impl OpenCADStudio {
             let nearest = near.and_then(|point| {
                 curve
                     .as_ref()
-                    .map(|curve| kernel::geom2d::closest_point(curve, point))
+                    .map(|curve| ocs_geom::geom2d::closest_point(curve, point))
             });
             if near.is_some() && nearest.is_none() {
                 continue;
@@ -1706,10 +1766,9 @@ impl OpenCADStudio {
             matched.push((nearest.map(|nearest| nearest.distance), entity));
         }
         if near.is_some() {
-            matched.sort_by(|left, right| {
-                left.0
-                    .partial_cmp(&right.0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+            matched.sort_by(|left, right| match (left.0, right.0) {
+                (Some(left), Some(right)) => left.total_cmp(&right),
+                (left, right) => left.is_some().cmp(&right.is_some()),
             });
         }
         let count = matched.len();
@@ -1929,7 +1988,11 @@ impl OpenCADStudio {
                 json!({"ok":false,"code":"temporary_document","error":"Test Block is temporary and cannot be saved."}),
             );
         }
-        if self.tabs[i].ifccad_session.is_some() {
+        if self.tabs[i]
+            .ifccad_session
+            .as_ref()
+            .is_some_and(ocs_save::IfccadSession::has_native_context)
+        {
             return Err(json!({
                 "ok": false, "status": "failed", "code": "unsupported_format",
                 "error": "This drawing has retained IFCCAD content. Use Save as .ifccad.",
@@ -1988,7 +2051,7 @@ impl OpenCADStudio {
         self.prepare_native_save(i);
         // The same snapshot a normal save writes: display-only overrides and
         // resolved xref content stay out of the file.
-        let snapshot = self.tabs[i].scene.document_for_save();
+        let snapshot = self.tabs[i].document_for_save();
         // Bake simulation: save_as_version mints *D geometry blocks on its
         // private clone, so the reopened manifest always contains baked
         // sub-entities. Compare against the same baked view or every new
@@ -4538,7 +4601,22 @@ DEAD
                 .color,
             document::types::Color::Index(4)
         );
-        assert!(app.tabs[i].scene.replay_since(geometry_before).is_none());
+        // The edit invalidates the member and the INSERT that shows its block,
+        // not the whole drawing.
+        let insert = app.tabs[i]
+            .scene
+            .document
+            .entities()
+            .find_map(|entity| {
+                matches!(entity, document::EntityType::Insert(_)).then(|| entity.common().handle)
+            })
+            .expect("block insert");
+        let changes = app.tabs[i]
+            .scene
+            .replay_since(geometry_before)
+            .expect("targeted block invalidation");
+        assert!(changes.contains(&(line, crate::scene::ChangeKind::Modified)), "{changes:?}");
+        assert!(changes.contains(&(insert, crate::scene::ChangeKind::Modified)), "{changes:?}");
         app.undo_active_tab();
         assert_eq!(
             app.tabs[i]
@@ -5598,20 +5676,16 @@ DEAD
         }
     }
 
-    /// PICKADD / PICKDRAG (#226): the command flips the live flag both via the
-    /// inline form and the two-step ValuePrompt flow.
     #[test]
     fn lasso_press_drag_selects() {
-        // Press-drag lasso must select crossed entities — regression probe
-        // for the #226 PICKDRAG work (both PICKDRAG modes complete through
-        // the poly path).
         use crate::app::Message;
         for (add, rect) in [(true, false), (true, true), (false, false), (false, true)] {
             let mut app = OpenCADStudio::new_for_test();
             app.automation_op(r#"{"op":"new"}"#);
             let i = app.active_tab;
             app.pick_add = add;
-            app.pick_drag_rect = rect;
+            app.pick_drag_mode = if rect { 1 } else { 2 };
+            app.pick_auto = if rect { 1 } else { 5 };
             let _ = app.run_command_line("LINE 0,0 10,10");
             app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
             let _ = app.run_command_line("ZOOM EXTENTS");
@@ -5653,9 +5727,8 @@ DEAD
                 path[0].0, path[0].1,
             )));
             let _ = app.update(Message::ViewportLeftPress);
-            // Deterministically simulate an intentional hold-to-lasso.
-            // A fast click+move must no longer activate a lasso just
-            // because the cursor crossed the old 24 px shortcut.
+            // An intentional hold-to-lasso: a fast click and move alone must
+            // not start a lasso while a click can also arm a window.
             let held_since = iced::time::Instant::now() - std::time::Duration::from_millis(260);
             app.tabs[i]
                 .scene
@@ -5697,13 +5770,13 @@ DEAD
     }
 
     #[test]
-    fn fast_click_move_release_arms_a_box_at_the_actual_press_location() {
+    fn click_only_mode_arms_a_box_at_the_actual_press_location() {
         use crate::app::Message;
 
         let mut app = OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
         let i = app.active_tab;
-        app.pick_drag_rect = false;
+        app.pick_drag_mode = 0;
         app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
 
         let pressed = iced::Point::new(100.0, 180.0);
@@ -5715,7 +5788,7 @@ DEAD
             let sel = app.tabs[i].scene.selection.borrow();
             assert!(
                 !sel.input.left_dragging,
-                "fast first click must win over lasso"
+                "the click-only mode keeps the press classified as a click"
             );
             assert!(!sel.gesture.poly_active, "the lasso must not arm");
         }
@@ -5732,20 +5805,16 @@ DEAD
         app.automation_op(r#"{"op":"new"}"#);
         // The boot path may have restored a persisted value — normalize.
         app.pick_add = true;
-        app.pick_drag_rect = false;
+        app.pick_drag_mode = 0;
         let _ = app.run_command_line("PICKADD 0");
         assert!(!app.pick_add, "PICKADD 0 must switch to replace mode");
         let _ = app.run_command_line("PICKADD 1");
         assert!(app.pick_add);
-        // Two-step: bare command then the value, like typing 1 + Enter
-        // (feed_active_cmd is the same path the GUI submit offers first).
         let _ = app.run_command_line("PICKDRAG");
-        assert!(
-            app.tabs[app.active_tab].active_cmd.is_some(),
-            "prompt must open"
-        );
-        let _ = app.feed_active_cmd("1");
-        assert!(app.pick_drag_rect, "PICKDRAG 1 via the prompt must switch");
+        assert_eq!(app.pending_setvar.as_deref(), Some("PICKDRAG"));
+        app.command_line.input = "1".into();
+        let _ = app.update(crate::app::Message::CommandSubmit);
+        assert_eq!(app.pick_drag_mode, 1);
     }
 
     #[test]
@@ -6239,7 +6308,7 @@ DEAD
         let stale = document::Handle::from(9999);
         app.tabs[app.active_tab].scene.solid_models.insert(
             stale,
-            kernel::brep::make::cuboid([0.0; 3], [1.0; 3]).unwrap(),
+            ocs_solid::model::make_box([0.0; 3], [1.0; 3]).unwrap(),
         );
         let path = std::env::temp_dir().join(format!(
             "ocs_automation_finalize_test_{}.dxf",
@@ -6273,7 +6342,7 @@ DEAD
 
         app.tabs[i].scene.solid_models.insert(
             stale,
-            kernel::brep::make::cuboid([0.0; 3], [1.0; 3]).unwrap(),
+            ocs_solid::model::make_box([0.0; 3], [1.0; 3]).unwrap(),
         );
         assert_eq!(app.automation_op(r#"{"op":"new"}"#)["ok"], true);
         assert!(app.tabs[i].scene.solid_models.is_empty());
@@ -6281,78 +6350,6 @@ DEAD
 
         drop(app);
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn test_pline_line_then_arc() {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                use crate::app::Message;
-                let mut app = OpenCADStudio::new_for_test();
-                app.automation_op(r#"{"op":"new"}"#);
-                {
-                    app.tabs[0].scene.selection.borrow_mut().view.vp_size = (1920.0, 1080.0);
-                    app.tabs[0].scene.sync_tiles_from_panes(1920.0, 1080.0);
-                }
-
-                // Start PLINE
-                let _ = app.update(Message::CommandInput("PLINE".to_string()));
-                let _ = app.update(Message::CommandSubmit);
-
-                // Click first point (100, 100)
-                let _ = app.update(Message::ViewportMove(iced::Point::new(100.0, 100.0)));
-                let _ = app.update(Message::ViewportLeftPress);
-                let _ = app.update(Message::ViewportLeftRelease);
-
-                // Move to (200, 100) and click second point (draw line)
-                let _ = app.update(Message::ViewportMove(iced::Point::new(200.0, 100.0)));
-                let _ = app.update(Message::ViewportLeftPress);
-                let _ = app.update(Message::ViewportLeftRelease);
-
-                let wid = app.main_window.unwrap_or_else(iced::window::Id::unique);
-
-                // Switch to arc: Option 1 - CommandOptionPick("A")
-                let _ = app.update(Message::CommandOptionPick("A".to_string()));
-                let _ = app.view(wid);
-                println!(
-                    "ENTITIES: {}",
-                    app.tabs[0].scene.document.entities().count()
-                );
-                println!(
-                    "CMD: {:?}",
-                    app.tabs[0].active_cmd.as_ref().map(|c| c.name())
-                );
-
-                // Move mouse!
-                let _ = app.update(Message::ViewportMove(iced::Point::new(200.0, 100.0)));
-                let _ = app.view(wid);
-                let _ = app.update(Message::ViewportMove(iced::Point::new(201.0, 100.0)));
-                let _ = app.view(wid);
-                let _ = app.update(Message::ViewportMove(iced::Point::new(200.0, 150.0)));
-                let _ = app.view(wid);
-                let _ = app.update(Message::ViewportMove(iced::Point::new(150.0, 150.0)));
-                let _ = app.view(wid);
-
-                // Click arc point
-                let _ = app.update(Message::ViewportLeftPress);
-                let _ = app.update(Message::ViewportLeftRelease);
-
-                // Move mouse again
-                let _ = app.update(Message::ViewportMove(iced::Point::new(150.0, 160.0)));
-
-                // Switch to line
-                let _ = app.update(Message::CommandOptionPick("L".to_string()));
-
-                // Move mouse again
-                let _ = app.update(Message::ViewportMove(iced::Point::new(100.0, 150.0)));
-
-                // Finish
-                let _ = app.update(Message::CommandOptionPick(String::new()));
-            })
-            .unwrap()
-            .join()
-            .unwrap();
     }
 
     #[test]
@@ -7225,17 +7222,6 @@ DEAD
         let _ = app.update(Message::CommandEscape);
     }
 
-    #[test]
-    fn test_open_color_dropdown() {
-        use crate::app::Message;
-        let mut app = OpenCADStudio::new_for_test();
-        app.automation_op(r#"{"op":"new"}"#);
-        let wid = app.main_window.unwrap_or_else(iced::window::Id::unique);
-        let _ = app.view(wid);
-        let _ = app.update(Message::ToggleRibbonDropdown("PROP_COLOR".to_string()));
-        let _ = app.view(wid);
-    }
-
     /// A JSON-lines client streaming one endless line must not be buffered
     /// (or processed) without bound: `BufRead::lines` grows its `String` by
     /// doubling until the allocation aborts the process — an abort nobody
@@ -7614,5 +7600,43 @@ mod type_name_tests {
         assert!(super::entity_type_matches(&xline, "XLine"));
         assert!(!super::entity_type_matches(&xline, "Line"));
         assert!(!super::entity_type_matches(&xline, "Object"));
+    }
+
+    fn civil_entity(dxf_name: &str) -> document::EntityType {
+        document::EntityType::Extended(Box::new(document::entities::ExtendedEntity {
+            common: document::entities::EntityCommon::new(),
+            data: document::entities::ExtendedEntityData::Arch(
+                document::classes::arch::ArchEntityData::from_parts(dxf_name, "", None),
+            ),
+        }))
+    }
+
+    /// R3.2: a civil entity is findable by its class name, not only as
+    /// "Extended Entity" or through `where /data/Arch/dxf_name`.
+    #[test]
+    fn civil_class_names_find_extended_entities() {
+        let alignment = civil_entity("AECC_ALIGNMENT");
+        assert!(super::entity_type_matches(&alignment, "AECC_ALIGNMENT"));
+        // Case-insensitive, like every other name comparison here.
+        assert!(super::entity_type_matches(&alignment, "aecc_alignment"));
+        // The registered-class arm reports its dxf_name through `class_name`
+        // too; a class the query did not ask for still does not match.
+        let point = civil_entity("AECC_COGO_POINT");
+        assert!(super::entity_type_matches(&point, "AECC_COGO_POINT"));
+        assert!(!super::entity_type_matches(&point, "AECC_ALIGNMENT"));
+        assert!(!super::entity_type_matches(&alignment, "AECC_COGO_POINT"));
+    }
+
+    /// Existing behavior is untouched: the UI name still matches, and the
+    /// "ENTITY" placeholder stays blacklisted.
+    #[test]
+    fn extended_entities_keep_their_ui_name_and_entity_blacklist() {
+        let point = civil_entity("AECC_COGO_POINT");
+        assert!(super::entity_type_matches(&point, "Extended Entity"));
+        assert!(!super::entity_type_matches(&point, "ENTITY"));
+        // A native entity does not start matching civil class names.
+        let line = document::EntityType::Line(Default::default());
+        assert!(super::entity_type_matches(&line, "Line"));
+        assert!(!super::entity_type_matches(&line, "AECC_ALIGNMENT"));
     }
 }

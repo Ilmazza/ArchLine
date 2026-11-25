@@ -37,6 +37,30 @@ pub enum PdfDialogMsg {
     AttachRotation(String),
     AttachDetails(bool),
     AttachOk,
+    /// A PDF, DWF or DGN file read off the UI thread for the Attach window:
+    /// the underlay type, the file, and what the read found.
+    AttachRead(
+        document::entities::UnderlayType,
+        String,
+        std::sync::Arc<UnderlayAttachRead>,
+    ),
+    /// A file chosen in the Attach window's name list, read off the UI
+    /// thread: the file, and what the read found.
+    AttachNameRead(String, std::sync::Arc<UnderlayAttachRead>),
+    /// The GeoPDF check of the Attach window, run off the UI thread: the
+    /// file, the pages checked, and whether every one has a placement.
+    AttachGeoChecked(String, Vec<String>, bool),
+    /// PDF pages placed by their geospatial data off the UI thread: the
+    /// tab the attach was started for, that document's generation, and the
+    /// pages with their placements.
+    AttachPlaced(u64, u64, Box<PlacedPdfPages>),
+    /// OK's GeoPDF placement, read off the UI thread: the file, the pages,
+    /// and the placed underlays (None: a page has no placement here).
+    AttachOkChecked(
+        String,
+        Vec<String>,
+        Option<Vec<(String, document::EntityType)>>,
+    ),
     // Attach Point Cloud
     CloudBrowse,
     CloudPathType(PathTypeChoice),
@@ -49,6 +73,27 @@ pub enum PdfDialogMsg {
     CloudLock(bool),
     CloudZoom(bool),
     CloudOk,
+    /// A point cloud read off the UI thread for the Attach Point Cloud
+    /// window: the file, and the cloud (None: no scan could be read).
+    CloudRead(
+        std::path::PathBuf,
+        Option<std::sync::Arc<crate::scene::model::point_cloud::CloudPoints>>,
+    ),
+    /// A point cloud read off the UI thread for the -POINTCLOUDATTACH file
+    /// name prompt: the tab, the file, and whether a scan could be read.
+    CloudPromptRead(u64, std::path::PathBuf, bool),
+    /// A point cloud read off the UI thread for its attach: the tab it was
+    /// started for, that document's generation, the undo label and the
+    /// placement, and the cloud (None: no scan could be read).
+    CloudAttachRead(
+        u64,
+        u64,
+        Box<(
+            String,
+            crate::modules::insert::pc_attach::PointCloudPlacement,
+        )>,
+        Option<std::sync::Arc<crate::scene::model::point_cloud::CloudPoints>>,
+    ),
     // Point Cloud Color Map
     /// Elevation tab (else intensity).
     MapTab(bool),
@@ -123,6 +168,28 @@ pub enum PdfDialogMsg {
     ImportScale(String),
     ImportRotation(RotationChoice),
     ImportOk,
+    /// A PDF read off the UI thread for the Import PDF window: the read's
+    /// ticket, the file, and what the read found.
+    ImportRead(
+        crate::ui::window::import_dialogs::ReadTicket,
+        String,
+        std::sync::Arc<PdfImportFileRead>,
+    ),
+    /// The file named at the -PDFIMPORT prompt, read off the UI thread: the
+    /// tab of the command, the file, and what the read found.
+    ImportPromptRead(
+        u64,
+        String,
+        crate::modules::insert::pdf_import::PdfPromptRead,
+    ),
+    /// A PDF import converted off the UI thread: the tab it was started
+    /// for, that document's generation, the import, and the conversion.
+    ImportConverted(
+        u64,
+        u64,
+        Box<crate::app::commands::pdf_import::PdfImportJob>,
+        Box<crate::app::commands::pdf_import::PdfConverted>,
+    ),
     Options,
     Help(&'static str),
     // View background
@@ -203,7 +270,7 @@ impl fmt::Display for RotationChoice {
 }
 
 /// A page of the chosen file and its thumbnail.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PageThumb {
     pub label: String,
     pub image: Option<image::Handle>,
@@ -369,7 +436,7 @@ pub(crate) fn chip<'a>(label: String, on: bool, message: Message) -> Element<'a,
     chip_enabled(label, on, message, true)
 }
 
-fn chip_enabled<'a>(
+pub(crate) fn chip_enabled<'a>(
     label: String,
     on: bool,
     message: Message,
@@ -603,6 +670,13 @@ pub struct PdfAttachState {
     pub found_in: String,
     pub saved_path: String,
     pub page_size: String,
+    /// The size text and the DGN sub units per master unit of each page,
+    /// sheet or model, read with the file: a page change does not read.
+    pub item_sizes: Vec<String>,
+    pub item_units: Vec<f64>,
+    /// The file chosen in the name list while it is read off the UI
+    /// thread; a read for another file changes nothing.
+    pub pending_path: Option<String>,
     pub details: bool,
 }
 
@@ -637,6 +711,9 @@ impl PdfAttachState {
             found_in: String::new(),
             saved_path: String::new(),
             page_size: String::new(),
+            item_sizes: Vec::new(),
+            item_units: Vec::new(),
+            pending_path: None,
             details: memory.details,
         }
     }
@@ -1685,6 +1762,8 @@ pub fn view_matchprop_settings<'a>(
 pub struct PdfImportFileState {
     pub path: String,
     pub pages: Vec<PageThumb>,
+    /// "200 × 100 mm" for each page, read with the pages.
+    pub page_sizes: Vec<String>,
     pub selected: usize,
     pub page_text: String,
     pub insert_on_screen: bool,
@@ -1692,6 +1771,57 @@ pub struct PdfImportFileState {
     pub rotation: RotationChoice,
     pub page_size: String,
     pub settings: PdfImportSettings,
+}
+
+/// What the Import PDF window's read of a file found.
+#[derive(Debug)]
+pub enum PdfImportFileRead {
+    /// The file needs a password first.
+    Locked {
+        stage: crate::scene::model::pdf_password::Stage,
+        remembered: bool,
+    },
+    /// The pages with their sizes; `remembered` when a password supplied
+    /// earlier opened the file.
+    Pages {
+        pages: Vec<PageThumb>,
+        page_sizes: Vec<String>,
+        remembered: bool,
+    },
+}
+
+/// The pages of a PDFATTACH with the GeoPDF placement that the read found
+/// for each (`None`: the page keeps the placement of the command).
+#[derive(Debug, Clone)]
+pub struct PlacedPdfPages {
+    pub label: String,
+    pub kind: document::entities::UnderlayType,
+    pub path: String,
+    pub pages: Vec<(String, document::EntityType)>,
+    pub placements: Vec<Option<crate::io::geopdf::GeoPlacement>>,
+}
+
+/// What the read of a PDF, DWF or DGN file for the Attach window found.
+#[derive(Debug)]
+pub enum UnderlayAttachRead {
+    /// The file cannot be read: the error.
+    Failed(String),
+    /// A DWF or DGN file that has no sheet or model.
+    NoItems,
+    /// The PDF file needs a password first.
+    Locked {
+        stage: crate::scene::model::pdf_password::Stage,
+        remembered: bool,
+    },
+    /// The pages (PDF), sheets (DWF) or models (DGN), with the size text
+    /// and the sub units per master unit of each; `remembered` when a
+    /// password supplied earlier opened the file.
+    Items {
+        pages: Vec<PageThumb>,
+        sizes: Vec<String>,
+        units: Vec<f64>,
+        remembered: bool,
+    },
 }
 
 pub fn view_import_file<'a>(

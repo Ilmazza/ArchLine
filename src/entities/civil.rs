@@ -419,7 +419,12 @@ fn subassembly(data: &ArchEntityData, handle: u64, document: &document::Document
     };
     for (index, link) in shape.links.iter().enumerate() {
         let codes = shape.link_codes.get(index).map(Vec::as_slice).unwrap_or(&[]);
-        for style in pick(codes, "AECC_ROADWAYLINK_STYLE", 1, 4) {
+        let styles = pick(codes, "AECC_ROADWAYLINK_STYLE", 1, 4);
+        // A code set that names no link style (one without items) still shows the links.
+        if styles.is_empty() {
+            styled(out, Some(ProxyStyle::default()), link.iter().map(|&i| point(i)).collect());
+        }
+        for style in styles {
             styled(out, first_component(style, 0), link.iter().map(|&i| point(i)).collect());
         }
     }
@@ -588,11 +593,63 @@ pub(crate) fn decoded(data: &ArchEntityData, handle: u64, document: &document::D
             subassembly(data, handle, document, &mut out);
         }
         CivilKind::Other if data.dxf_name == "AECC_PIPE" => pipe(data, document, &mut out)?,
+        CivilKind::Other if data.dxf_name == "AECC_STRUCTURE" => structure(handle, document, &mut out)?,
+        CivilKind::Other if data.dxf_name == "AECC_PRESSUREPIPE" => pressure_pipe(data, &mut out)?,
+        CivilKind::Other if matches!(data.dxf_name.as_str(), "AECC_FITTING" | "AECC_APPURTENANCE") => pressure_part(data, &mut out)?,
         CivilKind::Other if data.dxf_name == "AECC_FEATURE_LINE" => feature_line(data, handle, document, &mut out)?,
         CivilKind::Other if data.dxf_name == "AECC_COGO_POINT" => cogo_point(data, document, &mut out)?,
+        CivilKind::Other if data.dxf_name == "AECC_GRAPH_SECTION_VIEW" => section_view(data, &mut out)?,
+        CivilKind::Parcel => parcel(data, document, &mut out)?,
+        CivilKind::Other if data.dxf_name == "AECC_PARCEL_SEGMENT" => lot_line(handle, document, &mut out)?,
         _ => return None,
     }
     Some(out)
+}
+
+/// A parcel without a drawn cache: the boundary of its face in its site's topology.
+fn parcel(data: &ArchEntityData, document: &document::Document, out: &mut Decoded) -> Option<()> {
+    let (_, face) = data.parcel_face()?;
+    let site = data.parcel_site()?;
+    // The site's container: the topology record that refers to the site.
+    let topology = document.objects.values().find_map(|o| match o {
+        ObjectType::Arch(a) if a.decode().handles.contains(&site) => a.topology(),
+        _ => None,
+    })?;
+    let components = style_components(document, &data.decode().handles, "AECC_PARCEL_STYLE");
+    let style = component(document, components.as_deref(), 0).or(Some(ProxyStyle::default()));
+    for run in topology.face_polylines(face) {
+        styled(out, style, run.into_iter().map(|p| [p.x, p.y, 0.0]).collect());
+    }
+    Some(())
+}
+
+/// A lot line without a drawn cache: its edge in its site's topology.
+fn lot_line(handle: u64, document: &document::Document, out: &mut Decoded) -> Option<()> {
+    let (topology, index) = document.objects.values().find_map(|o| match o {
+        ObjectType::Arch(a) => {
+            let members = a.site_members();
+            let index = members.iter().position(|h| *h == handle)?;
+            // Members name the edges in order only when they match one to one.
+            Some((a.topology().filter(|t| t.edges.len() == members.len())?, index))
+        }
+        _ => None,
+    })?;
+    let points = topology.edge_points(index).into_iter().map(|p| [p.x, p.y, p.z]).collect();
+    styled(out, Some(ProxyStyle::default()), points);
+    Some(())
+}
+
+/// A section view without a drawn cache: its frame.
+// ponytail: frame only; draw the grid, axes and sections from its style once views are sampled.
+fn section_view(data: &ArchEntityData, out: &mut Decoded) -> Option<()> {
+    let f = data.section_view_frame()?;
+    let at = |offset: f64, elevation: f64| {
+        let p = f.to_drawing(offset, elevation);
+        [p.x, p.y, 0.0]
+    };
+    let (o0, o1, e0, e1) = (f.offset_min, f.offset_max, f.elevation_min, f.elevation_max);
+    styled(out, Some(ProxyStyle::default()), vec![at(o0, e0), at(o1, e0), at(o1, e1), at(o0, e1), at(o0, e0)]);
+    Some(())
 }
 
 /// Stations as Civil 3D shows them along `alignment`: past a station
@@ -633,21 +690,81 @@ fn cogo_point(data: &ArchEntityData, document: &document::Document, out: &mut De
     Some(())
 }
 
-/// Number and position of a selected COGO point.
+/// The Properties field of a COGO point's name, which the codec's point database keeps.
+pub(crate) const COGO_POINT_NAME: &str = "ext_civil_point_name";
+
+/// Number, name, description and position of a selected COGO point.
 pub(crate) fn properties(entity: &EntityType, document: &document::Document) -> Vec<crate::scene::model::object::PropSection> {
     use crate::entities::common::ro_prop;
     let EntityType::Extended(e) = entity else { return Vec::new() };
     let ExtendedEntityData::Arch(data) = &e.data else { return Vec::new() };
-    let Some(point) = cogo_point_of(data, document) else { return Vec::new() };
+    let Some(point) = cogo_point_of(data, document) else { return other_properties(data, document) };
     vec![crate::scene::model::object::PropSection {
         title: crate::t!("Class").into_owned(),
         props: vec![
             ro_prop(crate::t!("Point Number").as_ref(), "ext_civil_point_number", point.number.to_string()),
+            crate::scene::model::object::Property {
+                label: crate::t!("Name").into_owned(),
+                field: COGO_POINT_NAME,
+                value: crate::scene::model::object::PropValue::PlainText(point.name.clone().unwrap_or_default()),
+            },
+            ro_prop(crate::t!("Description").as_ref(), "ext_civil_description", point.description.clone().unwrap_or_default()),
             ro_prop(crate::t!("Easting").as_ref(), "ext_civil_easting", format!("{:.4}", point.position.x)),
             ro_prop(crate::t!("Northing").as_ref(), "ext_civil_northing", format!("{:.4}", point.position.y)),
             ro_prop(crate::t!("Elevation").as_ref(), "ext_civil_elevation", format!("{:.4}", point.position.z)),
         ],
     }]
+}
+
+/// Read-only rows of the civil records the codec names: sample lines, view frames, match
+/// lines, survey figures and networks, superelevation views.
+fn other_properties(data: &ArchEntityData, document: &document::Document) -> Vec<crate::scene::model::object::PropSection> {
+    use crate::entities::common::ro_prop;
+    // The name of the civil record `h` (its third text, an alignment's fourth).
+    let name_of = |h: u64| match document.get_entity(Handle::new(h)) {
+        Some(EntityType::Extended(x)) => match &x.data {
+            ExtendedEntityData::Arch(a) => a.alignment_name().or_else(|| a.decode().strings.get(2).cloned()).unwrap_or_default(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    let row = |label: &str, field: &'static str, value: String| ro_prop(crate::t!(label).as_ref(), field, value);
+    let rows = match data.dxf_name.as_str() {
+        "AECC_SAMPLE_LINE" => vec![
+            row("Name", "ext_civil_name", data.decode().strings.get(2).cloned().unwrap_or_default()),
+            row("Station", "ext_civil_station", data.sample_line_station().map(|s| format!("{s:.3}")).unwrap_or_default()),
+        ],
+        "AECC_VIEWFRAME" => match data.view_frame() {
+            Some(f) => vec![
+                row("Name", "ext_civil_name", f.name),
+                row("Match line before", "ext_civil_before", name_of(f.match_line_before)),
+                row("Match line after", "ext_civil_after", name_of(f.match_line_after)),
+            ],
+            None => Vec::new(),
+        },
+        "AECC_MATCHLINE" => match data.match_line() {
+            Some(m) => vec![
+                row("Name", "ext_civil_name", m.name),
+                row("View frame before", "ext_civil_before", name_of(m.view_frame_before)),
+                row("View frame after", "ext_civil_after", name_of(m.view_frame_after)),
+            ],
+            None => Vec::new(),
+        },
+        "AECC_SVFIGURE" => match data.survey_figure() {
+            Some(f) => vec![row("Name", "ext_civil_name", f.name), row("Site", "ext_civil_site", f.site)],
+            None => Vec::new(),
+        },
+        "AECC_SVNETWORK" => data.survey_network_name().map(|n| vec![row("Name", "ext_civil_name", n)]).unwrap_or_default(),
+        "AECC_SUPERELEVATION_DIAGRAM_VIEW" => match data.superelevation_view() {
+            Some(v) => vec![row("Name", "ext_civil_name", v.name), row("Alignment", "ext_civil_alignment", name_of(v.alignment))],
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    vec![crate::scene::model::object::PropSection { title: crate::t!("Class").into_owned(), props: rows }]
 }
 
 fn shown_stations(alignment: Option<&ArchEntityData>) -> impl Fn(f64) -> f64 {
@@ -671,6 +788,9 @@ fn line(out: &mut Decoded, points: Vec<[f64; 3]>) {
 struct LabelStyle {
     layer: Option<u32>,
     components: Vec<LabelText>,
+    /// The text color of each component (by block when the style leaves it to the
+    /// defaults; none at all for a style drawn component by component).
+    colors: Vec<ProxyColor>,
     /// `(block record handle, plotted size)` of each tick component.
     ticks: Vec<(u64, f64)>,
     /// `(plotted length, angle to the anchor's direction)` of each line
@@ -778,18 +898,27 @@ fn collector(document: &document::Document, style: &ArchObject) -> LabelStyle {
             seen.push(**h);
             fresh
         })
-        .filter_map(|h| object_arch(document, *h)?.label_text())
+        .filter_map(|h| {
+            let o = object_arch(document, *h)?;
+            let color = match o.label_text_component().and_then(|c| c.text_color) {
+                Some(document::types::Color::Index(i)) => ProxyColor::Aci(i),
+                Some(document::types::Color::Rgb { r, g, b }) => ProxyColor::Rgb(r, g, b),
+                Some(document::types::Color::ByLayer) => ProxyColor::ByLayer,
+                _ => ProxyColor::ByBlock,
+            };
+            Some((o.label_text()?, color))
+        })
         .collect::<Vec<_>>();
     // A component whose height is not read takes its sibling's.
-    let sibling = components.iter().find_map(|c| c.height);
-    let components = components
+    let sibling = components.iter().find_map(|c| c.0.height);
+    let (components, colors): (Vec<LabelText>, Vec<ProxyColor>) = components
         .into_iter()
-        .filter(|c| c.visible)
-        .map(|mut c| {
+        .filter(|c| c.0.visible)
+        .map(|(mut c, color)| {
             c.height = c.height.or(sibling);
-            c
+            (c, color)
         })
-        .collect();
+        .unzip();
     let mut seen = Vec::new();
     let ticks = handles
         .iter()
@@ -821,7 +950,7 @@ fn collector(document: &document::Document, style: &ArchObject) -> LabelStyle {
         .filter_map(|h| object_arch(document, *h))
         .filter(|o| o.dxf_name == "AECC_LABEL_RADIAL_LINE_STYLE" && o.label_component_visible())
         .count();
-    LabelStyle { layer, components, ticks, lines, shown_lines }
+    LabelStyle { layer, components, colors, ticks, lines, shown_lines }
 }
 
 /// Stroke font of Civil 3D label text: the drawing's Standard text style
@@ -921,7 +1050,7 @@ fn place(
 ) {
     let scale = drawing_scale(document);
     let (fs, fc) = frame.sin_cos();
-    for component in &style.components {
+    for (k, component) in style.components.iter().enumerate() {
         let Some(lines) = component_lines(component, value) else {
             continue;
         };
@@ -965,6 +1094,7 @@ fn place(
                 font: label_font(document),
                 style: ProxyStyle {
                     layer: style.layer,
+                    color: style.colors.get(k).copied().unwrap_or(ProxyColor::ByBlock),
                     ..ProxyStyle::default()
                 },
                 align: [column, 1.0],
@@ -1162,12 +1292,21 @@ fn pipe(data: &ArchEntityData, document: &document::Document, out: &mut Decoded)
     let (a, b) = (Vector2::new(a3.x, a3.y), Vector2::new(b3.x, b3.y));
     let handles = data.decode().handles;
     let size = part_size(document, &handles);
-    let inner = size.get("PipeInnerDiameter").or_else(|| size.get("BodyGeometry_Diameter")).copied()?;
-    let outer = inner + 2.0 * size.get("WallThickness").copied().unwrap_or(0.0);
     let u = unit2(b - a)?;
     let normal = Vector2::new(-u.y, u.x);
     let components = style_components(document, &handles, "AECC_PIPE_STYLE");
     let structures = pipe_structures(document, &handles);
+    let Some(inner) = size.get("PipeInnerDiameter").or_else(|| size.get("BodyGeometry_Diameter")).copied() else {
+        // A part definition whose sizes do not read: one line along the pipe, styled as
+        // its walls (a style often hides the centerline).
+        let style = component(document, components.as_deref(), PIPE_OUTSIDE_WALLS)
+            .or_else(|| component(document, components.as_deref(), PIPE_CENTERLINE));
+        for (p, q) in outside_footprints(a, b, &structures) {
+            styled(out, style, vec![[p.x, p.y, 0.0], [q.x, q.y, 0.0]]);
+        }
+        return Some(());
+    };
+    let outer = inner + 2.0 * size.get("WallThickness").copied().unwrap_or(0.0);
     let inside_any = |p: Vector2| structures.iter().any(|f| f.contains(p));
     let mut draw = |index: usize, offsets: &[f64]| {
         let style = component(document, components.as_deref(), index);
@@ -1186,6 +1325,53 @@ fn pipe(data: &ArchEntityData, document: &document::Document, out: &mut Decoded)
             let (p, q) = (end + normal * (outer / 2.0), end - normal * (outer / 2.0));
             styled(out, style, vec![[p.x, p.y, 0.0], [q.x, q.y, 0.0]]);
         }
+    }
+    Some(())
+}
+
+/// A structure without a drawn cache: its footprint in plan.
+fn structure(handle: u64, document: &document::Document, out: &mut Decoded) -> Option<()> {
+    let points = match structure_footprint(document, handle)? {
+        Footprint::Circle(c, r) => (0..=48)
+            .map(|k| {
+                let t = std::f64::consts::TAU * k as f64 / 48.0;
+                [c.x + r * t.cos(), c.y + r * t.sin(), 0.0]
+            })
+            .collect(),
+        Footprint::Box(lo, hi) => vec![[lo.x, lo.y, 0.0], [hi.x, lo.y, 0.0], [hi.x, hi.y, 0.0], [lo.x, hi.y, 0.0], [lo.x, lo.y, 0.0]],
+    };
+    styled(out, Some(ProxyStyle::default()), points);
+    Some(())
+}
+
+/// A pressure pipe without a drawn cache: its centerline, straight or curved.
+fn pressure_pipe(data: &ArchEntityData, out: &mut Decoded) -> Option<()> {
+    let pipe = data.pressure_pipe()?;
+    let (a, b) = (pipe.start, pipe.end);
+    let points = match ocs_geom::geom2d::BulgeArc::from_bulge([a.x, a.y], [b.x, b.y], pipe.bulge) {
+        Some(arc) => {
+            let n = ((arc.sweep.abs() / std::f64::consts::TAU * 64.0).ceil() as usize).max(2);
+            (0..=n)
+                .map(|k| {
+                    let f = k as f64 / n as f64;
+                    let t = arc.start_angle + arc.sweep * f;
+                    [arc.center[0] + arc.radius * t.cos(), arc.center[1] + arc.radius * t.sin(), a.z + (b.z - a.z) * f]
+                })
+                .collect()
+        }
+        None => vec![[a.x, a.y, a.z], [b.x, b.y, b.z]],
+    };
+    styled(out, Some(ProxyStyle::default()), points);
+    Some(())
+}
+
+/// A fitting or appurtenance without a drawn cache: a leg from its middle to each port.
+fn pressure_part(data: &ArchEntityData, out: &mut Decoded) -> Option<()> {
+    let ports = data.pressure_ports().filter(|p| !p.is_empty())?;
+    let n = ports.len() as f64;
+    let mid = ports.iter().fold([0.0; 3], |m, p| [m[0] + p.position.x / n, m[1] + p.position.y / n, m[2] + p.position.z / n]);
+    for p in &ports {
+        styled(out, Some(ProxyStyle::default()), vec![mid, [p.position.x, p.position.y, p.position.z]]);
     }
     Some(())
 }
@@ -1511,7 +1697,7 @@ fn label_group(data: &ArchEntityData, handle: u64, document: &document::Document
                     // Anchored components sit at the piece's start, the rest
                     // at its middle.
                     let x = if component.anchor_point.is_some() { at(start) } else { at(start + length / 2.0) };
-                    let single = LabelStyle { layer: style.layer, components: vec![component.clone()], ticks: Vec::new(), lines: Vec::new(), shown_lines: 0 };
+                    let single = LabelStyle { layer: style.layer, components: vec![component.clone()], colors: Vec::new(), ticks: Vec::new(), lines: Vec::new(), shown_lines: 0 };
                     place(out, document, &single, Vector2::new(x, slot.top - slot.height / 2.0), 0.0, &value);
                 }
             }
@@ -1767,6 +1953,7 @@ fn label_group(data: &ArchEntityData, handle: u64, document: &document::Document
                             let single = LabelStyle {
                                 layer: style.layer,
                                 components: vec![component.clone()],
+                                colors: Vec::new(),
                                 ticks: Vec::new(),
                                 lines: Vec::new(),
                                 shown_lines: 0,
@@ -1904,6 +2091,7 @@ fn band_texts(
         let single = LabelStyle {
             layer: style.layer,
             components: vec![text.clone()],
+            colors: Vec::new(),
             ticks: Vec::new(),
             lines: Vec::new(),
             shown_lines: 0,

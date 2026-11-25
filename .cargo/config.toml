@@ -25,13 +25,16 @@ rustflags = [
     "-Clink-arg=-Wl,--exclude-all-symbols",
 ]
 
+# `crt-static` links the MSVC C runtime into the binaries, so they start on
+# a Windows install without the Visual C++ Redistributable (#3289).
 [target.x86_64-pc-windows-msvc]
 rustflags = [
     "-Clink-arg=/STACK:16777216",
-    # ArchLine: runtime C di Microsoft incorporato (CRT statica), così
-    # l'eseguibile e la DLL delle miniature non chiedono VCRUNTIME140.dll e la
-    # CRT universale a un PC senza il Visual C++ Redistributable (2026-11-08:
-    # installazione pulita fallita su un altro PC).
+    "-Ctarget-feature=+crt-static",
+]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = [
     "-Ctarget-feature=+crt-static",
 ]
 

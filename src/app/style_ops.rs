@@ -1117,6 +1117,17 @@ impl OpenCADStudio {
             .find(|style| style.handle == handle)
     }
 
+    /// The open manager's transaction keeps `handle` as it is now: Close
+    /// restores it and Apply puts it in the undo step.
+    pub(super) fn style_stage_keep_entity(&mut self, tab: usize, handle: Handle) {
+        if let (Some(stage), Some(before)) = (
+            self.style_stage.as_mut(),
+            self.tabs[tab].scene.document.get_entity_arc(handle),
+        ) {
+            stage.entities.entry(handle).or_insert(before);
+        }
+    }
+
     /// Begin a staging transaction for a freshly-opened style manager.
     pub(super) fn style_stage_begin(&mut self) {
         self.begin_style_stage(false);
@@ -1160,24 +1171,6 @@ impl OpenCADStudio {
             return;
         };
         sync_mleaderstyle_dictionary(&mut self.tabs[i].scene.document);
-        // A changed text style carries its new values over to the texts that
-        // follow it, in the same undo step.
-        let doc = &mut self.tabs[i].scene.document;
-        let changed: Vec<(TextStyle, TextStyle)> = doc
-            .text_styles
-            .iter()
-            .filter_map(|new| {
-                let old = stage
-                    .baseline
-                    .text_styles
-                    .iter()
-                    .find(|old| new.handle.is_valid() && old.handle == new.handle)?;
-                (old != new).then(|| (old.clone(), new.clone()))
-            })
-            .collect();
-        for (old, new) in changed {
-            super::text_style_users::update_texts(doc, &old, &new, &mut stage.entities);
-        }
 
         let linetypes = stage.linetypes;
         let edited = self.capture_style_state(linetypes);

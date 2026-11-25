@@ -221,11 +221,9 @@ pub fn text_run_placement_at_scale(
     let eff_backward = resolved_style.is_backward ^ (t.generation_flags & 0x2 != 0);
     let eff_upside = resolved_style.is_upside_down ^ (t.generation_flags & 0x4 != 0);
     let mut width_factor = if eff_backward { -base_wf } else { base_wf };
-    let oblique_angle = if t.oblique_angle.abs() > 1e-9 {
-        t.oblique_angle as f32
-    } else {
-        resolved_style.oblique_angle
-    };
+    // An oblique angle of 0 is the text's own (an upright text of a slanted
+    // style stays upright); only the width factor, never 0, falls back.
+    let oblique_angle = t.oblique_angle as f32;
     let value_for_bounds = resolve_dxf_special_chars(&t.value);
     let mut height = t.height.max(1.0e-9) as f32;
     let mut base_rotation = t.rotation as f32;
@@ -439,12 +437,13 @@ fn properties(t: &Text, text_style_names: &[String]) -> Vec<PropSection> {
                     },
                 },
                 // A style that fixes its height fixes this text's too, so the
-                // value shows but cannot be changed here.
-                crate::entities::common::num_prop(
+                // value shows read-only with a tooltip explaining why.
+                crate::entities::common::text_height_prop(
                     t!("Height").as_ref(),
                     "height",
                     t.height,
-                    !is_aligned && crate::entities::common::style_fixed_height(&t.style).is_none(),
+                    &t.style,
+                    !is_aligned,
                 ),
                 if is_two_point {
                     ro(
@@ -620,7 +619,8 @@ fn apply_grip(t: &mut Text, grip_id: usize, apply: GripApply) {
 }
 
 fn apply_transform(t: &mut Text, tr: &EntityTransform) {
-    crate::scene::view::transform::apply_standard_entity_transform(t, tr, |entity, p1, p2| {
+    let normal = t.normal;
+    crate::scene::view::transform::apply_ocs_entity_transform(t, tr, normal, |entity, p1, p2| {
         crate::scene::view::transform::reflect_xy_point(
             &mut entity.insertion_point.x,
             &mut entity.insertion_point.y,

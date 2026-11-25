@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use kernel::geom2d::{
+use ocs_geom::geom2d::{
     contains, distance_to, inside_spans, intersect, Curve as KernelCurve, Line as KernelLine,
     Ray as KernelRay, Tolerance, Vec2 as KernelVec2, XLine as KernelXLine,
 };
@@ -300,6 +300,40 @@ pub fn island_ring_kept(style: document::entities::HatchStyleType, depth: usize)
 }
 
 impl HatchModel {
+    /// Height of the fill over a boundary vertex (`world_origin`-relative
+    /// XY). The boundary is the fill plane seen from above, so each vertex
+    /// lies at the plane's height over its point. A plane standing on edge
+    /// has no single height there and keeps its origin's; a hatch without a
+    /// plane lies on Z = 0.
+    pub(crate) fn plane_height(&self) -> impl Fn([f32; 2]) -> f32 + Copy {
+        let [base, per_x, per_y] = self.plane_height_terms();
+        move |[x, y]: [f32; 2]| (base + per_x * x as f64 + per_y * y as f64) as f32
+    }
+
+    /// Whether the fill lies on Z = 0 everywhere, where the screen cull
+    /// measures its XY box.
+    pub(crate) fn lies_on_ground(&self) -> bool {
+        self.plane_height_terms() == [0.0; 3]
+    }
+
+    /// `[height at the anchor, slope along X, slope along Y]` of the plane.
+    fn plane_height_terms(&self) -> [f64; 3] {
+        let Some(plane) = self.fill_plane else {
+            return [0.0; 3];
+        };
+        let normal = glam::DVec3::from_array(plane.x_axis)
+            .cross(glam::DVec3::from_array(plane.y_axis))
+            .normalize_or_zero();
+        if normal.z.abs() < 1e-9 {
+            return [plane.origin[2], 0.0, 0.0];
+        }
+        let (per_x, per_y) = (-normal.x / normal.z, -normal.y / normal.z);
+        let base = plane.origin[2]
+            + per_x * (self.world_origin[0] - plane.origin[0])
+            + per_y * (self.world_origin[1] - plane.origin[1]);
+        [base, per_x, per_y]
+    }
+
     /// Apply an entity's resolved opacity to every colour stop. Gradient stop
     /// colours come from the HATCH payload, but transparency remains a common
     /// entity property and must affect both ends equally.
@@ -316,14 +350,14 @@ impl HatchModel {
         &self,
         angle_deg: f32,
         shift: f32,
-    ) -> Option<kernel::geom2d::GradientFrame> {
+    ) -> Option<ocs_geom::geom2d::GradientFrame> {
         let boundary: Vec<[f64; 2]> = self
             .boundary
             .iter()
             .filter(|point| point[0].is_finite() && point[1].is_finite())
             .map(|point| [point[0] as f64, point[1] as f64])
             .collect();
-        kernel::geom2d::gradient_frame(
+        ocs_geom::geom2d::gradient_frame(
             &boundary,
             (angle_deg as f64).to_radians(),
             shift as f64,
@@ -362,7 +396,7 @@ impl HatchModel {
             rings.push(ring);
         }
 
-        let (points, triangles) = kernel::geom2d::triangulate_rings(&rings);
+        let (points, triangles) = ocs_geom::geom2d::triangulate_rings(&rings);
         let vertices = points
             .into_iter()
             .map(|[x, y]| [x as f32, y as f32])
@@ -648,6 +682,98 @@ impl HatchModel {
         }
         segments
     }
+}
+
+impl HatchModel {
+    /// Whether the fill lies level, at one height: its pattern then reads on
+    /// the screen as [`Self::pattern_segments`] lays it out in world XY.
+    pub(crate) fn lies_level(&self) -> bool {
+        self.fill_plane.is_none_or(|plane| {
+            let normal = glam::DVec3::from_array(plane.x_axis)
+                .cross(glam::DVec3::from_array(plane.y_axis))
+                .normalize_or_zero();
+            normal.z.abs() > 1.0 - 1e-9
+        })
+    }
+
+    /// Distance from `point` to the nearest stroke of the pattern, in the
+    /// frame of [`Self::pattern_segments`] (absolute WCS XY) and with its
+    /// line families, taken as if the pattern ran on past the boundary.
+    /// `None` for a fill with no lines to measure: a solid, a gradient, or a
+    /// pattern none of whose families has a spacing.
+    pub(crate) fn pattern_distance(&self, point: [f64; 2]) -> Option<f64> {
+        let HatchPattern::Pattern(families) = &self.pattern else {
+            return None;
+        };
+        let scale = self.scale.max(1e-6) as f64;
+        let angle_offset = self.angle_offset as f64;
+        let (cos_off, sin_off) = (angle_offset.cos(), angle_offset.sin());
+        let mut nearest: Option<f64> = None;
+        for family in families {
+            let angle = (family.angle_deg as f64).to_radians() + angle_offset;
+            let (cos_a, sin_a) = (angle.cos(), angle.sin());
+            let (fdx, fdy) = (family.dx as f64, family.dy as f64);
+            let step = [
+                (fdx * cos_a - fdy * sin_a) * scale,
+                (fdx * sin_a + fdy * cos_a) * scale,
+            ];
+            let step_perp = -step[0] * sin_a + step[1] * cos_a;
+            if step_perp.abs() < 1e-6 {
+                continue; // degenerate spacing
+            }
+            let (fx0, fy0) = (family.x0 as f64, family.y0 as f64);
+            let origin = [
+                self.world_origin[0] + (fx0 * cos_off - fy0 * sin_off) * scale,
+                self.world_origin[1] + (fx0 * sin_off + fy0 * cos_off) * scale,
+            ];
+            let rel = [point[0] - origin[0], point[1] - origin[1]];
+            let across = -rel[0] * sin_a + rel[1] * cos_a;
+            let line = (across / step_perp).round();
+            let period: f64 = family.dashes.iter().map(|d| d.abs() as f64).sum::<f64>() * scale;
+            let distance = if family.dashes.is_empty() || period <= 1e-6 {
+                (across - line * step_perp).abs()
+            } else {
+                // The nearest dash can be on the line to either side when
+                // the cursor sits beside a gap of the nearest line.
+                [line - 1.0, line, line + 1.0]
+                    .into_iter()
+                    .map(|line| {
+                        let along =
+                            (rel[0] - line * step[0]) * cos_a + (rel[1] - line * step[1]) * sin_a;
+                        (across - line * step_perp).hypot(dash_gap(
+                            &family.dashes,
+                            scale,
+                            period,
+                            along,
+                        ))
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            };
+            nearest = Some(nearest.map_or(distance, |nearest| nearest.min(distance)));
+        }
+        nearest
+    }
+}
+
+/// How far the point `along` a dashed pattern line is from the line's nearest
+/// dash or dot; zero on a dash. The dashes repeat every `period` from the
+/// line's base point, as [`HatchModel::pattern_segments`] walks them.
+fn dash_gap(dashes: &[f32], scale: f64, period: f64, along: f64) -> f64 {
+    let phase = along.rem_euclid(period);
+    let mut start = 0.0;
+    let mut gap = f64::INFINITY;
+    for &dash in dashes {
+        let length = dash.abs() as f64 * scale;
+        // A positive entry is a dash, a zero one a dot, a negative one a gap.
+        if dash >= 0.0 {
+            for shift in [-period, 0.0, period] {
+                let (from, to) = (start + shift, start + length + shift);
+                gap = gap.min((from - phase).max(phase - to).max(0.0));
+            }
+        }
+        start += length;
+    }
+    gap
 }
 
 /// Uniform grid over a hatch's boundary edges.

@@ -8,7 +8,7 @@ use std::iter;
 
 use document::{Document, Handle};
 use glam::DVec3;
-use kernel::geom2d::{contains, distance_to, Tolerance};
+use ocs_geom::geom2d::{contains, distance_to, Tolerance};
 use rustc_hash::FxHashMap;
 
 use crate::command::{CadCommand, CmdOption, CmdResult, InputKind};
@@ -461,7 +461,7 @@ pub(crate) mod test_support {
     use crate::scene::Scene;
     use document::entities::{LwPolyline, LwVertex};
     use document::{EntityType, Vector3};
-    use kernel::geom2d::signed_area;
+    use ocs_geom::geom2d::signed_area;
 
     pub(crate) const TOL: f64 = 1e-6;
     pub(crate) const M: DrawingUnit = DrawingUnit::Metri;

@@ -373,17 +373,17 @@ impl MLeaderCommand {
                 document::entities::mtext::AttachmentPoint::TopCenter
                 | document::entities::mtext::AttachmentPoint::MiddleCenter
                 | document::entities::mtext::AttachmentPoint::BottomCenter => (
-                    document::entities::multileader::TextAttachmentPointType::Center,
+                    document::entities::multileader::TextAttachmentPointType::TopCenter,
                     document::entities::TextAlignmentType::Center,
                 ),
                 document::entities::mtext::AttachmentPoint::TopRight
                 | document::entities::mtext::AttachmentPoint::MiddleRight
                 | document::entities::mtext::AttachmentPoint::BottomRight => (
-                    document::entities::multileader::TextAttachmentPointType::Right,
+                    document::entities::multileader::TextAttachmentPointType::TopRight,
                     document::entities::TextAlignmentType::Right,
                 ),
                 _ => (
-                    document::entities::multileader::TextAttachmentPointType::Left,
+                    document::entities::multileader::TextAttachmentPointType::TopLeft,
                     document::entities::TextAlignmentType::Left,
                 ),
             };
@@ -473,6 +473,10 @@ impl MLeaderCommand {
 impl CadCommand for MLeaderCommand {
     fn name(&self) -> &'static str {
         "MLEADER"
+    }
+
+    fn has_first_point(&self) -> bool {
+        !self.verts.is_empty()
     }
 
     /// The leader points refuse with "Invalid Input."; content first's text
@@ -1203,11 +1207,12 @@ fn place_block_content(
         return;
     };
     let dir = root.direction;
+    // The block sits one landing gap past the landing's end.
     let landing = if ml.enable_landing {
         root.landing_distance
     } else {
         0.0
-    };
+    } + ml.context.landing_gap.max(0.0);
     let factor = if ml.context.scale_factor.abs() > 1.0e-12 {
         ml.context.scale_factor
     } else {
@@ -1399,8 +1404,6 @@ fn preview_wire(pts: &[Vec3], arrow_size: f32) -> WireModel {
     WireModel {
         bg_adapt: None,
         point_marker: None,
-        taper_widths: Vec::new(),
-        pattern_stations: Vec::new(),
         world_width: 0.0,
         depth_override: None,
         display_visible: true,
@@ -1410,27 +1413,27 @@ fn preview_wire(pts: &[Vec3], arrow_size: f32) -> WireModel {
         fill_is_2d_solid: false,
         solid_normal: None,
         render_instance: None,
-        pick_tris: Vec::new(),
-        pick_tris_low: Vec::new(),
         dash_from_start: false,
-        text_verts: Vec::new(),
         name: "mleader_preview".into(),
-        points,
-        points_low: Vec::new(),
         color: WireModel::CYAN,
         selected: false,
         pattern_length: 0.0,
         pattern: [0.0; 8],
         line_weight_px: 1.0,
-        snap_pts: vec![],
-        tangent_geoms: vec![],
         aci: 0,
-        key_vertices: vec![],
         aabb: WireModel::UNBOUNDED_AABB,
         plinegen: true,
-        fill_tris: vec![],
-        fill_tris_low: Vec::new(),
-
+        geom: std::sync::Arc::new(crate::scene::WireGeom {
+            taper_widths: Vec::new(),
+            pattern_stations: Vec::new(),
+            text_verts: Vec::new(),
+            points,
+            points_low: Default::default(),
+            snap_pts: vec![],
+            tangent_geoms: vec![],
+            key_vertices: vec![],
+            ..crate::scene::WireGeom::default()
+        }),
         ..Default::default()
     }
 }

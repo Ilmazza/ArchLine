@@ -33,6 +33,9 @@ mod dim_line_color_roundtrip;
 #[path = "entity_transform_regression.rs"]
 mod entity_transform_regression;
 
+#[path = "entity_roundtrip_sweep.rs"]
+mod entity_roundtrip_sweep;
+
 #[path = "explode_regression.rs"]
 mod explode_regression;
 
@@ -60,8 +63,14 @@ mod pdf_export_images_check;
 #[path = "pdf_export_text_check.rs"]
 mod pdf_export_text_check;
 
+#[path = "pdf_page_tree_cycle.rs"]
+mod pdf_page_tree_cycle;
+
 #[path = "presspull_curved_boundary.rs"]
 mod presspull_curved_boundary;
+
+#[path = "scale_list_nan.rs"]
+mod scale_list_nan;
 
 #[path = "section_plane_roundtrip.rs"]
 mod section_plane_roundtrip;

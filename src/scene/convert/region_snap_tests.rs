@@ -129,7 +129,7 @@ fn region_snap_insert_keeps_boundary_wires_hidden() {
 use document::{Document, EntityType, Handle};
 use glam::{DVec3, Mat4, Vec3};
 use iced::{Point, Rectangle};
-use kernel::geom2d::{Circle, Curve, Line};
+use ocs_geom::geom2d::{Circle, Curve, Line};
 
 use crate::entities::transform::WorkingPlane;
 use crate::scene::model::{presspull_model::region_from_loops, wire_model::WireModel};
@@ -179,13 +179,13 @@ fn native_region_binary_without_wires_is_pickable_at_circular_boundary() {
             radius: 5.0,
         })],
     ];
-    let body = kernel::brep::planar_region(
-        kernel::space::Plane::from_axes([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    let body = ocs_solid::model::planar_region(
+        ocs_geom::space::Plane::from_axes([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
         &loops,
     )
     .unwrap();
     let mut sat = SatDocument::new();
-    ocs_acis::append(&body, &mut sat).unwrap();
+    ocs_solid::append(&body, &mut sat).unwrap();
     let parsed = SatDocument::parse(&sat.to_sat_string()).unwrap();
     let mut region = Region::new();
     region.acis_data = AcisData {
@@ -307,7 +307,7 @@ fn assert_region_boundary_clicks(entity: &EntityType) {
     }
 }
 
-fn click_at<W: WireSource + ?Sized>(wires: &W, point: DVec3) -> Option<&str> {
+fn click_at<W: WireSource + Sync + ?Sized>(wires: &W, point: DVec3) -> Option<&str> {
     crate::scene::pick::hit_test::click_hit(
         Point::new(500.0 + point.x as f32 * 10.0, 500.0 - point.y as f32 * 10.0),
         wires,
@@ -429,9 +429,11 @@ fn snap<W: WireSource + ?Sized>(
     )
 }
 
+#[track_caller]
 fn assert_snap(wires: &[WireModel], kind: SnapType, point: DVec3, from: Option<DVec3>) {
-    let hit =
-        snap(wires, kind, point, from).unwrap_or_else(|| panic!("missing {kind:?} at {point:?}"));
+    let Some(hit) = snap(wires, kind, point, from) else {
+        panic!("missing {kind:?} at {point:?}");
+    };
     assert_eq!(hit.snap_type, kind);
     assert!(
         hit.world.distance(point) < 1e-6,
@@ -536,7 +538,7 @@ fn region_snap_tilted_plane_keeps_world_coordinates() {
 
 #[test]
 fn region_snap_arcs_ellipses_and_splines_reuse_curve_modes() {
-    use kernel::geom2d::{Arc, Ellipse, EllipseArc, NurbsCurve};
+    use ocs_geom::geom2d::{Arc, Ellipse, EllipseArc, NurbsCurve};
     let arc = vec![
         Curve::Arc(Arc {
             centre: [0.0, 0.0],

@@ -1,6 +1,6 @@
 [package]
 name = "OpenCADStudio"
-version = "2026.46.0"
+version = "2026.47.0"
 edition = "2021"
 build = "build.rs"
 default-run = "ArchLine"
@@ -10,14 +10,21 @@ autotests = false
 name = "ArchLine"
 path = "src/main.rs"
 
+[features]
+# Opt-in release audit helpers; has no effect in the application executable.
+performance-audit = []
+
 [workspace]
 members = [
-    "crates/ocs_acis",
+    "crates/ocs_solid",
     "crates/ocs_plugin_api",
     "crates/ocs_save",
     "crates/ocs_web_worker",
     "crates/dwg-thumbnailer",
     "crates/dwg-thumbnailer-win",
+    "crates/step-export",
+    "crates/ocs_geom",
+    "crates/ocs_constraints",
 ]
 
 [target.'cfg(windows)'.build-dependencies]
@@ -43,10 +50,21 @@ clap = { version = "4", features = ["derive", "string"] }
 env_logger = "0.11"
 log = "0.4"
 svgtypes = "0.15.3"
-document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "ae40a59", features = ["serde"] }
-kernel = { package = "opencadkernel", git = "https://github.com/HakanSeven12/opencadkernel.git", rev = "353ffb2", features = ["brep", "offset"] }
-ocs_acis = { path = "crates/ocs_acis" }
-kernel-constraints = { package = "opencadkernel-constraints", git = "https://github.com/HakanSeven12/opencadkernel.git", rev = "353ffb2" }
+document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "663bc3a1a2075f939eadafd7fb16683de39a473f", features = ["serde"] }
+# 2D curve algebra, the B-rep model and the constraint solver (from
+# opencadkernel); the operations on solids are Solidcore's.
+ocs_geom = { path = "crates/ocs_geom" }
+ocs_constraints = { path = "crates/ocs_constraints" }
+solidcore = { git = "https://github.com/tangency-labs/solidcore.git", rev = "e261b7d" }
+solidcore-ops = { git = "https://github.com/tangency-labs/solidcore.git", rev = "e261b7d" }
+solidcore-convert = { git = "https://github.com/tangency-labs/solidcore.git", rev = "e261b7d" }
+solidcore-tess = { git = "https://github.com/tangency-labs/solidcore.git", rev = "e261b7d" }
+solidcore-step = { git = "https://github.com/tangency-labs/solidcore.git", rev = "e261b7d" }
+ocs_solid = { path = "crates/ocs_solid" }
+# Solidcore's record model (B-rep, STEP exchange structure); the STEP writer
+# is vendored with OCS changes (Apache-2.0; see crates/step-export/VENDORED.md).
+solidcore-record = { git = "https://github.com/tangency-labs/solidcore.git", rev = "e261b7d" }
+step-export = { path = "crates/step-export" }
 graph = { package = "opencadgraph", git = "https://github.com/HakanSeven12/opencadgraph.git", rev = "5e4dc20" }
 dwg-thumbnailer = { path = "crates/dwg-thumbnailer" }
 # Shared SAVE serialization dispatch + web-worker wire format: one
@@ -58,12 +76,11 @@ flate2 = "1"
 # also appear in the IMAGE picker filter (io::pick_image_file) and the web
 # drop filter (io::web_drop::is_image_name).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }
-hayro = "0.7.1"
+hayro = "0.9.0"
 kurbo = "0.13"
-# Pure-Rust CRS resolution and projection for document GEODATA. Keep the
-# embedded EPSG data and WKT parser on the same native/wasm path.
+# Pure-Rust CRS resolution and projection for document GEODATA. The embedded
+# EPSG data runs on native and wasm; the WKT parser is native-only (below).
 proj4rs = { version = "0.3", default-features = false, features = ["crs-definitions", "wasm-strict"] }
-proj4wkt = { version = "0.2", default-features = false, features = ["wasm-strict"] }
 crs-definitions = "0.6"
 # DWF/DWFx packages, their XPS pages and DWF/DGN underlay rasters.
 zip = { version = "8", default-features = false, features = ["deflate"] }
@@ -112,8 +129,7 @@ naga = { version = "27", features = ["wgsl-in"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 libloading = "0.8"
-mimalloc = { version = "0.1", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Printing", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_Globalization", "Win32_Security_Authentication_Identity", "Win32_UI_Controls_Dialogs"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Printing", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_Globalization", "Win32_Security_Authentication_Identity", "Win32_UI_Controls_Dialogs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "settings", "wayland"] }
@@ -130,10 +146,33 @@ block2 = "0.5"
 objc2-foundation = { version = "0.2", features = ["NSArray", "NSURL", "NSString", "NSObject", "NSNotification", "NSThread", "NSEnumerator"] }
 
 [patch.crates-io]
-iced_core = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39" }
-iced_widget = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39" }
+iced_core = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_widget = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+
+# The pinned iced revision plus upstream 478c363df: a mesh clipped out of its
+# layer did not advance the index offset, so every later mesh in that layer
+# was drawn with the wrong indices (stale glyph outlines left across the top
+# of the window by rotated canvas text, #3063), and upstream b54f2c59: the
+# event loop no longer spins on a stale redraw deadline (#3418). Drop when iced
+# is bumped past both.
+[patch."https://github.com/iced-rs/iced.git"]
+iced = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_core = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_debug = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_futures = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_graphics = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_program = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_renderer = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_runtime = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_selector = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_test = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_tiny_skia = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_wgpu = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_widget = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
+iced_winit = { git = "https://github.com/HakanSeven12/iced.git", rev = "7dea84044e22dca45a2934f95c77bc8bb07c4707" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 getrandom = "0.3"
 ocs_plugin_api = { path = "crates/ocs_plugin_api", features = ["host"] }
 bincode = "1.3"
@@ -146,6 +185,9 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 # feature leaves usvg without text shaping, so every <text> was dropped. Named
 # here only to switch the renderer's `svg-text` feature on (wgpu and tiny-skia).
 iced_renderer = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39", features = ["svg-text"] }
+# WKT to PROJ for GEODATA without an EPSG authority. Native-only: on wasm the
+# crate always exports its own `main`, which breaks linking the web app.
+proj4wkt = { version = "0.2", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 ocs_plugin_api = { path = "crates/ocs_plugin_api" }
@@ -303,6 +345,10 @@ name = "step_tokenizer"
 harness = false
 
 [[bench]]
+name = "model_import"
+harness = false
+
+[[bench]]
 name = "properties_selection_aggregation"
 harness = false
 
@@ -407,7 +453,15 @@ name = "block_incremental_perf"
 harness = false
 
 [[bench]]
+name = "layer_refresh_idle"
+harness = false
+
+[[bench]]
 name = "wires_build_visible"
+harness = false
+
+[[bench]]
+name = "wires_rebuild_stages"
 harness = false
 
 [[bench]]
@@ -424,6 +478,22 @@ harness = false
 
 [[bench]]
 name = "cache_memory_budget"
+harness = false
+
+[[bench]]
+name = "wire_model_memory"
+harness = false
+
+[[bench]]
+name = "wire_view_culling"
+harness = false
+
+[[bench]]
+name = "save_batch_memory"
+harness = false
+
+[[bench]]
+name = "polygon_overlay_and_clip"
 harness = false
 
 [[test]]

@@ -45,8 +45,7 @@ impl CrsDefinition {
                 );
             }
         }
-        let proj4 = proj4wkt::wkt_to_projstring(wkt)
-            .map_err(|error| format!("Cannot parse the CRS WKT: {error}"))?;
+        let proj4 = wkt_to_proj4(wkt)?;
         Self::from_parts(None, proj4, Some(wkt.to_string()))
     }
 
@@ -58,8 +57,7 @@ impl CrsDefinition {
         if wkt.is_empty() {
             return Err("The CRS WKT is empty".to_string());
         }
-        let proj4 = proj4wkt::wkt_to_projstring(wkt)
-            .map_err(|error| format!("Cannot parse the CRS WKT: {error}"))?;
+        let proj4 = wkt_to_proj4(wkt)?;
         Self::from_parts(root_epsg_code(wkt), proj4, Some(wkt.to_string()))
     }
 
@@ -568,6 +566,18 @@ fn crs_name(wkt: &str) -> Option<String> {
     Some(rest[..end].trim().to_string()).filter(|name| !name.is_empty())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn wkt_to_proj4(wkt: &str) -> Result<String, String> {
+    proj4wkt::wkt_to_projstring(wkt).map_err(|error| format!("Cannot parse the CRS WKT: {error}"))
+}
+
+/// The WKT parser cannot link into the web build; WKT naming an EPSG
+/// authority still resolves through the embedded registry.
+#[cfg(target_arch = "wasm32")]
+fn wkt_to_proj4(_wkt: &str) -> Result<String, String> {
+    Err("WKT without an EPSG authority is not supported on the web; use an EPSG code".to_string())
+}
+
 /// The EPSG AUTHORITY/ID directly on the root WKT node. A nested GEOGCS
 /// authority (even the common EPSG:4326 fallback) is not the root CRS code.
 fn root_epsg_code(wkt: &str) -> Option<u16> {
@@ -674,12 +684,14 @@ mod tests {
             CrsDefinition::from_text(&definition).unwrap().code(),
             Some(5514)
         );
-        let unaliased = definition
-            .replace(
-                "<Namespace>EPSG Code</Namespace>",
-                "<Namespace>Other</Namespace>",
-            )
-            .replace(r#"type="CoordinateSystem""#, r#"type="Datum""#);
+        let datum_alias =
+            definition.replace(r#"type="CoordinateSystem""#, r#"type="Datum""#);
+        assert_eq!(mapguide_xml_epsg_code(&datum_alias), None);
+        let other_namespace = definition.replace(
+            "<Namespace>EPSG Code</Namespace>",
+            "<Namespace>Other</Namespace>",
+        );
+        assert_eq!(mapguide_xml_epsg_code(&other_namespace), None);
     }
 
     #[test]

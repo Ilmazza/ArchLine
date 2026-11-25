@@ -24,7 +24,7 @@ use document::entities::{BoundaryEdge, BoundaryPath, EntityCommon, Hatch, Polyli
 use document::tables::{AppId, Layer};
 use document::xdata::{ExtendedDataRecord, XDataValue};
 use document::{Document, Color, EntityType, Handle, Vector2, Vector3};
-use kernel::geom2d::signed_area;
+use ocs_geom::geom2d::signed_area;
 
 use super::{
     ACI_GIALLO, ACI_ROSSO, APP_LOCALE, APP_ZONA, LAYER_DEMOLIZIONI, LAYER_LOCALI,
@@ -165,7 +165,7 @@ impl ZoneGeom {
     /// non è nella zona (revisione del 2026-11-05: prima contava solo
     /// `rings[0]`, e una porta nell'isola di una demolizione si detraeva).
     pub fn contains(&self, p: [f64; 2], tol: f64) -> bool {
-        use kernel::geom2d::{contains, distance_to, Tolerance};
+        use ocs_geom::geom2d::{contains, distance_to, Tolerance};
         let tolerance = Tolerance::new(tol);
         let Some((outer, holes)) = self.rings.split_first() else {
             return false;

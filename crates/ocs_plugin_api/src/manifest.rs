@@ -178,7 +178,37 @@
 /// v23 appends `TableOperation::LayoutSetTabOrder`: a plugin sets the order of
 /// the paper-space layout tabs in one undo step. A v22 host cannot decode it,
 /// so a plugin that sends it declares v23.
-pub const API_VERSION: u32 = 23;
+/// Also additive on `PanelDef`: `PanelDef::style` (`PanelStyle::Palette`
+/// default, `PanelStyle::Form` for dialog-like form rendering); older payloads
+/// decode as `PanelStyle::Palette` via `deserialize_panel_style`.
+/// v24 appends `InteractiveCommand::on_undo_step`, the mid-command Ctrl+Z
+/// hook, with the `HostRequest::UndoStep` / `HostResponse::UndoStep` pair. A
+/// v23 runner cannot decode the request, so the host sends it only to plugins
+/// whose manifest declares v24; older plugins keep the document undo.
+/// v25 appends `BuiltinPlugin::tools` / `BuiltinPlugin::call_tool`, typed
+/// operations AI clients call over the automation bridge, with the
+/// `HostRequest::ListTools` / `CallTool` pair. Older runners cannot decode
+/// them, so the host asks only plugins whose manifest declares v25.
+/// v26 appends `TableOperation::CustomPropertiesSet`: a plugin sets the
+/// drawing's custom properties (DWGPROPS Custom) in one undo step. A v25 host
+/// cannot decode it, so a plugin that sends it declares v26.
+/// v27 adds `HostNotification::DocumentChangedDelta` (wire tag 15): the
+/// categorized, exact successor of the v13 `DocumentChangedRegions` boundary
+/// notification — `added` / `modified` / `deleted` entity handle lists plus
+/// the same record tuples, an optional V4 snapshot correlation, and an
+/// explicit `full_refresh_required` flag for boundaries whose incremental
+/// sets the host cannot prove complete. The host routes per endpoint: plugins
+/// reporting v27+ receive the delta INSTEAD OF the Regions notification at
+/// every document boundary (no duplicate stream), while plugins reporting
+/// v26 or older keep their exact legacy Regions streams. A v26 runner cannot
+/// decode tag 15, so the host never sends the variant to it — the
+/// `notification_api_version` gate drops it.
+/// v28 appends `InteractiveCommand::input_kind` and
+/// `InteractiveCommand::on_text_input` (with `InteractiveInputKind`,
+/// `HostRequest::GetInputKind`, `HostResponse::InputKind`, and
+/// `InteractiveEvent::TextInput`) for command-line text prompts; plugins on
+/// v3–v27 remain supported unchanged.
+pub const API_VERSION: u32 = 28;
 
 /// Oldest plugin API major the current host still loads. This keeps previously
 /// compiled cdylibs usable as long as their vtable layout is a prefix of the

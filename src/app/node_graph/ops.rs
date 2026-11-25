@@ -7,6 +7,7 @@
 //! did (in-place edits restored from their snapshots, created objects
 //! erased), so evaluating twice never moves an object twice.
 
+use super::files::{FileContent, FileKind};
 use super::{data, AppHost};
 use crate::command::EntityTransform;
 use crate::scene::model::solid_history;
@@ -15,7 +16,7 @@ use glam::DVec3;
 use graph::ops::{b, l, n, s, v};
 use graph::value::{list, num, number, point, point_value, text};
 use graph::{Eval, NodeId, Spec};
-use kernel::geom2d::{cross, Tolerance};
+use ocs_geom::geom2d::{cross, Tolerance};
 use serde_json::{json, Value};
 
 pub const CATEGORIES: &[&str] = &["Select", "Query", "Create", "Modify", "Model", "Curve"];
@@ -622,7 +623,7 @@ fn placed(origin: DVec3) -> [f64; 16] {
     glam::DMat4::from_translation(origin).to_cols_array()
 }
 
-fn same_plane(a: &kernel::space::Plane, b: &kernel::space::Plane) -> bool {
+fn same_plane(a: &ocs_geom::space::Plane, b: &ocs_geom::space::Plane) -> bool {
     let close = |p: [f64; 3], q: [f64; 3]| p.iter().zip(q).all(|(x, y)| (x - y).abs() <= 1e-9);
     close(a.origin, b.origin) && close(a.x_axis, b.x_axis) && close(a.y_axis, b.y_axis)
 }
@@ -636,7 +637,16 @@ impl AppHost<'_> {
         match spec.name {
             "Read CSV" => {
                 let header = graph::value::boolean(&a[1]).unwrap_or(true);
-                match self.file_path(&text(&a[0])).and_then(|path| std::fs::read_to_string(path).ok()) {
+                let source = self.file_path(&text(&a[0])).and_then(|path| {
+                    match self
+                        .app
+                        .graph_file(self.i, FileKind::Text, path, &mut self.tasks)
+                    {
+                        Some(FileContent::Text(source)) => source,
+                        _ => None,
+                    }
+                });
+                match source {
                     Some(source) => data::csv_outputs(&source, header),
                     None => vec![Value::Null; data::CSV_COLUMNS + 2],
                 }
@@ -781,10 +791,10 @@ impl AppHost<'_> {
             "Revision Cloud" => {
                 let points: Vec<[f64; 3]> = list(&a[0]).iter().filter_map(point).collect();
                 let closed = graph::value::boolean(&a[2]).unwrap_or(true);
-                let curve = kernel::geom2d::Curve::Polyline(kernel::geom2d::Polyline {
+                let curve = ocs_geom::geom2d::Curve::Polyline(ocs_geom::geom2d::Polyline {
                     vertices: points
                         .iter()
-                        .map(|p| kernel::geom2d::PolylineVertex::straight([p[0], p[1]]))
+                        .map(|p| ocs_geom::geom2d::PolylineVertex::straight([p[0], p[1]]))
                         .collect(),
                     closed,
                 });
@@ -932,7 +942,7 @@ impl AppHost<'_> {
                     else {
                         return None;
                     };
-                    Some((plane.origin, kernel::brep::planar_region(plane, &loops)?))
+                    Some((plane.origin, ocs_solid::model::planar_region(plane, &loops)?))
                 });
                 one(match body {
                     Some((origin, body)) => {
@@ -990,23 +1000,23 @@ impl AppHost<'_> {
                 let Some(point) = vec3(&a[1]).filter(|_| width > 0.0 && !path.is_empty()) else {
                     return one(Value::Null);
                 };
-                let command = if spec.name == "Raster Image" {
-                    match crate::io::image_file_size(std::path::PathBuf::from(&path)) {
-                        Ok((_, w, h)) => ImageCommand::new(path, w, h),
-                        Err(_) => return one(Value::Null),
-                    }
+                let kind = if spec.name == "Raster Image" {
+                    FileKind::ImageSize
                 } else {
-                    let name = std::path::Path::new(&path)
-                        .file_name()
-                        .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-                    match std::fs::read(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|bytes| {
-                            crate::io::ole_embed::EmbeddedImage::from_bytes(name, bytes)
-                        }) {
-                        Ok(image) => ImageCommand::new_embedded(image),
-                        Err(_) => return one(Value::Null),
+                    FileKind::Image
+                };
+                let read = self.app.graph_file(
+                    self.i,
+                    kind,
+                    std::path::PathBuf::from(&path),
+                    &mut self.tasks,
+                );
+                let command = match read {
+                    Some(FileContent::ImageSize(Some((w, h)))) => ImageCommand::new(path, w, h),
+                    Some(FileContent::Image(Some(image))) => {
+                        ImageCommand::new_embedded((*image).clone())
                     }
+                    _ => return one(Value::Null),
                 };
                 one(self.drive(Box::new(command), None, &[point, point + DVec3::X * width]))
             }
@@ -1030,7 +1040,9 @@ impl AppHost<'_> {
                     .map(|e| e.common().handle)
                     .collect();
                 let i = self.i;
-                self.app
+                // Without automatic placement the pages are placed at once.
+                let _ = self
+                    .app
                     .attach_pdf_pages(i, "PDFATTACH".into(), kind, &path, pages, false);
                 let added: Vec<Handle> = self
                     .scene()
@@ -1496,7 +1508,7 @@ impl AppHost<'_> {
         self.scene().document.get_entity(handle(value)?)
     }
 
-    fn curve(&self, value: &Value) -> Option<kernel::space::PlanarCurve> {
+    fn curve(&self, value: &Value) -> Option<ocs_geom::space::PlanarCurve> {
         crate::entities::curve::entity_curve(self.entity(value)?)
     }
 
@@ -1654,7 +1666,7 @@ impl AppHost<'_> {
     /// A solid from `body` with `history`, as the solid commands commit one.
     fn solid(
         &mut self,
-        body: kernel::brep::Body,
+        body: ocs_solid::model::Brep,
         history: document::objects::SolidHistoryOperation,
     ) -> Value {
         let Some(sat) = crate::scene::convert::acis_export::solid_to_sat(&body) else {
@@ -1671,7 +1683,7 @@ impl AppHost<'_> {
 
     /// A primitive solid whose history keeps its sizes editable.
     fn primitive(&mut self, history: document::objects::SolidHistoryOperation) -> Value {
-        match ocs_acis::rebuild_body(&history) {
+        match ocs_solid::rebuild_body(&history) {
             Ok(body) => self.solid(body, history),
             Err(_) => Value::Null,
         }

@@ -296,8 +296,10 @@ impl CadCommand for UcsPickCommand {
         self.face
     }
 
+    /// A face pick outlines the face under the cursor instead of the whole
+    /// solid (`refresh_ducs_face_highlight`).
     fn entity_pick_highlights_hover(&self) -> bool {
-        true
+        !self.face
     }
 
     fn on_entity_pick(&mut self, handle: Handle, pt: DVec3) -> CmdResult {
@@ -437,9 +439,9 @@ impl CadCommand for RenameCommand {
                 };
                 Some(CmdResult::NeedPoint)
             }
-            RenameStep::New { ty, old } => {
-                Some(CmdResult::Dispatch(format!("RENAME {ty} {old} {t}")))
-            }
+            RenameStep::New { ty, old } => Some(CmdResult::Dispatch(format!(
+                "RENAME {ty} \"{old}\" \"{t}\""
+            ))),
         }
     }
 
@@ -1830,6 +1832,42 @@ pub enum ShellFaceAction {
     AddAll,
 }
 
+/// One face or edge pick made while collecting a solid edit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FacePick {
+    Add(DVec3),
+    Remove(DVec3),
+    All,
+}
+
+/// What a solid edit does to the faces, edges or body it collected.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SolidEditAction {
+    ExtrudeFaces { height: f64, taper: f64 },
+    MoveFaces { from: DVec3, to: DVec3 },
+    RotateFaces { origin: DVec3, axis: DVec3, angle: f64 },
+    OffsetFaces { distance: f64 },
+    TaperFaces { base: DVec3, toward: DVec3, angle: f64 },
+    DeleteFaces,
+    CopyFaces { from: DVec3, to: DVec3 },
+    ColorFaces(document::types::Color),
+    CopyEdges { from: DVec3, to: DVec3 },
+    ColorEdges(document::types::Color),
+    Imprint { tool: Handle, delete_tool: bool },
+    Separate,
+    Clean,
+    Check,
+}
+
+/// A solid edit on one solid: the faces or edges picked on it, and what to
+/// do with them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolidEditRequest {
+    pub handle: Handle,
+    pub picks: Vec<FacePick>,
+    pub action: SolidEditAction,
+}
+
 impl Default for LoftOptions {
     fn default() -> Self {
         Self {
@@ -2128,7 +2166,7 @@ pub enum CmdResult {
     /// rendering). Ends the command.
     CommitSolid {
         entity: EntityType,
-        solid: Box<kernel::brep::Body>,
+        solid: Box<ocs_solid::model::Brep>,
         history: document::objects::SolidHistoryOperation,
         erase_source: Option<Handle>,
     },
@@ -2245,6 +2283,18 @@ pub enum CmdResult {
     },
     /// Import a page of a file (PDFIMPORT File); ends the command.
     PdfImportFile(crate::modules::insert::pdf_import::PdfFileImport),
+    /// Read a point cloud file off the UI thread and ask for the next
+    /// point: the command continues. If no scan can be read, the host ends
+    /// the command with the reference's two lines when the read ends.
+    ReadPointCloud(std::path::PathBuf),
+    /// Read the PDF file named at the -PDFIMPORT file name prompt off the
+    /// UI thread; the command waits, and the host gives it the read with
+    /// `on_pdf_import_read` when it ends.
+    ReadPdfForImport(String),
+    /// Read the DGN file named at the -DGNIMPORT file name prompt off the
+    /// UI thread; the command waits, and the host gives it the read with
+    /// `on_dgn_import_read` when it ends.
+    ReadDgnForImport(String),
     /// Attach a point cloud: the host creates or reuses its definition,
     /// commits the cloud in one undo step, then ends the command. The
     /// message is the last prompt's echo.
@@ -2852,6 +2902,8 @@ pub enum CmdResult {
         handles: Vec<Handle>,
         distance: f64,
     },
+    /// A surface modelling command's gathered input, carried out by the app.
+    Surfacing(Box<crate::modules::surface::command::SurfaceRequest>),
     /// Resolve a profile, bounded area, or solid face for PRESSPULL.
     PresspullPick {
         handle: Option<Handle>,
@@ -2901,8 +2953,8 @@ pub enum CmdResult {
     /// Round or bevel one or more resolved B-rep edges on a solid.
     SolidEdgeBlend {
         handle: Handle,
-        edges: Vec<kernel::brep::EdgeKey>,
-        base_face: Option<kernel::brep::FaceKey>,
+        edges: Vec<u32>,
+        base_face: Option<u32>,
         value: f64,
         other_value: f64,
         fillet: bool,
@@ -2913,6 +2965,11 @@ pub enum CmdResult {
         actions: Vec<ShellFaceAction>,
         distance: f64,
     },
+    /// Edit faces, edges or the body of one solid; end command.
+    SolidEdit(Box<SolidEditRequest>),
+    /// Draw every edge of these solids, regions and surfaces as curves; end
+    /// command.
+    ExtractEdges(Vec<Handle>),
     SolidSubtract {
         bases: Vec<Handle>,
         cutters: Vec<Handle>,
@@ -2923,13 +2980,13 @@ pub enum CmdResult {
     /// containing that WCS point.
     SliceEntities {
         targets: Vec<Handle>,
-        plane: kernel::space::Plane,
+        plane: ocs_geom::space::Plane,
         keep_point: Option<DVec3>,
     },
     /// Split selected solids or surfaces with one selected analytic sheet.
     SliceSurfaceEntities {
         targets: Vec<Handle>,
-        cutter: Box<kernel::brep::Body>,
+        cutter: Box<ocs_solid::model::Brep>,
         keep_point: Option<DVec3>,
     },
     /// INSERT landed on a block that has AttributeDefinitions.
@@ -3268,6 +3325,19 @@ impl CommandSuggestion {
     }
 }
 
+/// The path a command is picking objects with; see
+/// [`CadCommand::selection_path`].
+pub struct SelectionPath {
+    /// Vertices placed so far, in drawing coordinates.
+    pub points: Vec<[f64; 2]>,
+    /// A polygon (closed) rather than a fence.
+    pub closed: bool,
+    /// Also catch what crosses the edge, not only what lies inside.
+    pub crossing: bool,
+    /// Picked with no command running, from a clicked box.
+    pub implied: bool,
+}
+
 pub trait CadCommand: Send {
     /// The table cell this command edits (table, row, column): Tab and
     /// Shift+Tab move its editor to the next or previous cell.
@@ -3280,6 +3350,11 @@ pub trait CadCommand: Send {
     }
     fn nested_copy_bind_setting(&self) -> Option<bool> {
         None
+    }
+    /// The command has taken its first point: MLEADER asks for the
+    /// annotation scale then, not when it starts.
+    fn has_first_point(&self) -> bool {
+        false
     }
     /// Symbol localization is committed together with the extracted entities.
     fn nested_copy_symbol_names(&self) -> Option<&document::nested_copy::NestedCopySymbolNames> {
@@ -3536,6 +3611,34 @@ pub trait CadCommand: Send {
         None
     }
 
+    /// The command waits for a read that it asked for (it reads no input
+    /// until then): a script line or a typed line keeps its remaining
+    /// answers, as at a PAUSE, and the host feeds them when the read ends.
+    fn waits_for_read(&self) -> bool {
+        false
+    }
+
+    /// The end of a read asked for with `CmdResult::ReadPdfForImport`:
+    /// `None` when the command does not wait for that file.
+    fn on_pdf_import_read(
+        &mut self,
+        _path: &str,
+        _read: crate::modules::insert::pdf_import::PdfPromptRead,
+    ) -> Option<CmdResult> {
+        None
+    }
+
+    /// The end of a read asked for with `CmdResult::ReadDgnForImport`: the
+    /// file's models or the error. `None` when the command does not wait
+    /// for that file.
+    fn on_dgn_import_read(
+        &mut self,
+        _path: &str,
+        _read: Result<Vec<String>, String>,
+    ) -> Option<CmdResult> {
+        None
+    }
+
     /// Called when a modal dialog is submitted or cancelled.
     fn on_dialog_response(
         &mut self,
@@ -3667,6 +3770,13 @@ pub trait CadCommand: Send {
         _crossing: bool,
         _candidate_handles: &[Handle],
     ) -> Option<Vec<WireModel>> {
+        None
+    }
+
+    /// An object pick that landed on nothing, at `pt`. `Some` takes the click
+    /// (TRIM and EXTEND start a fence there); `None` leaves it to the drag
+    /// selection box or the missed-pick message.
+    fn on_empty_pick(&mut self, _pt: DVec3) -> Option<CmdResult> {
         None
     }
 
@@ -3887,6 +3997,13 @@ pub trait CadCommand: Send {
         false
     }
 
+    /// A Fence / WPolygon / CPolygon being picked: its placed vertices, so
+    /// what the path would catch with the cursor as its next vertex can be
+    /// highlighted before Enter applies it.
+    fn selection_path(&self) -> Option<SelectionPath> {
+        None
+    }
+
     /// Enable a lightweight hover pick while gathering entities. Commands can
     /// return geometry restyled with their pending operation without changing
     /// the document.
@@ -4092,9 +4209,24 @@ pub trait CadCommand: Send {
         None
     }
 
+    /// The placement ghost of an XATTACH whose reference was read off the
+    /// UI thread: the reference's wires and its unit scale. Default: ignored.
+    fn on_xref_preview(&mut self, _wires: Vec<WireModel>, _unit: f64) {}
+
     /// The block reference an ATTEDIT pick has resolved to, awaiting the
     /// attribute editor dialog; else None.
     fn attedit_pending_handle(&self) -> Option<document::Handle> {
+        None
+    }
+
+    /// An EATTEDIT / ATTEDIT block pick: the window it opens and the block
+    /// an open window is on (Select block).
+    fn attedit_mode(
+        &self,
+    ) -> Option<(
+        crate::modules::draw::modify::attedit::AtteditKind,
+        Option<document::Handle>,
+    )> {
         None
     }
 

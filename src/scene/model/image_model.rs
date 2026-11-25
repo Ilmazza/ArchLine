@@ -71,9 +71,9 @@ fn clip_triangles_px(img: &document::entities::RasterImage) -> Vec<[f64; 2]> {
     };
     // Inside mode shows the image with the boundary cut out.
     let (points, triangles) = if img.clip_boundary.clip_mode == ClipMode::Inside {
-        kernel::geom2d::triangulate(&[[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], &[poly])
+        ocs_geom::geom2d::triangulate(&[[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], &[poly])
     } else {
-        kernel::geom2d::triangulate(&poly, &[])
+        ocs_geom::geom2d::triangulate(&poly, &[])
     };
     let tris: Vec<[f64; 2]> = triangles
         .into_iter()
@@ -89,6 +89,12 @@ fn clip_triangles_px(img: &document::entities::RasterImage) -> Vec<[f64; 2]> {
 #[derive(Clone, Debug)]
 pub struct ImageModel {
     pub render_instance: Option<super::instance_model::RenderInstance>,
+    /// The drawing entity this model serves, stamped by the gather that walks
+    /// with real handles (a seed can run before the handle is assigned). A
+    /// gathered cached list matches its entries to a reseeded raster by this,
+    /// so the fresh pixels are spliced in place instead of re-walking the
+    /// drawing for a rebuild.
+    pub entity: Option<document::Handle>,
     /// Original file path (used for reload / display in properties).
     pub file_path: String,
     /// RGBA8 pixel data in row-major order. Arc-wrapped so cloning ImageModel
@@ -254,6 +260,7 @@ impl ImageModel {
         let decoded = resolve_image(&img.file_path)?;
         Some(Self {
             render_instance: None,
+            entity: None,
             file_path: img.file_path.clone(),
             pixels: adjusted_image_pixels(
                 &img.file_path,
@@ -286,8 +293,13 @@ impl ImageModel {
     /// page inch) times the entity scale, placed at the insertion with the
     /// entity rotation. A clip boundary (on, 2+ vertices, in underlay units)
     /// limits the drawn area to its inside, or to the page outside it when
-    /// inverted. `None` when the underlay is off, non-PDF, or the page can't
-    /// be rendered (caller keeps the outline placeholder).
+    /// inverted. `None` when the underlay is off or the page can't be
+    /// rendered (caller keeps the outline placeholder).
+    ///
+    /// A DWF sheet is drawn as vector wires; its raster is the images of the
+    /// sheet, one picture over the box they lie in ([`Self::sheet_images`]),
+    /// with their own pixels, and `None` for a sheet without images, as for
+    /// a DGN model.
     /// `world_per_pixel` is the view's scale: the page is rasterised near
     /// the size it shows on screen (full size when `None` or when larger),
     /// so thin lines stay one crisp pixel wide when zoomed out.
@@ -340,6 +352,9 @@ impl ImageModel {
         if def.unloaded {
             return None;
         }
+        if def.underlay_type == UnderlayType::Dwf {
+            return Self::sheet_images(u, def, world_per_pixel, view, print);
+        }
         let page = crate::entities::underlay::page_of(def);
         let rect = crate::entities::underlay::definition_rect(def)?;
         // The page's longest side on screen, pixels (the view scale is taken
@@ -373,8 +388,9 @@ impl ImageModel {
                 };
                 (source, raster)
             }
-            // DWF sheets and DGN models are drawn as vector wires
-            // (`underlay_vector::display_wires`).
+            // A DGN model is drawn as vector wires
+            // (`underlay_vector::display_wires`), and so is a DWF sheet, whose
+            // images were taken above.
             _ => return None,
         };
         let adjust = underlay_adjust(u, def, background);
@@ -401,7 +417,135 @@ impl ImageModel {
             _ => None,
         };
 
-        // The page rectangle in drawing units (1 unit per PDF inch, or per
+        let region = region.map(|(uv, sharp)| {
+            let sharp_pixels = pdf_raster::adjusted_pixels_uncached(&sharp, adjust);
+            (uv, (sharp_pixels, sharp.width, sharp.height))
+        });
+        Self::placed_underlay(
+            u,
+            def,
+            rect,
+            &underlay_visible_uv(u, rect),
+            (pixels, raster.width, raster.height),
+            region,
+            1.0 - u.fade.min(100) as f32 / 100.0,
+        )
+    }
+
+    /// The raster images of a DWF underlay's sheet as one picture over the
+    /// box they lie in, clear between them; the sheet's lines and fills are
+    /// wires (`underlay_vector::display_wires`), ranked under and over it.
+    ///
+    /// The images keep their own pixels: the underlay's fade, contrast,
+    /// monochrome and background settings are for the sheet's lines, fills
+    /// and text.
+    ///
+    /// The picture has each image's own pixels where that is at most
+    /// `underlay_vector::RASTER_SIDE` along its longer side, and fewer
+    /// otherwise; then a view zoomed in past it has its part drawn again
+    /// from the images' pixels, as a PDF page's is. A plot takes the picture
+    /// whole, at the images' own pixels up to
+    /// `underlay_vector::PRINTED_IMAGE_PIXELS`.
+    fn sheet_images(
+        u: &document::entities::Underlay,
+        def: &document::entities::UnderlayDefinition,
+        world_per_pixel: Option<f64>,
+        view: Option<[f64; 4]>,
+        print: bool,
+    ) -> Option<(Self, bool)> {
+        use super::{pdf_raster, underlay_vector};
+        let page = crate::entities::underlay::page_of(def);
+        let sheet = underlay_vector::sheet(def.underlay_type, &def.file_path, page)?;
+        let rect = underlay_vector::images_box(&sheet)?;
+        let (wide, tall) = (rect[2] - rect[0], rect[3] - rect[1]);
+        // The pixels of the finest image to the sheet unit, along x and y.
+        let fine = underlay_vector::images_density(&sheet);
+        if !(wide > 0.0 && tall > 0.0 && fine[0] > 0.0 && fine[1] > 0.0) {
+            return None;
+        }
+        // What shows of the sheet, as far as it lies on the box.
+        let tris_uv = if crate::entities::underlay::is_clipped(u) {
+            triangles_on_box(&underlay_visible_uv(u, sheet.rect), sheet.rect, rect)
+        } else {
+            underlay_visible_uv(u, rect)
+        };
+        if tris_uv.is_empty() {
+            return None;
+        }
+
+        // The share of the images' own pixels the whole picture is drawn
+        // with, along each axis.
+        let (full_w, full_h) = (wide * fine[0], tall * fine[1]);
+        let share = if print {
+            (underlay_vector::PRINTED_IMAGE_PIXELS / (full_w * full_h)).sqrt()
+        } else {
+            underlay_vector::RASTER_SIDE / full_w.max(full_h)
+        }
+        .min(1.0);
+        let pixels_of = |pixels: f64| pixels.round().clamp(1.0, 65_535.0) as u32;
+        let (width, height) = (pixels_of(full_w * share), pixels_of(full_h * share));
+        let whole = underlay_vector::images_raster(&def.file_path, page, width, height)?;
+
+        // Zoomed in past a reduced picture: the part in view again, as fine
+        // as the screen shows it and no finer than the images are.
+        let region = match (view, world_per_pixel.filter(|wpp| *wpp > 0.0)) {
+            (Some(view), Some(wpp)) if !print && share < 1.0 => {
+                let side = (wide * u.x_scale.abs()).max(tall * u.y_scale.abs()) / wpp;
+                let screen = side / wide.max(tall);
+                underlay_view_uv(u, rect, view).and_then(|uv| {
+                    let part = [(uv[2] - uv[0]) * wide, (uv[3] - uv[1]) * tall];
+                    let wanted = [fine[0].min(screen), fine[1].min(screen)];
+                    let fits = (pdf_raster::REGION_SIDE
+                        / (part[0] * wanted[0]).max(part[1] * wanted[1]))
+                    .min(1.0);
+                    let density = [wanted[0] * fits, wanted[1] * fits];
+                    let finer = (0..2).any(|axis| density[axis] > fine[axis] * share * 1.2);
+                    finer.then(|| {
+                        let (width, height) = (
+                            pixels_of(part[0] * density[0]),
+                            pixels_of(part[1] * density[1]),
+                        );
+                        let region = [
+                            rect[0] + uv[0] * wide,
+                            rect[1] + uv[1] * tall,
+                            rect[0] + uv[2] * wide,
+                            rect[1] + uv[3] * tall,
+                        ];
+                        let sharp = underlay_vector::draw_images(&sheet, region, width, height);
+                        (uv, (sharp, width, height))
+                    })
+                })
+            }
+            _ => None,
+        };
+        Self::placed_underlay(
+            u,
+            def,
+            rect,
+            &tris_uv,
+            (whole.pixels.clone(), width, height),
+            region,
+            1.0,
+        )
+    }
+
+    /// A raster of an underlay where the underlay lies: `whole`, its pixels
+    /// and their size, over the rectangle `rect` of the underlay's units,
+    /// shown inside the triangles `tris_uv` (UV of `rect`, y up) with the
+    /// opacity `opacity`. `region` is a part of it drawn again finer: its
+    /// UV in `rect`, its pixels and their size. The flag tells whether
+    /// there is one.
+    fn placed_underlay(
+        u: &document::entities::Underlay,
+        def: &document::entities::UnderlayDefinition,
+        rect: [f64; 4],
+        tris_uv: &[[f64; 2]],
+        whole: (Arc<Vec<u8>>, u32, u32),
+        region: Option<([f64; 4], (Arc<Vec<u8>>, u32, u32))>,
+        opacity: f32,
+    ) -> Option<(Self, bool)> {
+        let (pixels, whole_width, whole_height) = whole;
+        // The rectangle in drawing units (1 unit per PDF inch, or per
         // DWF/DGN sheet unit), entity scale applied, from its lower-left
         // corner.
         let (page_w, page_h) = (rect[2] - rect[0], rect[3] - rect[1]);
@@ -431,7 +575,6 @@ impl ImageModel {
         ];
         let corners_low = [[oxl, oyl, ozl]; 4];
 
-        let tris_uv = underlay_visible_uv(u, rect);
         let vertex = |[fu, fv]: [f64; 2], tex: [f32; 2]| {
             let (fu, fv) = (fu as f32, fv as f32);
             ImageQuadVertex {
@@ -446,76 +589,30 @@ impl ImageModel {
                     .iter()
                     .map(|&p| vertex(p, [p[0] as f32, 1.0 - p[1] as f32]))
                     .collect();
-                (pixels, raster.width, raster.height, verts)
+                (pixels, whole_width, whole_height, verts)
             }
-            Some((r, sharp)) => {
-                // One texture: the whole page on top, a transparent gap row
-                // pair, the region below it. The region is cut out of the
-                // whole page's triangles so the two never draw over each other.
-                let sharp_pixels = pdf_raster::adjusted_pixels_uncached(&sharp, adjust);
-                let (fw, fh) = (raster.width as usize, raster.height as usize);
-                let (rw, rh) = (sharp.width as usize, sharp.height as usize);
-                let (w, h) = (fw.max(rw), fh + 2 + rh);
-                let mut atlas = vec![0u8; w * h * 4];
-                for y in 0..fh {
-                    atlas[y * w * 4..][..fw * 4].copy_from_slice(&pixels[y * fw * 4..][..fw * 4]);
-                }
-                for y in 0..rh {
-                    atlas[(fh + 2 + y) * w * 4..][..rw * 4]
-                        .copy_from_slice(&sharp_pixels[y * rw * 4..][..rw * 4]);
-                }
-                let (wf, hf) = (w as f64, h as f64);
-                let whole = |p: [f64; 2]| {
-                    [
-                        (p[0] * fw as f64 / wf) as f32,
-                        ((1.0 - p[1]) * fh as f64 / hf) as f32,
-                    ]
-                };
-                let inside = |p: [f64; 2]| {
-                    let x = (p[0] - r[0]) / (r[2] - r[0]);
-                    let y = (p[1] - r[1]) / (r[3] - r[1]);
-                    [
-                        (x * rw as f64 / wf) as f32,
-                        ((fh + 2) as f64 + (1.0 - y) * rh as f64) as f32 / hf as f32,
-                    ]
-                };
-                let rect_ccw = |x0: f64, y0: f64, x1: f64, y1: f64| {
-                    [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-                };
-                let outside = [
-                    rect_ccw(-1.0, -1.0, r[0], 2.0),
-                    rect_ccw(r[2], -1.0, 2.0, 2.0),
-                    rect_ccw(r[0], -1.0, r[2], r[1]),
-                    rect_ccw(r[0], r[3], r[2], 2.0),
-                ];
-                let region_rect = rect_ccw(r[0], r[1], r[2], r[3]);
-                let mut verts = Vec::new();
-                for tri in tris_uv.chunks_exact(3) {
-                    let mut fan = |clip: &[[f64; 2]], tex: &dyn Fn([f64; 2]) -> [f32; 2]| {
-                        let poly = super::pdf_vector::clip_to_convex(tri, clip);
-                        for k in 1..poly.len().saturating_sub(1) {
-                            for p in [poly[0], poly[k], poly[k + 1]] {
-                                verts.push(vertex(p, tex(p)));
-                            }
-                        }
-                    };
-                    for strip in &outside {
-                        fan(strip, &whole);
-                    }
-                    fan(&region_rect, &inside);
-                }
-                (Arc::new(atlas), w as u32, h as u32, verts)
-            }
+            Some((r, (sharp_pixels, sharp_width, sharp_height))) => atlas_with_region(
+                (&pixels[..], whole_width as usize, whole_height as usize),
+                (
+                    &sharp_pixels[..],
+                    sharp_width as usize,
+                    sharp_height as usize,
+                ),
+                r,
+                tris_uv,
+                &vertex,
+            ),
         };
-        let sharpened = width != raster.width || height != raster.height;
+        let sharpened = width != whole_width || height != whole_height;
 
         Some((Self {
             render_instance: None,
+            entity: None,
             file_path: def.file_path.clone(),
             pixels,
             width,
             height,
-            opacity: 1.0 - u.fade.min(100) as f32 / 100.0,
+            opacity,
             corners,
             corners_low,
             draw_depth: 0.0,
@@ -524,6 +621,63 @@ impl ImageModel {
             use_alpha: true,
         }, sharpened))
     }
+}
+
+/// The parts of the triangles `tris` (flat, groups of three, in the UV of
+/// the rectangle `outer`) that lie on the rectangle `inner`, as triangles in
+/// the UV of `inner`.
+fn triangles_on_box(tris: &[[f64; 2]], outer: [f64; 4], inner: [f64; 4]) -> Vec<[f64; 2]> {
+    let size = |r: [f64; 4]| [r[2] - r[0], r[3] - r[1]];
+    let (outer_size, inner_size) = (size(outer), size(inner));
+    let to_inner = |p: [f64; 2]| {
+        [0, 1]
+            .map(|axis| (outer[axis] + p[axis] * outer_size[axis] - inner[axis]) / inner_size[axis])
+    };
+    let mut out = Vec::new();
+    for triangle in tris.chunks_exact(3) {
+        let mut ring: Vec<[f64; 2]> = triangle.iter().map(|&p| to_inner(p)).collect();
+        // Cut by each side of the unit square in turn.
+        for (axis, bound, below) in [
+            (0, 0.0, false),
+            (0, 1.0, true),
+            (1, 0.0, false),
+            (1, 1.0, true),
+        ] {
+            let kept = |p: &[f64; 2]| {
+                if below {
+                    p[axis] <= bound
+                } else {
+                    p[axis] >= bound
+                }
+            };
+            let mut cut = Vec::with_capacity(ring.len() + 1);
+            for (i, a) in ring.iter().enumerate() {
+                let b = &ring[(i + 1) % ring.len()];
+                if kept(a) {
+                    cut.push(*a);
+                }
+                if kept(a) != kept(b) {
+                    let t = (bound - a[axis]) / (b[axis] - a[axis]);
+                    let mut p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                    p[axis] = bound;
+                    cut.push(p);
+                }
+            }
+            ring = cut;
+            if ring.len() < 3 {
+                break;
+            }
+        }
+        // A fan over what is left, without the slivers of no area.
+        for k in 1..ring.len().saturating_sub(1) {
+            let (a, b, c) = (ring[0], ring[k], ring[k + 1]);
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+            if area.abs() > 1e-12 {
+                out.extend([a, b, c]);
+            }
+        }
+    }
+    out
 }
 
 /// The part of an underlay's page inside the world rectangle `view`, as page
@@ -557,6 +711,71 @@ fn underlay_view_uv(
     (uv[2] > uv[0] && uv[3] > uv[1] && uv.iter().all(|v| v.is_finite())).then_some(uv)
 }
 
+/// One texture for a picture drawn whole and, sharper, in part: the whole
+/// raster on top, a transparent gap row pair, the region's raster below it.
+/// `r` is the region in picture UV (min u, min v, max u, max v, y up) and
+/// `tris_uv` the picture's visible triangles in the same UV; the region is
+/// cut out of the whole picture's triangles so the two never draw over each
+/// other. `vertex` places a picture UV point with its texture coordinate.
+fn atlas_with_region(
+    whole_raster: (&[u8], usize, usize),
+    region_raster: (&[u8], usize, usize),
+    r: [f64; 4],
+    tris_uv: &[[f64; 2]],
+    vertex: &dyn Fn([f64; 2], [f32; 2]) -> ImageQuadVertex,
+) -> (Arc<Vec<u8>>, u32, u32, Vec<ImageQuadVertex>) {
+    let (pixels, fw, fh) = whole_raster;
+    let (sharp_pixels, rw, rh) = region_raster;
+    let (w, h) = (fw.max(rw), fh + 2 + rh);
+    let mut atlas = vec![0u8; w * h * 4];
+    for y in 0..fh {
+        atlas[y * w * 4..][..fw * 4].copy_from_slice(&pixels[y * fw * 4..][..fw * 4]);
+    }
+    for y in 0..rh {
+        atlas[(fh + 2 + y) * w * 4..][..rw * 4]
+            .copy_from_slice(&sharp_pixels[y * rw * 4..][..rw * 4]);
+    }
+    let (wf, hf) = (w as f64, h as f64);
+    let whole = |p: [f64; 2]| {
+        [
+            (p[0] * fw as f64 / wf) as f32,
+            ((1.0 - p[1]) * fh as f64 / hf) as f32,
+        ]
+    };
+    let inside = |p: [f64; 2]| {
+        let x = (p[0] - r[0]) / (r[2] - r[0]);
+        let y = (p[1] - r[1]) / (r[3] - r[1]);
+        [
+            (x * rw as f64 / wf) as f32,
+            ((fh + 2) as f64 + (1.0 - y) * rh as f64) as f32 / hf as f32,
+        ]
+    };
+    let rect_ccw = |x0: f64, y0: f64, x1: f64, y1: f64| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let outside = [
+        rect_ccw(-1.0, -1.0, r[0], 2.0),
+        rect_ccw(r[2], -1.0, 2.0, 2.0),
+        rect_ccw(r[0], -1.0, r[2], r[1]),
+        rect_ccw(r[0], r[3], r[2], 2.0),
+    ];
+    let region_rect = rect_ccw(r[0], r[1], r[2], r[3]);
+    let mut verts = Vec::new();
+    for tri in tris_uv.chunks_exact(3) {
+        let mut fan = |clip: &[[f64; 2]], tex: &dyn Fn([f64; 2]) -> [f32; 2]| {
+            let poly = super::pdf_vector::clip_to_convex(tri, clip);
+            for k in 1..poly.len().saturating_sub(1) {
+                for p in [poly[0], poly[k], poly[k + 1]] {
+                    verts.push(vertex(p, tex(p)));
+                }
+            }
+        };
+        for strip in &outside {
+            fan(strip, &whole);
+        }
+        fan(&region_rect, &inside);
+    }
+    (Arc::new(atlas), w as u32, h as u32, verts)
+}
+
 /// Visible region of an underlay page as triangles in page UV (0..1, y up):
 /// the whole page, the clip polygon, or — for an inverted clip — the page
 /// with the polygon cut out.
@@ -583,9 +802,9 @@ fn underlay_visible_uv(u: &document::entities::Underlay, rect: [f64; 4]) -> Vec<
         .map(|p| [(p[0] - rect[0]) / page_w, (p[1] - rect[1]) / page_h])
         .collect();
     let (points, triangles) = if u.clip_inverted {
-        kernel::geom2d::triangulate(&page, &[ring])
+        ocs_geom::geom2d::triangulate(&page, &[ring])
     } else {
-        kernel::geom2d::triangulate(&ring, &[])
+        ocs_geom::geom2d::triangulate(&ring, &[])
     };
     triangles
         .into_iter()
@@ -600,22 +819,96 @@ impl ImageModel {
     /// the frame is degenerate or nothing in the blob decodes, so the caller
     /// falls back to the frame placeholder.
     pub fn from_ole2frame(ole: &document::entities::Ole2Frame) -> Option<Self> {
+        Self::from_ole2frame_in_view(ole, None, None).map(|(model, _)| model)
+    }
+
+    /// [`Self::from_ole2frame`] for a plan view at `world_per_pixel` showing
+    /// the world rectangle `view` (min x, min y, max x, max y). A metafile
+    /// picture is drawn near the size it shows on screen, so its one-pixel
+    /// lines stay whole pixels when zoomed out; zoomed in past the whole
+    /// picture's raster, the part inside `view` is drawn again at screen
+    /// resolution. The flag tells whether it was. Stored pixels show as they
+    /// are.
+    pub fn from_ole2frame_in_view(
+        ole: &document::entities::Ole2Frame,
+        world_per_pixel: Option<f64>,
+        view: Option<[f64; 4]>,
+    ) -> Option<(Self, bool)> {
         if crate::entities::ole2frame::hidden(ole) {
             return None;
         }
-        let payload = ole.encoded_payload();
-        let (pixels, width, height) = super::ole_pres::decode(&payload)?;
-
+        let picture = super::ole_pres::picture(&ole.encoded_payload())?;
         // Frame rectangle in WCS. `upper_left`/`lower_right` name the diagonal;
         // normalise to left/right/top/bottom so the bitmap sits upright.
-        let left = ole.upper_left_corner.x.min(ole.lower_right_corner.x);
-        let right = ole.upper_left_corner.x.max(ole.lower_right_corner.x);
-        let bottom = ole.upper_left_corner.y.min(ole.lower_right_corner.y);
-        let top = ole.upper_left_corner.y.max(ole.lower_right_corner.y);
-        let z = ole.upper_left_corner.z;
-        if (right - left).abs() < 1e-9 || (top - bottom).abs() < 1e-9 {
+        let rect = [
+            ole.upper_left_corner.x.min(ole.lower_right_corner.x),
+            ole.upper_left_corner.y.min(ole.lower_right_corner.y),
+            ole.upper_left_corner.x.max(ole.lower_right_corner.x),
+            ole.upper_left_corner.y.max(ole.lower_right_corner.y),
+        ];
+        Self::from_ole_picture(
+            &picture,
+            rect,
+            ole.upper_left_corner.z,
+            world_per_pixel,
+            view,
+        )
+        .map(|(model, sharp)| (Self { entity: Some(ole.common.handle), ..model }, sharp))
+    }
+
+    /// An OLE picture filling the world rectangle `rect` (min x, min y, max x,
+    /// max y) at height `z`; see [`Self::from_ole2frame_in_view`].
+    fn from_ole_picture(
+        picture: &super::ole_pres::Picture,
+        rect: [f64; 4],
+        z: f64,
+        world_per_pixel: Option<f64>,
+        view: Option<[f64; 4]>,
+    ) -> Option<(Self, bool)> {
+        use super::gdi::{Target, REGION_SIDE, TARGET_DIM};
+        let [left, bottom, right, top] = rect;
+        let (w, h) = (right - left, top - bottom);
+        if w.abs() < 1e-9 || h.abs() < 1e-9 {
             return None;
         }
+        // The picture's longest side on screen, pixels (the view scale is
+        // taken a step coarser, so the raster is never reduced on screen and
+        // its one-pixel lines stay unbroken).
+        let screen_side = world_per_pixel
+            .filter(|wpp| *wpp > 0.0 && picture.is_metafile())
+            .map(|wpp| w.max(h) / wpp)
+            .filter(|side| side.is_finite());
+        let whole_side = screen_side.map_or(TARGET_DIM, |side| {
+            (side.floor() as usize).clamp(8, TARGET_DIM)
+        });
+        let whole = picture.render(Target {
+            long_side: whole_side,
+            region: None,
+        })?;
+        // Zoomed in past the whole picture's raster: the part inside the
+        // view again at screen resolution, as picture UV (y up) and its
+        // raster.
+        let region = match (view, screen_side) {
+            (Some(view), Some(side)) if side > whole_side as f64 * 1.2 => {
+                let uv = [
+                    ((view[0] - left) / w).max(0.0),
+                    ((view[1] - bottom) / h).max(0.0),
+                    ((view[2] - left) / w).min(1.0),
+                    ((view[3] - bottom) / h).min(1.0),
+                ];
+                let part = ((uv[2] - uv[0]) * w).max((uv[3] - uv[1]) * h) / w.max(h);
+                let side = side.min(REGION_SIDE as f64 / part);
+                (uv[2] > uv[0] && uv[3] > uv[1] && side > whole_side as f64 * 1.2)
+                    .then(|| {
+                        picture.render(Target {
+                            long_side: side as usize,
+                            region: Some([uv[0], 1.0 - uv[3], uv[2], 1.0 - uv[1]]),
+                        })
+                    })
+                    .flatten()
+            }
+            _ => None,
+        };
 
         // Double-single split per corner so the quad stays precise at UTM scale.
         let split = |x: f64, y: f64| -> ([f32; 3], [f32; 3]) {
@@ -634,24 +927,62 @@ impl ImageModel {
         let (c1, l1) = split(right, bottom);
         let (c2, l2) = split(right, top);
         let (c3, l3) = split(left, top);
-
         let corners = [c0, c1, c2, c3];
         let corners_low = [l0, l1, l2, l3];
-        let verts = quad_verts(&corners, &corners_low);
-        Some(Self {
-            render_instance: None,
-            file_path: "OLE2FRAME".to_string(),
-            pixels: Arc::new(pixels),
-            width,
-            height,
-            opacity: 1.0,
-            corners,
-            corners_low,
-            draw_depth: 0.0,
-            verts,
-            pixelated: false,
-            use_alpha: true,
-        })
+
+        let sharpened = region.is_some();
+        let (pixels, width, height, verts) = match region {
+            None => (
+                Arc::new(whole.pixels),
+                whole.width,
+                whole.height,
+                quad_verts(&corners, &corners_low),
+            ),
+            Some(sharp) => {
+                let r = sharp.region;
+                let r = [r[0], 1.0 - r[3], r[2], 1.0 - r[1]];
+                let tris_uv = [
+                    [0.0, 0.0],
+                    [1.0, 0.0],
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                    [1.0, 1.0],
+                    [0.0, 1.0],
+                ];
+                let vertex = |p: [f64; 2], uv: [f32; 2]| {
+                    let (x, y) = (left + p[0] * w, bottom + p[1] * h);
+                    let (pos, pos_low) = split(x, y);
+                    ImageQuadVertex { pos, uv, pos_low }
+                };
+                atlas_with_region(
+                    (&whole.pixels, whole.width as usize, whole.height as usize),
+                    (&sharp.pixels, sharp.width as usize, sharp.height as usize),
+                    r,
+                    &tris_uv,
+                    &vertex,
+                )
+            }
+        };
+        Some((
+            Self {
+                render_instance: None,
+                // The entity is stamped by [`Self::from_ole2frame_in_view`],
+                // the one caller that knows which frame this picture serves.
+                entity: None,
+                file_path: "OLE2FRAME".to_string(),
+                pixels,
+                width,
+                height,
+                opacity: 1.0,
+                corners,
+                corners_low,
+                draw_depth: 0.0,
+                verts,
+                pixelated: false,
+                use_alpha: true,
+            },
+            sharpened,
+        ))
     }
 }
 
@@ -692,6 +1023,18 @@ fn image_cache_budget_bytes() -> usize {
 fn image_cache() -> &'static Mutex<BudgetedRasterCache<String, ImageCacheEntry>> {
     static CACHE: OnceLock<Mutex<BudgetedRasterCache<String, ImageCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BudgetedRasterCache::new()))
+}
+
+/// The decode of each reference that is still alive somewhere (a scene's
+/// models hold their pixels), so a resolve after the budgeted cache dropped
+/// it hands the same buffer back instead of decoding a second copy. Without
+/// it, a drawing with more raster than the budget decoded every image again
+/// for each viewport and each yes/no probe, and never settled (#3225).
+type LiveDecodes = Mutex<HashMap<String, (std::sync::Weak<Vec<u8>>, DecodedImage)>>;
+
+fn live_decodes() -> &'static LiveDecodes {
+    static LIVE: OnceLock<LiveDecodes> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Insertion order of the source cache's keys, so by-name resolution has a
@@ -749,6 +1092,10 @@ pub fn register_source(path: &str, bytes: Arc<Vec<u8>>) {
     if let Ok(mut cache) = image_cache().lock() {
         cache.retain(|cached| !same_file_name(cached, path));
     }
+    live_decodes()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|cached, _| !same_file_name(cached, path));
 }
 
 /// Is a source registered under exactly this reference? The web paste path
@@ -825,6 +1172,10 @@ pub fn clear_image_cache() {
     if let Ok(mut cache) = image_cache().lock() {
         cache.clear();
     }
+    live_decodes()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
 }
 
 /// Drop one memoised image so the next [`resolve_image`] of `path` re-reads it. Used by the
@@ -961,7 +1312,7 @@ pub fn resolve_image(path: &str) -> Option<DecodedImage> {
             }
         }
     };
-    let decoded = entry.get_or_init(|| decode_reference(path)).clone();
+    let decoded = entry.get_or_init(|| live_decode(path)).clone();
     if fresh {
         // A hit's cost is already settled; only a fresh decode needs re-registering.
         let cost = size_of::<String>()
@@ -985,6 +1336,35 @@ pub fn resolve_image(path: &str) -> Option<DecodedImage> {
         }
     }
     decoded
+}
+
+/// The live decode of `path` when one is still held, else a fresh decode
+/// that is then remembered as live. The remembered copy holds the buffer
+/// weakly, so the memory it costs is only the dimensions.
+fn live_decode(path: &str) -> Option<DecodedImage> {
+    let mut live = live_decodes()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some((weak, image)) = live.get(path) {
+        if let Some(pixels) = weak.upgrade() {
+            return Some(DecodedImage {
+                pixels,
+                ..image.clone()
+            });
+        }
+    }
+    live.retain(|_, (weak, _)| weak.strong_count() > 0);
+    drop(live);
+    let decoded = decode_reference(path)?;
+    let remembered = DecodedImage {
+        pixels: Arc::new(Vec::new()),
+        ..decoded.clone()
+    };
+    live_decodes()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(path.to_string(), (Arc::downgrade(&decoded.pixels), remembered));
+    Some(decoded)
 }
 
 /// Decode a reference to RGBA pixels. Priority: registered bytes (picked or
@@ -2029,14 +2409,13 @@ mod tests {
         let _lock = IMAGE_BUDGET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _budget = ImageBudgetEnvGuard::set("1");
         let oldest = budget_image("evict-oldest");
-        let first = resolve_image(&oldest).expect("first decode");
+        let first = Arc::downgrade(&resolve_image(&oldest).expect("first decode").pixels);
         for i in 0..8 {
             let path = budget_image(&format!("evict-sweep-{i}"));
             drop(resolve_image(&path).expect("sweep decode"));
         }
-        let again = resolve_image(&oldest).expect("re-decode");
         assert!(
-            !Arc::ptr_eq(&first.pixels, &again.pixels),
+            first.upgrade().is_none(),
             "the oldest decoded image must be evicted once the sweep passes the budget"
         );
     }
@@ -2118,6 +2497,19 @@ mod tests {
         );
     }
 
+    /// A decode still held elsewhere comes back as the same buffer after the
+    /// cache dropped it, instead of a second decoded copy (#3225).
+    #[test]
+    fn an_evicted_image_still_held_is_not_decoded_again() {
+        let _lock = IMAGE_BUDGET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _budget = ImageBudgetEnvGuard::set("1");
+        let path = "memory://image-budget-held.png".to_string();
+        register_source(&path, Arc::new(png_bytes(1024, 1024, 0x7f)));
+        let first = resolve_image(&path).expect("first decode");
+        let again = resolve_image(&path).expect("second resolve");
+        assert!(Arc::ptr_eq(&first.pixels, &again.pixels));
+    }
+
     /// An image whose decode exceeds the whole budget must not linger in the
     /// cache at zero accounted cost: it is returned once, then re-decoded.
     #[test]
@@ -2126,10 +2518,9 @@ mod tests {
         let _budget = ImageBudgetEnvGuard::set("1");
         let path = "memory://image-budget-oversized.png".to_string();
         register_source(&path, Arc::new(png_bytes(1024, 1024, 0x7f)));
-        let first = resolve_image(&path).expect("first decode");
-        let again = resolve_image(&path).expect("second decode");
+        let first = Arc::downgrade(&resolve_image(&path).expect("first decode").pixels);
         assert!(
-            !Arc::ptr_eq(&first.pixels, &again.pixels),
+            first.upgrade().is_none(),
             "an image bigger than the budget must not linger in the cache"
         );
     }
@@ -2293,5 +2684,274 @@ mod tests {
             take_decode_refusals().is_empty(),
             "the drain cleared the queue"
         );
+    }
+
+    fn ole_metafile() -> crate::scene::model::ole_pres::Picture {
+        crate::scene::model::ole_pres::Picture::Emf(crate::scene::model::gdi::test_hairline_emf(
+            None,
+        ))
+    }
+
+    /// A metafile picture shown 250 pixels wide is drawn 250 pixels wide, not
+    /// at the size used when the view is unknown and then reduced on screen.
+    #[test]
+    fn an_ole_metafile_is_drawn_at_the_size_it_shows() {
+        let rect = [0.0, 0.0, 100.0, 100.0];
+        let (shown, sharp) =
+            ImageModel::from_ole_picture(&ole_metafile(), rect, 0.0, Some(0.4), None).unwrap();
+        assert_eq!((shown.width, shown.height), (250, 250));
+        assert!(!sharp);
+        let (unknown, _) =
+            ImageModel::from_ole_picture(&ole_metafile(), rect, 0.0, None, None).unwrap();
+        assert_eq!((unknown.width, unknown.height), (1600, 1600));
+    }
+
+    /// Zoomed in past the whole picture's raster, the part in view is drawn
+    /// again at screen resolution below it in the same texture, and the
+    /// picture's triangles are split between the two.
+    #[test]
+    fn zoomed_in_an_ole_metafile_draws_the_view_again_at_screen_resolution() {
+        let rect = [0.0, 0.0, 100.0, 100.0];
+        let view = [40.0, 40.0, 50.0, 50.0];
+        let (model, sharp) =
+            ImageModel::from_ole_picture(&ole_metafile(), rect, 0.0, Some(0.01), Some(view))
+                .unwrap();
+        assert!(sharp, "the region in view is drawn sharper");
+        // The whole picture at 1600, then 2 gap rows, then 10 units at
+        // 100 pixels per unit.
+        assert_eq!((model.width, model.height), (1600, 1600 + 2 + 1000));
+        assert!(model.verts.len() > 6, "the quad is split around the region");
+        let below_whole = model
+            .verts
+            .iter()
+            .filter(|v| v.uv[1] > 1601.0 / 2602.0)
+            .count();
+        assert!(
+            below_whole >= 3,
+            "the region's triangles use the sharp raster"
+        );
+    }
+
+    /// Stored pixels have no more to show: they are used as they are, at
+    /// any zoom.
+    #[test]
+    fn an_ole_picture_of_stored_pixels_shows_as_it_is() {
+        let picture = crate::scene::model::ole_pres::Picture::Pixels(vec![0; 4 * 30 * 20], 30, 20);
+        let (model, sharp) = ImageModel::from_ole_picture(
+            &picture,
+            [0.0, 0.0, 30.0, 20.0],
+            0.0,
+            Some(0.001),
+            Some([0.0, 0.0, 1.0, 1.0]),
+        )
+        .unwrap();
+        assert_eq!((model.width, model.height), (30, 20));
+        assert!(!sharp);
+    }
+
+    /// Two by two pixels of a W2D image, four bytes each in the order blue,
+    /// green, red, alpha, rows from the top.
+    const SHEET_PIXELS: [u8; 16] = [
+        10, 20, 30, 255, 40, 50, 60, 255, //
+        70, 80, 90, 255, 100, 110, 120, 255,
+    ];
+
+    /// A DWF underlay of a sheet 300 by 200 whose stream draws `parts`,
+    /// placed at 1000,500 at twice its size.
+    fn dwf_underlay(
+        name: &str,
+        parts: &[&[u8]],
+    ) -> (
+        document::entities::Underlay,
+        document::objects::UnderlayDefinition,
+    ) {
+        let path = format!("memory://sheet-images-{name}.dwf");
+        let package = super::super::underlay_vector::dwf_samples::package(parts);
+        super::super::pdf_raster::register_source(&path, std::sync::Arc::new(package));
+        let def = document::objects::UnderlayDefinition::dwf(&path, "Sheet");
+        let mut underlay = document::entities::Underlay::new(document::entities::UnderlayType::Dwf);
+        underlay.insertion_point = document::types::Vector3::new(1000.0, 500.0, 0.0);
+        underlay.x_scale = 2.0;
+        underlay.y_scale = 2.0;
+        (underlay, def)
+    }
+
+    /// The image block of `SHEET_PIXELS` over the box 100,50 to 200,150 of
+    /// the sheet.
+    fn sheet_picture() -> Vec<u8> {
+        super::super::underlay_vector::dwf_samples::image(
+            0x0007,
+            [2, 2],
+            [100, 50],
+            [100, 100],
+            &SHEET_PIXELS,
+        )
+    }
+
+    #[test]
+    fn a_dwf_underlay_shows_the_images_of_its_sheet() {
+        let (underlay, def) = dwf_underlay("shown", &[&sheet_picture()]);
+
+        let model =
+            ImageModel::from_underlay(&underlay, &def, [1.0; 4], None).expect("the sheet's image");
+
+        assert_eq!((model.width, model.height), (2, 2));
+        assert_eq!(
+            model.pixels.as_slice(),
+            [
+                30, 20, 10, 255, 60, 50, 40, 255, //
+                90, 80, 70, 255, 120, 110, 100, 255,
+            ]
+        );
+        assert_eq!(model.corners[0], [1200.0, 600.0, 0.0]);
+        assert_eq!(model.corners[2], [1400.0, 800.0, 0.0]);
+        assert_eq!(model.verts.len(), 6, "the whole picture");
+        assert_eq!(model.opacity, 1.0);
+    }
+
+    #[test]
+    fn a_dwf_underlay_without_images_has_no_raster() {
+        let line = super::super::underlay_vector::dwf_samples::line([10, 10], [50, 0]);
+        let (underlay, def) = dwf_underlay("none", &[&line]);
+
+        assert!(ImageModel::from_underlay(&underlay, &def, [1.0; 4], None).is_none());
+    }
+
+    #[test]
+    fn a_sheets_images_keep_their_pixels_whatever_the_underlays_settings() {
+        // Fade, contrast, monochrome and the background adjustment are for
+        // the sheet's lines, fills and text.
+        let (mut underlay, def) = dwf_underlay("settings", &[&sheet_picture()]);
+        let plain = ImageModel::from_underlay(&underlay, &def, [0.0, 0.0, 0.0, 1.0], None)
+            .expect("the sheet's image");
+        underlay.fade = 40;
+        underlay.contrast = 30;
+        underlay.flags |= document::entities::UnderlayDisplayFlags::MONOCHROME
+            | document::entities::UnderlayDisplayFlags::ADJUST_FOR_BACKGROUND;
+
+        let model = ImageModel::from_underlay(&underlay, &def, [0.0, 0.0, 0.0, 1.0], None)
+            .expect("the sheet's image");
+
+        assert_eq!(model.pixels, plain.pixels);
+        assert_eq!(model.opacity, 1.0);
+    }
+
+    #[test]
+    fn a_sheets_images_stay_inside_the_underlays_clip() {
+        // The clip ends halfway across the image, at 150 of the sheet.
+        let (mut underlay, def) = dwf_underlay("clip", &[&sheet_picture()]);
+        underlay.flags |= document::entities::UnderlayDisplayFlags::CLIPPING;
+        underlay.clip_boundary_vertices = vec![
+            document::types::Vector2::new(0.0, 0.0),
+            document::types::Vector2::new(150.0, 200.0),
+        ];
+
+        let model =
+            ImageModel::from_underlay(&underlay, &def, [1.0; 4], None).expect("the sheet's image");
+
+        assert!(!model.verts.is_empty());
+        for vertex in &model.verts {
+            assert!(
+                (1200.0..=1300.0).contains(&vertex.pos[0])
+                    && (600.0..=800.0).contains(&vertex.pos[1]),
+                "{:?}",
+                vertex.pos
+            );
+            assert!((0.0..=0.5).contains(&vertex.uv[0]), "{:?}", vertex.uv);
+        }
+        let right = model.verts.iter().map(|v| v.pos[0]).fold(0.0, f32::max);
+        assert_eq!(right, 1300.0, "the picture reaches the clip");
+    }
+
+    #[test]
+    fn a_clip_away_from_the_images_leaves_no_raster() {
+        let (mut underlay, def) = dwf_underlay("clip-away", &[&sheet_picture()]);
+        underlay.flags |= document::entities::UnderlayDisplayFlags::CLIPPING;
+        underlay.clip_boundary_vertices = vec![
+            document::types::Vector2::new(0.0, 0.0),
+            document::types::Vector2::new(50.0, 40.0),
+        ];
+
+        assert!(ImageModel::from_underlay(&underlay, &def, [1.0; 4], None).is_none());
+    }
+
+    #[test]
+    fn images_apart_are_one_raster_over_the_box_that_holds_them() {
+        // Two pictures of ten units to the pixel, 60 units apart.
+        let image = super::super::underlay_vector::dwf_samples::image;
+        let (underlay, def) = dwf_underlay(
+            "apart",
+            &[
+                &image(0x0007, [2, 2], [20, 20], [20, 20], &SHEET_PIXELS),
+                &image(0x0007, [2, 2], [60, -20], [20, 20], &SHEET_PIXELS),
+            ],
+        );
+
+        let model =
+            ImageModel::from_underlay(&underlay, &def, [1.0; 4], None).expect("the sheet's images");
+
+        assert_eq!((model.width, model.height), (10, 2));
+        assert_eq!(model.corners[0], [1040.0, 540.0, 0.0]);
+        assert_eq!(model.corners[2], [1240.0, 580.0, 0.0]);
+        let top: Vec<u8> = model.pixels[..40].chunks_exact(4).map(|p| p[3]).collect();
+        assert_eq!(
+            top,
+            [255, 255, 0, 0, 0, 0, 0, 0, 255, 255],
+            "clear between the two"
+        );
+        assert_eq!(model.pixels[..4], [30, 20, 10, 255]);
+        assert_eq!(model.pixels[32..36], [30, 20, 10, 255]);
+    }
+
+    /// A picture 4000 pixels by 2 over the box 0,100 to 300,101: more pixels
+    /// along its side than a raster is shown with.
+    fn long_picture() -> Vec<u8> {
+        super::super::underlay_vector::dwf_samples::image(
+            0x0006,
+            [4000, 2],
+            [0, 100],
+            [300, 1],
+            &[90; 4000 * 2 * 3],
+        )
+    }
+
+    #[test]
+    fn an_image_with_more_pixels_than_are_shown_is_reduced() {
+        let (underlay, def) = dwf_underlay("reduced", &[&long_picture()]);
+
+        let model =
+            ImageModel::from_underlay(&underlay, &def, [1.0; 4], None).expect("the sheet's image");
+
+        assert_eq!(
+            model.width as f64,
+            crate::scene::model::underlay_vector::RASTER_SIDE
+        );
+    }
+
+    #[test]
+    fn zoomed_in_on_a_reduced_image_the_view_is_drawn_again_from_its_pixels() {
+        let (underlay, def) = dwf_underlay("zoomed", &[&long_picture()]);
+        // A view of a sixth of the picture, 2000 pixels across.
+        let view = [1000.0, 690.0, 1100.0, 710.0];
+
+        let (model, sharp) =
+            ImageModel::from_underlay_in_view(&underlay, &def, [1.0; 4], Some(0.05), Some(view))
+                .expect("the sheet's image");
+
+        assert!(sharp, "the part in view is drawn again");
+        let whole = ImageModel::from_underlay(&underlay, &def, [1.0; 4], None).unwrap();
+        assert!(model.height > whole.height, "the two share one texture");
+        assert_eq!(model.corners, whole.corners, "at the same place");
+    }
+
+    #[test]
+    fn a_plot_takes_an_image_whole_at_its_own_size() {
+        let (underlay, def) = dwf_underlay("printed", &[&long_picture()]);
+
+        let model = ImageModel::from_underlay_for_print(&underlay, &def, [1.0; 4])
+            .expect("the sheet's image");
+
+        assert_eq!((model.width, model.height), (4000, 2));
+        assert_eq!(model.verts.len(), 6, "one picture, whole");
     }
 }

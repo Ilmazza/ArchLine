@@ -117,6 +117,10 @@ pub struct SpellPrefs {
     pub options: crate::ui::window::spell_dialog::SpellOptions,
     /// Words added to the user's dictionary.
     pub custom: Vec<String>,
+    /// Custom dictionary files (one word per line).
+    pub custom_files: Vec<String>,
+    /// The custom dictionary file in use; None: the word list above.
+    pub current_custom: Option<usize>,
 }
 
 /// TXT2MTXT (Combine Text) settings, the profile values
@@ -623,6 +627,22 @@ pub(crate) fn snaps_from_osmode(osmode: i32) -> (Vec<SnapType>, bool) {
     (modes, osmode & OSMODE_SUPPRESS == 0)
 }
 
+fn deserialize_link_display<'de, D>(
+    deserializer: D,
+) -> Result<crate::ui::node_graph::LinkDisplay, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use crate::ui::node_graph::LinkDisplay;
+    use serde::Deserialize;
+    let name = String::deserialize(deserializer).unwrap_or_default();
+    Ok(match name.as_str() {
+        "labels" => LinkDisplay::Labels,
+        "selection" => LinkDisplay::Selection,
+        _ => LinkDisplay::Wires,
+    })
+}
+
 fn deserialize_options_tab<'de, D>(
     deserializer: D,
 ) -> Result<crate::ui::window::options::OptionsTab, D::Error>
@@ -813,6 +833,9 @@ pub struct UserSettings {
     pub spacemouse: crate::input::spacemouse::Preferences,
     pub dyn_input: bool,
     pub dyn_mode: i16,
+    pub dyn_pointer_cartesian: bool,
+    pub dyn_pointer_absolute: bool,
+    pub dyn_pointer_on_type: bool,
     pub polar: bool,
     pub polar_increment_deg: f32,
     pub zoom_wheel_reversed: bool,
@@ -937,12 +960,21 @@ pub struct UserSettings {
     pub hyperlink_options: bool,
     /// XDWGFADECTL: how much referenced drawings fade (-90..=90; negative is off).
     pub xref_fade: i32,
+    /// LAYLOCKFADECTL: how much objects on locked layers fade (-90..=90;
+    /// negative is off).
+    pub layer_lock_fade: i32,
     /// FILEDIA: file dialogs of commands that have a command-line form.
     pub file_dia: bool,
     /// OLEHIDE: which OLE objects show (0 all, 1 paper space, 2 model space, 3 none).
     pub ole_hide: i16,
     /// OLEQUALITY: the plot quality of new OLE objects (3 automatic).
     pub ole_quality: i16,
+    /// MTEXTTOOLBAR: the in-place text editor's floating toolbar (0 never,
+    /// 1 always, 2 while the ribbon's Text Editor tab is not on show).
+    pub mtext_toolbar: i16,
+    /// The in-place text editor's own settings (lists, AutoStack, spell
+    /// checking, display).
+    pub mtext_editor: super::mtext_editor::prefs::MTextEditorPrefs,
     /// GROUPDISPLAYMODE: a picked group shows member grips (0), a centre
     /// grip (1) or a centre grip and a box (2).
     pub group_display_mode: i16,
@@ -989,6 +1021,8 @@ pub struct UserSettings {
     /// LAYOUTCREATEVIEWPORT: a layout opened for the first time gets a
     /// viewport.
     pub layout_create_viewport: bool,
+    /// PICKLOCKED: objects on a locked layer can be selected.
+    pub pick_locked: bool,
     /// PDFSHXTEXT's recognition settings (fonts, threshold, PDFSHXLAYER,
     /// PDFSHXBESTFONT, PDFSHXTEXTSETTINGS).
     pub pdf_shx_text: crate::modules::insert::pdf_shx_text::ShxTextSettings,
@@ -996,11 +1030,17 @@ pub struct UserSettings {
     pub dgn_import: crate::modules::insert::dgn_import::DgnImportSettings,
     /// Nested-copy symbol handling: false inserts, true binds.
     pub ncopy_bind: bool,
+    /// How the node graph shows links (wires, labels, or labels with the
+    /// selected node's wires); unknown names fall back to wires.
+    #[serde(default, deserialize_with = "deserialize_link_display")]
+    pub node_graph_links: crate::ui::node_graph::LinkDisplay,
     /// Last Options page; unknown saved names fall back without rejecting the config.
     #[serde(default, deserialize_with = "deserialize_options_tab")]
     pub options_tab: crate::ui::window::options::OptionsTab,
     /// Show the navigation cube (NAVVCUBE).
     pub show_viewcube: bool,
+    /// NAVVCUBEOPACITY: the cube's opacity in percent while inactive.
+    pub navvcube_opacity: u8,
     /// Show the UCS icon (UCSICON).
     pub show_ucs_icon: bool,
     /// Show the viewport controls in the drawing's corner (VPCONTROL).
@@ -1010,6 +1050,7 @@ pub struct UserSettings {
     pub ucs_icon_at_origin: bool,
     /// Selection cycling: a click where objects overlap opens a picker.
     pub selection_cycling: bool,
+    pub selection_cycling_mode: Option<i16>,
     /// OSNAPZ: object snaps take the current elevation instead of the
     /// snapped object's Z.
     pub osnap_z: bool,
@@ -1157,9 +1198,12 @@ pub struct UserSettings {
     /// (Shift removes); `false` = OS-style — a click REPLACES the selection
     /// and Shift+click toggles membership.
     pub pick_add: bool,
-    /// PICKDRAG (#226): `false` (default) = press-drag draws the freeform
-    /// lasso; `true` = press-drag draws a rectangle marquee instead.
+    pub pick_add_retains: bool,
+    /// Legacy rectangle flag, read when an older profile has no PICKDRAG mode.
     pub pick_drag_rect: bool,
+    pub pick_drag_mode: Option<u8>,
+    pub pick_auto: u8,
+    pub pick_first: bool,
     /// Show the floating Quick Properties panel when objects are selected.
     pub quick_properties: bool,
     /// QPLOCATION 1: the Quick Properties panel floats where it was last
@@ -1470,6 +1514,9 @@ impl Default for UserSettings {
             spacemouse: crate::input::spacemouse::Preferences::default(),
             dyn_input: true,
             dyn_mode: 3,
+            dyn_pointer_cartesian: false,
+            dyn_pointer_absolute: false,
+            dyn_pointer_on_type: false,
             polar: false,
             polar_increment_deg: 45.0,
             zoom_wheel_reversed: false,
@@ -1494,12 +1541,15 @@ impl Default for UserSettings {
             command_line_hidden: false,
             layer_columns: Vec::new(),
             ribbon_layers_follow_filter: false,
+            node_graph_links: crate::ui::node_graph::LinkDisplay::Wires,
             options_tab: crate::ui::window::options::OptionsTab::General,
             show_viewcube: true,
+            navvcube_opacity: 50,
             show_ucs_icon: true,
             show_viewport_controls: true,
             ucs_icon_at_origin: true,
             selection_cycling: false,
+            selection_cycling_mode: None,
             osnap_z: false,
             select_similar_mode: crate::scene::SELECT_SIMILAR_DEFAULT,
             double_click_block_refedit: false,
@@ -1531,9 +1581,12 @@ impl Default for UserSettings {
             annotation_scale_prompt: true,
             hyperlink_options: true,
             xref_fade: 50,
+            layer_lock_fade: 50,
             file_dia: true,
             ole_hide: 0,
             ole_quality: 3,
+            mtext_toolbar: 2,
+            mtext_editor: Default::default(),
             group_display_mode: 2,
             selection_anno_display: 1,
             anno_monitor: -2,
@@ -1555,6 +1608,7 @@ impl Default for UserSettings {
             ucs_ortho: true,
             ucs_view: true,
             layout_create_viewport: true,
+            pick_locked: true,
             pdf_shx_text: Default::default(),
             dgn_import: Default::default(),
             ncopy_bind: false,
@@ -1605,7 +1659,11 @@ impl Default for UserSettings {
             script_commands: true,
             default_save_format: crate::io::DEFAULT_SAVE_FORMAT.to_string(),
             pick_add: true,
+            pick_add_retains: true,
             pick_drag_rect: false,
+            pick_drag_mode: None,
+            pick_auto: 5,
+            pick_first: true,
             quick_properties: false,
             quick_properties_float: false,
             quick_properties_pos: [40.0, 40.0],
@@ -1882,6 +1940,26 @@ mod tests {
         assert_eq!(clamp_quad_hover_delay_ms(0), 0);
         assert_eq!(clamp_quad_hover_delay_ms(300), 300);
         assert_eq!(clamp_quad_hover_delay_ms(9999), 2000);
+    }
+
+    #[test]
+    fn node_graph_links_default_to_wires_and_round_trip() {
+        use crate::ui::node_graph::LinkDisplay;
+
+        let old: UserSettings = serde_json::from_str(r#"{"pick_add": true}"#).unwrap();
+        assert_eq!(old.node_graph_links, LinkDisplay::Wires);
+        let unknown: UserSettings =
+            serde_json::from_str(r#"{"node_graph_links": "ribbons"}"#).unwrap();
+        assert_eq!(unknown.node_graph_links, LinkDisplay::Wires);
+        for links in LinkDisplay::ALL {
+            let settings = UserSettings {
+                node_graph_links: links,
+                ..UserSettings::default()
+            };
+            let json = serde_json::to_string(&settings).unwrap();
+            let back: UserSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.node_graph_links, links);
+        }
     }
 
     #[test]

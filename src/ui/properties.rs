@@ -387,11 +387,11 @@ pub(crate) fn swatch_gradient(
         [w - pad, h - pad],
         [pad, h - pad],
     ];
-    let Some(frame) = kernel::geom2d::gradient_frame(
+    let Some(frame) = ocs_geom::geom2d::gradient_frame(
         &rect,
         (angle_deg as f64).to_radians(),
         shift as f64,
-        kernel::geom2d::Tolerance::default(),
+        ocs_geom::geom2d::Tolerance::default(),
     ) else {
         return SwatchGradient::Flat(c1);
     };

@@ -86,6 +86,8 @@ mod stretch_grips;
 mod constraint;
 mod dim_edit;
 mod entity_commit;
+#[cfg(test)]
+mod fence_prompt_tests;
 mod modify;
 #[cfg(test)]
 mod mtext_preview_tests;
@@ -114,8 +116,23 @@ impl OpenCADStudio {
     /// pick-first selector relaunching MOVE on the picked set works this way).
     /// Pure-selection commands (SELECTALL, QSELECT, …) run without an active
     /// command, so `was_active` is false and their selection is preserved.
-    pub(super) fn apply_cmd_result(&mut self, mut result: CmdResult) -> Task<Message> {
+    pub(super) fn apply_cmd_result(&mut self, result: CmdResult) -> Task<Message> {
+        let task = self.apply_cmd_result_outer(result);
+        if self.result_depth == 0 {
+            self.ask_annotation_scale_after_first_point();
+        }
+        task
+    }
+
+    fn apply_cmd_result_outer(&mut self, mut result: CmdResult) -> Task<Message> {
         let i = self.active_tab;
+        // Text a plugin command printed while the host served its step comes
+        // before whatever the step's result adds to the command line.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut host = crate::app::plugin_host::HostSession::new(self, i);
+            crate::plugin::external::with_manager(|mgr| mgr.replay_held_messages(&mut host));
+        }
         // A constraint addition records the geometry its solve moved outside
         // the command's own list. Only the outermost result owns the record:
         // a handler that applies a follow-up result must not wipe it.
@@ -237,6 +254,9 @@ impl OpenCADStudio {
             CmdResult::Relaunch(..)
                 | CmdResult::Dispatch(..)
                 | CmdResult::Script(..)
+                // A picked path hands its set on through the selection step
+                // it completes, which decides what stays selected.
+                | CmdResult::SelectByPath { .. }
                 | CmdResult::QSelectSample { .. }
                 | CmdResult::FilterSample { .. }
                 | CmdResult::SolidEdgeBlend { .. }
@@ -266,6 +286,23 @@ impl OpenCADStudio {
         // A transparent zoom that just finished hands control back to the
         // command it interrupted before the "command ended" bookkeeping below.
         self.resume_transparent_parent(i);
+        // A path's preview highlights go with the path (Enter, Esc, the
+        // command ending); a box still being drawn keeps its own.
+        if self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .and_then(|command| command.selection_path())
+            .is_none()
+            && self.tabs[i]
+                .scene
+                .selection
+                .borrow()
+                .gesture
+                .box_anchor
+                .is_none()
+        {
+            self.tabs[i].scene.set_box_hover_highlights(&[]);
+        }
         if self.table_cell_editor.is_some()
             && self.field_dialog.is_some()
             && self.tabs[i].active_cmd.is_none()
@@ -612,6 +649,9 @@ impl OpenCADStudio {
         // Task produced by a command the arm dispatches; it must reach the
         // runtime or messages such as a chosen render mode are dropped.
         let mut dispatched = Task::none();
+        // SELECT, or a path picked from a clicked box, leaves a plain
+        // selection behind.
+        let mut selection_left = false;
         match result {
             CmdResult::QSelectSample {
                 state,
@@ -956,10 +996,31 @@ impl OpenCADStudio {
                 self.tabs[i].scene.clear_preview_wire();
                 self.tabs[i].active_cmd = None;
                 self.tabs[i].snap_result = None;
-                self.run_pdf_import(
+                return self.run_pdf_import(
                     i,
                     crate::app::commands::pdf_import::PdfImportSource::File(import),
                 );
+            }
+            CmdResult::ReadPdfForImport(path) => {
+                let read = self.read_pdf_for_import_prompt(i, path);
+                return match self.handle_need_point() {
+                    Some(task) => Task::batch([read, task]),
+                    None => read,
+                };
+            }
+            CmdResult::ReadDgnForImport(path) => {
+                let read = self.read_dgn_for_import_prompt(i, path);
+                return match self.handle_need_point() {
+                    Some(task) => Task::batch([read, task]),
+                    None => read,
+                };
+            }
+            CmdResult::ReadPointCloud(path) => {
+                let read = self.read_point_cloud_for_prompt(i, path);
+                return match self.handle_need_point() {
+                    Some(task) => Task::batch([read, task]),
+                    None => read,
+                };
             }
             CmdResult::AttachPointCloud { placement, message } => {
                 let label = self.history_label_from_active_cmd(i, "POINTCLOUDATTACH");
@@ -967,8 +1028,8 @@ impl OpenCADStudio {
                 self.tabs[i].active_cmd = None;
                 self.tabs[i].snap_result = None;
                 self.command_line.push_output(&message);
-                self.attach_point_cloud(i, label, placement);
                 self.restore_pre_cmd_tangent();
+                return self.attach_point_cloud(i, label, placement);
             }
             CmdResult::AttachPdfPages {
                 kind,
@@ -980,14 +1041,15 @@ impl OpenCADStudio {
                 self.tabs[i].scene.clear_preview_wire();
                 self.tabs[i].active_cmd = None;
                 self.tabs[i].snap_result = None;
-                self.attach_pdf_pages(i, label, kind, &path, pages, auto_place);
+                let placed = self.attach_pdf_pages(i, label, kind, &path, pages, auto_place);
                 self.restore_pre_cmd_tangent();
+                return placed;
             }
             CmdResult::PdfImport(request) => {
                 self.tabs[i].scene.clear_preview_wire();
                 self.tabs[i].active_cmd = None;
                 self.tabs[i].snap_result = None;
-                self.run_pdf_import(
+                return self.run_pdf_import(
                     i,
                     crate::app::commands::pdf_import::PdfImportSource::Underlay(request),
                 );
@@ -1214,6 +1276,8 @@ impl OpenCADStudio {
                 crossing,
             } => return self.handle_select_by_path(path, closed, crossing),
             CmdResult::Relaunch(cmd, handles) => {
+                selection_left =
+                    cmd == "_SELECT_DONE" || cmd == crate::modules::draw::select::IMPLIED_PATH_DONE;
                 dispatched = self.handle_relaunch(cmd, handles);
             }
             CmdResult::Dispatch(cmd) => {
@@ -1402,6 +1466,11 @@ impl OpenCADStudio {
                 }
             }
 
+            // Carried out at once; the command then ends as any other does.
+            CmdResult::Surfacing(request) => {
+                let _ = self.handle_surfacing(*request);
+            }
+
             CmdResult::ThickenEntities { handles, distance } => {
                 if let Some(task) = self.handle_thicken_entities(handles, distance) {
                     return task;
@@ -1446,6 +1515,10 @@ impl OpenCADStudio {
                 actions,
                 distance,
             } => return self.handle_solid_shell(handle, actions, distance),
+
+            CmdResult::SolidEdit(request) => return self.handle_solid_edit(*request),
+
+            CmdResult::ExtractEdges(handles) => return self.handle_extract_edges(handles),
 
             CmdResult::SolidSubtract {
                 bases,
@@ -1518,7 +1591,10 @@ impl OpenCADStudio {
         // The rich text canvas owns keyboard editing itself. Leaving the
         // hidden command input focused would make it consume Left/Right before
         // the editor can handle them.
-        let focus = if self.mtext_editor.is_some() {
+        // A selection left for the next shortcut is in the same case: a
+        // focused command field would take Ctrl+C for itself, as it does
+        // after SELECTALL.
+        let focus = if self.mtext_editor.is_some() || selection_left {
             self.unfocus_widgets()
         } else if self.text_inline.is_some() {
             // The in-place TEXT editor needs keyboard focus on its own field.
@@ -1553,6 +1629,36 @@ impl OpenCADStudio {
             .as_ref()
             .and_then(|c| c.attedit_pending_handle());
         if let Some(ins_handle) = attedit_handle {
+            let mode = self.tabs[i]
+                .active_cmd
+                .as_ref()
+                .and_then(|c| c.attedit_mode());
+            if let Some((kind, current)) = mode {
+                // Back to the window's block (Enter / Esc at Select block),
+                // or a pick the prompt refuses: say why and ask again.
+                let back = current == Some(ins_handle);
+                let refusal = (!back)
+                    .then(|| self.attedit_refusal(i, ins_handle, kind, current.is_some()))
+                    .flatten();
+                if let Some(msg) = refusal {
+                    if !msg.is_empty() {
+                        self.command_line.push_output(crate::t!(msg).as_ref());
+                    }
+                    self.start_attedit_pick(kind, current);
+                    return Some(Task::none());
+                }
+                self.tabs[i].active_cmd = None;
+                self.command_line.set_step_options(Vec::new());
+                match kind {
+                    crate::modules::draw::modify::attedit::AtteditKind::Enhanced => {
+                        self.open_attribute_editor(ins_handle)
+                    }
+                    crate::modules::draw::modify::attedit::AtteditKind::Classic => {
+                        self.open_attribute_value_form(ins_handle)
+                    }
+                }
+                return Some(Task::none());
+            }
             self.tabs[i].active_cmd = None;
             self.command_line.set_step_options(Vec::new());
             self.open_attribute_editor(ins_handle);
@@ -1796,16 +1902,16 @@ impl OpenCADStudio {
         self.feed_command(StepInput::SelectionComplete(selected))
     }
 
-    fn handle_select_by_path(
+    /// What a Fence / WPolygon / CPolygon catches. The hit test lives here,
+    /// where the camera and the drawing's geometry are; everything after it
+    /// matches what a lasso does, Remove included.
+    fn path_pick_handles(
         &mut self,
-        path: Vec<[f64; 2]>,
+        i: usize,
+        path: &[[f64; 2]],
         closed: bool,
         crossing: bool,
-    ) -> Task<Message> {
-        let i = self.active_tab;
-        // The command picked the path; the hit test lives here, where
-        // the camera and the drawing's geometry are. Everything after
-        // matches what a lasso does, Remove included.
+    ) -> Vec<Handle> {
         let canvas = self.tabs[i].scene.selection.borrow().view.vp_size;
         let bounds = iced::Rectangle {
             x: 0.0,
@@ -1829,7 +1935,7 @@ impl OpenCADStudio {
                 )
             })
             .collect();
-        let handles = self.tabs[i].scene.path_hit_handles(
+        self.tabs[i].scene.path_hit_handles(
             &screen,
             crossing,
             !closed,
@@ -1838,7 +1944,50 @@ impl OpenCADStudio {
             eye,
             bounds,
             |point| self.cursor_model_point(i, &edit_cam, point, bounds),
+        )
+    }
+
+    /// SELECTIONPREVIEW while a path is picked: highlight what it would
+    /// catch with the cursor as its next vertex, as a box does while drawn.
+    pub(in crate::app) fn refresh_path_selection_preview(&mut self, i: usize, cursor: glam::DVec3) {
+        let Some(path) = self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .and_then(|command| command.selection_path())
+        else {
+            return;
+        };
+        let bit = if path.implied { 1 } else { 2 };
+        let navigating =
+            self.tabs[i].orbit_mode || self.tabs[i].pan_mode || self.tabs[i].zoom_dynamic_mode;
+        let mut points = path.points;
+        points.push([cursor.x, cursor.y]);
+        let enough = if path.closed { 3 } else { 2 };
+        if self.model_space.selection_preview & bit == 0 || navigating || points.len() < enough {
+            self.tabs[i].scene.set_box_hover_highlights(&[]);
+            return;
+        }
+        if path.closed {
+            points.push(points[0]);
+        }
+        let mut handles = self.path_pick_handles(i, &points, path.closed, path.crossing);
+        handles.retain(|&h| self.tabs[i].scene.passes_selection_filter(h));
+        self.filter_handles_reject_locked(i, &mut handles);
+        self.tabs[i].scene.set_box_hover_highlights_limited(
+            &handles,
+            self.model_space.selection_preview_limit as usize,
         );
+    }
+
+    fn handle_select_by_path(
+        &mut self,
+        path: Vec<[f64; 2]>,
+        closed: bool,
+        crossing: bool,
+    ) -> Task<Message> {
+        let i = self.active_tab;
+        self.tabs[i].scene.set_box_hover_highlights(&[]);
+        let handles = self.path_pick_handles(i, &path, closed, crossing);
         self.last_pick = Some((handles.clone(), self.select_remove_mode));
         if self.select_remove_mode {
             for h in &handles {
@@ -2156,7 +2305,7 @@ impl OpenCADStudio {
         self.tabs[i].scene.clear_preview_wire();
         self.restore_pre_cmd_tangent();
 
-        if handle == document::Handle::NULL && self.selection_cycling {
+        if handle == document::Handle::NULL && self.selection_cycling == 2 {
             let mut candidates = Vec::new();
             for entity in self.tabs[i].scene.document.entities() {
                 if let document::EntityType::Table(table) = entity {
@@ -2178,7 +2327,12 @@ impl OpenCADStudio {
                 }
             }
             if candidates.len() >= 2 {
-                self.cycle_candidates = Some((self.quick_properties_anchor, candidates));
+                self.cycle_candidates = Some(crate::app::SelectionCycle {
+                    tab_id: self.tabs[i].id,
+                    point: self.quick_properties_anchor,
+                    handles: candidates,
+                    modifiers: None,
+                });
                 return Some(Task::none());
             }
         }
@@ -2518,7 +2672,7 @@ fn apply_mleader_align(
                 .filter_map(|&h| leader(scene, h).map(|ml| (h, mleader_base(&ml))))
                 .map(|(h, base)| ((base - a).dot(span), h, base))
                 .collect();
-            order.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+            order.sort_by(|x, y| x.0.total_cmp(&y.0));
             let last = order.len().saturating_sub(1).max(1) as f64;
             for (k, (_, h, base)) in order.into_iter().enumerate() {
                 let target = a + span * (k as f64 / last);
@@ -2583,7 +2737,7 @@ fn apply_mleader_align(
                     moves.push((h, origin + dir * t - base));
                 }
             } else {
-                along.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+                along.sort_by(|x, y| x.0.total_cmp(&y.0));
                 let reference_extent = mleader_extent_along(&reference, dir);
                 // Ahead of the reference, then behind it, each content one
                 // spacing clear of the one before.

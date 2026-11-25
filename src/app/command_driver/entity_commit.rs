@@ -210,8 +210,7 @@ impl OpenCADStudio {
             .filter(|cmd| cmd.name() == "XATTACH")
             .and_then(|cmd| cmd.xattach_request());
         if let Some(request) = xattach_request {
-            self.commit_xref_attach(i, request, entity);
-            return Some(Task::none());
+            return Some(self.commit_xref_attach(i, request, entity));
         }
         let insert_block_name = match &entity {
             document::EntityType::Insert(ins) => Some(ins.block_name.clone()),
@@ -303,11 +302,12 @@ impl OpenCADStudio {
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
         self.restore_pre_cmd_tangent();
-        if let Some(name) = insert_block_name {
-            self.record_block_insert(&name);
-        }
         if let Some(pd) = pending {
             self.commit_undo_delta(i, pd);
+        }
+        if let Some(name) = insert_block_name {
+            self.record_block_insert(&name);
+            self.ask_annotation_scale_after_insert(&name);
         }
         None
     }
@@ -478,6 +478,9 @@ impl OpenCADStudio {
         if let Some(pd) = pending {
             self.commit_undo_delta(i, pd);
         }
+        // The measuring snaps were kept for this commit; a command that goes on
+        // (DIM) starts its next dimension without them.
+        self.sync_dimension_snaps(i);
         // A dimension DIM placed over another asks what to do with them.
         let in_dim = self.tabs[i]
             .active_cmd

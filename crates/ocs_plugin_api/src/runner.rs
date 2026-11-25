@@ -353,6 +353,7 @@ fn notification_api_version(notification: &crate::host::HostNotification) -> u32
         N::QuadAction { .. } => 15,
         N::SelectionChangedDigest { .. } => 22,
         N::DocumentChangedRegions { .. } => 13,
+        N::DocumentChangedDelta { .. } => 27,
         N::DocumentOpened { .. } => 9,
         N::CommandStateChanged { .. } | N::DrawingChanged { .. } => 7,
         N::DocumentChangedV4 { .. }
@@ -377,6 +378,37 @@ fn run_dialog_action(
                 .ok()
         })
         .unwrap_or(crate::dialog::DialogActionResponse::None)
+}
+
+/// `on_undo_step` of the interactive command `command_id` (API v24): `None`
+/// when the plugin predates the slot, the command is gone, declines, or
+/// panics. A step that ends the command releases it, as for an input event.
+fn run_undo_step(
+    interactive: &InteractiveRegistry,
+    command_id: u64,
+    api_version: u32,
+) -> Option<Box<CommandStep>> {
+    // A cdylib built against API v23 or older has no slot for this method.
+    if api_version < 24 {
+        return None;
+    }
+    let step = {
+        let mut registry = interactive.borrow_mut();
+        let cmd = registry.get_mut(&command_id)?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cmd.on_undo_step()))
+            .ok()
+            .flatten()?
+    };
+    if matches!(
+        step,
+        CommandStep::Done
+            | CommandStep::Cancel
+            | CommandStep::CommitAndEnd(_)
+            | CommandStep::CommitManyAndEnd(_)
+    ) {
+        interactive.borrow_mut().remove(&command_id);
+    }
+    Some(Box::new(step))
 }
 
 fn handle_host_request(
@@ -440,6 +472,7 @@ fn handle_host_request(
                     }
                     InteractiveEvent::Cancel => CommandStep::Cancel,
                     InteractiveEvent::DialogResponse(res) => cmd_ref.on_dialog_response(res),
+                    InteractiveEvent::TextInput(_) => CommandStep::NeedPoint,
                 }));
                 match res {
                     Ok(s) => {
@@ -575,6 +608,15 @@ fn handle_host_request(
         HostRequest::DialogAction { command_id, event } => {
             HostResponse::DialogAction(run_dialog_action(interactive, command_id, event))
         }
+        // The V3 path serves plugins far older than v24.
+        HostRequest::UndoStep { .. } => HostResponse::UndoStep(None),
+        HostRequest::ListTools => HostResponse::Tools(Vec::new()),
+        HostRequest::CallTool { .. } => {
+            HostResponse::Error("AI tools require the V4 protocol".to_string())
+        }
+        HostRequest::GetInputKind { .. } => {
+            HostResponse::InputKind(crate::host::InteractiveInputKind::Point)
+        }
         HostRequest::ExecuteCode { .. } => {
             HostResponse::Error("ExecuteCode requires V4 protocol".to_string())
         }
@@ -678,6 +720,13 @@ fn handle_host_request_v4(
                     }
                     InteractiveEvent::Cancel => CommandStep::Cancel,
                     InteractiveEvent::DialogResponse(res) => cmd_ref.on_dialog_response(res),
+                    InteractiveEvent::TextInput(text) => {
+                        if api_version >= 28 {
+                            cmd_ref.on_text_input(&text)
+                        } else {
+                            CommandStep::NeedPoint
+                        }
+                    }
                 }));
                 match res {
                     Ok(s) => {
@@ -827,6 +876,61 @@ fn handle_host_request_v4(
         HostRequest::DialogAction { command_id, event } => Some(HostResponse::DialogAction(
             run_dialog_action(interactive, command_id, event),
         )),
+        HostRequest::UndoStep { command_id } => Some(HostResponse::UndoStep(run_undo_step(
+            interactive,
+            command_id,
+            api_version,
+        ))),
+        // API v25 gate: an older cdylib's vtable has neither slot.
+        HostRequest::ListTools => {
+            if api_version < 25 {
+                return Some(HostResponse::Tools(Vec::new()));
+            }
+            Some(
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plugin.tools())) {
+                    Ok(tools) => HostResponse::Tools(tools),
+                    Err(_) => HostResponse::Error("plugin tools() panicked".to_string()),
+                },
+            )
+        }
+        HostRequest::CallTool {
+            tab_index,
+            name,
+            arguments,
+        } => {
+            if api_version < 25 {
+                return Some(HostResponse::ToolResult(Err(
+                    "the plugin predates AI tools (API v25)".to_string(),
+                )));
+            }
+            let mut proxy = client.plugin_host_api(tab_index, interactive.clone());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                plugin.call_tool(&mut proxy, &name, &arguments)
+            }));
+            Some(HostResponse::ToolResult(result.unwrap_or_else(|_| {
+                Err(format!("plugin tool '{name}' panicked"))
+            })))
+        }
+        HostRequest::GetInputKind { command_id } => {
+            if api_version < 28 {
+                return Some(HostResponse::InputKind(
+                    crate::host::InteractiveInputKind::Point,
+                ));
+            }
+            let result = {
+                let registry = interactive.borrow();
+                registry.get(&command_id).map(|cmd| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cmd.input_kind()))
+                })
+            };
+            match result {
+                Some(Ok(kind)) => Some(HostResponse::InputKind(kind)),
+                Some(Err(_)) => Some(HostResponse::Error("input_kind() panicked".to_string())),
+                None => Some(HostResponse::Error(format!(
+                    "unknown interactive command {command_id}"
+                ))),
+            }
+        }
         HostRequest::ExecuteCode {
             command_id,
             source,
@@ -1130,6 +1234,160 @@ mod tests {
         drop(host_stream);
     }
 
+    /// A command that collects points and drops the last one on Ctrl+Z.
+    struct CollectPoints {
+        points: Vec<[f64; 3]>,
+        undo_calls: std::sync::Arc<AtomicU64>,
+    }
+
+    impl InteractiveCommand for CollectPoints {
+        fn prompt(&self) -> String {
+            format!("Point {}", self.points.len() + 1)
+        }
+        fn on_point(&mut self, pt: [f64; 3]) -> CommandStep {
+            self.points.push(pt);
+            CommandStep::NeedPoint
+        }
+        fn on_undo_step(&mut self) -> Option<CommandStep> {
+            self.undo_calls.fetch_add(1, Ordering::SeqCst);
+            self.points.pop().map(|_| CommandStep::NeedPoint)
+        }
+    }
+
+    /// A command whose step back ends it.
+    struct UndoEnds;
+
+    impl InteractiveCommand for UndoEnds {
+        fn prompt(&self) -> String {
+            String::new()
+        }
+        fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep {
+            CommandStep::NeedPoint
+        }
+        fn on_undo_step(&mut self) -> Option<CommandStep> {
+            Some(CommandStep::Cancel)
+        }
+    }
+
+    fn registry_with_two_points(undo_calls: &std::sync::Arc<AtomicU64>) -> InteractiveRegistry {
+        let interactive: InteractiveRegistry = Rc::new(RefCell::new(HashMap::new()));
+        interactive.borrow_mut().insert(
+            7,
+            Box::new(CollectPoints {
+                points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                undo_calls: undo_calls.clone(),
+            }) as Box<dyn InteractiveCommand>,
+        );
+        interactive
+    }
+
+    fn prompt_of(
+        plugin: &mut dyn BuiltinPlugin,
+        interactive: &InteractiveRegistry,
+        client: &V4Client,
+    ) -> String {
+        match handle_host_request_v4(
+            plugin,
+            interactive,
+            client,
+            50,
+            24,
+            HostRequest::GetPrompt { command_id: 7 },
+        ) {
+            Some(HostResponse::Text(prompt)) => prompt,
+            other => panic!("expected the prompt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn undo_step_reaches_a_v24_command_and_returns_its_step() {
+        let (host_stream, runner_stream) = connect_pair();
+        let client = V4Client::from_stream_for_test(runner_stream);
+        let undo_calls = std::sync::Arc::new(AtomicU64::new(0));
+        let interactive = registry_with_two_points(&undo_calls);
+        let mut plugin = UnsupportedReplPlugin;
+        let undo = |plugin: &mut UnsupportedReplPlugin, command_id: u64| {
+            handle_host_request_v4(
+                plugin,
+                &interactive,
+                &client,
+                1,
+                24,
+                HostRequest::UndoStep { command_id },
+            )
+        };
+        assert!(matches!(
+            undo(&mut plugin, 7),
+            Some(HostResponse::UndoStep(Some(ref step))) if matches!(**step, CommandStep::NeedPoint)
+        ));
+        assert_eq!(prompt_of(&mut plugin, &interactive, &client), "Point 2");
+        assert!(matches!(
+            undo(&mut plugin, 7),
+            Some(HostResponse::UndoStep(Some(_)))
+        ));
+        // Nothing left to drop: the command declines and stays registered.
+        assert!(matches!(
+            undo(&mut plugin, 7),
+            Some(HostResponse::UndoStep(None))
+        ));
+        assert!(interactive.borrow().contains_key(&7));
+        // An unknown command answers None instead of failing.
+        assert!(matches!(
+            undo(&mut plugin, 8),
+            Some(HostResponse::UndoStep(None))
+        ));
+        assert_eq!(undo_calls.load(Ordering::SeqCst), 3);
+        drop(host_stream);
+    }
+
+    #[test]
+    fn undo_step_that_ends_the_command_releases_it() {
+        let (host_stream, runner_stream) = connect_pair();
+        let client = V4Client::from_stream_for_test(runner_stream);
+        let interactive: InteractiveRegistry = Rc::new(RefCell::new(HashMap::new()));
+        interactive
+            .borrow_mut()
+            .insert(3, Box::new(UndoEnds) as Box<dyn InteractiveCommand>);
+        let mut plugin = UnsupportedReplPlugin;
+        let resp = handle_host_request_v4(
+            &mut plugin,
+            &interactive,
+            &client,
+            1,
+            24,
+            HostRequest::UndoStep { command_id: 3 },
+        );
+        assert!(matches!(
+            resp,
+            Some(HostResponse::UndoStep(Some(ref step))) if matches!(**step, CommandStep::Cancel)
+        ));
+        assert!(!interactive.borrow().contains_key(&3));
+        drop(host_stream);
+    }
+
+    /// A plugin built against API v23 has no `on_undo_step` slot: the runner
+    /// never calls it and answers that the command declines.
+    #[test]
+    fn undo_step_is_never_asked_of_a_pre_v24_command() {
+        let (host_stream, runner_stream) = connect_pair();
+        let client = V4Client::from_stream_for_test(runner_stream);
+        let undo_calls = std::sync::Arc::new(AtomicU64::new(0));
+        let interactive = registry_with_two_points(&undo_calls);
+        let mut plugin = UnsupportedReplPlugin;
+        let resp = handle_host_request_v4(
+            &mut plugin,
+            &interactive,
+            &client,
+            1,
+            23,
+            HostRequest::UndoStep { command_id: 7 },
+        );
+        assert!(matches!(resp, Some(HostResponse::UndoStep(None))));
+        assert_eq!(undo_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(prompt_of(&mut plugin, &interactive, &client), "Point 3");
+        drop(host_stream);
+    }
+
     static V10_MANIFEST: PluginManifest = PluginManifest {
         id: "test.classed",
         name: "Test Classed",
@@ -1248,5 +1506,272 @@ mod tests {
             }
             other => panic!("expected error response, got {other:?}"),
         }
+    }
+
+    /// Records every notification the runner gate hands it (the v27 delta
+    /// routing harness). The gate reads the API version NUMERICALLY, so the
+    /// manifest (v4) is irrelevant here and both sides reuse `TEST_MANIFEST`.
+    struct NotifPlugin {
+        delivered: std::sync::Arc<std::sync::Mutex<Vec<HostNotification>>>,
+    }
+
+    impl BuiltinPlugin for NotifPlugin {
+        fn manifest(&self) -> &'static PluginManifest {
+            &TEST_MANIFEST
+        }
+        fn ribbon(&self) -> Box<dyn CadModule> {
+            Box::new(EmptyModule)
+        }
+        fn dispatch(&self, _host: &mut dyn HostApi, _cmd: &str) -> bool {
+            false
+        }
+        fn on_notification(&mut self, _command_id: Option<u64>, notification: HostNotification) {
+            self.delivered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(notification);
+        }
+    }
+
+    /// Deliver the v13 Regions + v27 delta boundary pair at `socket`, then end
+    /// the connection after the frames are certainly queued so `run_v4`
+    /// drains them and sees the disconnect.
+    fn send_boundary_pair(
+        socket: Stream,
+        regions: HostNotification,
+        delta: HostNotification,
+    ) -> thread::JoinHandle<()> {
+        use crate::ipc::transport::send;
+        use crate::ipc::v4::protocol::{HostToPluginV4, NotificationEnvelope};
+
+        thread::spawn(move || {
+            let mut socket = socket;
+            for notification in [regions, delta] {
+                send(
+                    &mut socket,
+                    &HostToPluginV4::Notification(NotificationEnvelope {
+                        command_id: None,
+                        payload: notification,
+                    }),
+                )
+                .expect("send boundary notification");
+            }
+            // Let the client's reader thread pick both frames up before the
+            // socket ends; run_v4's drain hands them to the plugin on the
+            // next pass and disconnects out of the loop hereafter.
+            thread::sleep(std::time::Duration::from_millis(400));
+        })
+    }
+
+    fn drain_boundary_pair_through_run_v4(api_version: u32) -> Vec<HostNotification> {
+        let (host_stream, runner_stream) = connect_pair();
+        let client = V4Client::from_stream_for_test(runner_stream);
+        let interactive: InteractiveRegistry = Rc::new(RefCell::new(HashMap::new()));
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        // The boundary pair of one real change boundary: the legacy v13
+        // Regions stream, and the v27 categorized delta the host routes
+        // INSTEAD OF it to API v27+ endpoints.
+        let regions = HostNotification::DocumentChangedRegions {
+            tab_id: 7,
+            version: 41,
+            entities: Vec::new(),
+            records: Vec::new(),
+        };
+        let delta = HostNotification::DocumentChangedDelta {
+            tab_id: 7,
+            version: 41,
+            added: vec![document::Handle::from(5)],
+            modified: vec![document::Handle::from(9)],
+            deleted: vec![document::Handle::from(11)],
+            records: Vec::new(),
+            snapshot: Some(crate::host::DocumentDeltaSnapshot {
+                version: 41,
+                generation: 2,
+            }),
+            full_refresh_required: true,
+        };
+
+        let sender = send_boundary_pair(host_stream, regions, delta);
+
+        let mut plugin = NotifPlugin {
+            delivered: std::sync::Arc::clone(&delivered),
+        };
+        run_v4(&mut plugin, &interactive, client, api_version).expect("run_v4 drains and exits");
+        sender.join().expect("boundary sender thread");
+        let got = delivered.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        got
+    }
+
+    #[test]
+    fn notification_api_version_pins_document_changed_delta_at_27() {
+        // The v27 delta routes (via the runner gate) to plugins whose
+        // exported `ocs_plugin_api_version` reports 27+: the gate maps the
+        // variant to exactly 27, keeping the v13 Regions stream it replaces
+        // at its legacy 13.
+        assert_eq!(
+            notification_api_version(&HostNotification::DocumentChangedDelta {
+                tab_id: 0,
+                version: 0,
+                added: Vec::new(),
+                modified: Vec::new(),
+                deleted: Vec::new(),
+                records: Vec::new(),
+                snapshot: None,
+                full_refresh_required: false,
+            }),
+            27
+        );
+        assert_eq!(
+            notification_api_version(&HostNotification::DocumentChangedRegions {
+                tab_id: 0,
+                version: 0,
+                entities: Vec::new(),
+                records: Vec::new(),
+            }),
+            13
+        );
+    }
+
+    #[test]
+    fn run_v4_drops_document_changed_delta_from_pre_v27_plugin() {
+        // API v26 runner: the delta is newer than the plugin's ABI — the
+        // runner gate drops it (UB guard) and the legacy Regions stream is
+        // the exact, sole delivery.
+        let from_v26 = drain_boundary_pair_through_run_v4(26);
+        assert_eq!(
+            from_v26.len(),
+            1,
+            "a pre-v27 runner delivers exactly the legacy Regions stream: {from_v26:?}"
+        );
+        assert!(
+            matches!(
+                from_v26.first(),
+                Some(HostNotification::DocumentChangedRegions { .. })
+            ),
+            "the legacy stream is what a v26 plugin sees: {from_v26:?}"
+        );
+        assert!(
+            !from_v26
+                .iter()
+                .any(|n| matches!(n, HostNotification::DocumentChangedDelta { .. })),
+            "a pre-v27 plugin must never see the delta (UB guard)"
+        );
+    }
+
+    #[test]
+    fn run_v4_delivers_document_changed_delta_to_v27_plugin() {
+        // API v27 runner: the categorized delta rides the state-only
+        // on_notification callback exactly like the legacy Regions stream
+        // next to it.
+        let from_v27 = drain_boundary_pair_through_run_v4(27);
+        assert!(
+            matches!(
+                from_v27.first(),
+                Some(HostNotification::DocumentChangedRegions { .. })
+            ),
+            "the legacy Regions stream still arrives: {from_v27:?}"
+        );
+        assert!(
+            from_v27
+                .iter()
+                .any(|n| matches!(n, HostNotification::DocumentChangedDelta { .. })),
+            "a v27 plugin receives the categorized delta: {from_v27:?}"
+        );
+        assert_eq!(
+            from_v27.len(),
+            2,
+            "both boundary notifications arrive once each: {from_v27:?}"
+        );
+    }
+
+    #[test]
+    fn text_input_and_input_kind_are_gated_by_api_version() {
+        struct TextPromptCommand {
+            seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl InteractiveCommand for TextPromptCommand {
+            fn prompt(&self) -> String {
+                "Enter label:".into()
+            }
+            fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep {
+                CommandStep::NeedPoint
+            }
+            fn input_kind(&self) -> crate::host::InteractiveInputKind {
+                crate::host::InteractiveInputKind::FreeText
+            }
+            fn on_text_input(&mut self, text: &str) -> CommandStep {
+                self.seen.lock().expect("seen").push(text.to_string());
+                CommandStep::Done
+            }
+        }
+
+        let (host_stream, runner_stream) = connect_pair();
+        let client = V4Client::from_stream_for_test(runner_stream);
+        let interactive: InteractiveRegistry = Rc::new(RefCell::new(HashMap::new()));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        interactive.borrow_mut().insert(
+            9,
+            Box::new(TextPromptCommand { seen: seen.clone() }) as Box<dyn InteractiveCommand>,
+        );
+        let mut plugin = UnsupportedReplPlugin;
+
+        assert!(matches!(
+            handle_host_request_v4(
+                &mut plugin,
+                &interactive,
+                &client,
+                1,
+                27,
+                HostRequest::GetInputKind { command_id: 9 },
+            ),
+            Some(HostResponse::InputKind(
+                crate::host::InteractiveInputKind::Point
+            ))
+        ));
+        assert!(matches!(
+            handle_host_request_v4(
+                &mut plugin,
+                &interactive,
+                &client,
+                2,
+                27,
+                HostRequest::InteractiveEvent {
+                    command_id: 9,
+                    event: InteractiveEvent::TextInput("ignored".into()),
+                },
+            ),
+            Some(HostResponse::CommandStep(step)) if matches!(*step, CommandStep::NeedPoint)
+        ));
+
+        assert!(matches!(
+            handle_host_request_v4(
+                &mut plugin,
+                &interactive,
+                &client,
+                3,
+                28,
+                HostRequest::GetInputKind { command_id: 9 },
+            ),
+            Some(HostResponse::InputKind(
+                crate::host::InteractiveInputKind::FreeText
+            ))
+        ));
+        assert!(matches!(
+            handle_host_request_v4(
+                &mut plugin,
+                &interactive,
+                &client,
+                4,
+                28,
+                HostRequest::InteractiveEvent {
+                    command_id: 9,
+                    event: InteractiveEvent::TextInput("Hello World".into()),
+                },
+            ),
+            Some(HostResponse::CommandStep(step)) if matches!(*step, CommandStep::Done)
+        ));
+        assert_eq!(*seen.lock().expect("seen"), ["Hello World"]);
+        drop(host_stream);
     }
 }

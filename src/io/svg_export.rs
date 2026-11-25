@@ -207,7 +207,41 @@ pub fn build_svg(
     }
     out.push_str(" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n");
 
+    let turned = page.content_rotation != 0.0;
+    if turned {
+        // Content turn in SVG units: q -> o + L R L^-1 (q - o), with L and o
+        // the linear part and origin of the page map.
+        let o = map.apply(0.0, 0.0);
+        let (ux, uy) = map.apply(1.0, 0.0);
+        let (vx, vy) = map.apply(0.0, 1.0);
+        let l = [ux - o.0, uy - o.1, vx - o.0, vy - o.1];
+        let det = l[0] * l[3] - l[2] * l[1];
+        let inv = [l[3] / det, -l[1] / det, -l[2] / det, l[0] / det];
+        let (sin, cos) = page.content_rotation.sin_cos();
+        let mul = |m: [f64; 4], n: [f64; 4]| {
+            [
+                m[0] * n[0] + m[2] * n[1],
+                m[1] * n[0] + m[3] * n[1],
+                m[0] * n[2] + m[2] * n[3],
+                m[1] * n[2] + m[3] * n[3],
+            ]
+        };
+        let a = mul(mul(l, [cos, sin, -sin, cos]), inv);
+        let e = (o.0 - a[0] * o.0 - a[2] * o.1, o.1 - a[1] * o.0 - a[3] * o.1);
+        out.push_str(&format!(
+            "<g transform=\"matrix({} {} {} {} {} {})\">\n",
+            fmt(a[0]),
+            fmt(a[1]),
+            fmt(a[2]),
+            fmt(a[3]),
+            fmt(e.0),
+            fmt(e.1)
+        ));
+    }
     emit_page_content(&mut out, page, plot_style, &map, glyphs.as_ref())?;
+    if turned {
+        out.push_str("</g>\n");
+    }
 
     out.push_str("</g>\n");
     if let Some(label) = stamp {
@@ -698,7 +732,8 @@ fn emit_hatch(
         } else {
             physical
         };
-        let segments = hatch.pattern_segments_for_plot();
+        let fine = crate::io::plot::hatch_with_fine_arcs(hatch);
+        let segments = fine.as_ref().unwrap_or(hatch).pattern_segments_for_plot();
         if segments.is_empty() {
             return;
         }
@@ -751,32 +786,44 @@ fn emit_hatch(
         ];
     }
 
+    // Arcs among the chords are written as curves (#3076).
     let mut d = String::new();
-    let mut current_empty = true;
     let mut any = false;
-    for &[bx, by] in hatch.boundary.iter() {
-        if bx.is_nan() || by.is_nan() {
-            if !current_empty {
-                d.push_str("Z ");
+    for ring in hatch.boundary.split(|p| p[0].is_nan() || p[1].is_nan()) {
+        let points: Vec<glam::DVec2> = ring
+            .iter()
+            .map(|&[bx, by]| map.apply(bx as f64 + wox + ox, by as f64 + woy + oy))
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .map(|(x, y)| glam::DVec2::new(x, y))
+            .collect();
+        let path = crate::io::plot::curved_ring(&points);
+        let mut index = 0;
+        while index < path.len() {
+            let (point, _) = path[index];
+            if index == 0 {
+                d.push_str(&format!("M {} {} ", fmt(point.x), fmt(point.y)));
+                index += 1;
+            } else if path[index].1 && index + 2 < path.len() {
+                let (c2, end) = (path[index + 1].0, path[index + 2].0);
+                d.push_str(&format!(
+                    "C {} {} {} {} {} {} ",
+                    fmt(point.x),
+                    fmt(point.y),
+                    fmt(c2.x),
+                    fmt(c2.y),
+                    fmt(end.x),
+                    fmt(end.y)
+                ));
+                index += 3;
+            } else {
+                d.push_str(&format!("L {} {} ", fmt(point.x), fmt(point.y)));
+                index += 1;
             }
-            current_empty = true;
-            continue;
         }
-        let (sx, sy) = map.apply(bx as f64 + wox + ox, by as f64 + woy + oy);
-        if !sx.is_finite() || !sy.is_finite() {
-            continue;
+        if !path.is_empty() {
+            d.push_str("Z ");
+            any = true;
         }
-        d.push_str(&format!(
-            "{} {} {} ",
-            if current_empty { 'M' } else { 'L' },
-            fmt(sx),
-            fmt(sy)
-        ));
-        current_empty = false;
-        any = true;
-    }
-    if !current_empty {
-        d.push_str("Z ");
     }
     if !any {
         return;
@@ -1254,7 +1301,12 @@ fn emit_image(
 // ── Colour / dash / formatting helpers ─────────────────────────────────────
 
 /// Screening/alpha blend towards white, mirroring `plotted_color` in PDF export.
-fn plotted_color(rgb: [f32; 3], alpha: f32, screening: f32, options: PlotOptions) -> [f32; 3] {
+pub(super) fn plotted_color(
+    rgb: [f32; 3],
+    alpha: f32,
+    screening: f32,
+    options: PlotOptions,
+) -> [f32; 3] {
     let amount = screening.clamp(0.0, 1.0)
         * if options.transparency {
             alpha.clamp(0.0, 1.0)
@@ -1306,7 +1358,7 @@ fn svg_opacity(alpha: f32, transparency: bool) -> String {
     }
 }
 
-fn plot_stamp_label() -> String {
+pub(super) fn plot_stamp_label() -> String {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1335,7 +1387,7 @@ fn stamp_glyph_quads(
     .0
 }
 
-fn stamp_wire_from_atlas(
+pub(super) fn stamp_wire_from_atlas(
     atlas: &mut crate::scene::text::sdf_atlas::GlyphAtlas,
     label: &str,
 ) -> Option<WireModel> {
@@ -1417,6 +1469,7 @@ mod tests {
             offset_x: 0.0,
             offset_y: 0.0,
             rotation_deg: 0,
+            content_rotation: 0.0,
             scale: 1.0,
             clip: None,
             options: PlotOptions::default(),

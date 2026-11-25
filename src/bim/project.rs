@@ -90,11 +90,11 @@
 use document::entities::Line as LineEntity;
 use document::xdata::ExtendedData;
 use document::{Document, Color, EntityType, Handle, Vector3};
-use kernel::geom2d::{
+use ocs_geom::geom2d::{
     contains, distance_to, inside_spans, intersect, normalize_angle, segment_crossing,
     Arc as KernelArc, Curve, Extent, Line, SegmentCrossing, Tolerance,
 };
-use kernel::tessellation::DEFAULT_ANGLE;
+use ocs_geom::tessellation::DEFAULT_ANGLE;
 use rustc_hash::FxHashSet;
 
 use crate::entities::curve::{entity_curve_xy, ocs_plane};
@@ -1505,8 +1505,8 @@ mod tests {
         BoundaryEdge, BoundaryPath, Circle, Hatch, LwPolyline, PolylineEdge, Spline, Text,
     };
     use document::{Color, Vector2, Vector3};
-    use kernel::geom2d::{contains, distance_to, Curve, Line, Tolerance};
-    use kernel::tessellation::DEFAULT_ANGLE;
+    use ocs_geom::geom2d::{contains, distance_to, Curve, Line, Tolerance};
+    use ocs_geom::tessellation::DEFAULT_ANGLE;
 
     use crate::bim::fixtures::{case_a, scene_with, Form, LAYER_MURI};
     use crate::bim::units::DrawingUnit;

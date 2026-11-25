@@ -32,8 +32,11 @@ pub mod layout;
 pub mod manage;
 pub mod ristrutturazione;
 pub mod model;
+pub mod civil;
+pub mod surface;
 pub mod parametric;
 pub mod table_cell;
+pub mod text_editor;
 pub mod view;
 
 // ── Core module registry ─────────────────────────────────────────────────
