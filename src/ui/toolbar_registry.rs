@@ -137,7 +137,7 @@ fn tidy(items: Vec<ClassicItem>) -> Vec<ClassicItem> {
 /// gather as (module id, group title)); a separator goes between groups.
 const RIBBON_BARS: &[(&str, &[(&str, &str)])] = &[
     ("Modeling", &[("model", "Create")]),
-    ("Solid Editing", &[("model", "Boolean"), ("model", "Edges")]),
+    ("Solid Editing", &[("model", "Solid Editing"), ("model", "Edges")]),
     ("Viewports", &[("view", "Model Viewports"), ("layout", "Viewport")]),
     ("Layouts", &[("layout", "Plot")]),
     ("Preset Views", &[("view", "Preset"), ("view", "Projection")]),
@@ -821,9 +821,18 @@ mod tests {
         assert!(boxes.variants.iter().any(|v| v.id == "BOX"));
         let edit = items_for(bar_named("Solid Editing"));
         let ids = mains(bar_named("Solid Editing"));
-        for c in ["UNION", "SUBTRACT", "INTERSECT", "FILLETEDGE", "CHAMFEREDGE", "SHELL"] {
+        for c in ["UNION", "SUBTRACT", "INTERSECT", "FILLETEDGE", "CHAMFEREDGE"] {
             assert!(ids.contains(&c), "Solid Editing lacks {c}");
         }
+        // Since v2026.47 SHELL sits in the body dropdown (Separate / Clean /
+        // Shell / Check): a variant of one button.
+        assert!(
+            edit.iter().any(|i| matches!(
+                i,
+                ClassicItem::Button(b) if b.variants.iter().any(|v| v.id == "SHELL")
+            )),
+            "Solid Editing lacks SHELL among the variants"
+        );
         assert!(
             edit.iter().any(|i| matches!(i, ClassicItem::Separator)),
             "Boolean and edge commands are separated"

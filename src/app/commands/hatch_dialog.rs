@@ -3732,7 +3732,7 @@ mod tests {
         let p = screen_point(app, x, y);
         for _ in 0..2 {
             let _ = app.update(Message::ViewportMove(p));
-            let _ = app.update(Message::ViewportLeftPress);
+            let _ = app.update(Message::ViewportLeftPressAt(p));
             let _ = app.update(Message::ViewportLeftRelease);
         }
     }
@@ -3742,7 +3742,7 @@ mod tests {
         let (mut app, hatch) = app_with_hatch();
         frame(&mut app);
         // Inside the fill, away from the boundary lines and the centre grip.
-        double_click(&mut app, 4.0, 3.0);
+        double_click(&mut app, 4.0, 4.0);
         assert_eq!(app.active_modal, Some(ModalKind::Hatch));
         assert_eq!(edit_handle(&app), Some(hatch));
         assert_eq!(app.hatch_dialog.as_ref().unwrap().settings.pattern, "ANSI31");
@@ -3763,7 +3763,8 @@ mod tests {
         assert_eq!(lines.len(), 4);
         app.tabs[i].scene.erase_entities(&lines);
         frame(&mut app);
-        double_click(&mut app, 0.2, 9.8);
+        // A pattern is picked on its lines: ANSI31 has one at y - x = 4.49.
+        double_click(&mut app, 0.2, 4.69);
         assert_eq!(edit_handle(&app), Some(hatch));
     }
 
@@ -3772,7 +3773,7 @@ mod tests {
         let mut app = app_with_rectangle();
         let solid = hatch_made_with(&mut app, &[Field::Pattern("SOLID".into())]);
         frame(&mut app);
-        double_click(&mut app, 4.0, 3.0);
+        double_click(&mut app, 4.0, 4.0);
         assert_eq!(edit_handle(&app), Some(solid));
         {
             let settings = &app.hatch_dialog.as_ref().unwrap().settings;
@@ -3783,7 +3784,7 @@ mod tests {
         let mut app = app_with_rectangle();
         let gradient = gradient_made(&mut app, &[]);
         frame(&mut app);
-        double_click(&mut app, 4.0, 3.0);
+        double_click(&mut app, 4.0, 4.0);
         assert_eq!(edit_handle(&app), Some(gradient));
         assert_eq!(
             app.hatch_dialog.as_ref().unwrap().settings.tab,
@@ -3797,7 +3798,7 @@ mod tests {
         let i = app.active_tab;
         app.tabs[i].scene.document.layers.get_mut("0").unwrap().flags.locked = true;
         frame(&mut app);
-        double_click(&mut app, 4.0, 3.0);
+        double_click(&mut app, 4.0, 4.0);
         assert!(app.hatch_dialog.is_none() && app.active_modal.is_none());
         assert!(last_line(&app).contains("locked"), "{}", last_line(&app));
     }
@@ -3805,7 +3806,7 @@ mod tests {
     fn click(app: &mut OpenCADStudio, x: f64, y: f64) {
         let p = screen_point(app, x, y);
         let _ = app.update(Message::ViewportMove(p));
-        let _ = app.update(Message::ViewportLeftPress);
+        let _ = app.update(Message::ViewportLeftPressAt(p));
         let _ = app.update(Message::ViewportLeftRelease);
     }
 
@@ -3826,7 +3827,7 @@ mod tests {
         frame(&mut app);
         let _ = app.dispatch_command("HATCHEDIT");
         assert!(app.tabs[app.active_tab].active_cmd.as_ref().unwrap().needs_entity_pick());
-        click(&mut app, 4.0, 3.0);
+        click(&mut app, 4.0, 4.0);
         assert!(!last_line(&app).contains("Nothing found"), "{}", last_line(&app));
         assert_hatchedit_picked(&mut app, hatch);
     }
@@ -3845,7 +3846,8 @@ mod tests {
         app.tabs[i].scene.erase_entities(&lines);
         frame(&mut app);
         let _ = app.dispatch_command("HATCHEDIT");
-        click(&mut app, 0.2, 9.8);
+        // A pattern is picked on its lines: ANSI31 has one at y - x = 4.49.
+        click(&mut app, 0.2, 4.69);
         assert!(!last_line(&app).contains("not a hatch"), "{}", last_line(&app));
         assert_hatchedit_picked(&mut app, hatch);
     }
@@ -3861,11 +3863,25 @@ mod tests {
         app.polar_mode = false;
     }
 
+    /// A pattern is picked on its lines: slide the hatch's ANSI31 lines
+    /// (45 degrees, 3.175 apart) so that one runs through (`x`, `y`).
+    fn line_through(app: &mut OpenCADStudio, hatch: Handle, x: f64, y: f64) {
+        let period = 3.175 * 2.0_f64.sqrt();
+        let c = y - x;
+        let shift = c - period * (c / period).round();
+        set_stored(app, hatch, |h| {
+            crate::entities::hatch::translate_pattern_geometry(&mut h.pattern, -shift, 0.0)
+        });
+        let i = app.active_tab;
+        app.tabs[i].scene.refresh_fill_model(hatch);
+    }
+
     #[test]
     fn double_clicking_the_centre_of_a_hatch_opens_the_window_not_a_grip_edit() {
         let (mut app, hatch) = app_with_hatch();
         frame(&mut app);
         // (10, 5) is the centroid: the pattern-origin grip of the selected hatch.
+        line_through(&mut app, hatch, 10.0, 5.0);
         double_click(&mut app, 10.0, 5.0);
         let i = app.active_tab;
         assert!(app.tabs[i].active_grip.is_none(), "no grip edit started");
@@ -3878,6 +3894,7 @@ mod tests {
         let (mut app, hatch) = app_with_hatch();
         no_snaps(&mut app);
         frame(&mut app);
+        line_through(&mut app, hatch, 10.0, 5.0);
         click(&mut app, 10.0, 5.0);
         let i = app.active_tab;
         assert!(app.tabs[i].scene.selected.contains(&hatch), "the first click selects it");
@@ -3886,7 +3903,7 @@ mod tests {
         let before = stored(&app, hatch);
         let grip = screen_point(&app, 10.0, 5.0);
         let _ = app.update(Message::ViewportMove(grip));
-        let _ = app.update(Message::ViewportLeftPress);
+        let _ = app.update(Message::ViewportLeftPressAt(grip));
         assert!(app.tabs[i].active_grip.is_some(), "the grip is engaged");
         let _ = app.update(Message::ViewportMove(screen_point(&app, 12.0, 6.0)));
         let _ = app.update(Message::ViewportLeftRelease);
@@ -3898,7 +3915,7 @@ mod tests {
     /// The hatch selected by a click away from its grips, as a gesture of
     /// some time ago.
     fn select_hatch_earlier(app: &mut OpenCADStudio, hatch: Handle) {
-        click(app, 4.0, 3.0);
+        click(app, 4.0, 4.0);
         assert!(app.tabs[app.active_tab].scene.selected.contains(&hatch));
         app.last_vp_click_time = None;
     }
@@ -3917,7 +3934,7 @@ mod tests {
         let p = screen_point(&app, 10.0, 5.0);
         for at in [p, iced::Point::new(p.x + 4.0, p.y + 3.0)] {
             let _ = app.update(Message::ViewportMove(at));
-            let _ = app.update(Message::ViewportLeftPress);
+            let _ = app.update(Message::ViewportLeftPressAt(at));
             let _ = app.update(Message::ViewportLeftRelease);
         }
         let i = app.active_tab;
@@ -3986,7 +4003,7 @@ mod tests {
         let p = screen_point(app, 10.0, 5.0);
         for at in [p, iced::Point::new(p.x + 4.0, p.y + 3.0)] {
             let _ = app.update(Message::ViewportMove(at));
-            let _ = app.update(Message::ViewportLeftPress);
+            let _ = app.update(Message::ViewportLeftPressAt(at));
             let _ = app.update(Message::ViewportLeftRelease);
         }
         let i = app.active_tab;
@@ -4070,7 +4087,7 @@ mod tests {
         let (mut app, _hatch) = app_with_hatch();
         frame(&mut app);
         let _ = app.dispatch_command("LINE");
-        double_click(&mut app, 4.0, 3.0);
+        double_click(&mut app, 4.0, 4.0);
         assert!(app.hatch_dialog.is_none() && app.active_modal.is_none());
         assert_eq!(command_name(&app, app.active_tab), Some("LINE"));
     }

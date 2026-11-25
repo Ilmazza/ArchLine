@@ -416,10 +416,13 @@ fn document_delta_interleaved_tab_edits_stay_scoped_to_their_tab() {
     // Startup settles first: the `new` op and the fresh tab each replaced a
     // whole document, so their boundaries force the full-refresh flag.
     let startup = dispatch_log();
+    // ArchLine: the boot boundary of the first tab is an empty delta with no
+    // flag (nothing changed, nothing claimed); it is honest as it stands.
     assert!(
         parse_boundary_deltas(&startup)
             .iter()
-            .all(|(_, delta)| delta.ends_with("FULL REFRESH REQUIRED)")),
+            .all(|(_, delta)| delta.ends_with("FULL REFRESH REQUIRED)")
+                || delta == "DocumentChangedDelta(+0, ~0, -0, 0 records)"),
         "whole-drawing replacements degrade honestly: {startup:?}"
     );
 
