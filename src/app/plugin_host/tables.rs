@@ -260,35 +260,7 @@ impl<'a> HostSession<'a> {
     /// denylist that reads the token as typed would let a user-defined alias
     /// (`Q` for `QUIT`, added with ALIASEDIT) walk straight past it.
     pub(super) fn script_command_allowed(&self, line: &str) -> Result<(), String> {
-        const DENIED: &[&str] = &[
-            "QUIT",
-            "EXIT",
-            "CLOSE",
-            "CLOSEALL",
-            "NEW",
-            "QNEW",
-            "OPEN",
-            "SAVE",
-            "QSAVE",
-            "SAVEAS",
-            "SAVEALL",
-            "RECOVER",
-            "SCRIPT",
-            "RUNSCRIPT",
-            "SCRIPTCOMMANDS",
-        ];
-        let Some(token) = line.split_whitespace().next() else {
-            return Ok(());
-        };
-        let token = token.trim_start_matches(['\'', '_']);
-        let resolved = self.app.resolve_alias(token);
-        let first = resolved.as_deref().unwrap_or(token).to_uppercase();
-        let first = first.split_whitespace().next().unwrap_or(&first);
-        if DENIED.contains(&first) || first.starts_with("PY_") {
-            Err(format!("the command {first} cannot be run from a script"))
-        } else {
-            Ok(())
-        }
+        self.app.check_script_command_allowed(line)
     }
 
     /// Simple linetype create/modify/rename/delete.
@@ -561,7 +533,9 @@ impl<'a> HostSession<'a> {
                     Some(180) => Some(document::objects::PlotRotation::Degrees180),
                     Some(270) => Some(document::objects::PlotRotation::Degrees270),
                     Some(_) => {
-                        return Err("the plot rotation must be 0, 90, 180 or 270 degrees".to_owned())
+                        return Err(
+                            "the plot rotation must be 0, 90, 180 or 270 degrees".to_owned()
+                        );
                     }
                 };
                 if let Some([numerator, denominator]) = scale {
@@ -889,6 +863,7 @@ impl<'a> HostSession<'a> {
                     .get(&from)
                     .map(|record| record.handle)
                     .unwrap_or(Handle::NULL);
+                let own_scope = !self.undo_group_open();
                 self.push_undo(&format!("Rename block {from} to {to}"));
                 match crate::scene::block_service::rename(
                     &mut self.app.tabs[self.tab].scene,
@@ -901,7 +876,9 @@ impl<'a> HostSession<'a> {
                         Ok(handle)
                     }
                     Err(error) => {
-                        self.app.discard_last_undo_entry(self.tab);
+                        if own_scope {
+                            self.app.discard_last_undo_entry(self.tab);
+                        }
                         Err(error.to_string())
                     }
                 }
@@ -917,6 +894,7 @@ impl<'a> HostSession<'a> {
                     .get(&name)
                     .map(|record| record.handle)
                     .unwrap_or(Handle::NULL);
+                let own_scope = !self.undo_group_open();
                 self.push_undo(&format!("Delete block {name}"));
                 match crate::scene::block_service::delete(
                     &mut self.app.tabs[self.tab].scene,
@@ -931,7 +909,9 @@ impl<'a> HostSession<'a> {
                         Ok(handle)
                     }
                     Err(error) => {
-                        self.app.discard_last_undo_entry(self.tab);
+                        if own_scope {
+                            self.app.discard_last_undo_entry(self.tab);
+                        }
                         Err(error.to_string())
                     }
                 }

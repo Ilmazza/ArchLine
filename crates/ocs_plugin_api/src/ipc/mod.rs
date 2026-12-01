@@ -13,6 +13,8 @@
 //!   proxy.
 //! - [`server`](crate::ipc::server) — host-side handler that applies a
 //!   `PluginRequest` to a `HostApi` implementation.
+//! - `snapshot_patch` — keeps a client's cached document snapshot current
+//!   after the plugin's own edits instead of refetching it.
 //! - [`v4`](crate::ipc::v4) — multiplexed V4 frames, notifications, and
 //!   correlation ids.
 //! - [`proxy`](crate::ipc::proxy) — optional TCP proxy so plugin child
@@ -27,6 +29,8 @@ pub mod proxy;
 #[cfg(feature = "host")]
 pub mod server;
 #[cfg(feature = "host")]
+mod snapshot_patch;
+#[cfg(feature = "host")]
 pub mod transport;
 #[cfg(feature = "host")]
 pub mod v4;
@@ -37,8 +41,8 @@ mod tests {
     use std::thread;
 
     use interprocess::local_socket::{
-        traits::{Listener, Stream as StreamTrait},
         GenericNamespaced, ListenerOptions, Stream, ToNsName,
+        traits::{Listener, Stream as StreamTrait},
     };
 
     use crate::ipc::protocol::{HostRequest, HostResponse, HostToPlugin, PluginToHost};
@@ -464,10 +468,12 @@ mod tests {
 
     #[test]
     fn transport_rejects_oversized_message() {
-        let (mut a, _b) = connect_pair();
-        // A Vec<u8> larger than MAX_MESSAGE_SIZE should be rejected on send.
-        let huge = vec![0u8; 65 * 1024 * 1024];
-        let err = send(&mut a, &huge).unwrap_err();
+        let (mut a, mut b) = connect_pair();
+        // A frame header announcing more than MAX_MESSAGE_SIZE is refused
+        // before anything is allocated (no 1 GiB buffer in the test).
+        let len: u64 = 1025 * 1024 * 1024;
+        std::io::Write::write_all(&mut a, &len.to_le_bytes()).expect("write header");
+        let err = recv::<Vec<u8>>(&mut b).unwrap_err();
         assert!(format!("{err}").contains("too large"));
     }
 
@@ -702,6 +708,48 @@ mod tests {
                     })
                 );
                 assert!(full_refresh_required);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// The v29 panel-surface event notification is pinned at tag 16
+    /// (appended after the v27 delta's 15) and round-trips with its
+    /// sequence (the explicit event identity) and typed event payload.
+    #[test]
+    fn panel_surface_event_notification_tag_is_sixteen() {
+        let notification = crate::host::HostNotification::PanelSurfaceEvent {
+            panel_id: "acme:graph".to_owned(),
+            sequence: 42,
+            event: crate::scene::SurfaceEvent::DragSettled {
+                element: crate::scene::StableId(3),
+                pos: crate::scene::Vec2([7.0, 9.0]),
+            },
+        };
+        fn tag(notification: &crate::host::HostNotification) -> u8 {
+            // The wire frame is [u64 length][tag byte][fields] — the tag
+            // sits after the bincode length prefix (the v27 comment above
+            // explains the append-only tag story).
+            let bytes = bincode::serialize(notification).unwrap();
+            bytes[8]
+        }
+        assert_eq!(tag(&notification), 16);
+        let bytes = bincode::serialize(&notification).expect("serialize notification");
+        match bincode::deserialize::<crate::host::HostNotification>(&bytes)
+            .expect("deserialize notification")
+        {
+            crate::host::HostNotification::PanelSurfaceEvent {
+                panel_id,
+                sequence,
+                event,
+            } => {
+                assert_eq!(panel_id, "acme:graph");
+                assert_eq!(sequence, 42);
+                assert!(matches!(
+                    event,
+                    crate::scene::SurfaceEvent::DragSettled { element, pos }
+                        if element == crate::scene::StableId(3) && pos == crate::scene::Vec2([7.0, 9.0])
+                ));
             }
             other => panic!("unexpected: {other:?}"),
         }

@@ -144,6 +144,7 @@ impl OpenCADStudio {
         self.angle_override = None;
         self.dyn_user_reshaped = false;
         self.dyn_coord_absolute = self.dyn_pointer_absolute;
+        self.dyn_coord_wcs = false;
         self.grip_hover = None;
         self.grip_popup = None;
         self.grip_pending = None;
@@ -301,6 +302,8 @@ impl OpenCADStudio {
         if !had_grip {
             return false;
         }
+        // A typed `<angle` does not outlive the grip it was typed at.
+        self.angle_override = None;
 
         // An Add-Leader arrow being placed is still provisional.
         if let Some((handle, grip_id)) = self.grip_add_provisional.take() {
@@ -520,7 +523,11 @@ impl OpenCADStudio {
     /// through, so the routing from input → `on_*` method → `apply_cmd_result`
     /// lives in exactly one place. No-op when no command is active.
     pub(in crate::app) fn feed_command(&mut self, input: StepInput) -> Task<Message> {
-        self.feed_command_consumed(input).0
+        let task = self.feed_command_consumed(input).0;
+        if self.active_tab < self.tabs.len() {
+            self.refresh_picked_faces(self.active_tab);
+        }
+        task
     }
 
     /// Keeps only associative dimensions in a completed selection when the
@@ -879,6 +886,7 @@ impl OpenCADStudio {
             )
         });
         self.tabs[i].scene.set_ducs_face_at(at);
+        self.refresh_picked_faces(i);
     }
 
     pub(in crate::app) fn apply_dynamic_ucs(
@@ -1018,6 +1026,7 @@ impl OpenCADStudio {
             self.last_point = Some(*point);
             self.dyn_user_reshaped = false;
             self.dyn_coord_absolute = self.dyn_pointer_absolute;
+            self.dyn_coord_wcs = false;
             self.sync_dyn_fields();
             self.reset_tracking_after_point();
             self.push_ucs_to_cmd(i);
@@ -1061,8 +1070,10 @@ impl OpenCADStudio {
                 .is_some_and(|command| command.inject_before_entity_pick())
             {
                 if let Some(entity) = self.tabs[i].scene.document.get_entity(*handle).cloned() {
-                    if let Some(command) = self.tabs[i].active_cmd.as_mut() {
+                    let tab = &mut self.tabs[i];
+                    if let Some(command) = tab.active_cmd.as_mut() {
                         command.inject_picked_entity(entity);
+                        command.inject_picked_from(&tab.scene.document);
                     }
                 }
             }
@@ -1222,7 +1233,7 @@ impl OpenCADStudio {
     /// terminated as if Enter were pressed. Shared by the GUI command line and
     /// the headless automation feeder so both behave identically.
     pub(in crate::app) fn run_command_line(&mut self, cmd: &str) -> Task<Message> {
-        self.run_command_line_impl(cmd, true, true)
+        self.run_command_line_impl(cmd, true, true, false)
     }
 
     /// `run_command_line` for a caller that sends one command per call. A word
@@ -1231,7 +1242,7 @@ impl OpenCADStudio {
     /// sending `BEDIT CONSTTEST` means one command, and running `CONSTTEST` as
     /// its own command answers with a failure the caller never asked for.
     pub(in crate::app) fn run_one_command_line(&mut self, cmd: &str) -> Task<Message> {
-        self.run_command_line_impl(cmd, true, false)
+        self.run_command_line_impl(cmd, true, false, false)
     }
 
     /// `run_command_line`, with the trailing Enter left off when `finish` is
@@ -1243,13 +1254,120 @@ impl OpenCADStudio {
         cmd: &str,
         finish: bool,
     ) -> Task<Message> {
-        self.run_command_line_impl(cmd, finish, true)
+        self.run_command_line_impl(cmd, finish, true, false)
+    }
+
+    /// Whether a script may run this command line: the one denylist every
+    /// script route (plugin `run_command`, `execute_command`, plugin scripts)
+    /// checks. The alias is resolved first, as the dispatcher does, so a
+    /// user alias (`Q` for `QUIT`) cannot walk past it.
+    pub(in crate::app) fn check_script_command_allowed(&self, line: &str) -> Result<(), String> {
+        fn normalize_script_verb(token: &str) -> String {
+            let stripped = token.trim_start_matches(['\'', '_', '.']);
+            let base = stripped.split(':').next().unwrap_or(stripped);
+            base.to_ascii_uppercase()
+        }
+
+        fn check_denied_script_verb(verb: &str) -> Result<(), String> {
+            const DENIED: &[&str] = &[
+                "QUIT",
+                "EXIT",
+                "CLOSE",
+                "CLOSEALL",
+                "NEW",
+                "QNEW",
+                "OPEN",
+                "OPEN_RECENT",
+                "SAVE",
+                "QSAVE",
+                "SAVEAS",
+                "SAVEALL",
+                "RECOVER",
+                "SCRIPT",
+                "SCR",
+                "RUNSCRIPT",
+                "SCRIPTCOMMANDS",
+            ];
+            if DENIED.contains(&verb) || verb.starts_with("PY_") {
+                Err(format!("the command {verb} cannot be run from a script"))
+            } else {
+                Ok(())
+            }
+        }
+
+        let Some(raw_token) = line.split_whitespace().next() else {
+            return Ok(());
+        };
+        let raw_verb = normalize_script_verb(raw_token);
+        check_denied_script_verb(&raw_verb)?;
+
+        let stripped = raw_token.trim_start_matches(['\'', '_', '.']);
+        let base = stripped.split(':').next().unwrap_or(stripped);
+        let resolved = self
+            .resolve_alias(base)
+            .or_else(|| self.resolve_alias(stripped));
+        let resolved_verb = resolved
+            .as_deref()
+            .and_then(|res| res.split_whitespace().next())
+            .map(normalize_script_verb);
+        if let Some(ref verb) = resolved_verb {
+            check_denied_script_verb(verb)?;
+        }
+
+        let is_setvar = raw_verb.trim_start_matches('-') == "SETVAR"
+            || resolved_verb
+                .as_deref()
+                .is_some_and(|v| v.trim_start_matches('-') == "SETVAR");
+        if is_setvar {
+            let second = resolved
+                .as_deref()
+                .and_then(|res| res.split_whitespace().nth(1))
+                .or_else(|| line.split_whitespace().nth(1));
+            if second.is_some_and(|arg| {
+                arg.trim_start_matches(['\'', '_', '.'])
+                    .eq_ignore_ascii_case("SCRIPTCOMMANDS")
+            }) {
+                return Err(
+                    "the command SETVAR SCRIPTCOMMANDS cannot be run from a script".to_owned(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::app) fn run_script_command_line(
+        &mut self,
+        cmd: &str,
+        finish: bool,
+        chain: bool,
+    ) -> Task<Message> {
+        self.script_command_rejected = None;
+        self.run_command_line_impl(cmd, finish, chain, true)
     }
 
     /// `chain`: words a command that took none leaves behind start the next
     /// command, as a script line (`REGEN CIRCLE 0,0 5`) expects. Off, they stay
     /// unconsumed.
-    fn run_command_line_impl(&mut self, cmd: &str, finish: bool, chain: bool) -> Task<Message> {
+    pub(in crate::app) fn run_command_line_impl(
+        &mut self,
+        cmd: &str,
+        finish: bool,
+        chain: bool,
+        script_restricted: bool,
+    ) -> Task<Message> {
+        if script_restricted {
+            if !self.script_commands {
+                let err = "running commands from a script is turned off (SCRIPTCOMMANDS = 0); turn it on at the command line with SCRIPTCOMMANDS 1".to_owned();
+                self.script_command_rejected = Some(err.clone());
+                self.command_line.push_error(&err);
+                return Task::none();
+            }
+            if let Err(err) = self.check_script_command_allowed(cmd) {
+                self.script_command_rejected = Some(err.clone());
+                self.command_line.push_error(&err);
+                return Task::none();
+            }
+        }
         let trimmed = cmd.trim_start();
         if trimmed
             .split_whitespace()
@@ -1260,7 +1378,12 @@ impl OpenCADStudio {
                 &format!("-TABLEDIT{}", &trimmed[8..]),
                 finish,
                 chain,
+                script_restricted,
             );
+        }
+        // A plugin command runs beside the window: nothing new until it ends.
+        if self.plugin_run_refuses(cmd) {
+            return Task::none();
         }
         let i = self.active_tab;
         self.command_line.unconsumed.clear();
@@ -1273,6 +1396,25 @@ impl OpenCADStudio {
         // dispatch first. A built-in interactive tool matches only its bare name
         // (`LINE`), so the full line is not a plugin command and falls through to
         // the first-word + fed-tokens path below. (#162)
+        // The window draws once before a plugin command starts (#3650).
+        let frame_drawn = self.plugin_frame_drawn;
+        if !self.suppress_plugin_dispatch {
+            if let Some(task) =
+                self.defer_plugin_line(cmd, || crate::app::plugin_frame::Resume::Line {
+                    line: cmd.to_string(),
+                    finish,
+                    chain,
+                    script_restricted,
+                })
+            {
+                return task;
+            }
+            if let Some(task) = self.begin_plugin_run(i, cmd, frame_drawn) {
+                self.tabs[i].last_cmd = Some(cmd.to_string());
+                self.command_line.record_recent(cmd);
+                return task;
+            }
+        }
         if !self.suppress_plugin_dispatch && crate::plugin::try_dispatch(self, i, cmd) {
             self.tabs[i].last_cmd = Some(cmd.to_string());
             self.command_line.record_recent(cmd);
@@ -1290,6 +1432,8 @@ impl OpenCADStudio {
             let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
             return self.finish_active_command(&toks, finish);
         }
+        // A line no plugin took goes the built-in way as it came.
+        self.plugin_frame_drawn = frame_drawn;
         // Bare XREF opens the External References palette, so probing the
         // verb alone would open it (and refresh every entry) before the
         // argument form `XREF Reload A` runs.
@@ -1410,6 +1554,13 @@ impl OpenCADStudio {
             if self.pending_setvar.is_some() && self.pending_setvar != pending_before {
                 self.drop_unchanged_pending_history(i);
                 let name = self.pending_setvar.take().unwrap_or_default();
+                if script_restricted && name.eq_ignore_ascii_case("SCRIPTCOMMANDS") {
+                    let err =
+                        "the command SETVAR SCRIPTCOMMANDS cannot be run from a script".to_owned();
+                    self.script_command_rejected = Some(err.clone());
+                    self.command_line.push_error(&err);
+                    return start_task;
+                }
                 self.command_line.restate_last_command(tokens[0]);
                 self.command_line.answer_last_prompt(tokens[1]);
                 let answer = self.dispatch_command(&format!("SETVAR {name} {}", tokens[1]));
@@ -1425,7 +1576,7 @@ impl OpenCADStudio {
                 return Task::batch([
                     start_task,
                     answer,
-                    self.run_command_line_impl(&rest, finish, chain),
+                    self.run_command_line_impl(&rest, finish, chain, script_restricted),
                 ]);
             }
             // Not an interactive tool — an inline-argument command (`PDMODE 3`).
@@ -1443,7 +1594,10 @@ impl OpenCADStudio {
                 return start_task;
             }
             let rest = tokens[1..].join(" ");
-            return Task::batch([start_task, self.run_command_line_impl(&rest, finish, chain)]);
+            return Task::batch([
+                start_task,
+                self.run_command_line_impl(&rest, finish, chain, script_restricted),
+            ]);
         }
         let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
         let finish_task = self.finish_active_command(&toks, finish);
@@ -1635,10 +1789,57 @@ impl OpenCADStudio {
                 .collect();
             return Some(self.feed_command(StepInput::SelectionComplete(handles)));
         }
+        // The name Named asked for: the members of that selection set that
+        // are in this space join the set (or leave it in Remove mode); an
+        // unknown name asks again and Enter gives up on the set.
+        if std::mem::take(&mut self.selection_named_set_pending) {
+            let name = text.trim();
+            if name.is_empty() {
+                let found = 0;
+                self.command_line
+                    .push_info(crate::tf!("{found} found").as_ref());
+                reprompt(self);
+                return Some(Task::none());
+            }
+            let Some(recall) = self.tabs[i].scene.named_selection_recall(name) else {
+                self.command_line
+                    .push_error(crate::t!("Invalid selection set name.").as_ref());
+                self.command_line
+                    .push_info(crate::t!("Enter selection set name:").as_ref());
+                self.selection_named_set_pending = true;
+                return Some(Task::none());
+            };
+            self.report_named_selection_left_out(&recall);
+            let add = recall.selectable;
+            let remove = self.select_remove_mode;
+            self.selection_group_named = true;
+            self.last_pick = Some((add.clone(), remove));
+            for handle in add {
+                if remove {
+                    self.tabs[i].scene.deselect_entity(handle);
+                } else {
+                    self.tabs[i].scene.select_entity(handle, false);
+                }
+            }
+            self.refresh_properties();
+            let handles: Vec<Handle> = self.tabs[i]
+                .scene
+                .selected_entities()
+                .into_iter()
+                .map(|(h, _)| h)
+                .collect();
+            return Some(self.feed_command(StepInput::SelectionComplete(handles)));
+        }
         if let "G" | "GROUP" = kw.as_str() {
             self.selection_group_pending = true;
             self.command_line
                 .push_info(crate::t!("Enter group name:").as_ref());
+            return Some(Task::none());
+        }
+        if let "N" | "NAMED" = kw.as_str() {
+            self.selection_named_set_pending = true;
+            self.command_line
+                .push_info(crate::t!("Enter selection set name:").as_ref());
             return Some(Task::none());
         }
         // SUbobject: picks take faces, edges and vertices of 3D objects
@@ -1679,7 +1880,7 @@ impl OpenCADStudio {
             self.command_line
                 .push_error(crate::t!("*Invalid selection*").as_ref());
             self.command_line.push_info(
-                crate::t!("Expects a point or Window/Last/Crossing/BOX/ALL/Fence/WPolygon/CPolygon/Group/Add/Remove/Multiple/Previous/Undo/AUto/SIngle/SUbobject/Object")
+                crate::t!("Expects a point or Window/Last/Crossing/BOX/ALL/Fence/WPolygon/CPolygon/Group/Named/Add/Remove/Multiple/Previous/Undo/AUto/SIngle/SUbobject/Object")
                     .as_ref(),
             );
             if let Some(prompt) = self.tabs[i].active_cmd.as_ref().map(|c| c.prompt()) {
@@ -1962,12 +2163,9 @@ impl OpenCADStudio {
     /// starts with `@`, through the active UCS otherwise.
     fn typed_wcs(&self, i: usize, token: &str) -> Option<glam::DVec3> {
         let (coord, kind) = crate::app::helpers::parse_coord(token)?;
-        let ucs = &self.tabs[i].active_ucs;
+        let ucs = &self.tabs[i].active_ucs.clone().filter(|_| !kind.is_world());
         Some(
-            match (
-                matches!(kind, crate::app::helpers::CoordKind::Relative),
-                self.last_point,
-            ) {
+            match (kind.is_relative(), self.last_point) {
                 (true, Some(base)) => {
                     base + match ucs {
                         Some(value) => crate::app::helpers::ucs_rotate_vec(coord, value),
@@ -2049,11 +2247,12 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn typed_object_pick(&mut self, token: &str) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let (gathering, picks_entity, key) = self.tabs[i].active_cmd.as_ref().map(|command| {
+        let (gathering, picks_entity, key, keep) = self.tabs[i].active_cmd.as_ref().map(|command| {
             (
                 command.is_selection_gathering(),
                 command.needs_entity_pick() && command.typed_point_picks_entity(),
                 &**command as *const dyn crate::command::CadCommand as *const () as usize,
+                command.selection_entity_filter(),
             )
         })?;
         if let Some((pending, first)) = self.typed_window_corner.take() {
@@ -2113,9 +2312,17 @@ impl OpenCADStudio {
             .owner_handle(&self.tabs[i].scene.document);
         // A typed point off the screen finds nothing, as a click there could
         // not: the object prompt then reads it as empty space.
+        // It finds what a click there would: an object within the pick box
+        // (measured: a point 6 pixels off a line picks it, 7.5 does not, at
+        // PICKBOX 5).
+        let (_, pixels) = self.tabs[i].scene.selection.borrow().view.vp_size;
+        let tolerance = (pixels > 0.0).then(|| {
+            let per_px = self.tabs[i].scene.camera.borrow().ortho_size() as f64 * 2.0 / f64::from(pixels);
+            f64::from(crate::ui::overlay::pick_box_aperture_px(self.pick_box)) * per_px
+        });
         let found = self
             .typed_point_in_view(i, wcs)
-            .then(|| entity_at_typed_point(&self.tabs[i].scene.document, owner, wcs))
+            .then(|| entity_at_typed_point(&self.tabs[i].scene.document, owner, wcs, keep, tolerance))
             .flatten();
         if gathering {
             self.last_point = Some(wcs);
@@ -2259,6 +2466,20 @@ impl OpenCADStudio {
             self.start_point_modifier(i, modifier);
             return Task::none();
         }
+        if crate::command::is_tracking_token(token) && self.point_modifier_step(i) {
+            self.start_tracking_modifier(i);
+            return Task::none();
+        }
+        if crate::command::is_temporary_tracking_token(token) && self.point_modifier_step(i) {
+            self.start_temporary_tracking_modifier(i);
+            return Task::none();
+        }
+        if let Some(filter) =
+            crate::command::PointFilter::parse(token).filter(|_| self.point_modifier_step(i))
+        {
+            self.start_point_filter_modifier(i, filter);
+            return Task::none();
+        }
         if let Some(kind) = self.typed_snap_override(i, token) {
             self.apply_snap_override(kind);
             return Task::none();
@@ -2270,11 +2491,8 @@ impl OpenCADStudio {
             // Match the GUI command line: typed coordinates are in the active
             // UCS (relative offsets are rotated by the UCS axes), so a multi-
             // token `LINE 0,0 10,10` under a rotated UCS lands correctly.
-            let ucs = self.tabs[i].active_ucs.clone();
-            let wcs = match (
-                matches!(kind, crate::app::helpers::CoordKind::Relative),
-                self.relative_input_base(i),
-            ) {
+            let ucs = self.tabs[i].active_ucs.clone().filter(|_| !kind.is_world());
+            let wcs = match (kind.is_relative(), self.relative_input_base(i)) {
                 (true, Some(base)) => {
                     base + match &ucs {
                         Some(u) => crate::app::helpers::ucs_rotate_vec(coord, u),
@@ -2289,8 +2507,29 @@ impl OpenCADStudio {
             if !self.command_point_allowed(i, wcs) {
                 return Task::none();
             }
+            let typed_base = self.relative_input_base(i);
             self.last_point = Some(wcs);
             self.push_ucs_to_cmd(i);
+            // A relative `@d<a` carries a direction: commands with a deferred
+            // TAN/PER pick resolve it from that direction, not from the
+            // provisional point the host computed.
+            if kind.is_relative() {
+                let offset = wcs - typed_base.unwrap_or(glam::DVec3::ZERO);
+                let distance = offset.length();
+                let dir = offset.normalize_or_zero();
+                if dir.length_squared() > 0.5 {
+                    if let Some(result) = self.tabs[i]
+                        .active_cmd
+                        .as_mut()
+                        .and_then(|c| c.on_typed_point(wcs, Some(dir), Some(distance)))
+                    {
+                        if !self.record_accepted_snap(i, None, None, wcs) {
+                            return Task::none();
+                        }
+                        return self.apply_cmd_result(result);
+                    }
+                }
+            }
             self.feed_command(StepInput::Point(wcs))
         } else {
             // The step reads the token first: at a great many point prompts a

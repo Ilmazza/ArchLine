@@ -461,6 +461,8 @@ mod table_grip_picture_tests;
 
 #[cfg(test)]
 mod selection_click_wobble_tests;
+#[cfg(test)]
+mod tab_menu_release_tests;
 
 #[cfg(test)]
 mod hatch_double_click_tests;
@@ -470,6 +472,9 @@ mod scroll_intent_tests;
 
 #[cfg(test)]
 mod rapid_drawing_tests;
+
+#[cfg(test)]
+mod snap_cycle_tests;
 
 #[cfg(test)]
 mod zoom_dynamic_cursor_tests;
@@ -515,6 +520,9 @@ mod stretch_shift_click_tests;
 
 #[cfg(test)]
 mod grip_mtp_tests;
+
+#[cfg(test)]
+mod grip_typed_point_tests;
 
 #[cfg(test)]
 mod pointer_move_coalescing_tests;

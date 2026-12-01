@@ -28,6 +28,9 @@ use crate::scene::model::pdf_vector::{
     bezier, circle_of as as_circle, PageVectors, PdfPath, Segment, SubClose, SubPath,
 };
 use crate::scene::model::wire_model::WireModel;
+pub use crate::command::requests::{
+    ImportArea, PdfFileImport, PdfImportRequest, PdfPromptRead, UnderlayMode,
+};
 
 /// Which layers imported objects go to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,37 +170,6 @@ pub fn image_dir(pdf: &str) -> Option<std::path::PathBuf> {
     })
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum ImportArea {
-    All,
-    Polygon(Vec<DVec3>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnderlayMode {
-    Keep,
-    Detach,
-    Unload,
-}
-
-#[derive(Clone, Debug)]
-pub struct PdfImportRequest {
-    pub underlay: Handle,
-    pub area: ImportArea,
-    pub mode: UnderlayMode,
-}
-
-/// A page of a file imported without an underlay (the File option): placed
-/// at `insertion` with a scale and rotation.
-#[derive(Clone, Debug)]
-pub struct PdfFileImport {
-    pub path: String,
-    pub page: String,
-    pub scale: f64,
-    pub rotation: f64,
-    pub insertion: DVec3,
-}
-
 impl PdfFileImport {
     /// Where the page's content goes: one drawing unit per page inch times
     /// the scale, or, on a page with a viewport measure (a plot), its
@@ -267,24 +239,6 @@ fn prompt_file_path(typed: &str) -> String {
     } else {
         typed.to_string()
     }
-}
-
-/// What the read of a file named at the -PDFIMPORT file name prompt found.
-#[derive(Debug, Clone)]
-pub enum PdfPromptRead {
-    /// The file cannot be read: the error to report.
-    Error(String),
-    /// The file needs a password first.
-    Password {
-        stage: crate::scene::model::pdf_password::Stage,
-        remembered: bool,
-    },
-    /// The number of pages, and the notice when a password supplied
-    /// earlier opened the file.
-    Pages {
-        pages: usize,
-        notice: Option<String>,
-    },
 }
 
 /// The read of a file named at the -PDFIMPORT prompt: the file, the check
@@ -1235,6 +1189,20 @@ const ARC_TOLERANCE: f64 = 0.02;
 const ELLIPSE_TOLERANCE: f64 = 0.015;
 /// An ellipse at least this round is a circle.
 const CIRCLE_RATIO: f64 = 0.96;
+/// Least turn of an open run read as an ARC: a flatter run is a nearly
+/// straight line, whose fitted circle runs far off the page.
+const ARC_MIN_SWEEP: f64 = 0.5;
+/// Least turn of an open run read as an elliptical arc (radians).
+const ELLIPSE_MIN_SWEEP: f64 = 1.0;
+/// Widest gap between neighbouring vertices round a closed ELLIPSE
+/// (radians of its parameter): vertices that bunch on two sides of a
+/// long thin ellipse trace a thin strip, not the ellipse.
+const ELLIPSE_MAX_GAP: f64 = std::f64::consts::FRAC_PI_3;
+/// A fitted ellipse's major radius may be at most this many times the
+/// diagonal of the vertices it came from. Even a 1 rad arc round the sharp
+/// end of a thin ellipse spans an eighth of the major radius; a needle fit
+/// to a nearly straight run is thousands of times larger than the run.
+const ELLIPSE_MAX_REACH: f64 = 10.0;
 
 /// A joined stroke read as a curve, in drawing coordinates (`points`):
 /// a run of arcs on one circle is an ARC (a CIRCLE when it closes); a
@@ -1311,14 +1279,11 @@ fn curve_of(points: &[[f64; 2]], bulges: &[f64], closed: bool, z: f64) -> Option
             let on = points
                 .iter()
                 .all(|p| ((p[0] - c[0]).hypot(p[1] - c[1]) - r).abs() <= ARC_TOLERANCE * r);
-            if on {
-                return Some(arc(
-                    c,
-                    r,
-                    points[0],
-                    points[n - 1],
-                    sweep_sign(points, c) > 0.0,
-                ));
+            let ccw = sweep_sign(points, c) > 0.0;
+            let angle = |p: [f64; 2]| (p[1] - c[1]).atan2(p[0] - c[0]);
+            let turn = (angle(points[n - 1]) - angle(points[0])) * if ccw { 1.0 } else { -1.0 };
+            if on && turn.rem_euclid(TAU) >= ARC_MIN_SWEEP {
+                return Some(arc(c, r, points[0], points[n - 1], ccw));
             }
         }
     }
@@ -1350,6 +1315,17 @@ fn curve_of(points: &[[f64; 2]], bulges: &[f64], closed: bool, z: f64) -> Option
     if !enough(inliers) {
         return None;
     }
+    let (lo, hi) = points
+        .iter()
+        .fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| {
+            (
+                [lo[0].min(p[0]), lo[1].min(p[1])],
+                [hi[0].max(p[0]), hi[1].max(p[1])],
+            )
+        });
+    if !(e.a <= ELLIPSE_MAX_REACH * (hi[0] - lo[0]).hypot(hi[1] - lo[1])) {
+        return None;
+    }
     if closed && e.b / e.a >= CIRCLE_RATIO {
         let (c, r) = circle_through(five[0], five[2], five[4])?;
         return Some(EntityType::Circle(Circle::from_center_radius(
@@ -1371,6 +1347,22 @@ fn curve_of(points: &[[f64; 2]], bulges: &[f64], closed: bool, z: f64) -> Option
     };
     if end <= start {
         end += TAU;
+    }
+    // The vertices must go round the ellipse: all the way for a closed
+    // run, a real turn for an open one. A nearly straight or thin strip
+    // fits a needle ellipse millions of units long.
+    if closed {
+        let mut ts: Vec<f64> = points.iter().map(|p| param(*p)).collect();
+        ts.sort_by(f64::total_cmp);
+        let gap = ts
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .fold(ts[0] + TAU - ts[ts.len() - 1], f64::max);
+        if gap > ELLIPSE_MAX_GAP {
+            return None;
+        }
+    } else if end - start < ELLIPSE_MIN_SWEEP {
+        return None;
     }
     let mut ellipse = document::entities::Ellipse::from_center_axes(
         Vector3::new(e.center[0], e.center[1], z),

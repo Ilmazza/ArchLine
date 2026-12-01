@@ -1,12 +1,12 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod graphics;
 pub(crate) mod spacemouse;
+use crate::app::Message;
 use crate::app::config::UiThemeConfig;
 use crate::app::settings;
 use crate::app::settings::{CursorType, RightClickMode};
-use crate::app::Message;
 use crate::ui::style::form::{dialog_button, dialog_button_styled_opt};
-use iced::widget::{button, column, container, row, scrollable, slider, text, text_input, Space};
+use iced::widget::{Space, button, column, container, row, scrollable, slider, text, text_input};
 use iced::{Background, Border, Element, Fill, Theme};
 use std::fmt;
 
@@ -64,8 +64,14 @@ pub struct AppPrefs {
     pub command_line_font_size: u16,
     /// MENUBAR: the pull-down menus show above the ribbon.
     pub show_menu_bar: bool,
+    /// Where the pull-down menus show while MENUBAR is 1.
+    pub menu_bar_position: crate::ui::menu_bar::MenuBarPosition,
     /// The ribbon shows (RIBBON / RIBBONCLOSE).
     pub show_ribbon: bool,
+    /// Where the Quick Access Toolbar shows while the ribbon is open.
+    pub qat_position: crate::ui::ribbon::QatPosition,
+    /// STATUSBAR: the status bar shows.
+    pub show_status_bar: bool,
     /// The ribbon's tabs and panels sit in its middle.
     pub ribbon_centered: bool,
     /// The mouse wheel over the ribbon steps through its tabs.
@@ -78,6 +84,8 @@ pub struct AppPrefs {
     pub navigation_style: crate::app::settings::NavigationStyle,
     /// Scroll pans and Ctrl+scroll zooms (touchpads).
     pub touchpad_pan: bool,
+    /// The numeric keypad's decimal key always types a decimal point.
+    pub keypad_decimal_point: bool,
     /// Interface scale in percent.
     pub ui_scale_percent: u16,
     /// ZOOMFACTOR. The slider sets the range the system variable has; the
@@ -94,6 +102,8 @@ pub struct AppPrefs {
     pub annotation_auto_scale: i8,
     /// Polar tracking increment in degrees.
     pub polar_increment_deg: f32,
+    /// The AutoSnap Magnet: the crosshairs lock onto an object snap point.
+    pub autosnap_magnet: bool,
     /// NAVVCUBE: show the navigation cube.
     pub show_viewcube: bool,
     /// UCSICON: show the UCS icon.
@@ -220,7 +230,7 @@ impl<T> fmt::Display for Labelled<T> {
 /// The swatch sits beside the hex field rather than replacing it: typing
 /// `#1E1E1E` stays the fastest way to reproduce an exact colour, while the
 /// panel is for choosing one by eye.
-fn color_swatch<'a>(target: crate::app::UiColor, [r, g, b]: [u8; 3]) -> Element<'a, Message> {
+fn color_swatch<'a>(target: crate::ui::messages::UiColor, [r, g, b]: [u8; 3]) -> Element<'a, Message> {
     let swatch = container(Space::new())
         .width(28)
         .height(22)
@@ -235,7 +245,7 @@ fn color_swatch<'a>(target: crate::app::UiColor, [r, g, b]: [u8; 3]) -> Element<
         });
     button(swatch)
         .on_press(Message::OpenColorWindow(
-            crate::app::ColorPickTarget::Interface(target),
+            crate::ui::messages::ColorPickTarget::Interface(target),
             document::types::Color::Rgb { r, g, b },
         ))
         .padding(0)
@@ -357,7 +367,7 @@ pub fn view_window<'a>(
     let mut color_controls = column![].spacing(8);
     for (index, (label, color)) in colors.into_iter().enumerate() {
         let [r, g, bl, _] = color.into_rgba8();
-        let swatch = color_swatch(crate::app::UiColor::Theme(index), [r, g, bl]);
+        let swatch = color_swatch(crate::ui::messages::UiColor::Theme(index), [r, g, bl]);
         color_controls = color_controls.push(
             row![
                 text(label).size(12).width(110),
@@ -622,15 +632,15 @@ pub fn view_window<'a>(
     .width(sizing.width);
 
     let crosshair_swatch = color_swatch(
-        crate::app::UiColor::Crosshair,
+        crate::ui::messages::UiColor::Crosshair,
         crosshair_color.unwrap_or([255, 255, 255]),
     );
     let command_swatch = color_swatch(
-        crate::app::UiColor::CommandText,
+        crate::ui::messages::UiColor::CommandText,
         command_text_color.unwrap_or([220, 220, 220]),
     );
     let snap_swatch = color_swatch(
-        crate::app::UiColor::SnapMarker,
+        crate::ui::messages::UiColor::SnapMarker,
         snap_marker_color.unwrap_or([255, 230, 26]),
     );
 
@@ -729,6 +739,37 @@ pub fn view_window<'a>(
             label: format!("ACI {}", model_space.grip_hover),
         });
 
+    // Window Elements: the same choices as Interface Settings.
+    use crate::ui::menu_bar::MenuBarPosition;
+    use crate::ui::ribbon::QatPosition;
+    let menu_bar_positions: Vec<Labelled<MenuBarPosition>> =
+        [MenuBarPosition::TitleBar, MenuBarPosition::OwnRow]
+            .into_iter()
+            .map(|value| Labelled {
+                value,
+                label: crate::ui::interface_settings::menu_bar_position_label(value),
+            })
+            .collect();
+    let selected_menu_bar_position = menu_bar_positions
+        .iter()
+        .find(|choice| choice.value == prefs.menu_bar_position)
+        .cloned();
+    let qat_positions: Vec<Labelled<QatPosition>> = [
+        QatPosition::TitleBar,
+        QatPosition::BeforeTabs,
+        QatPosition::BelowRibbon,
+    ]
+    .into_iter()
+    .map(|value| Labelled {
+        value,
+        label: crate::ui::interface_settings::qat_position_label(value),
+    })
+    .collect();
+    let selected_qat_position = qat_positions
+        .iter()
+        .find(|choice| choice.value == prefs.qat_position)
+        .cloned();
+
     let mut display = column![
         text(crate::tr!("options", "theme-section")).size(15),
         Space::new().height(10),
@@ -797,7 +838,7 @@ pub fn view_window<'a>(
         display = display.push(Space::new().height(10)).push(
             row![
                 text(crate::t!("Model background")).size(12).width(140),
-                color_swatch(crate::app::UiColor::ModelBackground, model_bg_rgb),
+                color_swatch(crate::ui::messages::UiColor::ModelBackground, model_bg_rgb),
                 text_input("#RRGGBB", model_bg_input)
                     .on_input(Message::ModelSpaceBgChanged)
                     .width(150),
@@ -810,7 +851,7 @@ pub fn view_window<'a>(
     display = display.push(Space::new().height(10)).push(
         row![
             text(crate::t!("Paper background")).size(12).width(140),
-            color_swatch(crate::app::UiColor::PaperBackground, paper_bg_rgb),
+            color_swatch(crate::ui::messages::UiColor::PaperBackground, paper_bg_rgb),
             text_input("#RRGGBB", paper_bg_input)
                 .on_input(Message::PaperSpaceBgChanged)
                 .width(150),
@@ -822,7 +863,7 @@ pub fn view_window<'a>(
     display = display.push(Space::new().height(10)).push(
         row![
             text(crate::t!("Desk surround")).size(12).width(140),
-            color_swatch(crate::app::UiColor::DeskBackground, desk_bg_rgb),
+            color_swatch(crate::ui::messages::UiColor::DeskBackground, desk_bg_rgb),
             text_input("#RRGGBB", desk_bg_input)
                 .on_input(Message::DeskSpaceBgChanged)
                 .width(150),
@@ -999,10 +1040,55 @@ pub fn view_window<'a>(
         .push(Space::new().height(8))
         .push(
             row![
+                text(crate::tr!("interface-settings", "menu-bar-position-label"))
+                    .size(12)
+                    .width(150),
+                crate::ui::dropdown_list::pick_list(
+                    selected_menu_bar_position,
+                    menu_bar_positions,
+                    |choice| choice.label.clone(),
+                )
+                .on_select(|choice| Message::MenuBarPositionChanged(choice.value))
+                .width(sizing.width),
+            ]
+            .spacing(12)
+            .align_y(iced::Center),
+        )
+        .push(Space::new().height(8))
+        .push(
+            row![
                 iced::widget::checkbox(prefs.show_ribbon)
                     .on_toggle(Message::RibbonVisibleChanged)
                     .size(15),
                 text(crate::t!("Show the ribbon (RIBBON / RIBBONCLOSE)")).size(12),
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
+        )
+        .push(Space::new().height(8))
+        .push(
+            row![
+                text(crate::tr!("interface-settings", "qat-position-label"))
+                    .size(12)
+                    .width(150),
+                crate::ui::dropdown_list::pick_list(
+                    selected_qat_position,
+                    qat_positions,
+                    |choice| choice.label.clone(),
+                )
+                .on_select(|choice| Message::QatPositionChanged(choice.value))
+                .width(sizing.width),
+            ]
+            .spacing(12)
+            .align_y(iced::Center),
+        )
+        .push(Space::new().height(8))
+        .push(
+            row![
+                iced::widget::checkbox(prefs.show_status_bar)
+                    .on_toggle(Message::StatusBarChanged)
+                    .size(15),
+                text(crate::tr!("interface-settings", "show-status-bar")).size(12),
             ]
             .spacing(8)
             .align_y(iced::Center),
@@ -1559,6 +1645,18 @@ pub fn view_window<'a>(
         ]
         .spacing(8)
         .align_y(iced::Center),
+        Space::new().height(8),
+        row![
+            iced::widget::checkbox(prefs.keypad_decimal_point)
+                .on_toggle(Message::KeypadDecimalPointChanged)
+                .size(15),
+            text(crate::t!(
+                "Numeric keypad: the decimal key always types a point (off: the layout's character, so a comma separates coordinates)"
+            ))
+            .size(12),
+        ]
+        .spacing(8)
+        .align_y(iced::Center),
         Space::new().height(12),
         row![
             text(crate::t!("Zoom factor")).size(12).width(150),
@@ -1939,6 +2037,21 @@ pub fn view_window<'a>(
         ]
         .spacing(10)
         .align_y(iced::Center),
+        Space::new().height(14),
+        row![
+            iced::widget::checkbox(prefs.autosnap_magnet)
+                .on_toggle(Message::AutoSnapMagnetChanged)
+                .size(15),
+            text(crate::t!("Magnet")).size(12),
+        ]
+        .spacing(8)
+        .align_y(iced::Center),
+        Space::new().height(6),
+        text(crate::t!(
+            "The crosshairs lock onto the object snap point while its marker shows (AUTOSNAP)."
+        ))
+        .size(11)
+        .width(sizing.width),
         Space::new().height(24),
         text(crate::t!("Snap and Grid")).size(15),
         Space::new().height(10),

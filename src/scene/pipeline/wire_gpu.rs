@@ -29,6 +29,7 @@ use super::analytic_slots::BlockSlot;
 use crate::scene::model::wire_model::DashClosure;
 use crate::scene::model::wire_model::WireModel;
 use iced::wgpu;
+pub(crate) use crate::entities::common::MITER_LIMIT;
 
 /// Allocate a VERTEX buffer and fill it through the queue.
 ///
@@ -801,11 +802,6 @@ fn marker_metadata(wire: &WireModel) -> ([f32; 4], [f32; 4], [f32; 4]) {
     )
 }
 
-/// Largest |tan(turn/2)| a band joint is mitered at; sharper turns stay butt
-/// ends instead of growing a long spike. Must match `MITER_LIMIT` in the wire
-/// shaders, which decode the normalized value back.
-pub(crate) const MITER_LIMIT: f64 = 8.0;
-
 /// Per-segment miter factors `[k_a, k_b]` of a constant-width world band,
 /// normalized by `MITER_LIMIT`. The shader slides each quad corner by
 /// `k·side·half_width` along the segment, so neighbouring segments meet on
@@ -922,7 +918,10 @@ pub(crate) fn emit_wire_packed(
         wire.pattern[6],
         wire.pattern[7],
     ];
-    let half_width = wire.line_weight_px.max(1.0) * 0.5;
+    // The lineweight's own half-width, even under half a pixel: the shaders
+    // keep every line at least half a pixel wide after the layout's scale,
+    // and a floor here made every weight up to 0.26 mm one on paper (#3470).
+    let half_width = wire.line_weight_px.max(0.0) * 0.5;
     let n = wire.points.len();
     let seg_count = n.saturating_sub(1);
     if seg_count == 0 {
@@ -1024,7 +1023,8 @@ pub(crate) fn emit_wire_native(
             wire.pattern[6],
             wire.pattern[7],
         ],
-        half_width: wire.line_weight_px.max(1.0) * 0.5,
+        // Under half a pixel too, as in `emit_wire_packed` (#3470).
+        half_width: wire.line_weight_px.max(0.0) * 0.5,
         pattern_length: wire.pattern_length,
         draw_depth,
         _reserved: 0.0,

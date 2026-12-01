@@ -1,9 +1,10 @@
 //! Host-side V4 snapshot and notification support for the Python REPL plugin.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ocs_plugin_api::host::{HostNotification, PluginNotification};
-use ocs_plugin_api::host_v4::{manager, HostV4SnapshotManager};
+use ocs_plugin_api::host_v4::{HostV4SnapshotManager, manager};
 use ocs_plugin_api::process::NotificationHandler;
 use ocs_plugin_api::shm::DocumentViewInfo;
 
@@ -284,6 +285,34 @@ pub fn publish_panel_action_to_plugin(
     }
 }
 
+/// Deliver a semantic panel-surface event to the OWNING plugin only
+/// (api v29). Panel surfaces are plugin-owned: only the owner may act on
+/// its events (no fan-out). Best-effort by contract — a dead owner's
+/// event drops silently (the same law as every v4 notification), and the
+/// runner-side `notification_api_version` gate keeps v28 runners from
+/// receiving tag 16.
+pub fn publish_surface_event_to_plugin(
+    plugin_id: &str,
+    panel_id: String,
+    sequence: u64,
+    event: ocs_plugin_api::scene::SurfaceEvent,
+) {
+    let notification = HostNotification::PanelSurfaceEvent {
+        panel_id,
+        sequence,
+        event,
+    };
+    #[cfg(test)]
+    record_test_dispatch(&notification);
+    crate::plugin::external::with_manager(|mgr| {
+        if let Some((process, _api_version, alive)) = mgr.grip_endpoint(plugin_id) {
+            if alive {
+                let _ = process.notify_plugin(None, notification);
+            }
+        }
+    });
+}
+
 /// Deliver a quad cursor menu pick to the OWNING plugin only (API v15).
 ///
 /// The quad is not an active command: the pick path resolves the item's
@@ -356,6 +385,22 @@ pub fn notification_handler() -> NotificationHandler {
                     .unwrap_or_else(|e| e.into_inner())
                     .push(plugin_id.to_string());
             }
+            // What a running plugin command reports for the status bar
+            // (#3650); the main thread reads it with `take_command_status`.
+            PluginNotification::Progress { percent } => {
+                command_status(plugin_id, |status| status.percent = Some(percent.min(100)));
+            }
+            PluginNotification::Output { text } | PluginNotification::Error { text } => {
+                let line = text
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("");
+                if !line.is_empty() {
+                    let line = line.trim().to_string();
+                    command_status(plugin_id, |status| status.line = Some(line));
+                }
+            }
             _ => {}
         }
     })
@@ -367,6 +412,40 @@ fn broadcast(notification: HostNotification) {
     crate::plugin::external::with_manager(|mgr| {
         mgr.broadcast_notification(None, notification);
     });
+}
+
+// ── Running command status (#3650) ──────────────────────────────────────────
+//
+// The latest progress and output line each plugin reported, written by the
+// reader-thread handler and read by the main thread while that plugin's
+// command runs. Only the latest values matter, so this is a map, not a queue.
+
+/// What a running plugin command reported last.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandStatus {
+    pub percent: Option<u8>,
+    pub line: Option<String>,
+}
+
+static COMMAND_STATUS: std::sync::Mutex<Option<HashMap<String, CommandStatus>>> =
+    std::sync::Mutex::new(None);
+
+fn command_status(plugin_id: &str, update: impl FnOnce(&mut CommandStatus)) {
+    let mut map = COMMAND_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    update(
+        map.get_or_insert_with(HashMap::new)
+            .entry(plugin_id.to_string())
+            .or_default(),
+    );
+}
+
+/// The status `plugin_id` reported since the last call, cleared.
+pub fn take_command_status(plugin_id: &str) -> Option<CommandStatus> {
+    COMMAND_STATUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|map| map.remove(plugin_id))
 }
 
 // ── ChannelReady ack queue (API v13) ────────────────────────────────────────
@@ -492,6 +571,13 @@ fn record_test_dispatch(notification: &HostNotification) {
                 ""
             }
         ),
+        // API v29 (S08 equivalence): one entry per owner-targeted surface
+        // event; identity is the per-surface sequence, so the log keeps it.
+        HostNotification::PanelSurfaceEvent {
+            panel_id,
+            sequence,
+            event,
+        } => format!("PanelSurfaceEvent({panel_id}, seq {sequence}, {event:?})"),
         _ => "Other".to_string(),
     };
     TEST_DISPATCH_LOG.with(|log| log.borrow_mut().push(kind));

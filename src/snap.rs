@@ -11,13 +11,65 @@ use iced::{Point, Rectangle};
 use document::types::Handle;
 use ocs_geom::geom2d::Curve;
 
-use crate::command::{DimensionAssociationSource, TangentObject};
 use crate::scene::model::wire_model::{SnapHint, TangentGeom, WireModel};
 use crate::scene::pick::interaction_index::WireSource;
+
+pub mod deferred;
+pub use deferred::{
+    DeferredCurve, DeferredMode, DeferredPick, LineEnd as DeferredLineEnd,
+};
+
+/// Association source with an optional sub-entity marker.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DimensionAssociationSource {
+    pub handle: Handle,
+    pub marker: Option<i32>,
+    pub parameter: f64,
+}
+
+impl DimensionAssociationSource {
+    pub const fn inferred(handle: Handle) -> Self {
+        Self {
+            handle,
+            marker: None,
+            parameter: 0.0,
+        }
+    }
+
+    pub const fn explicit(handle: Handle, marker: i32, parameter: f64) -> Self {
+        Self {
+            handle,
+            marker: Some(marker),
+            parameter,
+        }
+    }
+}
+
+// ── Tangent object ─────────────────────────────────────────────────────────
+
+/// Geometric representation of a tangent-snap target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TangentObject {
+    /// Infinite line through two world-space XZ-plane points.
+    Line { p1: DVec3, p2: DVec3 },
+    /// Circle in the world XY plane.
+    Circle { center: DVec3, radius: f64 },
+    /// Planar ellipse in world space.
+    Ellipse {
+        center: DVec3,
+        major_axis: DVec3,
+        normal: DVec3,
+        minor_axis_ratio: f64,
+    },
+}
+
 pub(crate) const DEFAULT_OSNAP_RADIUS_PX: f32 = 25.0;
 /// APERTURE bounds: the object-snap capture radius in screen pixels.
 pub(crate) const MIN_OSNAP_RADIUS_PX: f32 = 4.0;
 pub(crate) const MAX_OSNAP_RADIUS_PX: f32 = 40.0;
+/// Maximum number of acquired object-snap tracking points. Raised from 4 so
+/// temporary TT points can coexist with dwell-acquired corners.
+pub const MAX_TRACKING_POINTS: usize = 7;
 
 // ── Snap type ─────────────────────────────────────────────────────────────
 
@@ -243,6 +295,10 @@ pub struct SnapResult {
     pub snap_type: SnapType,
     /// Set when `snap_type == Tangent`; provides entity geometry for TTR/TTT.
     pub tangent_obj: Option<TangentObject>,
+    /// Set when a TAN/PER snap was picked with no base point: the real point
+    /// depends on the line's other end and is resolved by the pure solver in
+    /// [`deferred::resolve_deferred_line`].
+    pub deferred: Option<DeferredPick>,
     /// Screen position of the endpoint an Extension snap extends from, so the
     /// overlay can draw the dashed extension guide line back to it. `None` for
     /// every other snap type. (#238)
@@ -356,6 +412,13 @@ pub struct Snapper {
     /// consumed by Extension snap and extended-intersection logic. These rays
     /// belong only to OTRACK when Perpendicular OSNAP is enabled. (#695)
     pub tracking_perp_dirs: Vec<Vec<DVec3>>,
+    /// Parallel to `tracking_points`: true for points acquired explicitly by
+    /// the typed TT modifier. Temporary points survive point commits and are
+    /// drawn with a distinct marker until the command ends.
+    pub tracking_temp: Vec<bool>,
+    /// Oldest point dropped by the 7-point acquisition cap, kept so the
+    /// overlay can mark it as evicted.
+    pub tracking_evicted: Option<DVec3>,
     /// Perpendicular direction carried from a point placed by typed distance
     /// along an Extension/OTRACK ray. It survives only until the next point
     /// commit, so the source ray can still drive a perpendicular construction
@@ -395,9 +458,22 @@ pub struct Snapper {
     /// the snapped object's height. `None` keeps the object's point.
     pub osnap_z_plane: Option<(DVec3, DVec3)>,
     /// Whether Tangent also lands on straight lines. Only the tangent object
-    /// pick (TTR, TTT) wants a line; a running Tangent snap does not, since a
-    /// line has no tangent point from a base point.
-    tangent_lines: bool,
+    /// pick (TTR, TTT) and a command that takes a touched object as a pick
+    /// (CIRCLE 2P, 3P) want a line; elsewhere a running Tangent snap does
+    /// not, since a line has no tangent point from a base point.
+    pub(crate) tangent_lines: bool,
+    /// The object snaps Tab has stepped past at the cursor. `None` when no
+    /// cycle is in progress.
+    cycle: Option<SnapCycle>,
+}
+
+/// Tab cycling: the snaps the user stepped past, and the pointer position
+/// (canvas pixels) where the cycle started. A skipped snap is not offered
+/// again until the cycle ends.
+#[derive(Debug, Clone)]
+struct SnapCycle {
+    anchor: Point,
+    skipped: Vec<(SnapType, DVec3)>,
 }
 
 /// Snap configuration parked while a one-shot override runs: both the 2D and
@@ -442,6 +518,8 @@ impl Default for Snapper {
             tracking_points: Vec::new(),
             tracking_dirs: Vec::new(),
             tracking_perp_dirs: Vec::new(),
+            tracking_temp: Vec::new(),
+            tracking_evicted: None,
             post_distance_perp_dir: None,
             last_snap_world: None,
             dwell_since: None,
@@ -453,6 +531,7 @@ impl Default for Snapper {
             override_saved: None,
             osnap_z_plane: None,
             tangent_lines: false,
+            cycle: None,
         }
     }
 }
@@ -635,12 +714,68 @@ impl Snapper {
         }
     }
 
+    /// Step past `hit` (Tab): the next snap pass offers the next candidate.
+    /// `pointer` is in the frame later given to [`Self::keep_cycle_near`].
+    pub(crate) fn skip_in_cycle(&mut self, hit: &SnapResult, pointer: Point) {
+        let cycle = self.cycle.get_or_insert_with(|| SnapCycle {
+            anchor: pointer,
+            skipped: Vec::new(),
+        });
+        cycle
+            .skipped
+            .push((hit.snap_type, hit.model_point.unwrap_or(hit.world)));
+    }
+
+    /// Shift+Tab: offer the last snap stepped past again. Returns `false`
+    /// when no snap was stepped past.
+    pub(crate) fn unskip_last_in_cycle(&mut self) -> bool {
+        self.cycle
+            .as_mut()
+            .and_then(|cycle| cycle.skipped.pop())
+            .is_some()
+    }
+
+    /// The number of snaps skipped in the current cycle.
+    pub(crate) fn cycle_len(&self) -> usize {
+        self.cycle.as_ref().map_or(0, |cycle| cycle.skipped.len())
+    }
+
+    /// End the Tab cycle: every snap is offered again.
+    pub(crate) fn end_cycle(&mut self) {
+        self.cycle = None;
+    }
+
+    /// End the Tab cycle when the pointer leaves the aperture around the
+    /// position where the cycle started.
+    pub(crate) fn keep_cycle_near(&mut self, pointer: Point) {
+        let radius2 = self.osnap_radius_px * self.osnap_radius_px;
+        if self
+            .cycle
+            .as_ref()
+            .is_some_and(|cycle| dist2(cycle.anchor, pointer) > radius2)
+        {
+            self.cycle = None;
+        }
+    }
+
+    /// Whether Tab has stepped past this candidate.
+    fn skipped_in_cycle(&self, world: DVec3, kind: SnapType) -> bool {
+        self.cycle.as_ref().is_some_and(|cycle| {
+            cycle
+                .skipped
+                .iter()
+                .any(|&(k, w)| k == kind && (w - world).length_squared() <= 1e-12)
+        })
+    }
+
     /// Whether temporary tracking points are being acquired and drawn: OTRACK
     /// on, or the Extension object snap on. Extension tracks a segment's line
     /// only from an acquired endpoint, and works independently of OTRACK's
     /// on/off state (#262).
     pub fn tracking_active(&self) -> bool {
-        self.otrack_enabled || (self.snap_enabled && self.is_on(SnapType::Extension))
+        self.otrack_enabled
+            || (self.snap_enabled && self.is_on(SnapType::Extension))
+            || self.tracking_temp.iter().any(|t| *t)
     }
 
     /// Whether an alignment guide may be on screen — tracking (above) OR a
@@ -874,10 +1009,57 @@ impl Snapper {
         if index < self.tracking_perp_dirs.len() {
             self.tracking_perp_dirs.remove(index);
         }
+        if index < self.tracking_temp.len() {
+            self.tracking_temp.remove(index);
+        }
+    }
+
+    /// Remove only dwell-acquired points, keeping explicitly acquired TT
+    /// points across a point commit.
+    pub fn clear_acquired_tracking_points(&mut self) {
+        // Walk backwards so removing an earlier index cannot shift the flags
+        // of the points still to be examined.
+        let mut i = self.tracking_points.len();
+        while i > 0 {
+            i -= 1;
+            if !self.tracking_temp.get(i).copied().unwrap_or(false) {
+                self.release_tracking_point(i);
+            }
+        }
+    }
+
+    /// Acquire a temporary tracking point from the typed TT modifier. This
+    /// bypasses dwell and the endpoint-only filter: the user asked for this
+    /// exact point. It follows the same 7-point cap and reports the evicted
+    /// point so the overlay can mark it.
+    pub fn acquire_temporary_tracking_point(&mut self, p: DVec3) {
+        if !p.is_finite() {
+            return;
+        }
+        if self
+            .tracking_points
+            .iter()
+            .any(|t| (*t - p).length() <= tracking_point_tolerance(p))
+        {
+            return;
+        }
+        self.evict_oldest_tracking_point();
+        self.tracking_points.push(p);
+        self.tracking_dirs.push(Vec::new());
+        self.tracking_perp_dirs.push(Vec::new());
+        self.tracking_temp.push(true);
+    }
+
+    fn evict_oldest_tracking_point(&mut self) {
+        if self.tracking_points.len() < MAX_TRACKING_POINTS {
+            return;
+        }
+        self.tracking_evicted = self.tracking_points.first().copied();
+        self.release_tracking_point(0);
     }
 
     /// Add `p` as a tracking point (capturing its corner edge directions) unless
-    /// it is already tracked; drops the oldest when the 4-point cap is reached.
+    /// it is already tracked; drops the oldest when the 7-point cap is reached.
     /// Edge directions are scanned once here, at acquisition, so OTRACK can align
     /// to a segment's extension without rescanning geometry per move (#219).
     fn acquire_tracking_point<W: WireSource + ?Sized>(
@@ -900,20 +1082,11 @@ impl Snapper {
         if endpoints_only && dirs.is_empty() {
             return;
         }
-        if self.tracking_points.len() >= 4 {
-            self.tracking_points.remove(0);
-
-            if !self.tracking_dirs.is_empty() {
-                self.tracking_dirs.remove(0);
-            }
-
-            if !self.tracking_perp_dirs.is_empty() {
-                self.tracking_perp_dirs.remove(0);
-            }
-        }
+        self.evict_oldest_tracking_point();
         self.tracking_points.push(p);
         self.tracking_dirs.push(dirs);
         self.tracking_perp_dirs.push(perp_dirs);
+        self.tracking_temp.push(false);
     }
 
     /// If the cursor dwelt on a snap point long enough but the in-place check
@@ -1005,7 +1178,10 @@ impl Snapper {
             None
         };
 
-        if (!self.otrack_enabled || self.tracking_points.is_empty()) && carried_perp.is_none() {
+        let has_temporary = self.tracking_temp.iter().any(|t| *t);
+        if ((!self.otrack_enabled && !has_temporary) || self.tracking_points.is_empty())
+            && carried_perp.is_none()
+        {
             return None;
         }
 
@@ -1301,6 +1477,8 @@ impl Snapper {
         self.tracking_points.clear();
         self.tracking_dirs.clear();
         self.tracking_perp_dirs.clear();
+        self.tracking_temp.clear();
+        self.tracking_evicted = None;
         self.post_distance_perp_dir = None;
         self.parallel_ref = None;
         self.parallel_dwell = None;
@@ -1404,6 +1582,7 @@ impl Snapper {
             screen: sl,
             snap_type: SnapType::Parallel,
             tangent_obj: None,
+            deferred: None,
             extension_base: None,
             extension_base2: None,
             extension_origin: None,
@@ -1443,6 +1622,8 @@ impl Snapper {
             tracking_points: Vec::new(),
             tracking_dirs: Vec::new(),
             tracking_perp_dirs: Vec::new(),
+            tracking_temp: Vec::new(),
+            tracking_evicted: None,
             post_distance_perp_dir: None,
             last_snap_world: None,
             dwell_since: None,
@@ -1454,6 +1635,7 @@ impl Snapper {
             override_saved: None,
             osnap_z_plane: None,
             tangent_lines: true,
+            cycle: self.cycle.clone(),
         };
         // Tangent-only: Grid is disabled here, so the grid basis is irrelevant.
         tmp.snap(
@@ -1522,7 +1704,7 @@ impl Snapper {
                     return;
                 }
                 let d2 = dist2(screen, cursor_screen);
-                if !(d2 < radius2) {
+                if !(d2 < radius2) || self.skipped_in_cycle(world, snap_type) {
                     return;
                 }
                 let (tier, sub) = (snap_tier(snap_type), snap_priority(snap_type));
@@ -1533,6 +1715,7 @@ impl Snapper {
                             screen,
                             snap_type,
                             tangent_obj: None,
+                            deferred: None,
                             extension_base: None,
                             extension_base2: None,
                             extension_origin: None,
@@ -1554,6 +1737,7 @@ impl Snapper {
                         screen,
                         snap_type,
                         tangent_obj: None,
+                        deferred: None,
                         extension_base: None,
                         extension_base2: None,
                         extension_origin: None,
@@ -1794,6 +1978,9 @@ impl Snapper {
         if let Some((origin, normal)) = self.osnap_z_plane {
             if hit.snap_type != SnapType::Grid {
                 hit.world -= normal * (hit.world - origin).dot(normal);
+                if let Some(deferred) = hit.deferred.as_mut() {
+                    deferred.at -= normal * (deferred.at - origin).dot(normal);
+                }
             }
         }
         hit
@@ -1923,6 +2110,7 @@ impl Snapper {
                         screen,
                         snap_type: SnapType::Grid,
                         tangent_obj: None,
+                        deferred: None,
                         extension_base: None,
                         extension_base2: None,
                         extension_origin: None,
@@ -2080,7 +2268,7 @@ impl Snapper {
             // degenerate geometry is rejected: with priority selection a NaN
             // would otherwise pass the gate and be chosen on rank alone,
             // feeding a NaN snap point to the renderer. (#118)
-            if !(d2 < radius2) {
+            if !(d2 < radius2) || self.skipped_in_cycle(world, snap_type) {
                 return;
             }
             let (tier, sub) = (snap_tier(snap_type), snap_priority(snap_type));
@@ -2091,6 +2279,7 @@ impl Snapper {
                         screen,
                         snap_type,
                         tangent_obj: None,
+                        deferred: None,
                         extension_base: None,
                         extension_base2: None,
                         extension_origin: None,
@@ -2123,6 +2312,7 @@ impl Snapper {
                     screen,
                     snap_type,
                     tangent_obj: None,
+                    deferred: None,
                     extension_base: None,
                     extension_base2: None,
                     extension_origin: None,
@@ -2143,19 +2333,38 @@ impl Snapper {
         );
 
         // ── Nearest — closest point on any segment (clamped) ──────────────
+        // A curved wire's point comes from its exact geometry, not from the
+        // chord under the cursor, which sits inside a wide arc (#3700).
         if self.is_on(SnapType::Nearest) {
             if let Some(segments) = &local_segments {
+                let mut exact: HashMap<u32, bool> = HashMap::default();
                 for seg in segments {
+                    let wire = wires.source_wire(seg.wire);
+                    let handled = *exact.entry(seg.wire).or_insert_with(|| {
+                        let Some(point) = wire.and_then(|w| exact_nearest(w, cursor_world))
+                        else {
+                            return false;
+                        };
+                        try_pt(point, SnapType::Nearest, wire.and_then(wire_source), None);
+                        true
+                    });
+                    if handled {
+                        continue;
+                    }
                     try_pt(
                         nearest_on_segment(cursor_world, seg.a, seg.b),
                         SnapType::Nearest,
-                        wires.source_wire(seg.wire).and_then(wire_source),
+                        wire.and_then(wire_source),
                         None,
                     );
                 }
             } else {
                 for wire in in_range_wires.iter() {
                     let src = wire_source(wire);
+                    if let Some(point) = exact_nearest(wire, cursor_world) {
+                        try_pt(point, SnapType::Nearest, src, None);
+                        continue;
+                    }
                     for i in 0..wire.points.len().saturating_sub(1) {
                         let p =
                             nearest_on_segment(cursor_world, wp_f64(wire, i), wp_f64(wire, i + 1));
@@ -3025,6 +3234,7 @@ impl Snapper {
                     let sub = snap_priority(SnapType::Tangent);
                     if d2 < radius2
                         && in_bounds(screen_pt)
+                        && !self.skipped_in_cycle(world_pt, SnapType::Tangent)
                         && snap_better(tier, d2, sub, (best_rank, best_d2, best_sub))
                     {
                         best_rank = tier;
@@ -3073,6 +3283,7 @@ impl Snapper {
                             screen: screen_pt,
                             snap_type: SnapType::Tangent,
                             tangent_obj: Some(tangent_obj),
+                            deferred: None,
                             extension_base: None,
                             extension_base2: None,
                             extension_origin: None,
@@ -3164,6 +3375,7 @@ impl Snapper {
                 let (tier, sub) = (1u8, snap_priority(SnapType::Center));
                 if curve_d2 < radius2
                     && in_bounds(screen)
+                    && !self.skipped_in_cycle(center, SnapType::Center)
                     && snap_better(tier, curve_d2, sub, (best_rank, best_d2, best_sub))
                 {
                     best_rank = tier;
@@ -3174,6 +3386,7 @@ impl Snapper {
                         screen,
                         snap_type: SnapType::Center,
                         tangent_obj: None,
+                        deferred: None,
                         extension_base: None,
                         extension_base2: None,
                         extension_origin: None,
@@ -3275,7 +3488,10 @@ impl Snapper {
                     |world, snap_type, source| {
                         let screen = world_to_screen(world, view_rot, eye, bounds);
                         let d2 = dist2(screen, cursor_screen);
-                        if in_bounds(screen) && nearest.as_ref().is_none_or(|(n, _)| d2 < *n) {
+                        if in_bounds(screen)
+                            && !self.skipped_in_cycle(world, snap_type)
+                            && nearest.as_ref().is_none_or(|(n, _)| d2 < *n)
+                        {
                             nearest = Some((
                                 d2,
                                 SnapResult {
@@ -3283,6 +3499,7 @@ impl Snapper {
                                     screen,
                                     snap_type,
                                     tangent_obj: None,
+                                    deferred: None,
                                     extension_base: None,
                                     extension_base2: None,
                                     extension_origin: None,
@@ -3299,6 +3516,81 @@ impl Snapper {
             }
             if let Some((_, found)) = nearest {
                 best = Some(found);
+            }
+        }
+
+        // ── Deferred TAN/PER — only with no drawing base yet ──────────────
+        // The point under the cursor is provisional: LINE resolves the real
+        // contact point once the other end is known. Ranked as unspecific as
+        // Nearest, so every discrete snap still wins over it.
+        if self.snap_enabled
+            && self.from_point.is_none()
+            && (self.is_on(SnapType::Tangent) || self.is_on(SnapType::Perpendicular))
+        {
+            let deferred_wires: Box<dyn Iterator<Item = &WireModel>> = if unindexed {
+                Box::new(in_range_wires.iter())
+            } else {
+                Box::new(wires.iter().filter(|w| wire_in_range(w)))
+            };
+            for wire in deferred_wires {
+                for tg in &wire.tangent_geoms {
+                    let Some((curve, at)) = deferred_curve_at(
+                        tg,
+                        wire,
+                        cursor_world,
+                        cursor_screen,
+                        view_rot,
+                        eye,
+                        bounds,
+                    ) else {
+                        continue;
+                    };
+                    for (mode, kind) in [
+                        (DeferredMode::Tangent, SnapType::Tangent),
+                        (DeferredMode::Perpendicular, SnapType::Perpendicular),
+                    ] {
+                        if !self.is_on(kind)
+                            || (mode == DeferredMode::Tangent
+                                && matches!(curve, DeferredCurve::Line { .. }))
+                        {
+                            continue;
+                        }
+                        let screen = world_to_screen(at, view_rot, eye, bounds);
+                        let d2 = dist2(screen, cursor_screen);
+                        let (tier, sub) = (
+                            snap_tier(SnapType::Nearest),
+                            snap_priority(SnapType::Parallel),
+                        );
+                        if d2 < radius2
+                            && in_bounds(screen)
+                            && !self.skipped_in_cycle(at, kind)
+                            && snap_better(tier, d2, sub, (best_rank, best_d2, best_sub))
+                        {
+                            best_rank = tier;
+                            best_sub = sub;
+                            best_d2 = d2;
+                            best = Some(SnapResult {
+                                world: at,
+                                screen,
+                                snap_type: kind,
+                                tangent_obj: if mode == DeferredMode::Tangent {
+                                    deferred::tangent_object_from_curve(&curve, at)
+                                } else {
+                                    None
+                                },
+                                deferred: Some(DeferredPick { mode, curve, at }),
+                                extension_base: None,
+                                extension_base2: None,
+                                extension_origin: None,
+                                extension_dir: None,
+                                viewport: None,
+                                source: wire_source(wire),
+                                secondary_source: None,
+                                model_point: None,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -4092,6 +4384,115 @@ fn curves_in_frame(wire: &WireModel, frame: &WirePlane, tol: f64) -> Option<Vec<
 
 /// Perpendicular feet from `from` onto a wire's exact curves, or `None` when
 /// the wire has no curved geometry and its segments are already exact.
+/// The point on a curved wire's exact geometry nearest `to`, or `None` when
+/// the wire has no curved geometry and its segments are already exact.
+fn exact_nearest(wire: &WireModel, to: DVec3) -> Option<DVec3> {
+    if wire.tangent_geoms.is_empty() {
+        return None;
+    }
+    let frame = wire_plane(wire)?;
+    let curves = curves_in_frame(wire, &frame, 1e-7)?;
+    let to2 = frame.to_2d(to);
+    let best = curves
+        .iter()
+        .map(|curve| ocs_geom::geom2d::nearest_to(curve, to2).point)
+        .min_by(|a, b| {
+            let da = (a[0] - to2[0]).powi(2) + (a[1] - to2[1]).powi(2);
+            let db = (b[0] - to2[0]).powi(2) + (b[1] - to2[1]).powi(2);
+            da.total_cmp(&db)
+        })?;
+    Some(frame.to_3d(best))
+}
+
+/// Exact curve description plus the point under the cursor, for a deferred
+/// TAN/PER pick. `at` is only a hint for choosing among solver solutions.
+fn deferred_curve_at(
+    tg: &TangentGeom,
+    wire: &WireModel,
+    cursor_world: DVec3,
+    cursor_screen: Point,
+    view_rot: Mat4,
+    eye: DVec3,
+    bounds: Rectangle,
+) -> Option<(DeferredCurve, DVec3)> {
+    let curve = match *tg {
+        TangentGeom::Line { p1, p2 } => {
+            let mut cursor = 0usize;
+            let (a, b) = tangent_line_endpoints(wire, p1, p2, &mut cursor);
+            DeferredCurve::Line { p1: a, p2: b }
+        }
+        TangentGeom::Circle { center, radius } => DeferredCurve::Circle {
+            center: DVec3::from_array(center.map(f64::from)),
+            axis_x: DVec3::X,
+            axis_y: DVec3::Y,
+            radius: radius as f64,
+        },
+        TangentGeom::PlanarCircle {
+            center,
+            axis_x,
+            axis_y,
+            radius,
+        } => DeferredCurve::Circle {
+            center: DVec3::from_array(center),
+            axis_x: DVec3::from_array(axis_x),
+            axis_y: DVec3::from_array(axis_y),
+            radius,
+        },
+        TangentGeom::Arc {
+            center,
+            axis_x,
+            axis_y,
+            radius,
+            start_angle,
+            end_angle,
+        } => DeferredCurve::Arc {
+            center: DVec3::from_array(center),
+            axis_x: DVec3::from_array(axis_x),
+            axis_y: DVec3::from_array(axis_y),
+            radius,
+            start: start_angle,
+            end: end_angle,
+        },
+        TangentGeom::PlanarEllipse {
+            center,
+            major_axis,
+            normal,
+            minor_axis_ratio,
+            start_param,
+            end_param,
+        } => DeferredCurve::Ellipse {
+            center: DVec3::from_array(center),
+            major_axis: DVec3::from_array(major_axis),
+            normal: DVec3::from_array(normal),
+            minor_axis_ratio,
+            start: start_param,
+            end: end_param,
+        },
+    };
+    let at = if let TangentGeom::Line { p1, p2 } = *tg {
+        let mut cursor = 0usize;
+        let (a, b) = tangent_line_endpoints(wire, p1, p2, &mut cursor);
+        nearest_on_segment(cursor_world, a, b)
+    } else {
+        wire.points
+            .iter()
+            .map(|_| ())
+            .enumerate()
+            .filter_map(|(i, _)| {
+                let p = wp_f64(wire, i);
+                p.is_finite().then_some(p)
+            })
+            .min_by(|a, b| {
+                let sa = world_to_screen(*a, view_rot, eye, bounds);
+                let sb = world_to_screen(*b, view_rot, eye, bounds);
+                dist2(sa, cursor_screen)
+                    .total_cmp(&dist2(sb, cursor_screen))
+            })
+            .unwrap_or_else(|| cursor_world)
+    };
+    at.is_finite().then_some((curve, at))
+}
+
 fn exact_perpendicular_feet(wire: &WireModel, from: DVec3) -> Option<Vec<DVec3>> {
     let frame = wire_plane(wire)?;
     let curves = curves_in_frame(wire, &frame, 1e-7)?;
@@ -4711,6 +5112,15 @@ fn t_on_segment(p: Point, a: Point, b: Point) -> f32 {
     (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0)
 }
 
+/// Current screen projection and configured aperture for point-feature picking.
+#[derive(Clone, Copy)]
+pub struct PointPickContext {
+    pub view: glam::Mat4,
+    pub eye: DVec3,
+    pub bounds: iced::Rectangle,
+    pub aperture_px: f32,
+}
+
 #[cfg(test)]
 mod ext_tests {
     use super::*;
@@ -4842,6 +5252,7 @@ mod ext_tests {
             screen: Point::new(x as f32, 0.0),
             snap_type: kind,
             tangent_obj: None,
+            deferred: None,
             extension_base: None,
             extension_base2: None,
             extension_origin: None,
@@ -4939,6 +5350,7 @@ mod ext_tests {
             screen: world_to_screen(DVec3::new(x, 0.0, 0.0), view, DVec3::ZERO, bounds),
             snap_type: SnapType::Endpoint,
             tangent_obj: None,
+            deferred: None,
             extension_base: None,
             extension_base2: None,
             extension_origin: None,
@@ -6001,7 +6413,7 @@ mod ext_tests {
     }
 
     #[test]
-    fn test_unindexed_snap_endpoint_and_midpoint_accuracy() {
+    fn unindexed_snap_endpoint_and_midpoint_accuracy() {
         let mut snapper = Snapper::default();
         snapper.snap_enabled = true;
         snapper.enabled = [SnapType::Endpoint, SnapType::Midpoint]
@@ -6129,7 +6541,7 @@ mod ext_tests {
     }
 
     #[test]
-    fn test_unindexed_snap_empty_space_early_out() {
+    fn unindexed_snap_empty_space_early_out() {
         let mut snapper = Snapper::default();
         snapper.snap_enabled = true;
         snapper.enable_all();
@@ -6172,7 +6584,7 @@ mod ext_tests {
     }
 
     #[test]
-    fn test_unindexed_snap_intersection_pair() {
+    fn unindexed_snap_intersection_pair() {
         let mut snapper = Snapper::default();
         snapper.snap_enabled = true;
         snapper.enabled = [SnapType::Intersection].into_iter().collect();
@@ -6227,7 +6639,7 @@ mod ext_tests {
     }
 
     #[test]
-    fn test_unindexed_snap_dense_cluster_fallback() {
+    fn unindexed_snap_dense_cluster_fallback() {
         let mut snapper = Snapper::default();
         snapper.snap_enabled = true;
         snapper.enabled = [SnapType::Endpoint].into_iter().collect();
@@ -6713,6 +7125,167 @@ mod ext_tests {
     }
 
     #[test]
+    fn a_skipped_snap_gives_way_to_the_next_one() {
+        // TAN and CEN on, the cursor at the tangent point of a circle seen
+        // from (100, 0): Tangent, then the rim-hover Center, then nothing.
+        let mut snapper = Snapper {
+            enabled: [SnapType::Tangent, SnapType::Center].into_iter().collect(),
+            from_point: Some(DVec3::new(100.0, 0.0, 0.0)),
+            ..Snapper::default()
+        };
+        let points = (0..=64)
+            .map(|i| {
+                let a = i as f32 / 64.0 * std::f32::consts::TAU;
+                [50.0 * a.cos(), 50.0 * a.sin(), 0.0]
+            })
+            .collect();
+        let wires = vec![WireModel {
+            aabb: [-50.0, -50.0, 50.0, 50.0],
+            geom: std::sync::Arc::new(crate::scene::WireGeom {
+                points,
+                snap_pts: vec![(DVec3::ZERO, SnapHint::Center)],
+                tangent_geoms: vec![TangentGeom::Circle {
+                    center: [0.0, 0.0, 0.0],
+                    radius: 50.0,
+                }],
+                ..crate::scene::WireGeom::default()
+            }),
+            ..Default::default()
+        }];
+        let view_rot = Mat4::from_scale(Vec3::new(0.005, 0.005, 1.0));
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 1000.0,
+        };
+        let tangent = DVec3::new(25.0, 50.0 * 0.75f64.sqrt(), 0.0);
+        let cursor = world_to_screen(tangent, view_rot, DVec3::ZERO, bounds);
+        let snap = |snapper: &Snapper| {
+            snapper.snap(
+                tangent,
+                cursor,
+                wires.as_slice(),
+                view_rot,
+                DVec3::ZERO,
+                bounds,
+                Vec3::ZERO,
+                (Vec3::X, Vec3::Y, Vec3::Z),
+                None,
+            )
+        };
+
+        let first = snap(&snapper).expect("Tangent");
+        assert_eq!(first.snap_type, SnapType::Tangent);
+        snapper.skip_in_cycle(&first, cursor);
+        let second = snap(&snapper).expect("the rim-hover Center");
+        assert_eq!(second.snap_type, SnapType::Center);
+        assert!(second.world.length() < 1e-9);
+        // The Center is not offered again as a point of the hovered circle.
+        snapper.skip_in_cycle(&second, cursor);
+        assert!(snap(&snapper).is_none());
+        assert_eq!(snapper.cycle_len(), 2);
+
+        snapper.end_cycle();
+        assert_eq!(snap(&snapper).unwrap().snap_type, SnapType::Tangent);
+    }
+
+    #[test]
+    fn a_skipped_tangent_gives_way_to_the_other_object() {
+        // A tangent object pick (TTR) over two circles that cross at the
+        // cursor: Tab moves from the first circle to the second.
+        let circle = |center: DVec3, radius: f64| {
+            let points = (0..=256)
+                .map(|i| {
+                    let a = i as f64 / 256.0 * std::f64::consts::TAU;
+                    let p = center + radius * DVec3::new(a.cos(), a.sin(), 0.0);
+                    [p.x as f32, p.y as f32, 0.0]
+                })
+                .collect();
+            WireModel {
+                aabb: [
+                    (center.x - radius) as f32,
+                    (center.y - radius) as f32,
+                    (center.x + radius) as f32,
+                    (center.y + radius) as f32,
+                ],
+                geom: std::sync::Arc::new(crate::scene::WireGeom {
+                    points,
+                    tangent_geoms: vec![TangentGeom::Circle {
+                        center: [center.x as f32, center.y as f32, 0.0],
+                        radius: radius as f32,
+                    }],
+                    ..crate::scene::WireGeom::default()
+                }),
+                ..Default::default()
+            }
+        };
+        let crossing = DVec3::new(50.0 * 0.6f64.cos(), 50.0 * 0.6f64.sin(), 0.0);
+        let second = crossing + 40.0 * DVec3::new((-0.3f64).cos(), (-0.3f64).sin(), 0.0);
+        let wires = vec![circle(DVec3::ZERO, 50.0), circle(second, 40.0)];
+        let view_rot = Mat4::from_scale(Vec3::new(0.005, 0.005, 1.0));
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 1000.0,
+        };
+        let cursor = world_to_screen(crossing, view_rot, DVec3::ZERO, bounds);
+        let mut snapper = Snapper::default();
+        let snap = |snapper: &Snapper| {
+            snapper
+                .snap_tangent_only(
+                    crossing.as_vec3(),
+                    cursor,
+                    wires.as_slice(),
+                    view_rot,
+                    DVec3::ZERO,
+                    bounds,
+                )
+                .expect("a tangent object")
+        };
+
+        let first = snap(&snapper);
+        assert_eq!(first.snap_type, SnapType::Tangent);
+        snapper.skip_in_cycle(&first, cursor);
+        let next = snap(&snapper);
+        assert_eq!(next.snap_type, SnapType::Tangent);
+        let centre = |hit: &SnapResult| match hit.tangent_obj {
+            Some(TangentObject::Circle { center, .. }) => center,
+            other => panic!("a circle, not {other:?}"),
+        };
+        assert!((centre(&first) - centre(&next)).length() > 1.0);
+    }
+
+    #[test]
+    fn the_cycle_ends_when_the_pointer_leaves_the_aperture() {
+        let mut snapper = Snapper {
+            osnap_radius_px: 10.0,
+            ..Snapper::default()
+        };
+        let hit = SnapResult {
+            world: DVec3::new(3.0, 7.0, 0.0),
+            screen: Point::new(300.0, 200.0),
+            snap_type: SnapType::Endpoint,
+            tangent_obj: None,
+            deferred: None,
+            extension_base: None,
+            extension_base2: None,
+            extension_origin: None,
+            extension_dir: None,
+            viewport: None,
+            source: None,
+            secondary_source: None,
+            model_point: None,
+        };
+        snapper.skip_in_cycle(&hit, Point::new(300.0, 200.0));
+        snapper.keep_cycle_near(Point::new(306.0, 208.0));
+        assert_eq!(snapper.cycle_len(), 1, "10 px away: in the aperture");
+        snapper.keep_cycle_near(Point::new(306.0, 208.1));
+        assert_eq!(snapper.cycle_len(), 0);
+    }
+
+    #[test]
     fn perpendicular_foot_ranks_by_distance_like_endpoint() {
         // PER, END and CEN on, base at (100, 0): the foot on the circle at
         // (50, 0) is under the cursor, so it beats the rim-hover Center; a
@@ -6791,7 +7364,7 @@ mod ext_tests {
     }
 
     #[test]
-    fn test_ellipse_arc_tangent_snap_ignores_break() {
+    fn ellipse_arc_tangent_snap_ignores_break() {
         use std::f64::consts::PI;
         let mut snapper = Snapper::default();
         snapper.snap_enabled = true;
@@ -7058,5 +7631,79 @@ mod ext_tests {
         assert_eq!(parse_snap_override("@5<45"), None);
         assert_eq!(parse_snap_override("undo"), None);
         assert_eq!(parse_snap_override("close"), None);
+    }
+}
+
+#[cfg(test)]
+mod temporary_tracking_tests {
+    use super::*;
+    use crate::command::{is_temporary_tracking_token, CadCommand, CmdResult, TemporaryTrackingCommand};
+
+    fn pt(x: f64, y: f64) -> DVec3 {
+        DVec3::new(x, y, 0.0)
+    }
+
+    #[test]
+    fn tt_token_recognises_temporary_tracking() {
+        assert!(is_temporary_tracking_token("TT"));
+        assert!(is_temporary_tracking_token(" tt "));
+        assert!(is_temporary_tracking_token("_temptRack"));
+        assert!(!is_temporary_tracking_token("TK"));
+    }
+
+    #[test]
+    fn tt_modifier_asks_for_one_point_and_reprompts() {
+        let mut cmd = TemporaryTrackingCommand;
+        assert!(cmd.prompt().contains("temporary"));
+        assert!(matches!(
+            cmd.on_point(pt(3.0, 4.0)),
+            CmdResult::AcquireTrackingPoint(p) if p == pt(3.0, 4.0)
+        ));
+        assert!(matches!(cmd.on_enter(), CmdResult::Cancel));
+    }
+
+    #[test]
+    fn temporary_points_are_marked_and_visible_without_otrack() {
+        let mut s = Snapper::default();
+        assert!(!s.tracking_active());
+        s.acquire_temporary_tracking_point(pt(3.0, 4.0));
+        assert!(s.tracking_active());
+        assert_eq!(s.tracking_points, vec![pt(3.0, 4.0)]);
+        assert_eq!(s.tracking_temp, vec![true]);
+        assert!(s.tracking_dirs[0].is_empty(), "TT bypasses edge scanning");
+    }
+
+    #[test]
+    fn temporary_points_survive_point_commits_but_clear_on_command_end() {
+        let mut s = Snapper::default();
+        s.otrack_enabled = true;
+        s.tracking_points.push(pt(1.0, 0.0));
+        s.tracking_dirs.push(vec![DVec3::X]);
+        s.tracking_perp_dirs.push(vec![DVec3::Y]);
+        s.tracking_temp.push(false);
+        s.acquire_temporary_tracking_point(pt(5.0, 0.0));
+        assert_eq!(s.tracking_points.len(), 2);
+
+        s.clear_acquired_tracking_points();
+        assert_eq!(s.tracking_points, vec![pt(5.0, 0.0)]);
+        assert_eq!(s.tracking_temp, vec![true]);
+
+        s.clear_tracking();
+        assert!(s.tracking_points.is_empty());
+        assert!(s.tracking_temp.is_empty());
+        assert!(s.tracking_evicted.is_none());
+    }
+
+    #[test]
+    fn tracking_cap_is_seven_with_an_explicit_eviction_mark() {
+        let mut s = Snapper::default();
+        let first = pt(0.0, 0.0);
+        for i in 0..=MAX_TRACKING_POINTS {
+            s.acquire_temporary_tracking_point(pt(i as f64 * 10.0, 0.0));
+        }
+        assert_eq!(s.tracking_points.len(), MAX_TRACKING_POINTS);
+        assert_eq!(s.tracking_temp.len(), MAX_TRACKING_POINTS);
+        assert_eq!(s.tracking_evicted, Some(first));
+        assert!(s.tracking_dirs.iter().all(Vec::is_empty));
     }
 }

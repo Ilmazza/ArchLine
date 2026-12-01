@@ -288,6 +288,8 @@ tool fires `ModuleEvent::Command("EX_FOO")`, which round-trips to
 `ModuleEvent::PluginFileDialog { command, title, filter_name, extensions }` lets a
 tool request a native file picker; on selection the host dispatches
 `"<command> <path>"` back with the path's original case preserved.
+`ModuleEvent::PluginFolderDialog { command, title }` (API v30) does the same with
+a folder picker.
 
 A leading `>` or the persistent literal-input toggle preserves both spaces
 and case. Automation and `ModuleEvent::PluginFileDialog` already preserve
@@ -342,6 +344,28 @@ as JSON text, or an `Err` message. See `docs/plugin-template/src/lib.rs`
   plugin's own `push_undo` calls join it.
 - Only plugins whose manifest declares v25 or newer are asked; older ones
   simply offer no tools.
+
+### More ribbon tabs and contextual tabs (API v31)
+
+`ribbon()` is the plugin's main tab. `ribbon_tabs()` returns more, each a
+`RibbonTab { module, contextual }`; the module's `id` must be unique within
+the plugin (the host names the tab `<plugin id>:<tab id>`), and all of them
+sit at the plugin's `ribbon_order`.
+
+A tab with `contextual: Some(ContextualTab { xdata_app, value_prefix })` is
+shown only while the selection holds an entity with an XDATA record of
+`xdata_app` whose string values include one starting with `value_prefix`
+(any record of the app when `None`). When such a tab appears it is brought
+forward; when the selection stops matching, the ribbon returns to the tab
+that was active before. Only plugins declaring v31 or newer are asked.
+
+### Translations
+
+The host starts every plugin runner with `OCS_LANGUAGE` set to its UI
+language (`de-DE`, `tr-TR`, ...); `ocs_plugin_api::host_language()` reads
+it. A plugin that ships its own `.ftl` files picks its labels from it when
+it builds its manifest, ribbon and dialogs. A language change reaches a
+plugin when it is next started.
 
 ### XDATA — domain persistence
 
@@ -882,7 +906,7 @@ Which surface carries what:
 | NOD XRecords | — | `create/read/update/delete/list_xrecord` + the v13 batches |
 | Bulk data | `batch` (batched **ops**) | `entities_batch`, record batches (batched **data**) |
 | Notifications | `events` (the session journal) | `on_notification` (`DocumentChanged`, `DocumentChangedRegions`, v27 upgrades it to `DocumentChangedDelta`, …) |
-| Viewport automation | `click`, `pointer`, `getpoint`, `user_select`, `view_focus`, `capture` | — (a plugin's grip events are its gestures) |
+| Viewport automation | `click`, `pointer`, `key`, `getpoint`, `user_select`, `view_focus`, `capture` | — (a plugin's grip events are its gestures) |
 | Reference-only designation | — | `set_reference_only` |
 | Parametric chain staging / sampling (v14) | — (`query` reads the staged entities) | `stage_parametric_chain` / `sample_parametric` |
 | Plugin class objects | — (future: a class/instance browser view) | `register_plugin_class` / `stage_plugin_class_instance`; the instance's declared rows read across the wire (`plugin_class_instance_properties`, the python `ocs` surface names it too) |

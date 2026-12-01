@@ -1,13 +1,12 @@
 use document::{EntityType, Handle};
 use glam::DVec3;
-use ocs_geom::space::polygon;
 
 use crate::command::{
     AreaPreviewRegion, AreaPreviewSource, CadCommand, CmdOption, CmdResult, SelectionEntity,
     WorkingPlane,
 };
-use crate::entities::curve::entity_curve;
-use crate::entities::traits::EntityTypeOps;
+pub(crate) use crate::entities::measurement::AreaMeasurement;
+use crate::entities::measurement::{entity_measurement, point_measurement};
 use crate::modules::IconKind;
 use crate::scene::model::wire_model::WireModel;
 
@@ -17,18 +16,6 @@ enum AreaMode {
     Single,
     Add,
     Subtract,
-}
-
-/// Area and perimeter of `entity` as the AREA command measures it (the
-/// perimeter is `None` when the object has no length of its own).
-pub(crate) fn measure(entity: &EntityType) -> Option<(f64, Option<f64>)> {
-    AreaCommand::entity_measurement(entity).map(|m| (m.area, m.perimeter))
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct AreaMeasurement {
-    pub(crate) area: f64,
-    pub(crate) perimeter: Option<f64>,
 }
 
 pub struct AreaCommand {
@@ -86,88 +73,12 @@ impl AreaCommand {
         }
     }
 
-    /// Area and perimeter of a ring of picked points.
-    ///
-    /// Measured in space rather than in projection — a picked sequence need
-    /// not lie in a coordinate plane, and flattening it to XY first would
-    /// report its shadow.
     pub(crate) fn point_measurement(points: &[DVec3], close_perimeter: bool) -> AreaMeasurement {
-        if points.len() < 2 {
-            return AreaMeasurement {
-                area: 0.0,
-                perimeter: Some(0.0),
-            };
-        }
-        let ring: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
-        let perimeter = if close_perimeter {
-            polygon::perimeter(&ring)
-        } else {
-            polygon::chain_length(&ring)
-        };
-        AreaMeasurement {
-            area: polygon::area(&ring),
-            perimeter: Some(perimeter),
-        }
-    }
-
-    /// Area and perimeter of an entity whose geometry is a planar curve.
-    ///
-    /// Both exact: the kernel measures the curve rather than a polygon
-    /// through some of its points, so a bulged polyline counts each arc's own
-    /// bite and length, and a spline is integrated rather than sampled.
-    fn curve_measurement(entity: &EntityType) -> Option<AreaMeasurement> {
-        let curve = entity_curve(entity)?;
-        let perimeter = curve.length();
-        Some(AreaMeasurement {
-            area: curve.curve.chord_closed_area()?.abs(),
-            perimeter: perimeter.is_finite().then_some(perimeter),
-        })
+        point_measurement(points, close_perimeter)
     }
 
     pub(crate) fn entity_measurement(entity: &EntityType) -> Option<AreaMeasurement> {
-        // Anything the converter recognises is measured from its own curve.
-        if let Some(measurement) = Self::curve_measurement(entity) {
-            return Some(measurement);
-        }
-        match entity {
-            // What is left is the genuinely spatial: a 3D polyline, and a
-            // spline whose points wander off any plane. Both are measured as
-            // rings of points in space.
-            EntityType::Polyline(polyline) => {
-                let points = polyline
-                    .vertices
-                    .iter()
-                    .map(|vertex| {
-                        DVec3::new(vertex.location.x, vertex.location.y, vertex.location.z)
-                    })
-                    .collect::<Vec<_>>();
-                Some(Self::point_measurement(&points, polyline.is_closed()))
-            }
-            EntityType::Polyline3D(polyline) => {
-                let points = polyline
-                    .vertices
-                    .iter()
-                    .map(|vertex| {
-                        DVec3::new(vertex.position.x, vertex.position.y, vertex.position.z)
-                    })
-                    .collect::<Vec<_>>();
-                Some(Self::point_measurement(&points, polyline.is_closed()))
-            }
-            EntityType::Spline(spline) => {
-                let points = crate::entities::spline::measurement_polyline(spline)
-                    .into_iter()
-                    .map(|point| DVec3::new(point[0], point[1], point[2]))
-                    .collect::<Vec<_>>();
-                Some(Self::point_measurement(
-                    &points,
-                    spline.flags.closed || spline.flags.periodic,
-                ))
-            }
-            _ => entity.mass_props().map(|props| AreaMeasurement {
-                area: props.area,
-                perimeter: Some(props.perimeter),
-            }),
-        }
+        entity_measurement(entity)
     }
 
     fn selection_entity_measurement(entity: &SelectionEntity) -> Option<AreaMeasurement> {

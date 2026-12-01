@@ -24,6 +24,8 @@ pub fn run() -> iced::Result {
         // window's scale times this one. Noted where iced reads it, so the
         // two never disagree.
         crate::ui::icons::set_ui_scale(scale);
+        #[cfg(target_os = "windows")]
+        crate::ui::title_bar::windows::set_ui_scale(scale);
         scale
     })
     .title(|state: &OpenCADStudio, window_id: window::Id| {
@@ -68,7 +70,7 @@ pub(crate) static RESTART_AFTER_EXIT: std::sync::atomic::AtomicBool =
 impl Drop for OpenCADStudio {
     fn drop(&mut self) {
         #[cfg(target_arch = "wasm32")]
-        crate::sys::set_unsaved_changes_warning(false);
+        crate::io::host_bridge::report_unsaved_changes(false);
         // Kill plugin runner processes as soon as the application state is
         // dropped, instead of waiting for the thread-local manager destructor.
         // This makes host shutdown deterministic and fast on every exit path.

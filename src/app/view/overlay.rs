@@ -1,4 +1,5 @@
 use super::super::Message;
+use crate::scene::pick::selection_state::MenuPlacement;
 mod mtext_menu;
 #[cfg(test)]
 mod mtext_tests;
@@ -118,6 +119,9 @@ struct MTextPreview {
     content_h: f32,
     /// The box-width ruler above the text; absent on a turned preview.
     ruler: Option<BoxRuler>,
+    /// The caret paragraph's tab stops on the ruler: kind (`L`, `C`, `R`,
+    /// `D`) and distance from the box's left edge, in layout units.
+    tabs: Vec<(char, f32)>,
     /// The text's rotation (cos, sin). Strokes and glyph boxes are laid out
     /// upright; the preview turns them only when drawing, and turns pointer
     /// positions back, so caret and selection stay in the layout frame.
@@ -268,7 +272,8 @@ impl MTextPreview {
                 } else {
                     best = b.vis;
                     // After the glyph centre → caret sits after this char.
-                    if wx > (b.xmin + b.xmax) * 0.5 {
+                    // A line's zero-width start slot is a caret place itself.
+                    if b.xmax > b.xmin && wx > (b.xmin + b.xmax) * 0.5 {
                         best = b.vis + 1;
                     }
                 }
@@ -502,6 +507,11 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                             p.move_to(point);
                             p.line_to(point + normal * if i % 5 == 0 { 7.0 } else { 3.5 });
                         }
+                        let span = (ruler.right - ruler.left).max(f32::EPSILON);
+                        for &(kind, at) in self.tabs.iter().filter(|(_, at)| *at <= span) {
+                            let base = a + edge * (at / span) + normal * 13.0;
+                            tab_mark(p, kind, base, normal * 6.0, along * 4.0);
+                        }
                     });
                     frame.stroke(
                         &ruler_line,
@@ -628,6 +638,17 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                     p.move_to(iced::Point::new(x, 4.0));
                     p.line_to(iced::Point::new(x, MTEXT_RULER_H - 4.0));
                 }
+                for &(kind, at) in &self.tabs {
+                    let x = map(ruler.left + at, 0.0).x;
+                    let base = iced::Point::new(x, MTEXT_RULER_H - 2.0);
+                    tab_mark(
+                        p,
+                        kind,
+                        base,
+                        iced::Vector::new(0.0, -6.0),
+                        iced::Vector::new(4.0, 0.0),
+                    );
+                }
             });
             frame.stroke(&rule, Stroke::default().with_color(color).with_width(1.0));
             let x = map(ruler.handle(), 0.0).x;
@@ -722,6 +743,51 @@ fn ed_fields(ed: &super::super::mtext_editor::MTextEditorState) -> Vec<(usize, u
     }
 }
 
+/// The caret paragraph's tab stops, for the ruler.
+fn ed_tabs(ed: &super::super::mtext_editor::MTextEditorState) -> Vec<(char, f32)> {
+    use document::entities::mtext_format::TabStop;
+    let h = ed.height_value();
+    ed.caret_paragraph_props()
+        .tab_stops
+        .iter()
+        .map(|tab| {
+            let kind = match tab {
+                TabStop::Left(_) => 'L',
+                TabStop::Center(_) => 'C',
+                TabStop::Right(_) => 'R',
+                TabStop::Decimal(_) | TabStop::DecimalWithCharacter { .. } => 'D',
+            };
+            (kind, (tab.position() * h) as f32)
+        })
+        .collect()
+}
+
+/// A tab-stop mark at `base`: a stem along `up` with a foot along `along`
+/// on the side the text runs from it (both sides for centre and decimal,
+/// which adds a dot).
+fn tab_mark(
+    p: &mut iced::widget::canvas::path::Builder,
+    kind: char,
+    base: iced::Point,
+    up: iced::Vector,
+    along: iced::Vector,
+) {
+    p.move_to(base);
+    p.line_to(base + up);
+    let (back, ahead) = match kind {
+        'L' => (0.0, 1.0),
+        'R' => (1.0, 0.0),
+        _ => (1.0, 1.0),
+    };
+    p.move_to(base - along * back);
+    p.line_to(base + along * ahead);
+    if kind == 'D' {
+        let dot = base + up * 0.5 + along * 0.6;
+        p.move_to(dot);
+        p.line_to(dot + along * 0.3);
+    }
+}
+
 /// The selection fill set with Text Highlight Color.
 fn ed_highlight() -> Option<Color> {
     crate::app::mtext_prefs::prefs()
@@ -790,6 +856,7 @@ pub(super) fn table_cell_editor_overlay(
         scale: 1.0,
         content_h: size.1,
         ruler: None,
+        tabs: Vec::new(),
         rotation: (angle.cos(), angle.sin()),
         cell: Some(cell),
         inplace: false,
@@ -868,7 +935,7 @@ pub(super) fn mtext_inplace_overlay<'a>(
         scale: 1.0,
         content_h: size.1,
         ruler: ed.ruler.then(|| {
-            let width = ed.rect_width as f32;
+            let width = ed.frame_width() as f32;
             let growth = ed.box_growth();
             let left = if growth == 2.0 {
                 -width * 0.5
@@ -883,6 +950,7 @@ pub(super) fn mtext_inplace_overlay<'a>(
                 growth,
             }
         }),
+        tabs: ed_tabs(ed),
         rotation: (angle.cos(), angle.sin()),
         cell: Some(cell),
         inplace: true,
@@ -1385,7 +1453,7 @@ fn mtext_editor_content<'a>(
         // none (the status bar's field still sets the width). The box grows
         // from its attachment: rightwards, both ways or leftwards.
         let ruler = (rotation == (1.0, 0.0)).then(|| {
-            let width = ed.rect_width as f32;
+            let width = ed.frame_width() as f32;
             let growth = ed.box_growth();
             let (left, right) = if growth == 2.0 {
                 (-width * 0.5, width * 0.5)
@@ -1433,6 +1501,7 @@ fn mtext_editor_content<'a>(
             scale,
             content_h,
             ruler,
+            tabs: ed_tabs(ed),
             rotation,
             cell: None,
             inplace: false,
@@ -1513,6 +1582,28 @@ pub(super) fn position_canvas_overlay_clamped<'a>(
         gap: 0.0,
         offset,
         passive: false,
+        placed: None,
+    })
+}
+
+/// As [`position_canvas_overlay_clamped`], fitted once: the spot is kept in
+/// `placed` and later layouts reuse it, moving the panel only as far as it
+/// must to stay inside the safe area.
+pub(super) fn position_canvas_overlay_placed<'a>(
+    anchor: iced::Point,
+    bottom_inset: f32,
+    offset: Vector,
+    placed: MenuPlacement,
+    panel: Element<'a, Message>,
+) -> Element<'a, Message> {
+    Element::new(ClampedPin {
+        content: iced::widget::opaque(panel),
+        anchor,
+        bottom_inset: bottom_inset.max(0.0),
+        gap: 0.0,
+        offset,
+        passive: false,
+        placed: Some(placed),
     })
 }
 
@@ -1530,6 +1621,7 @@ pub(super) fn position_canvas_overlay_near_cursor<'a>(
         gap: 12.0,
         offset: Vector::ZERO,
         passive: false,
+        placed: None,
     })
 }
 
@@ -1554,6 +1646,7 @@ pub(super) fn grip_tip_overlay<'a>(
         gap: 12.0,
         offset: Vector::ZERO,
         passive: true,
+        placed: None,
     })
 }
 
@@ -1595,6 +1688,7 @@ pub(super) fn measurement_overlay<'a>(
         gap: 18.0,
         offset: Vector::ZERO,
         passive: true,
+        placed: None,
     })
 }
 
@@ -1607,6 +1701,8 @@ struct ClampedPin<'a> {
     offset: Vector,
     /// Readouts prefer above the cursor and never participate in input.
     passive: bool,
+    /// Where the popup was first fitted: once set, it stays there.
+    placed: Option<MenuPlacement>,
 }
 
 impl Widget<Message, Theme, iced::Renderer> for ClampedPin<'_> {
@@ -1674,6 +1770,19 @@ impl Widget<Message, Theme, iced::Renderer> for ClampedPin<'_> {
         // A cursor over the command-line inset can put even the "above"
         // candidate below the safe area. Keep this passive readout inside it.
         let y = if self.passive { y.min(max_y) } else { y };
+        // A placed popup keeps its first spot, moved only as far as needed
+        // to stay inside the safe area (#194: it jumped when the
+        // notifications above the command line faded or a submenu opened).
+        let (x, y) = match self.placed.as_ref() {
+            Some(placed) => match placed.get() {
+                Some(at) => (at.x.min(max_x).max(MARGIN), at.y.min(max_y).max(MARGIN)),
+                None => {
+                    placed.set(Some(iced::Point::new(x, y)));
+                    (x, y)
+                }
+            },
+            None => (x, y),
+        };
         node = node.move_to(iced::Point::new(x, y));
         let size = limits.resolve(Length::Fill, Length::Fill, node.size());
         layout::Node::with_children(size, vec![node])
@@ -1836,6 +1945,7 @@ pub(super) fn viewport_context_menu_overlay(
     bottom_inset: f32,
     menu: &ContextMenu,
     highlighted: Option<usize>,
+    placed: MenuPlacement,
 ) -> Element<'static, Message> {
     // The kit menu's separator: a hairline centred in the separator
     // height the model counts (`MENU_SEP_H`).
@@ -1940,7 +2050,7 @@ pub(super) fn viewport_context_menu_overlay(
         -MENU_CURSOR_INSET_X,
         -(menu.default_row_y() + MENU_ROW_H * 0.5),
     );
-    position_canvas_overlay_clamped(pos, bottom_inset, offset, panel)
+    position_canvas_overlay_placed(pos, bottom_inset, offset, placed, panel)
 }
 
 /// The panels opened beside the menu: a submenu, and one nested inside it.
@@ -3330,6 +3440,7 @@ mod cell_editor_wheel_tests {
             scale: 1.0,
             content_h: 600.0,
             ruler: None,
+            tabs: Vec::new(),
             rotation: (1.0, 0.0),
             cell: Some(cell),
             inplace,
@@ -3579,7 +3690,7 @@ mod context_menu_tests {
     }
 
     fn bounds_of(menu: &ContextMenu, text: &str) -> Rectangle {
-        let el = viewport_context_menu_overlay(iced::Point::new(300.0, 300.0), 0.0, menu, None);
+        let el = viewport_context_menu_overlay(iced::Point::new(300.0, 300.0), 0.0, menu, None, Default::default());
         let mut ui = iced_test::simulator(el);
         let target = ui.find(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
         iced_test::selector::Bounded::bounds(&target)
@@ -3663,5 +3774,71 @@ mod context_menu_tests {
         let temp = bounds_of(&open, "Temporary track point");
         let enter = bounds_of(&open, "Enter");
         assert!(temp.x - enter.x >= open.width - 1.0);
+    }
+}
+
+#[cfg(test)]
+mod placed_tests {
+    use super::*;
+    use crate::scene::pick::selection_state::SelectionMenu;
+
+    /// Top edge of a 100-wide `height`-tall popup anchored at (200, 420) in an
+    /// 800x600 drawing whose command line takes `inset` at the bottom.
+    fn popup_top(placed: &MenuPlacement, inset: f32, height: f32) -> f32 {
+        use iced::futures::executor::block_on;
+        use iced_test::core::renderer::Headless;
+        let _guard = crate::headless_ui_lock();
+        let renderer = block_on(iced::Renderer::new(
+            iced_test::core::renderer::Settings::default(),
+            Some("tiny-skia"),
+        ))
+        .expect("headless renderer");
+        let mut popup = position_canvas_overlay_placed(
+            iced::Point::new(200.0, 420.0),
+            inset,
+            Vector::new(0.0, -20.0),
+            placed.clone(),
+            Space::new().width(100.0).height(height).into(),
+        );
+        let mut tree = widget::Tree::new(&popup);
+        let node = popup.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(800.0, 600.0)),
+        );
+        node.children()[0].bounds().y
+    }
+
+    /// The right-click menu stays where it opened: when the notifications
+    /// above the command line fade (the inset shrinks) it does not drop, and
+    /// when a submenu opens (the menu grows) it does not flip above the
+    /// pointer; it moves only as far as it must to stay on screen.
+    #[test]
+    fn an_open_menu_keeps_its_place_when_the_inset_or_its_height_changes() {
+        let placed = MenuPlacement::default();
+        let first = popup_top(&placed, 88.0, 150.0);
+        assert_eq!(
+            first, 270.0,
+            "first fit: above the pointer, clear of the notifications"
+        );
+        assert_eq!(
+            popup_top(&placed, 34.0, 150.0),
+            first,
+            "notifications faded"
+        );
+        assert_eq!(popup_top(&placed, 34.0, 250.0), first, "submenu opened");
+        assert_eq!(
+            popup_top(&placed, 34.0, 350.0),
+            600.0 - 34.0 - 4.0 - 350.0,
+            "too tall: moved up only as far as needed"
+        );
+
+        let mut menu = SelectionMenu::default();
+        menu.placed.set(Some(iced::Point::new(1.0, 2.0)));
+        menu.open(iced::Point::new(5.0, 5.0));
+        assert_eq!(menu.placed.get(), None, "a new menu is fitted afresh");
+        menu.placed.set(Some(iced::Point::new(1.0, 2.0)));
+        menu.close();
+        assert_eq!(menu.placed.get(), None);
     }
 }

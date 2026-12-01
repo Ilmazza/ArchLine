@@ -41,7 +41,7 @@ Il progetto ha due obiettivi:
 | **Immagini** | `XREF Reload`, la palette e `Reload All` ricaricano anche le immagini. |
 | **Banco di conformità DXF/DWG** | Misura la fedeltà di lettura/scrittura del codec con [ezdxf](https://ezdxf.mozman.at) come oracolo indipendente (vedi sotto). |
 
-I nuclei più specifici del fork sono concentrati, quando possibile, in file separati, per tenere piccoli i conflitti quando si riallinea con upstream: `src/privacy.rs`, `src/workspace.rs`, `src/ui/classic_*.rs`, `src/ui/wordmark.rs`, `tests/conformance/`. Altre modifiche toccano file condivisi con upstream (ad esempio in `src/app/`, `src/scene/`, `src/command.rs`). Le istruzioni per chi lavora sul codice sono in [CLAUDE.md](CLAUDE.md).
+I nuclei più specifici del fork sono concentrati, quando possibile, in file separati, per tenere piccoli i conflitti quando si riallinea con upstream: `src/privacy.rs`, `src/workspace.rs`, `src/ui/classic_*.rs`, `src/ui/wordmark.rs`, `tests/conformance/`. Altre modifiche toccano file condivisi con upstream (ad esempio in `src/app/`, `src/scene/`, `src/command/`). Le istruzioni per chi lavora sul codice sono in [CLAUDE.md](CLAUDE.md).
 
 ## Verso lo strato architettonico
 
@@ -106,9 +106,9 @@ The application is ad-hoc signed but is not currently notarized by Apple.
 
 ## Languages
 
-Open CAD Studio can follow the system language or use any of these 23 interface languages:
+Open CAD Studio can follow the system language or use any of these 24 interface languages:
 
-> Arabic · Brazilian Portuguese · Bulgarian · Czech · Dutch · English · Finnish · French · German · Greek · Hindi · Hungarian · Italian · Japanese · Korean · Lao · Polish · Russian · Simplified Chinese · Spanish · Traditional Chinese · Turkish · Vietnamese
+> Arabic · Brazilian Portuguese · Bulgarian · Czech · Dutch · English · Finnish · French · German · Greek · Hindi · Hungarian · Italian · Japanese · Korean · Lao · Polish · Russian · Simplified Chinese · Spanish · Traditional Chinese · Turkish · Uzbek · Vietnamese
 
 Change the language from the application settings. The browser version also uses the browser's preferred locale when **System** is selected.
 

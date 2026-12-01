@@ -12,6 +12,19 @@ impl OpenCADStudio {
         path: std::path::PathBuf,
         unit: i16,
     ) -> Task<Message> {
+        if self.read_only {
+            self.command_line.push_error(
+                crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+            );
+            #[cfg(target_arch = "wasm32")]
+            if crate::io::host_bridge::is_embed_mode() {
+                crate::io::host_bridge::emit_error(
+                    "read_only",
+                    "Read-only session: saving is disabled.",
+                );
+            }
+            return Task::none();
+        }
         let mut path = path;
         if path.extension().is_none() {
             path.set_extension("dwg");
@@ -151,6 +164,19 @@ impl OpenCADStudio {
         block_name: String,
         path: std::path::PathBuf,
     ) -> Task<Message> {
+        if self.read_only {
+            self.command_line.push_error(
+                crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+            );
+            #[cfg(target_arch = "wasm32")]
+            if crate::io::host_bridge::is_embed_mode() {
+                crate::io::host_bridge::emit_error(
+                    "read_only",
+                    "Read-only session: saving is disabled.",
+                );
+            }
+            return Task::none();
+        }
         let i = self.active_tab;
         let document = self.tabs[i].document_for_save();
         let handles: Vec<_> = self.tabs[i].scene.selected.iter().copied().collect();
@@ -240,6 +266,18 @@ impl OpenCADStudio {
     /// writer ran.
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn saveall_web(&mut self) -> Task<Message> {
+        if self.read_only {
+            self.command_line.push_error(
+                crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+            );
+            if crate::io::host_bridge::is_embed_mode() {
+                crate::io::host_bridge::emit_error(
+                    "read_only",
+                    "Read-only session: saving is disabled.",
+                );
+            }
+            return Task::none();
+        }
         // Collect per-document alpha consent before capturing or writing any batch output.
         if let Some(tab_id) = self.tabs.iter().enumerate().find_map(|(i, tab)| {
             let ext = tab.current_path.as_ref()?.extension()?.to_str()?;
@@ -517,11 +555,15 @@ impl OpenCADStudio {
     ) -> Task<Message> {
         let tab_id = self.tabs[self.active_tab].id;
         let worker_path = path.clone();
+        let drawing_mm = crate::app::properties::insunits_to_mm(
+            self.tabs[self.active_tab].scene.document.header.insertion_units,
+        );
         background_task(
             crate::t!("OBJ import"),
             move || {
-                let src = std::fs::read_to_string(&worker_path).map_err(|e| e.to_string())?;
-                crate::io::obj::parse_obj(&src)
+                let bytes = std::fs::read(&worker_path).map_err(|e| e.to_string())?;
+                let dir = worker_path.parent();
+                crate::io::obj::parse_mesh_file(&worker_path, &bytes, dir, drawing_mm)
                     .ok_or_else(|| "no usable geometry in file".to_string())
             },
             move |result| Message::ObjImportFinished(tab_id, path, result),
@@ -603,15 +645,7 @@ impl OpenCADStudio {
             }
         };
         let reader = if expected.is_some() {
-            match lease.as_deref() {
-                Some(lease) => lease.reader().map_err(|error| {
-                    crate::io::SaveFailure::other(format!(
-                        "could not verify {} before saving: {error}",
-                        path.display()
-                    ))
-                })?,
-                None => None,
-            }
+            lease.and_then(crate::io::edit_lock::EditLease::take_reader)
         } else {
             None
         };
@@ -1087,7 +1121,22 @@ impl OpenCADStudio {
         let capture_ready =
             self.thumbnail_capture_clean && self.pending_native_thumbnail_save.is_none();
         if self.active_save_jobs.contains_key(&tab_id) {
-            if purpose != crate::app::SavePurpose::Autosave {
+            if purpose != crate::app::SavePurpose::Autosave && self.autosave_is_running(tab_id) {
+                // The autosave writes only the recovery copy.
+                self.saves_after_autosave.insert(
+                    tab_id,
+                    crate::app::PendingNativeThumbnailSave {
+                        tab_id,
+                        path,
+                        version,
+                        purpose,
+                        continuation,
+                        set_current_path,
+                        check_external_change,
+                        allow_conversion_loss,
+                    },
+                );
+            } else if purpose != crate::app::SavePurpose::Autosave {
                 self.command_line
                     .push_info(crate::t!("Save already running for this drawing.").as_ref());
             }
@@ -1254,6 +1303,9 @@ impl OpenCADStudio {
         self.save_job_serial = self.save_job_serial.wrapping_add(1);
         let job_id = self.save_job_serial;
         self.active_save_jobs.insert(tab_id, job_id);
+        if purpose == crate::app::SavePurpose::Autosave {
+            self.autosave_jobs.insert(job_id);
+        }
         let previous_autosave =
             (purpose != crate::app::SavePurpose::Autosave).then(|| self.autosave_target(i));
         let backup = purpose != crate::app::SavePurpose::Autosave && self.backup_on_save;
@@ -1440,11 +1492,51 @@ impl OpenCADStudio {
         }
     }
 
+    /// Whether the running save job of tab `tab_id` is an autosave.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::app) fn autosave_is_running(&self, tab_id: u64) -> bool {
+        self.active_save_jobs
+            .get(&tab_id)
+            .is_some_and(|job| self.autosave_jobs.contains(job))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn on_save_finished(
         &mut self,
-        mut outcome: crate::app::SaveOutcome,
+        outcome: crate::app::SaveOutcome,
     ) -> Task<Message> {
+        let tab_id = outcome.tab_id;
+        let autosave = self.autosave_jobs.remove(&outcome.job_id);
+        let task = self.apply_save_outcome(outcome);
+        if !autosave {
+            return task;
+        }
+        Task::batch([task, self.start_save_after_autosave(tab_id)])
+    }
+
+    /// Starts the save that waited for the autosave of tab `tab_id`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_save_after_autosave(&mut self, tab_id: u64) -> Task<Message> {
+        let Some(save) = self.saves_after_autosave.remove(&tab_id) else {
+            return Task::none();
+        };
+        let Some(i) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return Task::none();
+        };
+        self.conversion_loss_allowed = save.allow_conversion_loss;
+        self.queue_native_save(
+            i,
+            save.path,
+            save.version,
+            save.purpose,
+            save.continuation,
+            save.set_current_path,
+            save.check_external_change,
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_save_outcome(&mut self, mut outcome: crate::app::SaveOutcome) -> Task<Message> {
         let latest = self.active_save_jobs.get(&outcome.tab_id).copied() == Some(outcome.job_id);
         if latest {
             self.active_save_jobs.remove(&outcome.tab_id);
@@ -1467,6 +1559,15 @@ impl OpenCADStudio {
         if outcome.result.is_ok() {
             if let Some(physical) = outcome.physical_path.as_deref() {
                 outcome.result = crate::io::verify_save_destination(&outcome.path, physical);
+            }
+        }
+        if outcome.result.is_err() {
+            // The save took the drawing handle for its replace; lock again.
+            let current = self.tabs[i].current_path.clone();
+            if let (Some(path), Some(lease)) = (current, self.tabs[i].edit_lease.as_mut()) {
+                if !lease.holds_drawing() {
+                    let _ = lease.refresh_drawing_lock(&path);
+                }
             }
         }
         if let Err(error) = &outcome.result {
@@ -1948,6 +2049,19 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn on_save_dialog_confirm(&mut self) -> Task<Message> {
+        if self.read_only {
+            self.command_line.push_error(
+                crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+            );
+            #[cfg(target_arch = "wasm32")]
+            if crate::io::host_bridge::is_embed_mode() {
+                crate::io::host_bridge::emit_error(
+                    "read_only",
+                    "Read-only session: saving is disabled.",
+                );
+            }
+            return self.close_save_dialog_window();
+        }
         let (ext, version) = crate::io::parse_save_format(&self.save_dialog_format);
         // Warn before a lossy Save-As that would drop unsupported
         // (AEC / application) objects kept only as verbatim

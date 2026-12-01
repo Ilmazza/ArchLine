@@ -4,9 +4,14 @@
 //! taken back through the undo history, and the command line says so. The
 //! crash report of the panic hook is still written.
 //!
-//! The guard cannot make the state after a panic correct in every case: it
-//! restores the drawing, not each cache or window. So it gives up after a
-//! few panics, and the next one ends the app as before.
+//! A handler can stop between a change of the document and the update of the
+//! display, so the guard then builds the display of the active drawing again
+//! from its document: the user sees what a save writes.
+//!
+//! The guard cannot make the state after a panic correct in every case: a
+//! change that has no undo record yet stays in the drawing, and a window or
+//! a lock can be wrong. So it gives up after a few panics, and the next one
+//! ends the app as before.
 
 use iced::Task;
 
@@ -43,15 +48,6 @@ pub(in crate::app) fn test_panic_point(at: TestPanicAt) {
     }
 }
 
-/// The text of a panic payload.
-fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|text| (*text).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "(no message)".to_string())
-}
-
 impl OpenCADStudio {
     /// [`Self::update`] under a panic guard. See the module comment.
     pub(in crate::app) fn update_guarded(&mut self, msg: Message) -> Task<Message> {
@@ -79,7 +75,12 @@ impl OpenCADStudio {
         let undone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.take_back_failed_command(before)
         }));
-        let text = panic_text(payload.as_ref());
+        // Also under a guard of its own: a panic here must not hide the result
+        // of the undo above.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.rebuild_display_after_failed_command()
+        }));
+        let text = crate::scene::view::draw_guard::panic_text(payload.as_ref());
         let notice = match undone {
             Ok(0) => crate::tf!(
                 "Internal error: {}. The command was cancelled. Save your work under a new name.",
@@ -98,15 +99,32 @@ impl OpenCADStudio {
         Task::none()
     }
 
+    /// Builds the display of the active drawing again from its document. The
+    /// failed handler can have changed the document and not the display (an
+    /// entity that is in the document, with no wire), and the undo above
+    /// repairs only what has an undo record.
+    fn rebuild_display_after_failed_command(&mut self) {
+        let i = self.active_tab;
+        if let Some(tab) = self.tabs.get_mut(i) {
+            tab.scene.populate_meshes_from_document();
+        }
+    }
+
     /// Cancels the command in progress and takes back what was recorded
     /// after `before` (the active tab and the depth of its undo stack when
     /// the handler started). Returns the number of undo records taken back.
-    fn take_back_failed_command(&mut self, before: Option<(u64, usize)>) -> usize {
+    pub(in crate::app) fn take_back_failed_command(&mut self, before: Option<(u64, usize)>) -> usize {
+        self.graph_undo_open = false;
         let i = self.active_tab;
         if self.tabs[i].active_cmd.is_some() {
             let _ = self.apply_cmd_result(crate::command::CmdResult::Cancel);
             self.tabs[i].active_cmd = None;
         }
+        // A command that panicked between the start and the end of its undo
+        // delta left the recording open, with what it changed until then.
+        // Close it into one undo record, so that the roll back below takes
+        // those changes back too.
+        self.close_abandoned_undo_recording(i);
         match before {
             // The handler can switch or close tabs; undo acts on the active
             // one, so only take back what belongs to the same tab.

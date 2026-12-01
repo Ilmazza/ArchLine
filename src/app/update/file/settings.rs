@@ -114,11 +114,13 @@ impl OpenCADStudio {
             navigation_style: self.navigation_style,
             dynamic_ucs: self.dynamic_ucs,
             touchpad_pan: self.touchpad_pan,
+            keypad_decimal_point: crate::app::view::keypad_decimal_point(),
             ui_scale_percent: self.ui_scale_percent,
             zoom_factor: self.zoom_factor,
             cursor_size: self.cursor_size,
             pick_box: self.pick_box,
             aperture: self.snapper.osnap_radius_px,
+            autosnap_magnet: self.autosnap_magnet,
             hatch_associative: self.hatch_associative,
             hatch_gap_tolerance: self.hatch_gap_tolerance,
             hatch_start_method: self.hatch_prefs.method,
@@ -127,6 +129,8 @@ impl OpenCADStudio {
             hatch_path_alignment: self.hatch_prefs.alignment,
             hatch_boundary_warning_off: self.hatch_boundary_warning_off,
             show_menu_bar: self.show_menu_bar,
+            menu_bar_position: self.menu_bar_position,
+            status_bar_hidden: self.status_bar_hidden,
             ribbon_closed: self.ribbon_closed,
             command_line_hidden: self.command_line_hidden,
             layer_columns: crate::ui::window::layers::column_layout_names(),
@@ -235,7 +239,6 @@ impl OpenCADStudio {
                 v
             },
             plugin_repos: self.plugin_repos.clone(),
-            literal_spaces: self.command_line.literal_spaces,
             command_history_height: self.command_line.history_height,
             osmode: crate::app::settings::osmode_from_snaps(
                 self.snapper.enabled.iter(),
@@ -291,6 +294,21 @@ impl OpenCADStudio {
             block_favorites: self.block_palette.favorites.clone(),
             block_libraries: self.block_palette.libraries.clone(),
             block_palette_view: self.block_palette.view as u8,
+            block_palette_tab: self.block_palette.tab.index(),
+            block_library_folder: self
+                .block_palette
+                .library_dir
+                .as_ref()
+                .filter(|dir| dir.is_dir())
+                .or(self.block_palette.library_resume.as_ref())
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default(),
+            files_palette_folder: self
+                .files_palette
+                .folder
+                .as_ref()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default(),
             block_insert: self.block_palette.options.clone(),
             block_mru_list: self.block_mru_list,
             block_redefine_mode: self.block_redefine_mode,
@@ -301,6 +319,7 @@ impl OpenCADStudio {
             count_color: self.count_palette.color,
             count_error_color: self.count_palette.error_color,
             count_service: self.count_palette.service,
+            geometry_cleanup_zoom_pan: !self.geometry_cleanup.auto_zoom_off,
             count_invalid_area: self.count_palette.invalid_choice,
             sheet_set: self.sheet_set.settings,
             quick_calc: self.quick_calc.settings(),
@@ -321,6 +340,7 @@ impl OpenCADStudio {
         self.navigation_style = s.navigation_style;
         self.dynamic_ucs = s.dynamic_ucs;
         self.touchpad_pan = s.touchpad_pan;
+        crate::app::view::set_keypad_decimal_point(s.keypad_decimal_point);
         self.ui_scale_percent = crate::app::settings::clamp_ui_scale(s.ui_scale_percent);
         self.zoom_factor = crate::app::settings::clamp_zoom_factor(s.zoom_factor);
         // Like the drafting-rotation field below, the Options field edits a
@@ -330,6 +350,7 @@ impl OpenCADStudio {
         self.zoom_factor_input = self.zoom_factor.to_string();
         self.cursor_size = s.cursor_size.clamp(1, 100);
         self.pick_box = s.pick_box.clamp(0, 50);
+        self.autosnap_magnet = s.autosnap_magnet;
         self.snapper.osnap_radius_px = if s.aperture.is_finite() {
             s.aperture.clamp(
                 crate::snap::MIN_OSNAP_RADIUS_PX,
@@ -357,6 +378,8 @@ impl OpenCADStudio {
         };
         self.hatch_boundary_warning_off = s.hatch_boundary_warning_off;
         self.show_menu_bar = s.show_menu_bar;
+        self.menu_bar_position = s.menu_bar_position;
+        self.status_bar_hidden = s.status_bar_hidden;
         self.ribbon_closed = s.ribbon_closed;
         self.command_line_hidden = s.command_line_hidden;
         crate::ui::window::layers::set_column_layout_names(&s.layer_columns);
@@ -495,7 +518,6 @@ impl OpenCADStudio {
         self.gpu_warning_silenced = s.gpu_warning_silenced.clone();
         self.disabled_plugins = s.disabled_plugins.iter().cloned().collect();
         self.plugin_repos = s.plugin_repos.clone();
-        self.command_line.literal_spaces = s.literal_spaces;
         self.command_line.history_height = if s.command_history_height.is_finite() {
             s.command_history_height.clamp(
                 crate::ui::command_line::HISTORY_HEIGHT_MIN,
@@ -589,6 +611,7 @@ impl OpenCADStudio {
         self.count_palette.color = s.count_color;
         self.count_palette.error_color = s.count_error_color;
         self.count_palette.service = s.count_service;
+        self.geometry_cleanup.auto_zoom_off = !s.geometry_cleanup_zoom_pan;
         self.count_palette.invalid_choice = s.count_invalid_area.min(2);
         self.sheet_set.settings = s.sheet_set;
         self.quick_calc.apply_settings(&s.quick_calc);
@@ -599,6 +622,13 @@ impl OpenCADStudio {
         self.block_palette.libraries = s.block_libraries.clone();
         self.block_palette.view =
             crate::ui::window::block_palette::ViewMode::from_u8(s.block_palette_view);
+        self.block_palette.tab =
+            crate::ui::window::block_palette::Tab::from_u8(s.block_palette_tab);
+        self.block_palette.library_resume = Some(std::path::PathBuf::from(&s.block_library_folder))
+            .filter(|dir| !s.block_library_folder.is_empty() && dir.is_dir());
+        self.files_palette.folder = Some(std::path::PathBuf::from(&s.files_palette_folder))
+            .filter(|dir| !s.files_palette_folder.is_empty() && dir.is_dir());
+        self.files_palette_restore();
         self.block_palette.set_options(s.block_insert.clone());
         self.trim_recent_blocks();
         // Push restored display defaults onto every drawing tab that exists now.
@@ -923,6 +953,7 @@ impl OpenCADStudio {
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect(),
+                pinned: self.recent_pinned,
                 limit: self.recent_limit,
                 view: self.recent_view,
             },
@@ -940,8 +971,13 @@ impl OpenCADStudio {
             show_graphic_attributes: self.show_graphic_attributes,
             show_tool_palettes: self.show_tool_palettes,
             show_command_history: self.show_command_history,
+            geometry_cleanup: self.geometry_cleanup.settings.clone(),
+            geometry_cleanup_file: self.geometry_cleanup.settings_file.clone(),
+            geometry_cleanup_kept: self.geometry_cleanup.kept.clone(),
             show_layers: self.show_layers,
             show_block_palette: self.show_block_palette,
+            show_files_palette: self.files_palette.show,
+            show_external_references: self.show_external_references,
             show_file_tabs: self.show_file_tabs,
             file_tabs_above_docks: self.file_tabs_above_docks,
             show_layout_tabs: self.show_layout_tabs,
@@ -1009,7 +1045,8 @@ impl OpenCADStudio {
             crate::app::recent::RECENT_MIN,
             crate::app::recent::RECENT_MAX,
         );
-        self.recent_files.truncate(self.recent_limit);
+        self.recent_pinned = cfg.recent.pinned.min(self.recent_files.len());
+        self.recent_files.truncate(self.recent_pinned + self.recent_limit);
         self.recent_limit_input = self.recent_limit.to_string();
         self.recent_view = cfg.recent.view;
         // Thumbnails are decoded by a background task queued at boot
@@ -1034,6 +1071,9 @@ impl OpenCADStudio {
         self.show_tool_palettes = cfg.show_tool_palettes;
         self.ribbon.show_tool_palettes = self.show_tool_palettes;
         self.show_command_history = cfg.show_command_history;
+        self.geometry_cleanup.settings = cfg.geometry_cleanup.clone();
+        self.geometry_cleanup.settings_file = cfg.geometry_cleanup_file.clone();
+        self.geometry_cleanup.kept = cfg.geometry_cleanup_kept.clone();
         if self.show_command_history {
             self.sync_command_history_panel();
         }
@@ -1041,6 +1081,11 @@ impl OpenCADStudio {
         self.show_layers = cfg.show_layers && self.dock.is_placed(crate::ui::dock::PanelId::Layers);
         self.show_block_palette =
             cfg.show_block_palette && self.dock.is_placed(crate::ui::dock::PanelId::BlockPalette);
+        self.files_palette.show =
+            cfg.show_files_palette && self.dock.is_placed(crate::ui::dock::PanelId::Files);
+        self.files_palette_restore();
+        self.show_external_references = cfg.show_external_references
+            && self.dock.is_placed(crate::ui::dock::PanelId::ExternalReferences);
         self.show_file_tabs = cfg.show_file_tabs;
         self.control.start_enabled = cfg.mcp_enabled;
         self.file_tabs_above_docks = cfg.file_tabs_above_docks;

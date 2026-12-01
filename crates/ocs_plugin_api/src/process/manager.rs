@@ -36,6 +36,9 @@ pub type NotificationHandler = Arc<dyn Fn(&str, Option<u64>, PluginNotification)
 pub struct PluginManager {
     plugins: Vec<LoadedPlugin>,
     notification_handler: Option<NotificationHandler>,
+}
+
+thread_local! {
     /// Ids of plugins whose spawn/bootstrap is IN FLIGHT (`load_with_expected_id`
     /// began and has not returned): owner-scoped declarations (entity classes,
     /// quad panels, custom grips) arrive as nested requests during that window —
@@ -43,12 +46,21 @@ pub struct PluginManager {
     /// but the registry entry does not exist until the load returns, and the
     /// empty-identity manifest call used to refuse them. Cleared when the load
     /// finishes (entry inserted) or fails, so a marker never outlives a plugin.
-    booting: std::sync::Mutex<std::collections::HashSet<String>>,
+    ///
+    /// Kept per THREAD, not per manager (#3602): the host's startup load fills
+    /// a local manager and installs it only after every plugin has loaded, so
+    /// a marker on that manager was invisible to the installed (empty) one the
+    /// declaration law asks. Boot and its nested requests run on one thread.
+    static BOOTING: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 struct LoadedPlugin {
     process: Arc<PluginProcess>,
     module: SharedCadModule,
+    /// Extra tabs (API v27), in `process.ribbon_tabs()` order; ids are
+    /// `<plugin id>:<tab id>`.
+    tabs: Vec<SharedCadModule>,
     /// API v13 notification-attach state (interior: broadcasts reach the
     /// manager through a shared reference): notifications to this process
     /// are deferred (parked) until its runner acks
@@ -124,7 +136,6 @@ impl PluginManager {
         Self {
             plugins: Vec::new(),
             notification_handler: None,
-            booting: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -172,6 +183,20 @@ impl PluginManager {
             Some(h) => Arc::clone(h),
             None => Arc::new(|_id, _cmd, _notif| {}),
         };
+        // A notification that arrives before the spawn pins the manifest id
+        // carries the empty placeholder. The package-declared id names this
+        // process from the start, so the ChannelReady ack of one of several
+        // plugins booting together is not ambiguous (#3581).
+        let handler: NotificationHandler = match expected_id {
+            Some(expected) if !expected.is_empty() => {
+                let expected = expected.to_string();
+                Arc::new(move |id, command, notification| {
+                    let id = if id.is_empty() { expected.as_str() } else { id };
+                    handler(id, command, notification)
+                })
+            }
+            _ => handler,
+        };
         // The spawn bootstrap IS the declaration window: quad panels/classes/
         // grips register while GetManifest is still in flight (the spawn
         // attributes them to the package-declared id). Mark the boot so the
@@ -195,9 +220,21 @@ impl PluginManager {
             }
             let name = process.manifest().name.clone();
             let module = to_shared_module(id.clone(), name, process.ribbon().to_vec());
+            let tabs = process
+                .ribbon_tabs()
+                .iter()
+                .map(|tab| {
+                    to_shared_module(
+                        format!("{id}:{}", tab.id),
+                        tab.title.clone(),
+                        tab.groups.clone(),
+                    )
+                })
+                .collect();
             self.plugins.push(LoadedPlugin {
                 process: Arc::new(process),
                 module,
+                tabs,
                 attach: std::sync::Mutex::new(NotificationAttach {
                     grace_deadline: Some(std::time::Instant::now() + notification_boot_grace()),
                     ..Default::default()
@@ -376,7 +413,7 @@ impl PluginManager {
         match self
             .plugins
             .iter()
-            .position(|p| p.process.id() == plugin_id)
+            .position(|p| p.process.id().eq_ignore_ascii_case(plugin_id))
         {
             Some(index) => self.attach_by_index(index),
             None => AttachOutcome::UnknownPlugin,
@@ -448,9 +485,34 @@ impl PluginManager {
             .plugins
             .iter()
             .filter(|p| !is_disabled(p.process.id()) && p.process.is_alive())
-            .map(|p| (p.process.manifest().ribbon_order, p.module.clone()))
+            .flat_map(|p| {
+                let order = p.process.manifest().ribbon_order;
+                std::iter::once(&p.module)
+                    .chain(&p.tabs)
+                    .map(move |module| (order, module.clone()))
+            })
             .collect();
         out.sort_by_key(|(order, _)| *order);
+        out
+    }
+
+    /// The contextual tabs (API v27) of alive, non-disabled plugins, as
+    /// `(ribbon module id, rule)`.
+    pub fn contextual_tabs<F: Fn(&str) -> bool>(
+        &self,
+        is_disabled: F,
+    ) -> Vec<(&'static str, crate::ribbon::ContextualTab)> {
+        let mut out = Vec::new();
+        for p in &self.plugins {
+            if is_disabled(p.process.id()) || !p.process.is_alive() {
+                continue;
+            }
+            for (module, tab) in p.tabs.iter().zip(p.process.ribbon_tabs()) {
+                if let Some(rule) = &tab.contextual {
+                    out.push((crate::ribbon::CadModule::id(module), rule.clone()));
+                }
+            }
+        }
         out
     }
 
@@ -532,22 +594,16 @@ impl PluginManager {
     /// Mark a plugin's boot as in flight: between this and [`Self::end_boot`],
     /// the owner-scoped declaration laws treat `id` as a live, authenticated
     /// transport (the spawn is actively talking to that process — see the
-    /// struct docs for `booting`). Callers must pair this with `end_boot` on
+    /// docs on `BOOTING`). Callers must pair this with `end_boot` on
     /// every return path (a leaked marker would make a never-loaded id
     /// declare owner-scoped state forever).
     pub fn begin_boot(&self, id: &str) {
-        self.booting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string());
+        BOOTING.with(|b| b.borrow_mut().insert(id.to_string()));
     }
 
     /// Close the in-flight boot marker for `id` (idempotent).
     pub fn end_boot(&self, id: &str) {
-        self.booting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+        BOOTING.with(|b| b.borrow_mut().remove(id));
     }
 
     /// Whether owner-scoped declarations from `id` are attributable to a real,
@@ -556,16 +612,10 @@ impl PluginManager {
     /// confirm the id before the load returns). This is the declaration law's
     /// gate ONLY — grip event routing keeps the stricter live-channel check.
     pub fn declaration_endpoint_alive(&self, id: &str) -> bool {
-        if self
-            .grip_endpoint(id)
-            .is_some_and(|(_, _, alive)| alive)
-        {
+        if self.grip_endpoint(id).is_some_and(|(_, _, alive)| alive) {
             return true;
         }
-        self.booting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(id)
+        BOOTING.with(|b| b.borrow().contains(id))
     }
 
     /// Command names advertised by every alive, non-disabled plugin: each
@@ -581,9 +631,77 @@ impl PluginManager {
             for group in p.process.ribbon() {
                 out.append(&mut group.command_ids());
             }
+            for tab in p.process.ribbon_tabs() {
+                for group in &tab.groups {
+                    out.append(&mut group.command_ids());
+                }
+            }
             out.extend(p.process.manifest().command_prefixes.iter().cloned());
         }
         out
+    }
+
+    /// Whether an alive, non-disabled plugin advertises `verb`: a ribbon
+    /// tool's command id, or a word that starts with one of its manifest's
+    /// `command_prefixes` (case-insensitive). The host asks this before a
+    /// command runs, so that it can draw a frame first: a plugin command keeps
+    /// the UI thread until it returns. A plugin may handle commands it does not
+    /// advertise; those run without that frame.
+    pub fn advertises_command<F: Fn(&str) -> bool>(&self, verb: &str, is_disabled: F) -> bool {
+        let verb = verb.to_ascii_uppercase();
+        if verb.is_empty() {
+            return false;
+        }
+        self.plugins.iter().any(|p| {
+            if is_disabled(p.process.id()) || !p.process.is_alive() {
+                return false;
+            }
+            p.process
+                .manifest()
+                .command_prefixes
+                .iter()
+                .any(|prefix| !prefix.is_empty() && verb.starts_with(&prefix.to_ascii_uppercase()))
+                || p.process
+                    .ribbon()
+                    .iter()
+                    .flat_map(|group| group.command_ids())
+                    .any(|id| id.eq_ignore_ascii_case(&verb))
+        })
+    }
+
+    /// The plugin to dispatch `verb` to without waiting (#3650): the one
+    /// alive, non-disabled plugin that advertises it, if it speaks V4 and its
+    /// notification channel is attached. `None` when no plugin or more than
+    /// one advertises it, or that one cannot: dispatch the waiting way.
+    pub fn detached_dispatch_target<F: Fn(&str) -> bool>(
+        &self,
+        verb: &str,
+        is_disabled: F,
+    ) -> Option<Arc<PluginProcess>> {
+        let verb = verb.to_ascii_uppercase();
+        if verb.is_empty() {
+            return None;
+        }
+        let mut advertising = self.plugins.iter().filter(|p| {
+            !is_disabled(p.process.id())
+                && p.process.is_alive()
+                && (p.process.manifest().command_prefixes.iter().any(|prefix| {
+                    !prefix.is_empty() && verb.starts_with(&prefix.to_ascii_uppercase())
+                }) || p
+                    .process
+                    .ribbon()
+                    .iter()
+                    .flat_map(|group| group.command_ids())
+                    .any(|id| id.eq_ignore_ascii_case(&verb)))
+        });
+        let target = advertising.next()?;
+        if advertising.next().is_some()
+            || !target.process.is_v4()
+            || self.notification_channel_attached(target.process.id()) != Some(true)
+        {
+            return None;
+        }
+        Some(Arc::clone(&target.process))
     }
 
     /// Entity-class declarations of every alive, non-disabled plugin that
@@ -823,6 +941,7 @@ mod tests {
                 "test.live",
             ))),
             module: to_shared_module("test.live".into(), "Live".into(), vec![]),
+            tabs: Vec::new(),
             attach: std::sync::Mutex::new(NotificationAttach {
                 grace_deadline: Some(std::time::Instant::now() + notification_boot_grace()),
                 ..Default::default()
@@ -831,6 +950,7 @@ mod tests {
         manager.plugins.push(LoadedPlugin {
             process: Arc::new(PluginProcess::fake(plain_manifest("test.plain"))),
             module: to_shared_module("test.plain".into(), "Plain".into(), vec![]),
+            tabs: Vec::new(),
             attach: std::sync::Mutex::new(NotificationAttach {
                 grace_deadline: Some(std::time::Instant::now() + notification_boot_grace()),
                 ..Default::default()
@@ -841,6 +961,7 @@ mod tests {
                 "test.off",
             ))),
             module: to_shared_module("test.off".into(), "Off".into(), vec![]),
+            tabs: Vec::new(),
             attach: std::sync::Mutex::new(NotificationAttach {
                 grace_deadline: Some(std::time::Instant::now() + notification_boot_grace()),
                 ..Default::default()
@@ -874,6 +995,7 @@ mod tests {
                 "test.live",
             ))),
             module: to_shared_module("test.live".into(), "Live".into(), vec![]),
+            tabs: Vec::new(),
             attach: std::sync::Mutex::new(NotificationAttach {
                 grace_deadline: Some(std::time::Instant::now() + notification_boot_grace()),
                 ..Default::default()
@@ -964,6 +1086,7 @@ mod tests {
             id: manifest.id.clone(),
             manifest,
             ribbon: vec![],
+            ribbon_tabs: vec![],
             io_lines: std::sync::Mutex::new(None),
             held_messages: std::sync::Mutex::new(Vec::new()),
         };
@@ -1012,6 +1135,7 @@ mod tests {
         manager.plugins.push(LoadedPlugin {
             process: Arc::new(pre27_process),
             module: to_shared_module("test.delta.pre27".into(), "Pre27".into(), vec![]),
+            tabs: Vec::new(),
             attach: std::sync::Mutex::new(NotificationAttach {
                 attached: true,
                 ..Default::default()
@@ -1020,6 +1144,7 @@ mod tests {
         manager.plugins.push(LoadedPlugin {
             process: Arc::new(v27_process),
             module: to_shared_module("test.delta.v27".into(), "V27".into(), vec![]),
+            tabs: Vec::new(),
             attach: std::sync::Mutex::new(NotificationAttach {
                 attached: true,
                 ..Default::default()

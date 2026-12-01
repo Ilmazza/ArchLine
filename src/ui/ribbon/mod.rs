@@ -19,13 +19,11 @@ use iced::{Background, Border, Color, Element, Fill, Length, Padding, Theme};
 
 use crate::app::Message;
 use crate::modules::{CadModule, IconKind, RibbonGroup, RibbonItem, ToolDef};
-use crate::plugin::all_ribbon_modules;
 use crate::ui::properties::{linetype_display_name, lw_options, LinetypeItem};
 
 mod draw_panel;
-pub(crate) mod extras;
 pub(crate) mod widgets;
-pub(crate) use draw_panel::tools as panel_tools;
+pub(crate) use crate::modules::panel_extras as extras;
 mod color_dropdown;
 mod context_tools;
 mod visibility_panel;
@@ -43,6 +41,7 @@ mod collapse;
 mod floating;
 mod keytips;
 pub(crate) use keytips::text_width;
+mod docked;
 mod layout;
 mod locate;
 mod minimize;
@@ -70,7 +69,8 @@ pub use keytips::{
 };
 pub use layout::CustomPanel;
 pub use layout::{
-    default_qat, FloatingPanel, MinimizePref, QatBuiltin, QatItem, RibbonLayout, RibbonMinimize,
+    default_qat, DockedToolbar, FloatingPanel, MinimizePref, QatBuiltin, QatItem, QatPosition,
+    RibbonLayout, RibbonMinimize, ToolbarEdge,
 };
 pub use minimize::{MinimizeMsg, Opener};
 pub(crate) use qat::{list_source as qat_list_source, QAT_SWITCH_ID};
@@ -243,6 +243,9 @@ const RIBBON_ID: &str = "ribbon_whole";
 /// block, which report their widths so the tabs center in the whole row.
 const TAB_ROW_LOGO_ID: &str = "ribbon_tab_row_logo";
 const TAB_ROW_SEARCH_ID: &str = "ribbon_tab_row_search";
+const TITLE_START_ID: &str = "ribbon_title_bar_start";
+/// The Quick Access Toolbar in the app's title bar, to measure its width.
+const TITLE_QAT_ID: &str = "ribbon_title_bar_qat";
 /// The gap between the tab row's blocks, and the tab row's right padding.
 const TAB_ROW_GAP: f32 = 6.0;
 const TAB_BAR_PAD_RIGHT: f32 = 6.0;
@@ -348,11 +351,6 @@ fn panel_height(titles: bool) -> f32 {
     }
 }
 
-/// Whether module `id`'s tab is contextual: shown only while its context
-/// lasts (a block being edited).
-fn is_contextual(id: &str) -> bool {
-    matches!(id, "block_editor" | "table_cell" | "text_editor")
-}
 
 // ── Ribbon state ───────────────────────────────────────────────────────────
 
@@ -396,6 +394,11 @@ pub struct Ribbon {
     pub show_parameters_manager: bool,
     /// File tabs (FILETAB) visibility — drives the File Tabs button highlight.
     pub show_file_tabs: bool,
+    /// The command line is hidden (COMMANDLINEHIDE), for the Quick Access
+    /// User Interface menu; the app's state, mirrored after each update.
+    pub command_line_hidden: bool,
+    /// The status bar is hidden (STATUSBAR 0), mirrored like the above.
+    pub status_bar_hidden: bool,
     /// Layout tabs (LAYOUTTAB) visibility — drives the Layout Tabs button highlight.
     pub show_layout_tabs: bool,
     /// PICKSTYLE group selection of the drawing — drives the Group Selection
@@ -451,6 +454,18 @@ pub struct Ribbon {
     tab_flow_natural: Arc<AtomicU32>,
     /// The search box ends the tab row (no menu row), as last viewed.
     search_in_tab_row: AtomicBool,
+    /// The width the title bar's logo and Quick Access Toolbar took (`f32`
+    /// bits), as last laid out; NaN before the first layout.
+    title_start_w: Arc<AtomicU32>,
+    /// The start's width the name was last placed for (`f32` bits).
+    title_start_used: AtomicU32,
+    /// The width the Quick Access Toolbar takes in the title bar, its gap
+    /// included (`f32` bits): 0 while it shows elsewhere, NaN before the
+    /// first layout. The pull-down menus go beside it only if both fit.
+    title_qat_w: Arc<AtomicU32>,
+    /// The app draws the main window's title bar, which holds the logo, the
+    /// Quick Access Toolbar and the search box; the tab row holds the tabs.
+    in_title_bar: bool,
     /// Whether the last view showed the search box as its magnifier
     /// (`narrow`), to see when the layout since has changed that.
     narrow_shown: AtomicBool,
@@ -491,6 +506,12 @@ pub struct Ribbon {
     /// The tab shown before the Text Editor tab opened, while a multiline
     /// text is edited.
     text_editor_open: Option<usize>,
+    /// Plugin tabs (API v27) shown only while the selection matches them.
+    plugin_contextual: rustc_hash::FxHashSet<&'static str>,
+    /// The plugin contextual tabs the selection matches now, and the tab
+    /// that was active before the first of them showed.
+    plugin_context_on: rustc_hash::FxHashSet<&'static str>,
+    plugin_context_prev: Option<usize>,
     block_testing: Option<usize>,
     /// XDWGFADECTL as the Reference slide-out shows it (negative = off).
     pub xref_fade: i32,
@@ -593,9 +614,16 @@ impl Ribbon {
             .map(|(_, name)| name.clone())
     }
 
+    /// The ribbon with the core tabs only.
     pub fn new() -> Self {
+        Self::with_modules(crate::modules::registry::all_modules())
+    }
+
+    /// The ribbon with `modules` as its tabs: the core ones plus those the
+    /// loaded plugins contribute.
+    pub fn with_modules(modules: Vec<Box<dyn CadModule>>) -> Self {
         Self {
-            modules: all_ribbon_modules(),
+            modules,
             active: 0,
             active_tool: None,
             wireframe: false,
@@ -612,6 +640,8 @@ impl Ribbon {
             show_authoring_palettes: false,
             show_parameters_manager: false,
             show_file_tabs: true,
+            command_line_hidden: false,
+            status_bar_hidden: false,
             show_layout_tabs: true,
             group_selection: true,
             open_dropdown: None,
@@ -647,6 +677,11 @@ impl Ribbon {
             tab_span: CenterSpan::default(),
             tab_flow_natural: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
             search_in_tab_row: AtomicBool::new(true),
+            // Tests choose the mode themselves (`set_in_title_bar`).
+            in_title_bar: cfg!(not(test)) && crate::ui::title_bar::drawn(),
+            title_start_w: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
+            title_start_used: AtomicU32::new(0f32.to_bits()),
+            title_qat_w: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
             narrow_shown: AtomicBool::new(false),
             tool_bar_h: Arc::new(AtomicU32::new(TOOL_BAR_H.to_bits())),
             collapse_mode: CollapseMode::default(),
@@ -664,6 +699,9 @@ impl Ribbon {
             block_editing: None,
             table_cell_open: None,
             text_editor_open: None,
+            plugin_contextual: Default::default(),
+            plugin_context_on: Default::default(),
+            plugin_context_prev: None,
             block_testing: None,
             xref_fade: 50,
             text_find: String::new(),
@@ -680,6 +718,25 @@ impl Ribbon {
             qat_cache: qat::QatLooks::default(),
             float_ui: floating::FloatUi::default(),
         }
+    }
+
+    /// The tab row's height. Under the app's title bar the tabs need no room
+    /// above them, which a system title bar asked for: the row is as high as
+    /// a tab.
+    pub(super) fn tab_row_h(&self) -> f32 {
+        if self.in_title_bar {
+            metrics::TAB_H
+        } else {
+            TAB_ROW_H
+        }
+    }
+
+    /// Whether the app's title bar holds the logo, the Quick Access Toolbar
+    /// and the search box (see [`Self::title_bar_start`]); set from
+    /// `title_bar::drawn` when the ribbon is made.
+    #[cfg(test)]
+    pub fn set_in_title_bar(&mut self, on: bool) {
+        self.in_title_bar = on;
     }
 
     /// The window size changed.
@@ -986,6 +1043,54 @@ impl Ribbon {
         (id == "block_editor" && self.block_editing.is_none())
             || (id == "table_cell" && self.table_cell_open.is_none())
             || (id == "text_editor" && self.text_editor_open.is_none())
+            || (self.plugin_contextual.contains(id) && !self.plugin_context_on.contains(id))
+    }
+
+    /// Whether module `id`'s tab is contextual: shown only while its context
+    /// lasts (a block being edited, a plugin object selected).
+    fn is_contextual(&self, id: &str) -> bool {
+        matches!(id, "block_editor" | "table_cell" | "text_editor")
+            || self.plugin_contextual.contains(id)
+    }
+
+    /// The plugin tabs that are contextual (API v27).
+    pub fn set_plugin_contextual(&mut self, ids: rustc_hash::FxHashSet<&'static str>) {
+        self.plugin_contextual = ids;
+        self.plugin_context_on.retain(|id| self.plugin_contextual.contains(id));
+    }
+
+    /// Show the plugin contextual tabs `on` matches, bringing the first one
+    /// forward when they appear, and return to the previous tab when the
+    /// selection no longer matches any.
+    pub fn set_plugin_context(&mut self, on: rustc_hash::FxHashSet<&'static str>) {
+        if on == self.plugin_context_on {
+            return;
+        }
+        let first = self
+            .modules
+            .iter()
+            .position(|module| on.contains(module.id()) && !self.layout.hidden_tabs.contains(module.id()));
+        let active_id = self.modules.get(self.active).map(|module| module.id());
+        let active_was_on = active_id.is_some_and(|id| self.plugin_context_on.contains(id));
+        match (first, self.plugin_context_prev) {
+            (Some(index), None) => {
+                self.plugin_context_prev = Some(self.active);
+                self.active = index;
+            }
+            (Some(index), Some(_)) => {
+                if active_id.is_some_and(|id| !on.contains(id)) && active_was_on {
+                    self.active = index;
+                }
+            }
+            (None, Some(previous)) => {
+                self.plugin_context_prev = None;
+                if active_was_on {
+                    self.active = previous.min(self.modules.len().saturating_sub(1));
+                }
+            }
+            (None, None) => {}
+        }
+        self.plugin_context_on = on;
     }
 
     pub fn set_block_testing(&mut self, testing: bool) {
@@ -1034,6 +1139,7 @@ impl Ribbon {
         groups.retain(|group| {
             !self.layout.panel_hidden(module_id, group.title)
                 && self.layout.floating_panel(module_id, group.title).is_none()
+                && self.layout.docked_toolbar(module_id, group.title).is_none()
         });
         groups.into_iter()
     }
@@ -1238,7 +1344,7 @@ impl Ribbon {
         };
         // The contextual tabs' panels and the test-block Close panel stay in
         // the ribbon.
-        let floatable = !is_contextual(module_id) && !(module_id == "draw" && g.title == "Close");
+        let floatable = !self.is_contextual(module_id) && !(module_id == "draw" && g.title == "Close");
         // Each form reports where it is, for docking a floating panel
         // between two.
         let row_id = row_panel_id(module_id, g.title);
@@ -1265,7 +1371,7 @@ impl Ribbon {
             .ordered_groups(index)
             .iter()
             .any(|group| group.title == title);
-        if !known || is_contextual(module) || self.layout.floating_panel(module, title).is_some() {
+        if !known || self.is_contextual(module) || self.layout.floating_panel(module, title).is_some() {
             return false;
         }
         let z = self.top_float_z() + 1;
@@ -1309,6 +1415,16 @@ impl Ribbon {
             }
         }
     }
+    /// Escape: close an open dropdown (a colour or layer list, a
+    /// slide-out); `false` when none is open.
+    pub fn escape_dropdown(&mut self) -> bool {
+        if self.open_dropdown.is_none() {
+            return false;
+        }
+        self.close_dropdown();
+        true
+    }
+
     pub fn close_dropdown(&mut self) {
         self.open_dropdown = None;
         self.collapsed_open = None;
@@ -1401,12 +1517,20 @@ impl Ribbon {
     ) -> Element<'a, Message> {
         // ── Quick Access Toolbar, one flow ───────────────────────────────
         // Below the ribbon it has a row of its own, except while the ribbon
-        // is closed, when it comes back to the top row.
-        let qat_below = self.layout.qat_below && !closed;
-        let lead: Element<'_, Message> = if qat_below {
-            Space::new().into()
-        } else {
+        // is closed, when it comes back to the top row. Before the tabs it
+        // leads the tab row; in the title bar it leads the tab row only
+        // where the app draws no title bar of its own.
+        let placement = self.qat_placement(closed);
+        let qat_below = placement == Some(QatPosition::BelowRibbon);
+        let qat_leads = match placement {
+            Some(QatPosition::BeforeTabs) => true,
+            Some(QatPosition::TitleBar) => !self.in_title_bar,
+            _ => false,
+        };
+        let lead: Element<'_, Message> = if qat_leads {
             self.qat_row(is_start, undo_count, redo_count)
+        } else {
+            Space::new().into()
         };
 
         // The quick-access flow and the tabs flow each flex-wrap; WrapBar stacks
@@ -1426,7 +1550,7 @@ impl Ribbon {
                 }
 
                 let is_active = i == self.active;
-                let is_contextual = is_contextual(module.id());
+                let is_contextual = self.is_contextual(module.id());
                 let holds_tool = holding_tab == Some(i);
                 let tab = button(
                     container(
@@ -1487,7 +1611,8 @@ impl Ribbon {
                     tab
                 };
                 // Tabs stand on the bottom of the tab row, on the tool area.
-                let btn = container(tab).height(TAB_ROW_H).align_bottom(TAB_ROW_H);
+                let row_h = self.tab_row_h();
+                let btn = container(tab).height(row_h).align_bottom(row_h);
                 // Minimized to tabs, resting on a tab opens its tool area.
                 let btn: Element<'_, Message> = if self.layout.minimize == RibbonMinimize::Tabs {
                     mouse_area(btn)
@@ -1528,7 +1653,7 @@ impl Ribbon {
         let tabs = WrapFlow::new(tab_items)
             .spacing_x(metrics::TAB_GAP)
             .min_spacing_x(-6.0)
-            .row_h(TAB_ROW_H)
+            .row_h(self.tab_row_h())
             .center(self.layout.centered);
 
         // Centered, the tabs sit in the middle of the whole ribbon, not of
@@ -1538,15 +1663,19 @@ impl Ribbon {
         // or opens moves the tabs at once. With the menu row the large logo
         // starts the ribbon and the tab row ends at its right padding.
         let span = self.tab_span.clone();
-        if menu_row.is_some() {
+        if menu_row.is_some() || self.in_title_bar {
             span.after()
                 .store(TAB_BAR_PAD_RIGHT.to_bits(), Ordering::Relaxed);
         }
-        self.search_in_tab_row
-            .store(menu_row.is_none(), Ordering::Relaxed);
+        if self.in_title_bar {
+            span.before().store(0f32.to_bits(), Ordering::Relaxed);
+        }
+        // In the title bar the logo and the search box are not the tab row's.
+        let own_ends = menu_row.is_none() && !self.in_title_bar;
+        self.search_in_tab_row.store(own_ends, Ordering::Relaxed);
         self.narrow_shown.store(self.narrow(), Ordering::Relaxed);
         let mut tab_row = row![].spacing(TAB_ROW_GAP).align_y(iced::Center);
-        if menu_row.is_none() {
+        if own_ends {
             // As far from the window's edge as the large logo's artwork; the
             // button's 1 px border sits inside that.
             let logo = container(self.logo_button(false)).padding(Padding {
@@ -1559,18 +1688,20 @@ impl Ribbon {
         }
         tab_row = tab_row.push(
             container(
+                // Under the app's title bar the tabs keep the same margin from
+                // the window's edge whether the toolbar is above or below.
                 WrapBar::new(lead, tabs.into())
-                    .spacing(if qat_below { 0.0 } else { 6.0 })
+                    .spacing(if qat_leads { 6.0 } else { 0.0 })
                     .center_trail(self.layout.centered)
                     .center_span(span.clone())
                     .report_natural_width(self.tab_flow_natural.clone())
-                    .min_row_h(TAB_ROW_H)
+                    .min_row_h(self.tab_row_h())
                     .report_height(self.tab_bar_h.clone()),
             )
             .width(Length::Fill),
         );
         // Without the menu row the search box ends the tab row.
-        if menu_row.is_none() {
+        if own_ends {
             tab_row = tab_row.push(
                 PosReport::new(TAB_ROW_SEARCH_ID, self.search_box())
                     .report_width(span.after(), TAB_ROW_GAP + TAB_BAR_PAD_RIGHT),
@@ -1592,6 +1723,28 @@ impl Ribbon {
         let tab_bar = ribbon_menu::RightPress::for_target(ribbon_menu::MenuTarget::TabRow, tab_bar);
         let tab_bar = PosReport::new(minimize::TAB_BAR_ID, tab_bar);
         let top: Element<'a, Message> = match menu_row {
+            // The title bar holds the logo and the search box: the menu row
+            // runs the full width over the tabs.
+            // Closed, only the menu row is left under the title bar.
+            Some(menu_row) if self.in_title_bar && closed => container(menu_row)
+                .style(|theme: &Theme| container::Style {
+                    background: Some(Background::Color(chrome::bar(theme))),
+                    ..Default::default()
+                })
+                .width(Fill)
+                .into(),
+            Some(menu_row) if self.in_title_bar => column![
+                container(menu_row)
+                    .style(|theme: &Theme| container::Style {
+                        background: Some(Background::Color(chrome::bar(theme))),
+                        ..Default::default()
+                    })
+                    .width(Fill),
+                tab_bar
+            ]
+            .into(),
+            // Closed, the tab row has nothing left to show.
+            None if self.in_title_bar && closed => Space::new().into(),
             Some(menu_row) => row![
                 PosReport::new(
                     TAB_ROW_LOGO_ID,
@@ -1658,6 +1811,124 @@ impl Ribbon {
             ..Default::default()
         })
         .into()
+    }
+
+    /// Where the Quick Access Toolbar shows, `None` while it is hidden. A
+    /// `closed` ribbon (RIBBONCLOSE, or a clean screen) keeps it in the
+    /// title bar, whatever the chosen place; the choice stays for later.
+    pub fn qat_placement(&self, closed: bool) -> Option<QatPosition> {
+        if self.layout.qat_hidden {
+            return None;
+        }
+        Some(if closed {
+            QatPosition::TitleBar
+        } else {
+            self.layout.qat_position
+        })
+    }
+
+    /// The start of the app's title bar: the compact logo and, while it
+    /// shows there, the Quick Access Toolbar.
+    ///
+    /// `menus`: the pull-down menus, which follow the toolbar when the user
+    /// wants them there and they fit (see [`Self::menus_fit_title_bar`]).
+    pub fn title_bar_start<'a>(
+        &'a self,
+        closed: bool,
+        is_start: bool,
+        undo_count: usize,
+        redo_count: usize,
+        menus: Option<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let logo = PosReport::new(TAB_ROW_LOGO_ID, self.logo_button(false));
+        let mut own = row![logo].spacing(TAB_ROW_GAP).align_y(iced::Center);
+        if self.qat_placement(closed) == Some(QatPosition::TitleBar) {
+            own = own.push(
+                PosReport::new(TITLE_QAT_ID, self.qat_row(is_start, undo_count, redo_count))
+                    .report_width(self.title_qat_w.clone(), TAB_ROW_GAP),
+            );
+        } else {
+            // Not there: unmeasured again for when it comes back.
+            self.title_qat_w
+                .store(f32::NAN.to_bits(), Ordering::Relaxed);
+        }
+        // Right-clicked, the logo and the toolbar offer where the toolbar
+        // shows, as the tab row does; the menus keep their own presses.
+        let mut start = row![ribbon_menu::RightPress::for_target(
+            ribbon_menu::MenuTarget::TabRow,
+            own
+        )]
+        .spacing(TAB_ROW_GAP)
+        .align_y(iced::Center);
+        if let Some(menus) = menus {
+            start = start.push(menus);
+        }
+        // Its width tells the name and the search box how much room is left.
+        PosReport::new(TITLE_START_ID, start)
+            .report_width(self.title_start_w.clone(), 0.0)
+            .into()
+    }
+
+    /// Whether the pull-down menus, which the user wants in the app's title
+    /// bar, go there: as long as the window holds them beside the logo, the
+    /// Quick Access Toolbar when it shows there too, the search magnifier,
+    /// the window buttons and a little of the drawing's name. Otherwise they
+    /// keep a row of their own.
+    pub fn menus_fit_title_bar(&self, closed: bool, is_start: bool) -> bool {
+        if !self.in_title_bar {
+            return false;
+        }
+        let qat = if self.qat_placement(closed) == Some(QatPosition::TitleBar) {
+            // Unmeasured, the menus keep their row for now: once the
+            // toolbar is laid out, the start's new width asks for a fresh
+            // view that knows whether both fit.
+            let w = f32::from_bits(self.title_qat_w.load(Ordering::Relaxed));
+            if w.is_nan() {
+                return false;
+            }
+            w
+        } else {
+            0.0
+        };
+        let start =
+            app_menu::COMPACT_W + TAB_ROW_GAP + qat + crate::ui::menu_bar::menus_width(is_start);
+        crate::ui::title_bar::name_room(self.win_w, start, search::MAGNIFIER_W)
+            >= metrics::TITLE_NAME_MIN
+    }
+
+    /// The widths around the drawing's name in the app's title bar. The
+    /// start's width is remembered as used, so a view that measures it
+    /// differently asks for a fresh one (see [`Self::title_room_stale`]).
+    pub fn title_bar_room(&self) -> crate::ui::title_bar::Room {
+        let start = f32::from_bits(self.title_start_w.load(Ordering::Relaxed));
+        let start = if start.is_nan() { 0.0 } else { start };
+        self.title_start_used
+            .store(start.to_bits(), Ordering::Relaxed);
+        crate::ui::title_bar::Room {
+            start,
+            search: self.search_rest_width(),
+        }
+    }
+
+    /// Whether the title bar's start was laid out at another width than the
+    /// name was placed for (the toolbar or the menus came or went).
+    fn title_room_stale(&self) -> bool {
+        let measured = f32::from_bits(self.title_start_w.load(Ordering::Relaxed));
+        let used = f32::from_bits(self.title_start_used.load(Ordering::Relaxed));
+        !measured.is_nan() && (measured - used).abs() > 0.5
+    }
+
+    /// The search box for the end of the app's title bar. Like the ribbon,
+    /// it asks for a fresh view when the room it was sized for changed
+    /// without a resize (a toolbar that grew), also on a clean screen,
+    /// where the ribbon is not built.
+    pub fn title_bar_search(&self) -> Element<'_, Message> {
+        self.search_in_tab_row.store(false, Ordering::Relaxed);
+        self.narrow_shown.store(self.narrow(), Ordering::Relaxed);
+        let search = PosReport::new(TAB_ROW_SEARCH_ID, self.search_box());
+        wheel::WheelTabs::new(search, false)
+            .refit_when(|| self.search_fit_stale() || self.title_room_stale())
+            .into()
     }
 
     /// The style lists the style combos show.
@@ -1793,7 +2064,7 @@ impl Ribbon {
         let tool_bar = if self
             .modules
             .get(effective_active)
-            .is_some_and(|module| is_contextual(module.id()))
+            .is_some_and(|module| self.is_contextual(module.id()))
         {
             let line = |width: Length| {
                 container(
@@ -1860,6 +2131,24 @@ impl Ribbon {
     ) -> Element<'a, Message> {
         let (align_right, h_pad, top) = self.dd_anchor(id, w, win_w);
         dropdown_backdrop(position_ribbon_dropdown(panel, align_right, h_pad, top))
+    }
+
+    /// A popover `panel` hanging under the button `id`, its right edge
+    /// lined up with the button's; without the button (no title bar of the
+    /// app's own), under the search box. A press outside it closes it.
+    pub fn place_popover<'a>(
+        &self,
+        id: &str,
+        panel: Element<'a, Message>,
+        win_w: f32,
+    ) -> Element<'a, Message> {
+        let bounds = crate::ui::wrap_bar::dropdown_bounds(id)
+            .or_else(|| crate::ui::wrap_bar::dropdown_bounds(TAB_ROW_SEARCH_ID));
+        let (right, top) = match bounds {
+            Some(b) => ((win_w - (b.x + b.width)).max(0.0), b.y + b.height),
+            None => (0.0, self.tab_bar_height()),
+        };
+        dropdown_backdrop(position_ribbon_dropdown(panel, true, right, top))
     }
 
     pub fn dropdown_overlay(
@@ -2948,13 +3237,16 @@ impl Default for Ribbon {
 #[cfg(test)]
 mod tests {
     use super::widgets::is_active_tool;
-    use super::{panel_measure_key_at, CollapseMode, Ribbon, RibbonLayout, StyleContext};
+    use super::{
+        panel_measure_key_at, CollapseMode, QatPosition, Ribbon, RibbonLayout, StyleContext,
+    };
     use crate::modules::{IconKind, ModuleEvent, RibbonGroup, RibbonItem, ToolDef};
     use rustc_hash::FxHashMap;
 
     #[test]
     fn ribbon_layer_color_list_swatch_targets_its_row_without_selecting_it() {
-        use crate::app::{ColorPickTarget, Message};
+        use crate::app::Message;
+        use crate::ui::messages::ColorPickTarget;
         use document::types::Color as AcadColor;
         use iced_test::simulator::Simulator;
 
@@ -3157,7 +3449,7 @@ mod tests {
         use super::layout::{QatBuiltin, QatItem};
         let mut ribbon = Ribbon::default();
         let mut layout = RibbonLayout {
-            qat_below: true,
+            qat_position: QatPosition::BelowRibbon,
             ..RibbonLayout::default()
         };
         layout.qat.push(QatItem::Separator);
@@ -3175,6 +3467,100 @@ mod tests {
                 std::hint::black_box(view);
             }
         }
+    }
+
+    #[test]
+    fn the_ribbon_under_the_app_title_bar_builds_in_every_state() {
+        let mut ribbon = Ribbon::default();
+        ribbon.set_in_title_bar(true);
+        let places = [
+            (QatPosition::TitleBar, false),
+            (QatPosition::BeforeTabs, false),
+            (QatPosition::BelowRibbon, false),
+            (QatPosition::TitleBar, true),
+        ];
+        for (qat_position, qat_hidden) in places {
+            ribbon.set_layout(RibbonLayout {
+                qat_position,
+                qat_hidden,
+                ..RibbonLayout::default()
+            });
+            for closed in [false, true] {
+                std::hint::black_box(ribbon.title_bar_start(closed, false, 3, 1, None));
+                let menus = iced::widget::text("File").into();
+                std::hint::black_box(ribbon.title_bar_start(closed, false, 3, 1, Some(menus)));
+                let qat_in_title = ribbon.qat_placement(closed) == Some(QatPosition::TitleBar);
+                // The menus go up where the window holds them, beside the
+                // toolbar when that is up there too.
+                ribbon.set_window_size((1920.0, 1080.0));
+                ribbon
+                    .title_qat_w
+                    .store(0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                assert!(ribbon.menus_fit_title_bar(closed, false));
+                ribbon
+                    .title_qat_w
+                    .store(1500f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(ribbon.menus_fit_title_bar(closed, false), !qat_in_title);
+                ribbon
+                    .title_qat_w
+                    .store(0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                ribbon.set_window_size((640.0, 1080.0));
+                assert!(!ribbon.menus_fit_title_bar(closed, false));
+                // The Start tab's three menus fit where all twelve do not.
+                assert!(ribbon.menus_fit_title_bar(closed, true));
+                std::hint::black_box(ribbon.title_bar_search());
+                std::hint::black_box(ribbon.view(None, closed, false, false, 3, 1, false, None));
+                let menu_row = iced::widget::text("File").into();
+                std::hint::black_box(ribbon.view(
+                    Some(menu_row),
+                    closed,
+                    false,
+                    false,
+                    3,
+                    1,
+                    false,
+                    None,
+                ));
+            }
+        }
+        // The search box is the title bar's, never the tab row's.
+        assert!(!ribbon
+            .search_in_tab_row
+            .load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_search_open_for_a_moment_leaves_the_name_in_place() {
+        let mut ribbon = Ribbon::default();
+        ribbon.set_in_title_bar(true);
+        ribbon.set_window_size((1600.0, 900.0));
+        ribbon.set_layout(RibbonLayout {
+            search_expanded: false,
+            ..RibbonLayout::default()
+        });
+        let at_rest = ribbon.title_bar_room().search;
+        ribbon.search.temp_open = true;
+        assert_eq!(ribbon.title_bar_room().search, at_rest);
+    }
+
+    #[test]
+    fn the_title_bar_keeps_the_full_search_box_while_it_has_room() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut ribbon = Ribbon::default();
+        ribbon.set_in_title_bar(true);
+        // Before the title bar is laid out the window's width decides.
+        ribbon.set_window_size((1024.0, 768.0));
+        assert!(ribbon.narrow());
+        // Logo and toolbar 200 px wide: the box shows while the name keeps
+        // its room between the two ends, as the title bar places it.
+        ribbon.title_start_w.store(200f32.to_bits(), Relaxed);
+        let need = 200.0
+            + crate::ui::style::ribbon_metrics::TITLE_NAME_ROOM
+            - crate::ui::title_bar::name_room(200.0, 200.0, super::search::BOX_W);
+        ribbon.set_window_size((need, 768.0));
+        assert!(!ribbon.narrow());
+        ribbon.set_window_size((need - 1.0, 768.0));
+        assert!(ribbon.narrow());
     }
 
     #[test]

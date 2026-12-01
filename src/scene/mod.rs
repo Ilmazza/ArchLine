@@ -1,3 +1,6 @@
+pub(crate) use crate::entities::names::valid_block_name;
+pub(crate) use crate::entities::common::sanitized_table_name;
+pub use crate::perf::OpenTimings;
 // Scene modules grouped by role:
 //   convert — DXF/ACIS entities → solids & tessellated geometry
 //   text    — LFF stroke + TrueType font engines and shaping
@@ -9,6 +12,7 @@ pub mod analysis;
 pub mod annotative;
 pub mod assoc_array;
 pub mod assoc_array_grips;
+pub mod auto_constrain;
 pub(crate) mod block_action_bars;
 pub(crate) mod block_actions;
 pub(crate) mod block_alignment;
@@ -26,12 +30,14 @@ pub(crate) mod block_point_parameter;
 pub(crate) mod block_properties_table;
 pub mod block_service;
 pub mod block_visibility;
+pub use crate::entities::bounds;
+pub(crate) mod bricscad_parameters;
 pub mod cache;
 pub mod compare;
 pub mod convert;
 pub mod creation_style;
 pub(crate) mod frame;
-pub(crate) mod hyperlink;
+pub(crate) use crate::entities::hyperlink;
 pub mod linetype_service;
 pub mod model;
 pub mod pick;
@@ -44,13 +50,6 @@ pub mod section_cull;
 pub mod sub_select;
 pub mod text;
 pub mod view;
-
-#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
-pub enum BlockScalePolicy {
-    #[default]
-    FromInsert,
-    Applied,
-}
 
 // Topic submodules split out of this root (each contributes `impl Scene`
 // blocks and/or free functions). Pure text-move from the original mod.rs.
@@ -66,6 +65,8 @@ mod block_definition_handles_tests;
 mod block_solid_fill_tests;
 mod boundary;
 mod camera_ops;
+#[cfg(test)]
+mod draw_guard_key_tests;
 #[cfg(test)]
 mod dwg_edit_after_open_tests;
 #[cfg(test)]
@@ -90,9 +91,14 @@ pub use camera_ops::{add_background, copy_background, erase_background};
 pub use raster_reseed::{ReseedDone, ReseedJob};
 pub(crate) mod center_native;
 pub(crate) mod centerline;
-pub(crate) mod centermark;
+mod center_marks;
+pub(crate) use crate::entities::centermark;
+pub mod clipboard;
 pub(crate) mod dimension_assoc;
 pub(crate) mod dimension_assoc_chain;
+pub use crate::entities::drawing_vars;
+pub mod explode;
+pub(crate) mod mline_style;
 pub use dimension_assoc::{ReferenceStatus, ResolvedReference};
 pub use page_setup::{apply_default_page_setup, document_page_setups, rotated_margins};
 mod dwg_native_constraints;
@@ -104,13 +110,15 @@ pub(crate) use entity::normalize_block_terminators;
 pub(crate) use entity::wire_thumbnail_bgra;
 pub use entity::CreateBlockOptions;
 mod group_layer;
+mod named_selections;
+pub(crate) use named_selections::NamedSelectionRecall;
 /// The one grip a whole picked group shows (GROUPDISPLAYMODE 1 and 2), at
 /// the centre of its extents: each member carries it, so dragging it moves
 /// the whole group.
 pub const GROUP_GRIP_ID: usize = usize::MAX - 2;
 #[cfg(test)]
 mod hatch_boundary;
-mod layout;
+pub(crate) mod layout;
 #[cfg(test)]
 mod layout_viewport_tests;
 mod limits;
@@ -119,6 +127,8 @@ mod modify;
 mod selection_preview_tests;
 #[cfg(test)]
 mod sheet_underlay_tests;
+#[cfg(test)]
+mod sheet_paper_change_tests;
 pub(crate) mod table_content;
 pub(crate) mod table_fields;
 pub(crate) use modify::inverse_affine;
@@ -153,6 +163,7 @@ pub mod viewport_ref;
 mod viewport_underlay_tests;
 pub(crate) use selection::pe_url_of;
 pub mod parametric_constraints;
+pub use crate::entities::xref_info;
 mod parametric_solve;
 
 #[cfg(test)]
@@ -170,7 +181,7 @@ pub(crate) use boundary::{drawn_hatch_path, new_hatch_paths, HatchLoopSource};
 // other tessellation code); re-exported here so this root and sibling topic
 // modules (each does `use super::*`) keep referencing them unqualified.
 pub(crate) use convert::tess::{
-    entity_aabb, entity_world_aabb_f64, is_unindexable_entity, tessellate_entity_dim_text,
+    entity_world_aabb_f64, is_unindexable_entity, tessellate_entity_dim_text,
 };
 
 /// Keep construction-history curves in the same per-entity tessellation memo
@@ -413,7 +424,7 @@ impl Scene {
     /// pre-baked 3D hints ride is clipped; this direct mesh read is not).
     /// Worst case in those views is a snap with no geometry behind it —
     /// never a corrupt point.
-    pub(crate) fn solid_face_snaps(
+    pub fn solid_face_snaps(
         &self,
         cursor_screen: iced::Point,
         view_rot: glam::Mat4,
@@ -486,18 +497,31 @@ impl Scene {
                         screen: iced::Point::new(screen[0], screen[1]),
                         snap_type,
                         tangent_obj: None,
+                        deferred: None,
                         extension_base: None,
                         extension_base2: None,
                         extension_origin: None,
                         extension_dir: None,
                         viewport: None,
-                        source: Some(crate::command::DimensionAssociationSource::inferred(handle)),
+                        source: Some(crate::snap::DimensionAssociationSource::inferred(handle)),
                         secondary_source: None,
                         model_point: None,
                     },
                 ));
             }
         };
+        let aperture_rect = [
+            cursor[0] - aperture_px,
+            cursor[1] - aperture_px,
+            cursor[0] + aperture_px,
+            cursor[1] + aperture_px,
+        ];
+        let frustum = crate::scene::pick::interaction_index::ScreenRectFrustum::new(
+            aperture_rect,
+            view_rot,
+            eye,
+            bounds,
+        );
         for (handle, set) in self.meshes.iter() {
             let Some(lod) = set.geometry_lods().first() else {
                 continue;
@@ -505,45 +529,21 @@ impl Scene {
             if lod.indices.len() < 3 {
                 continue;
             }
-            // Screen-space cull from the mesh bounds before touching triangles.
-            // It is only sound while every corner has a real projection: a
-            // corner behind the eye mirrors across the screen, so the union of
-            // the projected corners bounds nothing (#64).
-            let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
-            let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-            let mut cullable = true;
-            for corner in [
-                [set.world_aabb[0], set.world_aabb[1], set.z_aabb[0]],
-                [set.world_aabb[2], set.world_aabb[1], set.z_aabb[0]],
-                [set.world_aabb[0], set.world_aabb[3], set.z_aabb[0]],
-                [set.world_aabb[2], set.world_aabb[3], set.z_aabb[0]],
-                [set.world_aabb[0], set.world_aabb[1], set.z_aabb[1]],
-                [set.world_aabb[2], set.world_aabb[1], set.z_aabb[1]],
-                [set.world_aabb[0], set.world_aabb[3], set.z_aabb[1]],
-                [set.world_aabb[2], set.world_aabb[3], set.z_aabb[1]],
-            ] {
-                let Some(s) = project(glam::DVec3::new(
-                    corner[0] as f64,
-                    corner[1] as f64,
-                    corner[2] as f64,
-                )) else {
-                    cullable = false;
-                    break;
-                };
-                x0 = x0.min(s[0]);
-                y0 = y0.min(s[1]);
-                x1 = x1.max(s[0]);
-                y1 = y1.max(s[1]);
-            }
-            if cullable
-                && (cursor[0] < x0 - aperture_px
-                    || cursor[0] > x1 + aperture_px
-                    || cursor[1] < y0 - aperture_px
-                    || cursor[1] > y1 + aperture_px)
-            {
+            if !frustum.aabb_intersects(
+                [
+                    set.world_aabb[0] as f64,
+                    set.world_aabb[1] as f64,
+                    set.z_aabb[0] as f64,
+                ],
+                [
+                    set.world_aabb[2] as f64,
+                    set.world_aabb[3] as f64,
+                    set.z_aabb[1] as f64,
+                ],
+            ) {
                 continue;
             }
-            for tri in lod.indices.chunks_exact(3) {
+            let mut evaluate_triangle = |tri: &[u32]| {
                 let mut v = [glam::DVec3::ZERO; 3];
                 let mut ok = true;
                 for (slot, index) in v.iter_mut().zip(tri.iter()) {
@@ -568,11 +568,11 @@ impl Scene {
                     }
                 }
                 if !ok {
-                    continue;
+                    return;
                 }
                 let [a, b, c] = v;
                 let (Some(sa), Some(sb), Some(sc)) = (project(a), project(b), project(c)) else {
-                    continue;
+                    return;
                 };
                 // Per-triangle screen reject before any 3D work.
                 let (tx0, ty0) = (sa[0].min(sb[0]).min(sc[0]), sa[1].min(sb[1]).min(sc[1]));
@@ -582,7 +582,7 @@ impl Scene {
                     || cursor[1] < ty0 - aperture_px
                     || cursor[1] > ty1 + aperture_px
                 {
-                    continue;
+                    return;
                 }
                 if want_nearest {
                     let (q, d2, w) = closest_point_on_tri_2d(cursor, sa, sb, sc);
@@ -605,6 +605,31 @@ impl Scene {
                             );
                         }
                     }
+                }
+            };
+            if let Some(bvh) = set.geometry_triangle_bvh(0) {
+                use parry3d_f64::partitioning::TraversalAction;
+
+                bvh.traverse(|node| {
+                    let mins = node.mins();
+                    let maxs = node.maxs();
+                    if !frustum.aabb_intersects(
+                        [mins.x, mins.y, mins.z],
+                        [maxs.x, maxs.y, maxs.z],
+                    ) {
+                        return TraversalAction::Prune;
+                    }
+                    if let Some(tri_idx) = node.leaf_data() {
+                        let start = (tri_idx as usize) * 3;
+                        if let Some(tri) = lod.indices.get(start..start + 3) {
+                            evaluate_triangle(tri);
+                        }
+                    }
+                    TraversalAction::Continue
+                });
+            } else {
+                for tri in lod.indices.chunks_exact(3) {
+                    evaluate_triangle(tri);
                 }
             }
         }
@@ -862,48 +887,56 @@ fn mesh_interaction_aabb(set: &model::mesh_model::MeshLodSet) -> Option<[f64; 6]
     if let Some(aabb) = set.instance_aabb {
         return Some(aabb);
     }
-    let mut aabb = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
-    let mut include = |high: [f32; 3], low: [f32; 3]| {
-        let point = [
-            high[0] as f64 + low[0] as f64,
-            high[1] as f64 + low[1] as f64,
-            high[2] as f64 + low[2] as f64,
+    *set.cached_interaction_aabb.get_or_init(|| {
+        let mut aabb = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
         ];
-        if point.iter().all(|value| value.is_finite()) {
-            for axis in 0..3 {
-                aabb[axis] = aabb[axis].min(point[axis]);
-                aabb[axis + 3] = aabb[axis + 3].max(point[axis]);
+        let mut include = |high: [f32; 3], low: [f32; 3]| {
+            let point = [
+                high[0] as f64 + low[0] as f64,
+                high[1] as f64 + low[1] as f64,
+                high[2] as f64 + low[2] as f64,
+            ];
+            if point.iter().all(|value| value.is_finite()) {
+                for axis in 0..3 {
+                    aabb[axis] = aabb[axis].min(point[axis]);
+                    aabb[axis + 3] = aabb[axis + 3].max(point[axis]);
+                }
+            }
+        };
+        for mesh in &set.lods {
+            for (index, &high) in mesh.verts.iter().enumerate() {
+                include(high, mesh.verts_low.get(index).copied().unwrap_or([0.0; 3]));
             }
         }
-    };
-    for mesh in &set.lods {
-        for (index, &high) in mesh.verts.iter().enumerate() {
-            include(high, mesh.verts_low.get(index).copied().unwrap_or([0.0; 3]));
+        for (index, &high) in set.edge_verts.iter().enumerate() {
+            include(
+                high,
+                set.edge_verts_low.get(index).copied().unwrap_or([0.0; 3]),
+            );
         }
-    }
-    for (index, &high) in set.edge_verts.iter().enumerate() {
-        include(
-            high,
-            set.edge_verts_low.get(index).copied().unwrap_or([0.0; 3]),
-        );
-    }
-    aabb.iter().all(|value| value.is_finite()).then_some(aabb)
+        aabb.iter().all(|value| value.is_finite()).then_some(aabb)
+    })
 }
 
+pub use entity::BlockObjectMode;
 pub use model::hatch_model::HatchModel;
+pub use preview::{AreaPreviewRegion, AreaPreviewSource};
 pub use model::image_model::ImageModel;
 pub use model::mesh_model::MeshLodSet;
 pub use model::object::{GripApply, GripDef};
 pub use model::wire_model::{WireGeom, WireModel};
 use pick::interaction_index::{InteractionCandidates, InteractionIndex, SnapQueryCategory};
+pub(crate) use parametric_solve::status::{display_color, normalize_color};
 pub use pick::selection_state::SelectionState;
+pub use project::PlotImage;
+pub use scale_list::ViewportLayers;
+pub(crate) use page_setup::NO_DEVICE_STORED_NAME;
 pub use pipeline::uniforms::Uniforms;
 pub use pipeline::viewcube::{
     hit_test, hit_test_cardinal, hover_id, CubeRegion, NudgeDir, VIEWCUBE_DRAW_PX, VIEWCUBE_PAD,
@@ -929,6 +962,9 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+pub use crate::entities::insert::BlockScalePolicy;
+pub(crate) use crate::entities::insert::INSERT_ATTRIBUTE_RANK;
+pub use crate::entities::viewport::vp_effective_scale;
 
 /// Session-only object visibility used by ISOLATEOBJECTS / HIDEOBJECTS.
 ///
@@ -1428,13 +1464,6 @@ const DRAW_DEPTH_LABEL_SCALE: f32 = 1.0 / 1_073_741_824.0;
 // thousands of Adds before a full rebuild.
 const DRAW_DEPTH_EMPTY_BLOCK_STRIDE: i32 = 1 << 18;
 
-/// The rank an insert's attributes are drawn at: `insert depth + rank * half`.
-/// Block members draw at their own ranks, all inside (0, 2) of the insert's
-/// half gap, so this one is above every member (an attribute is drawn after the
-/// block's contents, over its wipeout) and still under the next sibling, which
-/// starts two half gaps further on.
-pub(crate) const INSERT_ATTRIBUTE_RANK: f32 = 1.95;
-
 /// Labels map into (0, 2): draw order only ever moves 2D geometry towards
 /// the camera. A negative bias pushed lines lying on a solid's face behind
 /// that face in shaded views (#3119); 0 stays the true depth of 3D geometry.
@@ -1511,6 +1540,26 @@ fn inserted_draw_depth_label(order: &[DrawDepthEntry], position: usize) -> Optio
     }
 }
 
+/// The entry of `handle` at its own place in a block's order.
+///
+/// The order is sorted by effective key, then by handle, and an entity's key
+/// is its own handle unless the block's sort table files it under another. So
+/// the entry of an entity the table left alone is where a search for the
+/// handle as both key and handle ends, with no walk through the order.
+fn draw_depth_entry_at_own_key(order: &[DrawDepthEntry], handle: u64) -> Option<&DrawDepthEntry> {
+    order
+        .binary_search_by_key(&(handle, handle), |entry| (entry.effective, entry.handle))
+        .ok()
+        .map(|index| &order[index])
+}
+
+/// The entry of `handle` in a block's order: at its own place, or, for an
+/// entity the sort table moved, wherever in the order that put it.
+fn draw_depth_entry(order: &[DrawDepthEntry], handle: u64) -> Option<&DrawDepthEntry> {
+    draw_depth_entry_at_own_key(order, handle)
+        .or_else(|| order.iter().find(|entry| entry.handle == handle))
+}
+
 #[derive(Clone)]
 pub(crate) struct DrawDepthCache {
     epoch: u64,
@@ -1568,56 +1617,6 @@ pub(crate) fn wire_gpu_patch_enabled() -> bool {
     true
 }
 
-/// Resolve a viewport's paper-to-model scale ratio from its two
-/// DXF-derived sources.
-///
-/// `view_height` is canonical. `custom_scale` is the fallback when it is
-/// missing or zero.
-#[inline]
-pub fn vp_effective_scale(custom_scale: f64, view_height: f64, vp_height: f64) -> f64 {
-    if view_height.abs() > 1e-9 {
-        return vp_height / view_height;
-    }
-    if custom_scale.abs() > 1e-9 {
-        return custom_scale;
-    }
-    1.0
-}
-
-/// A block name a user may assign: non-empty, no control characters, none of
-/// the symbol-table-reserved characters (`*` marks anonymous blocks, `|`
-/// xref-dependent ones; the rest are the DXF symbol-name exclusions).
-pub(crate) fn valid_block_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '<' | '>' | '/' | '\\' | '"' | ':' | ';' | '?' | '*' | '|' | ',' | '=' | '`'
-                )
-        })
-}
-
-/// `raw` made fit to name a table entry (a block, layer, style or view):
-/// characters [`valid_block_name`] refuses become `_`, the name is cut to
-/// 255 characters, and `fallback` stands in when nothing is left. For names
-/// that come from outside files.
-pub(crate) fn sanitized_table_name(raw: &str, fallback: &str) -> String {
-    let name: String = raw
-        .trim()
-        .chars()
-        .map(|c| {
-            if valid_block_name(c.encode_utf8(&mut [0; 4])) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(255)
-        .collect();
-    block_service::validate_block_name(&name).unwrap_or_else(|_| fallback.to_string())
-}
-
 /// Pre-built entity caches returned by [`build_derived_caches`].
 /// Produced in the file-load background task so the UI thread only assigns.
 #[derive(Debug, Clone)]
@@ -1637,7 +1636,7 @@ pub struct DerivedCaches {
     pub object_data: crate::entities::object_data::ObjectDataCache,
     /// XREF resolution results produced by the loader worker. Keeping these in
     /// the open bundle prevents parsing and merging references on the UI thread.
-    pub xrefs: Vec<crate::io::xref::XrefInfo>,
+    pub xrefs: Vec<crate::scene::xref_info::XrefInfo>,
     /// Model wire set and its spatial interaction index, prepared on the loader
     /// thread. Installing these prevents the first visible frame from paying a
     /// whole-drawing tessellation/index build while the progress overlay freezes.
@@ -1646,19 +1645,6 @@ pub struct DerivedCaches {
     /// derived-cache build). Filled in by `open_path_with_phase`; surfaced in
     /// the open-complete breakdown log so open-time regressions are visible.
     pub timings: OpenTimings,
-}
-
-/// Wall-clock breakdown of the file-open phases, in milliseconds.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct OpenTimings {
-    pub parse_ms: u32,
-    pub purge_ms: u32,
-    pub caches_ms: u32,
-    pub xref_ms: u32,
-    /// The FINALIZING phase: `prepare_open_geometry` — first full Model
-    /// tessellation plus interaction index. Previously unmeasured, which made
-    /// it indistinguishable from parse time in an open that appeared to stall.
-    pub finalize_ms: u32,
 }
 
 /// Build hatch / image / mesh caches from a document without needing `&mut Scene`.
@@ -1681,7 +1667,7 @@ pub fn build_derived_caches_with_progress(
     build_derived_caches_impl(doc, Some(progress), material_base_dir)
 }
 
-fn build_derived_caches_impl(
+pub(crate) fn build_derived_caches_impl(
     doc: &Document,
     progress: Option<&(dyn Fn(u16) + Sync)>,
     material_base_dir: Option<&std::path::Path>,
@@ -1911,7 +1897,7 @@ fn build_derived_caches_impl(
                 material_base_dir,
             );
             let top_level = layout_blocks.contains(&e.common().owner_handle);
-            let result = crate::entities::solid3d::tessellate_volume(
+            let result = crate::scene::convert::solid3d_tess::tessellate_volume(
                 e,
                 color,
                 facet_res,
@@ -1987,6 +1973,12 @@ pub fn prepare_open_geometry(
     scene.bg_color = model_bg;
     scene.sync_annotation_scale_from_header();
     scene.current_layout = "Model".to_string();
+    // The Properties palette resolves each text style at its first refresh,
+    // on the UI thread. Resolve them here, so that the font files of the
+    // styles that no model-space text uses are read on this worker.
+    for style in scene.document.text_styles.iter() {
+        let _ = crate::entities::text_support::resolve_text_style(&style.name, &scene.document);
+    }
     let camera = scene.camera.borrow().clone();
     let perf = crate::perf::enabled();
     let t_wires = perf.then(iced::time::Instant::now);
@@ -2306,6 +2298,10 @@ pub struct ViewportInstance {
     /// view (paper-space entities, top-locked), the paper equivalent of the
     /// Model view. Floating content viewports overlay it.
     pub paper_sheet: bool,
+    /// `true` for the second sheet pass, drawn after the content viewports:
+    /// the paper-space entities that come after the first content viewport
+    /// in draw order, so they cover what the viewports show.
+    pub sheet_over: bool,
 }
 
 /// One pane of the Model-space tiled viewport layout: the normalized screen
@@ -2434,6 +2430,7 @@ fn transform_block_mesh_lod_set(
         std::sync::Arc::new(model::mesh_model::MeshInstanceSource {
             handle: set.entity_handle().unwrap_or(Handle::new(0)),
             lods: set.lods.clone(),
+            triangle_bvhs: model::mesh_model::new_triangle_bvh_slots(set.lods.len()),
             edge_verts: set.edge_verts.clone(),
             edge_verts_low: set.edge_verts_low.clone(),
             curved_gens: set.curved_gens.clone(),
@@ -2461,6 +2458,7 @@ fn transform_block_mesh_lod_set(
     }
     MeshLodSet {
         lods: Vec::new(),
+        triangle_bvhs: Default::default(),
         effective_layer: set.effective_layer.clone(),
         material: set.material.clone(),
         face_materials: set.face_materials.clone(),
@@ -2487,6 +2485,7 @@ fn transform_block_mesh_lod_set(
             .iter()
             .all(|value| value.is_finite())
             .then_some(bounds),
+        cached_interaction_aabb: Default::default(),
         display_lods: Default::default(),
     }
 }
@@ -2749,6 +2748,10 @@ pub struct Scene {
     /// would align the UCS to, with the solid and face it outlines.
     ducs_face: Option<(Handle, u32)>,
     ducs_face_wires: Vec<WireModel>,
+    /// SOLIDEDIT: the outlines of the faces picked so far, and the key of
+    /// the picks they were built from.
+    picked_face_key: u64,
+    pub(crate) picked_face_wires: Vec<WireModel>,
     /// Control nets shown by CVSHOW, by surface.
     cv_net_wires: HashMap<Handle, Vec<WireModel>>,
     /// Color used to draw the selection highlight overlay wires (SELECTIONEFFECTCOLOR).
@@ -3037,8 +3040,10 @@ pub struct Scene {
     /// movement scanned the whole document for wipeouts and recreated the same
     /// Arcs, making Paper frame construction CPU-bound on large drawings.
     paper_sheet_render_cache: RefCell<HashMap<String, PaperSheetRenderCache>>,
+    /// The sheet's models split at the first content viewport's draw order.
+    paper_sheet_split_cache: RefCell<paper::SheetSplitCache>,
     display_plot_style_cache:
-        RefCell<HashMap<(String, String), Option<Arc<crate::io::plot_style::PlotStyleTable>>>>,
+        RefCell<HashMap<(String, String), Option<Arc<crate::catalog::plot_style::PlotStyleTable>>>>,
     styled_wire_cache: RefCell<HashMap<(u64, String), (u64, Arc<Vec<WireModel>>)>>,
     styled_hatch_cache: RefCell<HashMap<(u64, usize, usize, String, u32), Arc<Vec<HatchModel>>>>,
     styled_wire_fill_cache: RefCell<HashMap<(u64, String, u32, u64), Arc<Vec<HatchModel>>>>,
@@ -3327,6 +3332,9 @@ pub struct Scene {
     /// (re)built, otherwise the held value. `build_primitive` reads it right
     /// after the call to gate GPU wire re-upload. 0 = none yet.
     pub(crate) last_model_wire_gen: std::cell::Cell<u64>,
+    /// Minimum protected resident-wire count during transient off-screen layout
+    /// switches so capturing another layout cannot evict live viewports.
+    pub(super) transient_prune_floor: std::cell::Cell<usize>,
     /// SDF glyph-atlas generation this scene's caches were built against.
     /// When the atlas grows or re-bakes, every cached glyph quad (resident
     /// sets, block caches, projected viewport copies) addresses the wrong
@@ -3446,6 +3454,14 @@ pub struct Scene {
     /// a full re-tessellation. Diagnostics + a hook for the oracle test to prove
     /// the fast path is actually exercised (not silently always falling back).
     resident_patch_hits: std::cell::Cell<u64>,
+    /// Count of resident sets that were assembled whole, because no patch
+    /// could bring the kept set up to date. With `resident_patch_hits` it
+    /// tells a test how a step updated the display.
+    resident_full_builds: std::cell::Cell<u64>,
+    /// Count of entities the incremental patch has tessellated, whether it
+    /// then went in or declined: what a declined patch cost before the full
+    /// build did the work again.
+    resident_patch_tessellated: std::cell::Cell<u64>,
     /// Handoff for the GPU wire arena (`OCS_WIRE_GPU_PATCH`): when the MODEL
     /// resident set was brought up to date by an incremental patch, this records
     /// `(prev_gen, new_gen, changed handles)` so the render layer can patch just
@@ -3628,6 +3644,8 @@ impl Scene {
             constraint_hover_wires: Vec::new(),
             ducs_face: None,
             ducs_face_wires: Vec::new(),
+            picked_face_key: 0,
+            picked_face_wires: Vec::new(),
             cv_net_wires: HashMap::default(),
             selection_color: crate::scene::model::wire_model::WireModel::SELECTED,
             selection_widen: 0.0,
@@ -3692,6 +3710,7 @@ impl Scene {
             paper_sheet_cache: RefCell::new(HashMap::default()),
             paper_viewport_cache: RefCell::new(HashMap::default()),
             paper_sheet_render_cache: RefCell::new(HashMap::default()),
+            paper_sheet_split_cache: RefCell::new(paper::SheetSplitCache::default()),
             display_plot_style_cache: RefCell::new(HashMap::default()),
             styled_wire_cache: RefCell::new(HashMap::default()),
             styled_hatch_cache: RefCell::new(HashMap::default()),
@@ -3781,6 +3800,7 @@ impl Scene {
             last_tess_ms: std::cell::Cell::new(0.0),
             last_tess_wires: std::cell::Cell::new(0),
             last_model_wire_gen: std::cell::Cell::new(0),
+            transient_prune_floor: std::cell::Cell::new(0),
             last_atlas_generation: std::cell::Cell::new(crate::scene::text::sdf_atlas::generation()),
             nav_last_gen: std::cell::Cell::new(0),
             nav_changed_at: std::cell::Cell::new(None),
@@ -3805,6 +3825,8 @@ impl Scene {
             pending_removed_categories: RefCell::new(HashMap::default()),
             geometry_journal_floor: std::cell::Cell::new(0),
             resident_patch_hits: std::cell::Cell::new(0),
+            resident_full_builds: std::cell::Cell::new(0),
+            resident_patch_tessellated: std::cell::Cell::new(0),
             model_wire_gpu_patch: RefCell::new(HashMap::default()),
             undo_recording: None,
         }
@@ -3983,7 +4005,7 @@ impl Scene {
     /// The root drawing's geographic location (GEODATA), when it has one.
     /// Xref and paper-space GEODATA never become the scene CRS by handle order.
     pub(crate) fn geo_data(&self) -> Option<&document::objects::GeoData> {
-        crate::io::crs::model_space_geo_data(&self.document)
+        crate::catalog::crs::model_space_geo_data(&self.document)
     }
 
     pub(crate) fn refresh_object_data_cache(&mut self) {
@@ -4043,7 +4065,7 @@ impl Scene {
         key = key.rotate_left(13) ^ viewport.map(|handle| handle.value()).unwrap_or(0);
         // Loading a linetype does not move the block epoch, and a cache built
         // before the drawing had a complex one kept no path for its children.
-        key = key.rotate_left(13) ^ crate::io::linetypes::defines_complex_lt(&self.document) as u64;
+        key = key.rotate_left(13) ^ crate::catalog::linetypes::defines_complex_lt(&self.document) as u64;
         let stale = {
             let cache = self.block_defn_cache.borrow();
             match cache.get(&key) {
@@ -4694,13 +4716,7 @@ impl Scene {
         }
     }
 
-    pub fn load_current_layout_state(&mut self) {
-        self.display_plot_style_cache
-            .borrow_mut()
-            .retain(|(layout, _), _| layout != &self.current_layout);
-        self.styled_wire_cache.borrow_mut().clear();
-        self.styled_hatch_cache.borrow_mut().clear();
-        self.styled_wire_fill_cache.borrow_mut().clear();
+    pub(super) fn load_layout_header_fields(&mut self) {
         if self.current_layout == "Model" {
             return;
         }
@@ -4732,6 +4748,16 @@ impl Scene {
             self.document.header.paper_space_limits_max =
                 document::types::Vector2::new(max_limits.0, max_limits.1);
         }
+    }
+
+    pub fn load_current_layout_state(&mut self) {
+        self.display_plot_style_cache
+            .borrow_mut()
+            .retain(|(layout, _), _| layout != &self.current_layout);
+        self.styled_wire_cache.borrow_mut().clear();
+        self.styled_hatch_cache.borrow_mut().clear();
+        self.styled_wire_fill_cache.borrow_mut().clear();
+        self.load_layout_header_fields();
     }
 
     pub fn persist_current_layout_state(&mut self) {
@@ -4778,7 +4804,7 @@ impl Scene {
     /// active layout changes; the file otherwise always reopened in Model.
     pub fn sync_active_space_to_document(&mut self) {
         self.document.header.show_model_space = self.current_layout == "Model";
-        crate::io::set_saved_active_layout(&mut self.document, &self.current_layout);
+        crate::scene::drawing_vars::set_saved_active_layout(&mut self.document, &self.current_layout);
     }
 
     /// Record the entered viewport (or the sheet, in paper space) as the
@@ -4833,7 +4859,7 @@ mod scale_list;
 impl Scene {
     /// True when a top-level entity must be omitted for a session-only object
     /// visibility command or an interactive replacement preview.
-    fn entity_temporarily_hidden(&self, handle: Handle) -> bool {
+    pub(crate) fn entity_temporarily_hidden(&self, handle: Handle) -> bool {
         self.object_isolation.hides(handle)
             || self.preview_hidden.contains(&handle)
             || self.command_preview_hidden.contains(&handle)
@@ -4859,6 +4885,12 @@ impl Scene {
             // Visibility is a scene concern. Normal edit bookkeeping can
             // regenerate table pictures, prune fields and solve associations.
             let epoch = GEOMETRY_EPOCH.fetch_add(1, Ordering::Relaxed);
+            if let Some(cache) = self.dynamic_preview_cache.as_mut() {
+                // Hiding the source for its overlay leaves the solve input intact.
+                if cache.geometry_epoch == self.geometry_epoch {
+                    cache.geometry_epoch = epoch;
+                }
+            }
             self.geometry_epoch = epoch;
             self.invalidate_projection_bounds();
             for (handle, _) in &changes {
@@ -4867,6 +4899,11 @@ impl Scene {
             }
             self.push_geometry_delta(epoch, changes, false);
         }
+    }
+
+    /// The MTEXT the in-place editor replaces while it is open.
+    pub(crate) fn mtext_editor_hidden(&self) -> Option<Handle> {
+        self.mtext_editor_hidden
     }
 
     /// Hide only the source replaced by the MTEXT editor, independently from
@@ -5378,7 +5415,7 @@ impl Scene {
             })
     }
 
-    fn viewport_scale_handle(&self, viewport: Handle) -> Option<Handle> {
+    pub(crate) fn viewport_scale_handle(&self, viewport: Handle) -> Option<Handle> {
         if let Some(handle) = self.document.viewport_annotation_scale(viewport) {
             if matches!(
                 self.document.objects.get(&handle),
@@ -5890,7 +5927,7 @@ impl Scene {
     /// Build WireModels from all document entities for the current layout.
     /// Returns a shared `Arc` so `build_primitive()` can skip the clone during
     /// navigation frames where no preview wires are active.
-    pub(super) fn entity_wires_arc(&self) -> Arc<Vec<WireModel>> {
+    pub(crate) fn entity_wires_arc(&self) -> Arc<Vec<WireModel>> {
         let key = (self.geometry_epoch, self.camera_generation);
         {
             let cache = self.wire_cache.borrow();
@@ -6101,9 +6138,10 @@ impl Scene {
                                     incremental_ok = false;
                                     break;
                                 }
-                                let restored = cache.blocks.get(&block).and_then(|order| {
-                                    order.iter().find(|entry| entry.handle == value)
-                                });
+                                let restored = cache
+                                    .blocks
+                                    .get(&block)
+                                    .and_then(|order| draw_depth_entry(order, value));
                                 let Some(entry) = restored else {
                                     incremental_ok = false;
                                     break;
@@ -6589,19 +6627,29 @@ impl Scene {
     /// stops the two drifting apart again.
     fn wipeout_cache_current(&self, cached_epoch: u64, cached_empty: bool) -> bool {
         let any_wipeout = std::cell::OnceCell::<bool>::new();
+        let mut block_wipeouts = std::collections::HashMap::new();
         let dependencies = self.dependency_index_cache.borrow();
         let mask_hosts = dependencies
             .as_ref()
             .filter(|_| cached_empty && self.block_edit_block.is_none())
             .map(|index| &index.wipeout_hosts);
-        self.category_cache_valid(
+        self.category_cache_valid_with_kind(
             cached_epoch,
             CACHE_CATEGORY_WIPEOUT | CACHE_CATEGORY_INSERT_HATCH,
-            |h| {
+            |h, kind| {
                 // An INSERT only matters when a block it places holds a mask;
                 // moving plain geometry leaves the set as it was.
                 match self.document.get_entity(h) {
                     Some(EntityType::Wipeout(_)) => true,
+                    // An addition has no old placement to invalidate. Reuse
+                    // the mask cache when the new reference contains none.
+                    Some(EntityType::Insert(reference)) if kind == ChangeKind::Added => {
+                        render_graph::block_contains_wipeout(
+                            &self.document,
+                            &reference.block_name,
+                            &mut block_wipeouts,
+                        )
+                    }
                     // An empty cache has no old placements to remove. If the
                     // live graph also has no path from this entity to a mask,
                     // this edit cannot add one to the cached view.
@@ -6731,10 +6779,10 @@ impl Scene {
     /// raster is drawn with (one with a zoomed-in region has the whole
     /// picture and the region in one texture) — the gathered placement, clip
     /// and draw depth stay valid — so lists that are current are patched in
-    /// place; lists already stale for other reasons, and lists holding an
-    /// instanced clone (an image inside a block reference), are evicted so
-    /// the next gather rebuilds them. The sheet of a layout keeps a list of
-    /// its own pictures, patched the same way.
+    /// place, an instanced clone (an image inside a block reference) through
+    /// the placement its corners give; lists already stale for other
+    /// reasons are evicted so the next gather rebuilds them. The sheet of a
+    /// layout keeps a list of its own pictures, patched the same way.
     pub(crate) fn patch_image_caches(&self, prev_epoch: u64, handles: &[Handle]) {
         if handles.is_empty() {
             return;
@@ -6770,10 +6818,10 @@ impl Scene {
         cache.borrow_mut().retain(|_, (entry_epoch, arc)| {
             seen += 1;
             // A list the patch cannot reason about — one that predates other
-            // changes, or holds an instanced clone whose transform the gather
-            // owns — is evicted: the reseed records no geometry change, so the
+            // changes, or holds an instanced clone whose placement its
+            // corners do not give — is evicted: the reseed records no geometry change, so the
             // journal replay would otherwise revalidate it with the old pixels.
-            if *entry_epoch != prev_epoch || Self::holds_instanced_image(arc, handles) {
+            if *entry_epoch != prev_epoch || self.holds_unplaceable_clone(arc, handles) {
                 stale += 1;
                 return false;
             }
@@ -6810,8 +6858,7 @@ impl Scene {
                 if !holds {
                     return true;
                 }
-                if sheet.epoch != prev_epoch || Self::holds_instanced_image(&sheet.images, handles)
-                {
+                if sheet.epoch != prev_epoch || self.holds_unplaceable_clone(&sheet.images, handles) {
                     stale += 1;
                     return false;
                 }
@@ -6825,11 +6872,15 @@ impl Scene {
     }
 
     /// `list` holds one of `handles` as an instanced clone (an image inside
-    /// a block reference), whose transform the gather owns.
-    fn holds_instanced_image(list: &[ImageModel], handles: &[Handle]) -> bool {
+    /// a block reference) whose placement cannot be read back from its
+    /// corners (a degenerate quad), so only the gather can place it.
+    fn holds_unplaceable_clone(&self, list: &[ImageModel], handles: &[Handle]) -> bool {
         list.iter().any(|model| {
             model.render_instance.is_some()
                 && model.entity.is_some_and(|entity| handles.contains(&entity))
+                && model.entity.and_then(|entity| self.images.get(&entity)).is_some_and(
+                    |fresh| image_clone_placement(fresh, model).is_none(),
+                )
         })
     }
 
@@ -6853,8 +6904,20 @@ impl Scene {
                         model.width = fresh.width;
                         model.height = fresh.height;
                         // The triangles go with the texture: they say
-                        // which part of it each one draws.
+                        // which part of it each one draws. A clone's are
+                        // placed as the gather placed its corners.
+                        let place = model
+                            .render_instance
+                            .is_some()
+                            .then(|| image_clone_placement(fresh, model))
+                            .flatten();
                         model.verts.clone_from(&fresh.verts);
+                        if let Some(place) = place {
+                            for vertex in &mut model.verts {
+                                let point = place(split_sum(vertex.pos, vertex.pos_low));
+                                (vertex.pos, vertex.pos_low) = split_f64(point);
+                            }
+                        }
                     }
                     touched = true;
                     true
@@ -6891,7 +6954,7 @@ impl Scene {
         )
     }
 
-    pub fn paper_plot_images(&self) -> Vec<crate::io::pdf_export::PlotImage> {
+    pub fn paper_plot_images(&self) -> Vec<crate::scene::project::PlotImage> {
         let scale = if self.current_layout == "Model" {
             self.displayed_annotation_scale_handle()
         } else {
@@ -6915,7 +6978,7 @@ impl Scene {
         all_visible: bool,
         viewport: Option<Handle>,
         plotting: bool,
-    ) -> Vec<crate::io::pdf_export::PlotImage> {
+    ) -> Vec<crate::scene::project::PlotImage> {
         self.collect_images(
             target_block,
             frozen,
@@ -6923,7 +6986,7 @@ impl Scene {
             all_visible,
             viewport,
             plotting,
-            |image, context| crate::io::pdf_export::PlotImage {
+            |image, context| crate::scene::project::PlotImage {
                 image,
                 clips: context.clips.clone(),
             },
@@ -6977,17 +7040,42 @@ impl Scene {
             None
         }
         .unwrap_or_else(|| self.render_scene_root(target_block));
+        let mut image_block_memo = std::collections::HashMap::new();
+        let is_image = |entity: &EntityType| self.images.contains_key(&entity.common().handle);
         graph.walk_root(
             root,
             |entity, context| {
-                (!plotting
-                    || self
+                if plotting
+                    && self
                         .document
                         .layers
                         .get(&entity.common().layer)
-                        .is_none_or(|layer| layer.is_plottable))
-                    && (context.is_instanced()
-                        || !self.entity_temporarily_hidden(entity.common().handle))
+                        .is_some_and(|layer| !layer.is_plottable)
+                {
+                    return false;
+                }
+                if context.is_instanced() {
+                    return true;
+                }
+                if self.entity_temporarily_hidden(entity.common().handle) {
+                    return false;
+                }
+                // Skip the placements of blocks that hold no picture, as the
+                // hatch walk does: they are most of a large drawing.
+                let block_uses: Vec<_> =
+                    render_graph::entity_render_block_uses(&self.document, entity, 1.0)
+                        .into_iter()
+                        .filter(|block_use| block_use.active)
+                        .collect();
+                block_uses.is_empty()
+                    || block_uses.into_iter().any(|block_use| {
+                        render_graph::block_contains_kind(
+                            &self.document,
+                            &block_use.insert.block_name,
+                            &mut image_block_memo,
+                            &is_image,
+                        )
+                    })
             },
             |entity, context| {
                 let handle = entity.common().handle;
@@ -7376,7 +7464,7 @@ impl Scene {
     /// the sheet / tiles directly). Only the current interaction space
     /// carries a walk: a graph that serves a foreign viewport or an export
     /// pass must keep drawing the un-walked content.
-    fn render_space_layer_walk(
+    pub(crate) fn render_space_layer_walk(
         &self,
         block: Handle,
         viewport: Option<Handle>,
@@ -7985,7 +8073,7 @@ impl Scene {
     /// views overlap in model space; each is drawn only in its own viewport).
     /// Entity and layer handles never collide, so both ride the same set and
     /// its cache signature.
-    pub(super) fn viewport_hidden_handles(&self, vp: Handle) -> HashSet<Handle> {
+    pub(crate) fn viewport_hidden_handles(&self, vp: Handle) -> HashSet<Handle> {
         let mut hidden: HashSet<Handle> = match self.document.get_entity(vp) {
             Some(EntityType::Viewport(v)) => v.frozen_layers.iter().copied().collect(),
             _ => HashSet::default(),
@@ -8485,7 +8573,7 @@ impl Scene {
     pub fn native_edit_disabled(&self, handle: Handle) -> bool {
         self.document
             .get_entity(handle)
-            .is_some_and(crate::plugin::entity_labels::native_edit_disabled)
+            .is_some_and(crate::entities::owner_stamp::native_edit_disabled)
     }
 
     /// Insert or remove `handle` in the scene-scoped designation set,
@@ -10892,9 +10980,11 @@ impl Scene {
             meshes.iter().filter_map(|set| {
                 (set.entity_handle()? == target).then_some(())?;
                 let mesh = set.geometry_lods().first()?;
+                let bvh = set.geometry_triangle_bvh(0);
                 Some((
                     target,
                     mesh,
+                    bvh,
                     set.instance_transform,
                     mesh_interaction_aabb(set)?,
                 ))
@@ -10919,9 +11009,11 @@ impl Scene {
             meshes.iter().filter_map(|set| {
                 let handle = set.entity_handle()?;
                 let mesh = set.geometry_lods().first()?;
+                let bvh = set.geometry_triangle_bvh(0);
                 Some((
                     handle,
                     mesh,
+                    bvh,
                     set.instance_transform,
                     mesh_interaction_aabb(set)?,
                 ))
@@ -10971,6 +11063,42 @@ impl Scene {
 
     /// Outline the planar solid face under `local` (relative to `bounds`), the
     /// face a Dynamic UCS would align to; `None` clears the outline.
+    /// The key of the faces [`Self::set_picked_faces`] last outlined.
+    pub fn picked_faces_key(&self) -> u64 {
+        self.picked_face_key
+    }
+
+    /// Outline the faces a solid edit has picked so far, in the selection
+    /// colour, until the picks change (`key`) or the command ends (`None`).
+    pub fn set_picked_faces(&mut self, key: u64, faces: Option<(Handle, &[u32])>) {
+        self.picked_face_key = key;
+        self.picked_face_wires = faces
+            .and_then(|(handle, faces)| {
+                self.restore_solid_models(&[handle]);
+                let body = self.solid_models.get(&handle)?;
+                Some(
+                    faces
+                        .iter()
+                        .flat_map(|&face| {
+                            crate::scene::model::solid_model::face_outline(body, face)
+                        })
+                        .map(|points| {
+                            let mut wire = WireModel::solid_f64(
+                                format!("picked-face:{}", handle.value()),
+                                points,
+                                WireModel::SELECTED,
+                                false,
+                            );
+                            wire.set_fixed_screen_width(2.0);
+                            wire
+                        })
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        self.bump_hover();
+    }
+
     pub fn set_ducs_face_at(&mut self, at: Option<(iced::Rectangle, iced::Point)>) {
         let face = at.and_then(|(bounds, local)| {
             let camera = self.camera.borrow();
@@ -11038,9 +11166,11 @@ impl Scene {
             meshes.iter().filter_map(|set| {
                 let handle = set.entity_handle()?;
                 let mesh = set.geometry_lods().first()?;
+                let bvh = set.geometry_triangle_bvh(0);
                 Some((
                     handle,
                     mesh,
+                    bvh,
                     set.instance_transform,
                     mesh_interaction_aabb(set)?,
                 ))
@@ -11088,14 +11218,16 @@ impl Scene {
             cursor,
             sets.iter().filter_map(|(handle, set)| {
                 let lods = set.geometry_lods();
-                let mesh = if coarse_lod {
-                    lods.last()?
-                } else {
-                    lods.first()?
-                };
+                if lods.is_empty() {
+                    return None;
+                }
+                let lod_idx = if coarse_lod { lods.len() - 1 } else { 0 };
+                let mesh = lods.get(lod_idx)?;
+                let bvh = set.geometry_triangle_bvh(lod_idx);
                 Some((
                     *handle,
                     mesh,
+                    bvh,
                     set.instance_transform,
                     mesh_interaction_aabb(set)?,
                 ))
@@ -11852,7 +11984,13 @@ impl Scene {
                 tess_ms = crate::perf::elapsed_ms(t_tess_miss);
                 let t_materialize = perf.then(iced::time::Instant::now);
                 let total_new_wires: usize = chunks.iter().map(|c| c.wires.len()).sum();
-                out.reserve(total_new_wires);
+                // The assembled set is retained and patched in place. Leave
+                // room for small edits so the first append doesn't relocate
+                // every resident wire on the UI thread.
+                const RESIDENT_APPEND_ROOM: usize = 256;
+                if !out.is_empty() || total_new_wires != 0 {
+                    out.reserve_exact(total_new_wires + RESIDENT_APPEND_ROOM);
+                }
                 {
                     let mut memo = memo_cell.borrow_mut();
                     memo.reserve(misses.len());
@@ -12461,7 +12599,7 @@ vis_a[layer={:.1} hidden={:.1} invis={:.1} walk={:.1} block={:.1} full={:.1}]",
         index.signatures.reserve(self.document.entity_count());
         let mut normalized_layers: HashMap<&str, String> = HashMap::default();
         let mut complex_linetypes: HashMap<&str, bool> = HashMap::default();
-        let defines_complex = crate::io::linetypes::defines_complex_lt(&self.document);
+        let defines_complex = crate::catalog::linetypes::defines_complex_lt(&self.document);
         for entity in self.document.entities() {
             let common = entity.common();
             let owner = if common.owner_handle.is_null() {
@@ -12525,7 +12663,7 @@ vis_a[layer={:.1} hidden={:.1} invis={:.1} walk={:.1} block={:.1} full={:.1}]",
             // changing the scale has to re-tessellate it like annotative content.
             let mut is_complex = |name| {
                 *complex_linetypes.entry(name).or_insert_with(|| {
-                    crate::io::linetypes::resolve_complex_lt(&self.document, name).is_some()
+                    crate::catalog::linetypes::resolve_complex_lt(&self.document, name).is_some()
                 })
             };
             let lt_name = view::render::linetype_name_for_viewport(&self.document, entity, None);
@@ -13159,10 +13297,7 @@ vis_a[layer={:.1} hidden={:.1} invis={:.1} walk={:.1} block={:.1} full={:.1}]",
             None => [-1.0, -1.0, 1.0, 1.0],
         };
         let t_tree_start = perf.then(iced::time::Instant::now);
-        let mut tree = pick::quadtree::QuadTree::new(root);
-        for (h, ab) in items {
-            tree.insert(h, ab);
-        }
+        let tree = pick::quadtree::QuadTree::from_items(root, items);
         let tree_ms = crate::perf::elapsed_ms(t_tree_start);
 
         if perf {
@@ -13193,6 +13328,16 @@ vis_a[layer={:.1} hidden={:.1} invis={:.1} walk={:.1} block={:.1} full={:.1}]",
     fn tessellation_context(&self) -> TessellationContext {
         #[cfg(test)]
         TESSELLATION_CONTEXTS.with(|count| count.set(count.get() + 1));
+        let (bg, anno, annotation_scale_handle, paper) = self.tessellation_style();
+        let blk_cache = self.block_cache_arc_for(
+            annotation_scale_handle,
+            self.annotation_all_visible(),
+            self.active_viewport,
+        );
+        (bg, anno, annotation_scale_handle, blk_cache, paper)
+    }
+
+    fn tessellation_style(&self) -> ([f32; 4], f32, Option<Handle>, bool) {
         let is_model = self.current_layout == "Model";
         let bg = if is_model {
             self.bg_color
@@ -13216,12 +13361,7 @@ vis_a[layer={:.1} hidden={:.1} invis={:.1} walk={:.1} block={:.1} full={:.1}]",
         } else {
             self.paper_annotation_scale_handle()
         };
-        let blk_cache = self.block_cache_arc_for(
-            annotation_scale_handle,
-            self.annotation_all_visible(),
-            self.active_viewport,
-        );
-        (bg, anno, annotation_scale_handle, blk_cache, !is_model)
+        (bg, anno, annotation_scale_handle, !is_model)
     }
 
     fn tessellate_one(&self, e: &EntityType) -> Vec<WireModel> {
@@ -13546,20 +13686,6 @@ pub(crate) fn write_layout_unopened(document: &mut document::Document, layout_na
     drop_layout_viewports(document, block);
 }
 
-/// Size a sheet (overall paper) viewport to the paper limits `min`..`max`,
-/// framing the whole sheet with a small margin.
-fn fit_sheet_viewport(vp: &mut document::entities::Viewport, min: (f64, f64), max: (f64, f64)) {
-    let height = (max.1 - min.1).abs().max(1.0);
-    // Paper-space center is an (x, y) point with z = 0.
-    let center = document::types::Vector3::new((min.0 + max.0) / 2.0, (min.1 + max.1) / 2.0, 0.0);
-    vp.center = center;
-    vp.width = (max.0 - min.0).abs().max(1.0);
-    vp.height = height;
-    vp.view_target = center;
-    vp.view_center = document::types::Vector3::ZERO;
-    vp.view_height = height * 1.1;
-}
-
 /// Takes a layout's sheet (overall paper) viewport out of its block (entity
 /// and membership). Viewports onto the model are the user's drawing and stay:
 /// a file may carry them on a layout whose page setup was never filled in.
@@ -13620,13 +13746,33 @@ pub fn selection_box_crossing(anchor: iced::Point, current: iced::Point) -> bool
 /// PICKLOCKED: objects on a locked layer can be selected (they are never
 /// editable). Off takes them out of every selection; they stay visible and
 /// snappable.
+#[cfg(not(test))]
 static PICK_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Each test thread owns its PICKLOCKED value. In the shipped app this is a
+/// process-wide setting, but in tests every app that is constructed applies
+/// its own settings: with a shared atomic, one test could flip the flag under
+/// another test that had just set it and was asserting the result.
+#[cfg(test)]
+thread_local! {
+    static PICK_LOCKED_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 pub fn pick_locked() -> bool {
-    PICK_LOCKED.load(std::sync::atomic::Ordering::Relaxed)
+    #[cfg(test)]
+    {
+        PICK_LOCKED_TEST.with(|cell| cell.get())
+    }
+    #[cfg(not(test))]
+    {
+        PICK_LOCKED.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 pub fn set_pick_locked(on: bool) {
+    #[cfg(test)]
+    PICK_LOCKED_TEST.with(|cell| cell.set(on));
+    #[cfg(not(test))]
     PICK_LOCKED.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -13703,3 +13849,50 @@ mod wipeout_viewport_cache_tests;
 
 #[cfg(test)]
 mod block_incremental_invalidation;
+
+// A test sets this to make the next `add_entity` panic when the entity is
+// in the document and has no undo record and no display model yet: a stop
+// in the middle of a change.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_PANIC_AFTER_DOCUMENT_ADD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// A double-single coordinate (`hi` + `lo`) as one f64 point.
+fn split_sum(hi: [f32; 3], lo: [f32; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|i| hi[i] as f64 + lo[i] as f64)
+}
+
+/// An f64 point as a double-single coordinate (`hi`, `lo`).
+fn split_f64(point: [f64; 3]) -> ([f32; 3], [f32; 3]) {
+    let hi = point.map(|v| v as f32);
+    let lo = [0, 1, 2].map(|i| (point[i] - hi[i] as f64) as f32);
+    (hi, lo)
+}
+
+/// The placement that takes `base`'s image plane onto `clone`'s, read from
+/// three of their corners: the affine map the gather applied to an image
+/// inside a block reference. `None` for a degenerate quad.
+fn image_clone_placement(
+    base: &ImageModel,
+    clone: &ImageModel,
+) -> Option<impl Fn([f64; 3]) -> [f64; 3]> {
+    let corner = |m: &ImageModel, i: usize| split_sum(m.corners[i], m.corners_low[i]);
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (b0, k0) = (corner(base, 0), corner(clone, 0));
+    let (e1, e2) = (sub(corner(base, 1), b0), sub(corner(base, 2), b0));
+    let (f1, f2) = (sub(corner(clone, 1), k0), sub(corner(clone, 2), k0));
+    let (a, b, c) = (dot(e1, e1), dot(e1, e2), dot(e2, e2));
+    let det = a * c - b * b;
+    if !(det > 1.0e-12 * a * c) {
+        return None;
+    }
+    Some(move |p: [f64; 3]| {
+        let d = sub(p, b0);
+        let (r1, r2) = (dot(d, e1), dot(d, e2));
+        let (u, v) = ((c * r1 - b * r2) / det, (a * r2 - b * r1) / det);
+        [0, 1, 2].map(|i| k0[i] + u * f1[i] + v * f2[i])
+    })
+}

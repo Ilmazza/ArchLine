@@ -294,7 +294,7 @@ Result: `{"handles":[…],"created":N,"layers_created":[…]}` → HTTP 201.
 | Op | Fields | Notes |
 |---|---|---|
 | `entities_set` | `handles` plus any of `layer`, `color`, `linetype`, `linetype_scale`, `invisible`, optional `label` | One validated flat patch and one undo step for all unique handles. Existing case-insensitive layer/linetype names; colors are ByLayer/ByBlock, ACI 0..256, `{Index:N}`, `{Rgb:{r,g,b}}` or `{rgb:[r,g,b]}`. Result `{requested,written,unchanged}`; no-op writes create no history. Unknown fields, missing/locked/non-native targets and invalid values are atomic refusals. |
-| `entities_delete` | `handles` | Every handle must exist; nothing is erased otherwise (`entity_absent` names them) |
+| `entities_delete` | `handles` | Every handle must exist; nothing is erased otherwise (`entity_absent` names them). Result `erased` (objects gone) and `skipped` (`handle`, `reason`: `locked`, `not_editable`, `sheet_viewport`) |
 | `entities_transform` | `handles`, `action`, per-action params | `move`/`copy`: `vector:[dx,dy(,dz)]` (copy returns new handles in `result.created`); `rotate`: `center`, `angle_deg`; `scale`: `center`, `factor` (≠ 0); `mirror`: `axis:[[x1,y1],[x2,y2]]`, optional `copy:true`; `array`: `rows`, `columns`, `row_spacing`, `column_spacing` |
 | `entities_copy_to` | `handles`, `document_id` (target) | Cross-document clone; the dependencies the interactive copy carries travel along (layers, linetypes, styles, and the block definitions the source holds for the copied references); result `created[]` + `count` |
 
@@ -394,7 +394,7 @@ registry with write rules), `properties`, `measure` (length/area/bounds),
 |---|---|---|
 | `block_define` | `name`, `base:[x,y,z]`, `handles`, optional `insert_at`, optional `"replace":true` | The sources move into the new definition (flattened at `base` = block origin) and one `Insert` is placed at `insert_at` (default `base`), so the drawing looks unchanged. `"replace":true` drops a same-named definition — children, markers and inserts — inside the same undo step before creating the new one (idempotent re-import). Result `{"block":name,"insert":"<handle>"}`. Names are unique, `*` is reserved. |
 | `block_delete` | `name`, optional `"force":true` | Removes the definition completely: child entities, block markers and the table record. One undo step (`Delete block <name>`). A referenced block is refused (`block_referenced`); `"force":true` erases the referencing INSERTs in the same step and reports `result.references`. Result `erased`. Unknown → `block_missing`; layout/anonymous/xref/dynamic records → `block_protected`; open BEDIT session → `block_in_edit`; invalid/taken names → `block_invalid_name` / `block_exists`. |
-| `wblock` | `path`, `handles` *or* `block`; optional `"template":"<file>"` (the export inherits that file's tables/styles), optional `"normalize":true` (the export is shifted so its overall bounds minimum lands on the origin) | Writes a standalone DWG/DXF (extension decides). The source document is untouched. Result `{path, entities, normalized}`. |
+| `wblock` | `path`, `handles` *or* `block`; optional `"template":"<file>"` (the export inherits that file's tables/styles), optional `"normalize":true` (the export is shifted so its overall bounds minimum lands on the origin), optional `"overwrite":true` (an existing target is refused without it) | Writes a standalone DWG/DXF (extension decides). The source document is untouched. Result `{path, entities, normalized}`. |
 
 REST: `POST /blocks`, `DELETE /blocks/{name}` (add `?force=true` to erase the referencing INSERTs instead of being refused), `POST /wblock`.
 
@@ -511,7 +511,7 @@ any database record via JSON Pointer paths, with compare-and-set support;
 | Op | Fields | Notes |
 |---|---|---|
 | `group_create` | `name`, `handles` | Named group over existing entities; result reports the group's own object `handle` |
-| `selection_set_save` | `name`, `handles` | Stores a named handle set for the session |
+| `selection_set_save` | `name`, `handles` | Saves a named set in the drawing (the sets of `NAMEDSEL`), one undo step |
 | `selection_set_load` | `name`, optional `"select":true` (default) | Recalls the set; with `select` it also becomes the current selection (`result.selected`) |
 
 REST: `POST /groups`, `POST /selection-sets`, `GET /selection-sets/{name}[?select=true]`.

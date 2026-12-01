@@ -18,6 +18,8 @@ impl OpenCADStudio {
         let move_started = Instant::now();
         self.tabs[i].measurement.live_visible = true;
         self.tabs[i].scene.selection.borrow_mut().input.pointer_away = false;
+        // Geometry Cleanup: a marker under the pointer opens its menu.
+        self.geometry_cleanup_pointer(i, p);
         self.nav_pointer_moved(i, p);
         if let Some(task) = self.start_drag_move(i, p) {
             return Task::batch([task, self.on_viewport_move(p)]);
@@ -768,13 +770,17 @@ impl OpenCADStudio {
             // of its own edge, or acquired for OTRACK, while nearest/tangent-
             // style snaps can never pull the point back onto the old shape.
             // The grip's own starting point is skipped so it does not stick
-            // where the drag began.
+            // where the drag began. The rest of the drawing rides along so a
+            // crossing of the old shape with another object is an Intersection
+            // (a rectangle corner dropped where an XLINE crosses its edge, #3680).
             let reference_snap_hit = if !self.grip_reference_wires.is_empty() {
+                let reference_candidates =
+                    ChainedWireSource::new(&snap_candidates, &self.grip_reference_wires);
                 self.snapper
                     .snap(
                         raw,
                         p,
-                        &self.grip_reference_wires,
+                        &reference_candidates,
                         view_rot,
                         eye,
                         bounds,
@@ -799,11 +805,14 @@ impl OpenCADStudio {
                 None
             };
 
-            // A real object snap on the rest of the drawing wins; otherwise the
+            // The two passes compete by the snap ordering (a coincident real
+            // snap on the rest of the drawing keeps the tie); otherwise the
             // reference point both shows and places the grip, so the marker is
             // always the point the grip lands on.
             let snap_hit = match snap_hit {
-                Some(hit) if hit.snap_type != crate::snap::SnapType::Grid => Some(hit),
+                Some(hit) if hit.snap_type != crate::snap::SnapType::Grid => {
+                    crate::snap::merge_snap(Some(hit), reference_snap_hit, p)
+                }
                 _ => reference_snap_hit.or(snap_hit),
             };
 
@@ -1558,19 +1567,17 @@ impl OpenCADStudio {
                     .snap_dwell
                     .as_ref()
                     .is_some_and(|dwell| dwell.discrete_preview_due_at(Instant::now()));
-            // A command that hides its resident sources (STRETCH) must keep
+            // A command that hides its resident sources must keep
             // its edited geometry updating during the lightweight mouse path,
             // unlike a point-only rubber band. Cap it to the same 60 Hz
             // preview budget rather than running full snapping each event.
-            let refresh_stretch_preview = self.tabs[i]
-                .active_cmd
-                .as_ref()
-                .is_some_and(|cmd| !cmd.preview_hidden_handles().is_empty())
-                && (run_discrete_preview
-                    || self
-                        .snap_dwell
-                        .as_ref()
-                        .is_some_and(|dwell| dwell.discrete_preview_due_at(Instant::now())));
+            let refresh_replacement_preview = self.tabs[i].active_cmd.as_ref().is_some_and(|cmd| {
+                !cmd.preview_hidden_handles().is_empty() || cmd.block_parameter_target().is_some()
+            }) && (run_discrete_preview
+                || self
+                    .snap_dwell
+                    .as_ref()
+                    .is_some_and(|dwell| dwell.discrete_preview_due_at(Instant::now())));
             // F3 off (or only continuous modes configured) means this live
             // pass cannot produce a snap. Avoid even querying the large scene
             // index; the full settled/click pass remains authoritative.
@@ -1655,7 +1662,7 @@ impl OpenCADStudio {
             // Keep the pale, stationary STRETCH reference snappable in the
             // capped fast path, without restoring its hidden resident wires or
             // feeding its geometry into the main drawing interaction index.
-            let original_snap = if run_discrete_preview || refresh_stretch_preview {
+            let original_snap = if run_discrete_preview || refresh_replacement_preview {
                 self.command_original_snap_hit(i, p, view_rot, eye, bounds)
             } else {
                 None
@@ -1719,12 +1726,11 @@ impl OpenCADStudio {
                 hit.screen.y += tile_b.y;
             }
             self.tabs[i].snap_result = snap;
-            if refresh_stretch_preview
-                || self.tabs[i]
-                    .active_cmd
-                    .as_ref()
-                    .is_some_and(|cmd| matches!(cmd.name(), "FROM" | "MTP"))
-            {
+            let refresh_preview = refresh_replacement_preview
+                || self.tabs[i].active_cmd.as_ref().is_some_and(|cmd| {
+                    matches!(cmd.name(), "FROM" | "MTP" | "POINTFILTER" | "TRACKING")
+                });
+            if refresh_preview {
                 // Rebuild only the command overlay, not the resident drawing;
                 // the full snap pass still waits for the normal dwell tick.
                 self.refresh_active_cmd_preview(i);
@@ -1740,9 +1746,9 @@ impl OpenCADStudio {
                 dwell.last_move_at = Instant::now();
                 dwell.point = p_full;
                 dwell.tab = i;
-                dwell.preview_dirty = true;
+                dwell.preview_dirty = !refresh_preview;
                 dwell.snap_resolved = false;
-                if run_discrete_preview || refresh_stretch_preview {
+                if run_discrete_preview || refresh_replacement_preview {
                     dwell.last_preview_snap_at = Instant::now();
                 }
             }
@@ -1930,6 +1936,10 @@ impl OpenCADStudio {
                 // Construction anchor for perpendicular and tangent snaps
                 // in full f64 precision.
                 self.snapper.from_point = self.last_point;
+                self.snapper.tangent_lines = self.tabs[i]
+                    .active_cmd
+                    .as_ref()
+                    .is_some_and(|c| c.tangent_to_lines());
 
                 let construction_ray = if free_point {
                     None
@@ -2279,6 +2289,7 @@ impl OpenCADStudio {
                         screen,
                         snap_type: SnapType::ObjectPick,
                         tangent_obj: None,
+                        deferred: None,
                         extension_base: None,
                         extension_base2: None,
                         extension_origin: None,
@@ -2341,10 +2352,15 @@ impl OpenCADStudio {
                         None
                     }
                 });
+                let live_deferred = self.tabs[i].snap_result.and_then(|s| s.deferred);
                 self.refresh_command_point_pick_context(i);
                 let tab = &mut self.tabs[i];
                 if let Some(cmd) = tab.active_cmd.as_mut() {
-                    p.extend(cmd.on_preview_wires_with_tangent(effective, live_tangent));
+                    p.extend(cmd.on_preview_wires_with_deferred(
+                        effective,
+                        live_tangent,
+                        live_deferred,
+                    ));
                     if !cmd.preview_wires_replace_entities() {
                         let entities = cmd.preview_entities(&tab.scene.document, effective);
                         p.extend(tab.scene.wires_for_entities(&entities));
@@ -2544,11 +2560,23 @@ impl OpenCADStudio {
                             candidate_handles.as_ref(),
                         )
                     })
+                    // A fill the preview hides no longer hit-tests; its
+                    // stand-in does, or the hover would flicker.
+                    .or_else(|| {
+                        self.tabs[i].scene.preview_hidden_hatch_hit(
+                            p,
+                            view_rot,
+                            eye,
+                            bounds,
+                            crate::ui::overlay::pick_box_aperture_px(self.pick_box),
+                        )
+                    })
                 };
                 let preview = self.tabs[i].active_cmd.as_ref().and_then(|command| {
                     command.selection_hover_preview(&self.tabs[i].scene, hovered)
                 });
                 if let Some(preview) = preview {
+                    self.tabs[i].scene.set_command_preview_hidden(&preview.hidden);
                     self.tabs[i]
                         .scene
                         .set_command_preview_hatches(preview.hatches);
@@ -2566,10 +2594,15 @@ impl OpenCADStudio {
                         None
                     }
                 });
+                let live_deferred = self.tabs[i].snap_result.and_then(|s| s.deferred);
                 self.refresh_command_point_pick_context(i);
                 let tab = &mut self.tabs[i];
                 if let Some(cmd) = tab.active_cmd.as_mut() {
-                    let mut wires = cmd.on_preview_wires_with_tangent(effective, live_tangent);
+                    let mut wires = cmd.on_preview_wires_with_deferred(
+                        effective,
+                        live_tangent,
+                        live_deferred,
+                    );
                     // STRETCH replaces its source entities while the pointer moves.
                     // Without the edited-entity overlay, its source hide-set makes
                     // the selected lines disappear until the final click.

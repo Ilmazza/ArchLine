@@ -31,6 +31,51 @@ pub fn ribbon_modules_enabled(disabled: &rustc_hash::FxHashSet<String>) -> Vec<B
     core
 }
 
+/// Whether `entity` matches a contextual plugin tab's rule (API v27): an
+/// XDATA record of the rule's application, holding a string that starts
+/// with the rule's prefix when it has one.
+#[cfg(not(target_arch = "wasm32"))]
+fn contextual_rule_matches(
+    rule: &ocs_plugin_api::ContextualTab,
+    entity: &document::EntityType,
+) -> bool {
+    entity.common().extended_data.records().iter().any(|record| {
+        record.application_name == rule.xdata_app
+            && rule.value_prefix.as_deref().is_none_or(|prefix| {
+                record.values.iter().any(|value| {
+                    matches!(value, document::xdata::XDataValue::String(text) if text.starts_with(prefix))
+                })
+            })
+    })
+}
+
+/// The ids of the contextual plugin tabs (API v27) of loaded plugins not in
+/// `disabled`, and the ones among them that `selected` matches.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn plugin_context_tabs<'a>(
+    disabled: &rustc_hash::FxHashSet<String>,
+    selected: impl Iterator<Item = &'a document::EntityType>,
+) -> (rustc_hash::FxHashSet<&'static str>, rustc_hash::FxHashSet<&'static str>) {
+    let rules = crate::plugin::external::with_manager(|manager| {
+        manager.contextual_tabs(|id| disabled.contains(id))
+    });
+    let all = rules.iter().map(|(id, _)| *id).collect();
+    let mut on = rustc_hash::FxHashSet::default();
+    if !rules.is_empty() {
+        for entity in selected {
+            for (id, rule) in &rules {
+                if contextual_rule_matches(rule, entity) {
+                    on.insert(*id);
+                }
+            }
+            if on.len() == rules.len() {
+                break;
+            }
+        }
+    }
+    (all, on)
+}
+
 /// Command names contributed by loaded external plugins whose id is **not** in
 /// `disabled` — every ribbon tool's command id plus manifest command prefixes.
 /// The host merges these into command-line autocomplete so plugin commands are
@@ -47,6 +92,42 @@ pub fn plugin_command_names(disabled: &rustc_hash::FxHashSet<String>) -> Vec<Str
         let _ = disabled;
         Vec::new()
     }
+}
+
+/// Whether `line` starts a command a loaded plugin advertises (a ribbon
+/// command id or a manifest command prefix). Lisp lines never do.
+pub(crate) fn advertises(app: &OpenCADStudio, line: &str) -> bool {
+    let line = line.trim_start();
+    if line.starts_with('(') {
+        return false;
+    }
+    let Some(verb) = line.split_whitespace().next() else {
+        return false;
+    };
+    let verb = verb.trim_start_matches(['_', '.']);
+    #[cfg(test)]
+    if TEST_ADVERTISED.with(|t| t.borrow().iter().any(|v| v.eq_ignore_ascii_case(verb))) {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let disabled = app.disabled_plugin_ids();
+        crate::plugin::external::with_manager(|manager| {
+            manager.advertises_command(verb, |id| disabled.contains(id))
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, verb);
+        false
+    }
+}
+
+// Commands the tests treat as advertised by a plugin, without loading one.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_ADVERTISED: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Dispatch `cmd` to a loaded external plugin (skipping disabled ones).

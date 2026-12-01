@@ -20,6 +20,11 @@
 //! | Frame | [`palette`], [`band`], [`crate::ui::dock::SplitterGrip`] |
 //! | Menus, tooltips | [`crate::ui::kit::menu`], [`tooltip`] |
 //!
+//! That stack is for palettes. Windows (popovers, dialogs) are built from
+//! [`form`] instead: labels and controls straight on the surface, no grid
+//! lines or cell backgrounds, label and control each half a row. Palettes
+//! use `grid.rs`, windows `form.rs`.
+//!
 //! Dropdowns are [`dropdown`] (a field-style head over a list as wide as
 //! its longest option); menus are [`menu`], whose frame
 //! ([`menu::frame_style`], [`menu::inset`]) every popup list shares.
@@ -39,9 +44,12 @@
 //! - `docs/ui/audit_counts.sh` counts generic colours and literal sizes in
 //!   the kit's users; CI reports a file that goes above its baseline in
 //!   `docs/ui/audit_counts.txt`, and the baseline only goes down.
+//! - Icons in `assets/icons/` follow `docs/ui/icon-spec.md`: sizes, pixel
+//!   grid, source colours and what the SVG may contain.
 
 mod dropdown;
 mod field;
+pub mod form;
 mod frame;
 mod grid;
 mod list;

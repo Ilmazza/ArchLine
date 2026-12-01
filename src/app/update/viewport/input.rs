@@ -354,6 +354,25 @@ impl OpenCADStudio {
         let dyn_ref = self.tabs[i].dyn_ref;
         self.tabs[i].last_point_screen = anchor.map(&proj);
         self.tabs[i].dyn_ref_screen = dyn_ref.map(&proj);
+        // A command's selection window picked by points (STRETCH's crossing
+        // window): its first corner is a drawing point, so the marquee
+        // stays on it when the view pans or zooms, like a box selection.
+        let window_first = self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .and_then(|cmd| cmd.window_first_corner());
+        if let Some(first) = window_first {
+            let mut sel = self.tabs[i].scene.selection.borrow_mut();
+            let cursor = sel.input.last_move_pos;
+            if let Some(marquee) = sel.gesture.preview_box.as_mut() {
+                marquee.0 = proj(first);
+                // The far corner is the cursor, which a pan or zoom leaves
+                // where it was on screen.
+                if let Some(cursor) = cursor {
+                    marquee.1 = cursor;
+                }
+            }
+        }
     }
 
     /// Re-pin an active box-selection anchor to its stored world point after the
@@ -836,6 +855,9 @@ impl OpenCADStudio {
             self.hover_dwell = None;
             return Task::none();
         }
+        // A click drops what the selection filter (or PICKLOCKED) leaves out, so
+        // the rollover must not light it either.
+        hovered = hovered.filter(|&h| self.tabs[i].scene.passes_selection_filter(h));
         let preview_enabled = if self.tabs[i].active_cmd.is_none() {
             (self.model_space.selection_preview & 1) != 0
         } else {

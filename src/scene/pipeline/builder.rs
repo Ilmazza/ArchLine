@@ -179,7 +179,7 @@ impl Pipeline {
         // Select the renderer tier from device limits.
         let device_caps = DeviceCapabilities::detect(device);
         #[cfg(not(target_arch = "wasm32"))]
-        let force_compat_renderer = crate::cli::gui_config().compat_renderer;
+        let force_compat_renderer = crate::config::gui_config().compat_renderer;
         #[cfg(target_arch = "wasm32")]
         let force_compat_renderer = false;
         let wire_mode = wire_gpu::WirePipelineMode::select(device_caps, force_compat_renderer);
@@ -2061,6 +2061,7 @@ impl Pipeline {
             analytic_slots: None,
             partition_depth_generation: u64::MAX,
             wire_cull_key: (u64::MAX, u64::MAX, 0, 0),
+            wire_cull_view: None,
             hatch_lod_key: (usize::MAX, u64::MAX, 0, 0, false),
             wipeout_lod_key: (usize::MAX, u64::MAX, 0, 0, false),
             silhouette_key: (usize::MAX, u64::MAX, [u32::MAX; 3], false),

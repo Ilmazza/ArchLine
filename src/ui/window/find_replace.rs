@@ -4,11 +4,11 @@
 //! about locked layers, blocks and external references, show as a card
 //! above the footer and hold the other buttons until they are answered.
 
-use crate::app::{FindReplaceState, Message};
+use crate::app::Message;
 use crate::ui::style::common::muted_style;
 use crate::ui::style::form::{button_style, dialog_button, dialog_button_styled_opt, field_style};
 use crate::ui::window::pdf_dialogs::{card, chip, well_style};
-use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
+use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Background, Border, Element, Fill, Length, Theme};
 
 pub const FIND_INPUT_ID: &str = "find-replace-search";
@@ -206,7 +206,10 @@ impl FindKind {
 /// The card shown at the end of a search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindNotice {
-    Finished { found: usize, changed: usize },
+    Finished {
+        found: usize,
+        changed: usize,
+    },
     /// The listed objects are in more than one space.
     CannotSelect,
 }
@@ -230,7 +233,7 @@ pub enum LockChoice {
 /// given so far.
 #[derive(Debug, Clone)]
 pub(crate) struct ReplaceRun {
-    pub matches: Vec<crate::app::FindResult>,
+    pub matches: Vec<FindResult>,
     pub next: usize,
     /// Replace one match (then show the next) rather than all.
     pub single: bool,
@@ -338,7 +341,11 @@ fn option_chips<'a>(state: &'a FindReplaceState, opts: &[FindOpt]) -> Element<'a
 
 /// A search option as a small toggle beside the search field, its name on
 /// hover. Whole words is off while wildcards are on.
-fn option_toggle<'a>(state: &'a FindReplaceState, opt: FindOpt, glyph: &'static str) -> Element<'a, Message> {
+fn option_toggle<'a>(
+    state: &'a FindReplaceState,
+    opt: FindOpt,
+    glyph: &'static str,
+) -> Element<'a, Message> {
     let mut options = state.options;
     let on = *opt.slot(&mut options);
     let enabled = !(opt == FindOpt::WholeWords && state.options.wildcards);
@@ -387,19 +394,21 @@ fn history_input<'a>(
     if let Some(submit) = submit {
         input = input.on_submit(msg(submit));
     }
-    let picker = crate::ui::dropdown_list::pick_list(None::<String>, history.to_vec(), |s: &String| {
-        s.clone()
-    })
-    .on_select(move |v| msg(on(v)))
-    .text_size(11)
-    .padding([6, 6])
-    .width(Length::Fixed(30.0));
+    let picker =
+        crate::ui::dropdown_list::pick_list(None::<String>, history.to_vec(), |s: &String| {
+            s.clone()
+        })
+        .on_select(move |v| msg(on(v)))
+        .text_size(11)
+        .padding([6, 6])
+        .width(Length::Fixed(30.0));
     row![input, picker].spacing(4).align_y(iced::Center).into()
 }
 
 /// A result's text with every match shaded.
 fn marked_text<'a>(value: &str, state: &FindReplaceState, selected: bool) -> Element<'a, Message> {
-    let ranges = crate::app::text_match::str_ranges(value, &state.search, &state.options.matching());
+    let ranges =
+        crate::app::text_match::str_ranges(value, &state.search, &state.options.matching());
     let mut spans: Vec<iced::widget::text::Span<'a, Message>> = Vec::new();
     let mut at = 0;
     for (start, end) in ranges {
@@ -433,7 +442,9 @@ fn results_card<'a>(state: &'a FindReplaceState, busy: bool) -> Element<'a, Mess
             .size(11)
             .style(muted_style)
             .width(Length::Fixed(150.0)),
-        text(crate::tr!("find", "col-text")).size(11).style(muted_style),
+        text(crate::tr!("find", "col-text"))
+            .size(11)
+            .style(muted_style),
     ]
     .spacing(8);
     let mut rows = column![].spacing(1);
@@ -443,12 +454,18 @@ fn results_card<'a>(state: &'a FindReplaceState, busy: bool) -> Element<'a, Mess
             text(result.location.clone())
                 .size(11)
                 .width(Length::Fixed(90.0)),
-            text(result.kind.label()).size(11).width(Length::Fixed(150.0)),
+            text(result.kind.label())
+                .size(11)
+                .width(Length::Fixed(150.0)),
             marked_text(&result.text, state, selected),
         ]
         .spacing(8);
         let b = button(line)
-            .style(if selected { button::primary } else { button::text })
+            .style(if selected {
+                button::primary
+            } else {
+                button::text
+            })
             .padding([3, 6])
             .width(Fill);
         rows = rows.push(if busy {
@@ -485,7 +502,12 @@ fn results_card<'a>(state: &'a FindReplaceState, busy: bool) -> Element<'a, Mess
             has_row,
             FindMsg::SelectHighlighted,
         ),
-        tool(ICON_SELECT_ALL, crate::tr!("find", "select-all"), has_any, FindMsg::SelectAll),
+        tool(
+            ICON_SELECT_ALL,
+            crate::tr!("find", "select-all"),
+            has_any,
+            FindMsg::SelectAll
+        ),
     ]
     .spacing(6)
     .align_y(iced::Center);
@@ -545,9 +567,21 @@ fn message_card<'a>(state: &'a FindReplaceState) -> Option<Element<'a, Message>>
                     crate::tr!("find", "locked-question"),
                 ],
                 vec![
-                    answer(crate::tr!("find", "locked-keep"), FindAnswer::KeepLocked, true),
-                    answer(crate::tr!("find", "locked-unlock"), FindAnswer::Unlock, false),
-                    answer(crate::tr!("find", "locked-skip"), FindAnswer::SkipLocked, false),
+                    answer(
+                        crate::tr!("find", "locked-keep"),
+                        FindAnswer::KeepLocked,
+                        true,
+                    ),
+                    answer(
+                        crate::tr!("find", "locked-unlock"),
+                        FindAnswer::Unlock,
+                        false,
+                    ),
+                    answer(
+                        crate::tr!("find", "locked-skip"),
+                        FindAnswer::SkipLocked,
+                        false,
+                    ),
                 ],
             ),
             FindPrompt::Block(name) => (
@@ -557,8 +591,16 @@ fn message_card<'a>(state: &'a FindReplaceState) -> Option<Element<'a, Message>>
                 ],
                 vec![
                     answer(crate::tr!("find", "block-all"), FindAnswer::AllBlocks, true),
-                    answer(crate::tr!("find", "block-this"), FindAnswer::ThisBlock, false),
-                    answer(crate::tr!("find", "block-skip"), FindAnswer::SkipBlock, false),
+                    answer(
+                        crate::tr!("find", "block-this"),
+                        FindAnswer::ThisBlock,
+                        false,
+                    ),
+                    answer(
+                        crate::tr!("find", "block-skip"),
+                        FindAnswer::SkipBlock,
+                        false,
+                    ),
                 ],
             ),
             FindPrompt::Xref(path) => (
@@ -620,7 +662,11 @@ fn message_card<'a>(state: &'a FindReplaceState) -> Option<Element<'a, Message>>
                 } else if changed == 1 {
                     crate::tr!("find", "changed-one")
                 } else {
-                    crate::i18n::plain(crate::tr!("find", "changed-many", count = changed.to_string()))
+                    crate::i18n::plain(crate::tr!(
+                        "find",
+                        "changed-many",
+                        count = changed.to_string()
+                    ))
                 },
             ],
         ),
@@ -803,4 +849,78 @@ pub(crate) fn view_window<'a>(
         .width(Length::Fixed(720.0))
         .height(Length::Fixed(720.0))
         .into()
+}
+
+/// The Find and Replace window. Its texts, history and options outlive the
+/// window; the search position and the result list belong to one opening.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FindReplaceState {
+    pub search: String,
+    pub replacement: String,
+    /// Earlier searches and replacements, the newest first.
+    pub search_history: Vec<String>,
+    pub replace_history: Vec<String>,
+    pub scope: crate::ui::window::find_replace::FindScope,
+    /// The objects picked for "Selected objects", in the order picked.
+    pub selection: Vec<document::Handle>,
+    pub options: crate::ui::window::find_replace::FindOptions,
+    pub list_results: bool,
+    pub more_options: bool,
+    /// The match on show: Replace works on it and Find goes on after it.
+    pub current_match: Option<FindMatchKey>,
+    /// The matches of the running search, in search order.
+    pub matches: Vec<FindResult>,
+    /// The listed matches (List results).
+    pub results: Vec<FindResult>,
+    /// The highlighted rows of the list: a click picks one, Ctrl+click adds
+    /// or removes one, Shift+click a run from `anchor`.
+    pub highlighted: Vec<FindMatchKey>,
+    pub anchor: Option<usize>,
+    /// Objects changed since the search started, counted once each.
+    pub changed: Vec<(document::Handle, Option<usize>)>,
+    /// One undo step for the whole window.
+    pub undo_pushed: bool,
+    pub notice: Option<crate::ui::window::find_replace::FindNotice>,
+    /// A replacement waiting for an answer about locked layers, a block or an
+    /// external reference.
+    pub run: Option<crate::ui::window::find_replace::ReplaceRun>,
+    /// Handles changed since the last `after_find_changes` sync.
+    pub pending_entities: Vec<document::Handle>,
+    /// Non-xref block definitions whose members changed since last sync.
+    pub pending_blocks: Vec<String>,
+    /// Layers unlocked during replacement whose entities need appearance refresh.
+    pub pending_unlocked_layers: Vec<String>,
+    /// True if any external reference file was rewritten and reloaded.
+    pub pending_xref_reload: bool,
+}
+
+/// One match: where it shows, what kind of text it is and the text.
+#[derive(Clone, Debug)]
+pub(crate) struct FindResult {
+    pub key: FindMatchKey,
+    /// "Model" or the layout's name.
+    pub location: String,
+    pub kind: crate::ui::window::find_replace::FindKind,
+    pub text: String,
+    /// The text's height, for zooming to it (0 for a hyperlink).
+    pub height: f64,
+}
+
+/// Where a match sits: `owner` is the object in its space (the insert for a
+/// text in a block or an external reference), `target` the object holding the
+/// text and `part` which of its texts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FindMatchKey {
+    pub owner: document::Handle,
+    pub target: document::Handle,
+    pub part: FindPart,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FindPart {
+    Text,
+    Attribute(usize),
+    LinkText,
+    LinkUrl,
+    Cell(usize, usize),
 }

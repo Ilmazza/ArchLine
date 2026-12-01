@@ -6,6 +6,7 @@
 //! and providing infinite visual smoothness.
 
 use iced::wgpu;
+pub use crate::entities::circle::ANALYTIC_MAX_RADIUS;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -103,10 +104,6 @@ impl CircleGpu {
         }
     }
 }
-
-/// Largest radius drawn as an analytical quad. Past it the f32 quad
-/// interpolation drifts visibly, so the circle stays on the wire path.
-pub const ANALYTIC_MAX_RADIUS: f64 = 1e6;
 
 /// Build the base and xray circle pipelines.
 pub fn create_pipelines(
@@ -269,7 +266,8 @@ pub fn extract_circle_instance_from_geom_indexed(
     }
 
     let (ch, cl) = split_ds_xyz(center[0], center[1], center[2]);
-    let hw = wire.line_weight_px.max(1.0) * 0.5;
+    // Under half a pixel too, as in `emit_wire_packed` (#3470).
+    let hw = wire.line_weight_px.max(0.0) * 0.5;
     let pat0 = [
         wire.pattern[0],
         wire.pattern[1],
@@ -583,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn test_donut_polyline_tessellates_to_analytical_arcs() {
+    fn donut_polyline_tessellates_to_analytical_arcs() {
         use document::Document;
         let mut doc = Document::new();
         let donut = crate::modules::draw::draw::donut::make_donut(10.0, 20.0, 0.0, 10.0, 30.0);

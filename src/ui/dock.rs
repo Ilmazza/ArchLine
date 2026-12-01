@@ -34,6 +34,9 @@ pub enum DockMsg {
     HoverEnd(PanelId),
     /// Pointer moved while a panel is dragging or resizing.
     DragMove(iced::Point),
+    /// Pointer moved over a pallet in a window of its own while one of its
+    /// column dividers is dragged; the point is in that window's space.
+    DragMoveIn(iced::window::Id, iced::Point),
     /// Pointer released after a drag / resize.
     DragRelease,
     /// A press on `panel`'s strip icon: show its group, and start a possible
@@ -133,8 +136,14 @@ pub enum PanelId {
     PointCloudManager,
     /// Block counts (COUNTLIST).
     Count,
+    /// Gaps, overshoots and undershoots (GEOMETRYCLEANUPOPEN).
+    GeometryCleanup,
+    /// Visibility states of a BricsCAD parametric block (VISIBILITYSTATESPANELOPEN).
+    BricscadVisibility,
     /// The open sheet sets: subsets and sheets.
     SheetSetManager,
+    /// A folder's drawings, to open or insert (FILESPALETTE).
+    Files,
     /// The Layer Manager (LAYERS).
     Layers,
     /// The LAYWALK pallet.
@@ -151,7 +160,7 @@ pub enum PanelId {
 
 impl PanelId {
     /// Every panel, in the order the pallet menu lists them.
-    pub const ALL: [PanelId; 17] = [
+    pub const ALL: [PanelId; 20] = [
         PanelId::Properties,
         PanelId::GraphicAttributes,
         PanelId::BlockPalette,
@@ -163,7 +172,10 @@ impl PanelId {
         PanelId::NodeGraph,
         PanelId::PointCloudManager,
         PanelId::Count,
+        PanelId::GeometryCleanup,
+        PanelId::BricscadVisibility,
         PanelId::SheetSetManager,
+        PanelId::Files,
         PanelId::Layers,
         PanelId::Laywalk,
         PanelId::QuickCalc,
@@ -185,7 +197,10 @@ impl PanelId {
             PanelId::NodeGraph => "Node Graph",
             PanelId::PointCloudManager => "Point Cloud Manager",
             PanelId::Count => "Count",
+            PanelId::GeometryCleanup => "Geometry Cleanup",
+            PanelId::BricscadVisibility => "Visibility States",
             PanelId::SheetSetManager => "Sheet Set Manager",
+            PanelId::Files => "Files",
             PanelId::Layers => "Layer Manager",
             PanelId::Laywalk => "Layer Walk",
             PanelId::QuickCalc => "QuickCalc",
@@ -211,7 +226,10 @@ impl PanelId {
             PanelId::NodeGraph => crate::ui::icons::NODE_GRAPH,
             PanelId::PointCloudManager => include_bytes!("../../assets/icons/pc_attach.svg"),
             PanelId::Count => include_bytes!("../../assets/icons/data_extract.svg"),
+            PanelId::GeometryCleanup => crate::ui::window::geometry_cleanup::ICON,
+            PanelId::BricscadVisibility => include_bytes!("../../assets/icons/ui/eye.svg"),
             PanelId::SheetSetManager => include_bytes!("../../assets/icons/sheetset.svg"),
+            PanelId::Files => crate::ui::icons::FOLDER_TREE,
             PanelId::Layers => include_bytes!("../../assets/icons/layers/panel.svg"),
             PanelId::Laywalk => include_bytes!("../../assets/icons/layers/laywalk.svg"),
             PanelId::QuickCalc => crate::ui::window::quick_calc::ICON,
@@ -235,7 +253,10 @@ impl PanelId {
             PanelId::NodeGraph => 220.0,
             PanelId::PointCloudManager => 280.0,
             PanelId::Count => 280.0,
+            PanelId::GeometryCleanup => 280.0,
+            PanelId::BricscadVisibility => 280.0,
             PanelId::SheetSetManager => 280.0,
+            PanelId::Files => 260.0,
             PanelId::Layers => 560.0,
             PanelId::Laywalk => 420.0,
             PanelId::QuickCalc => 320.0,
@@ -540,6 +561,11 @@ pub struct DockState {
     /// Auto-hide per edge (left, right): the edge shows only its icon strip
     /// until an icon is hovered.
     pub auto_hide: (bool, bool),
+    /// Folded per edge (left, right): a click on the icon of the group an
+    /// edge shows puts its pallets away to the icon strip, and a click on
+    /// any of its icons brings them back. An edge that auto-hides ignores
+    /// it.
+    pub folded: (bool, bool),
     /// Floating panels, back → front.
     pub floating: Vec<FloatPanel>,
     /// Per-panel settings, keyed by `PanelId`: the width a pallet floats at
@@ -547,10 +573,10 @@ pub struct DockState {
     pub panels: BTreeMap<PanelId, DockPanel>,
     /// Desktop: pallets shown in a window of their own, and where that window
     /// was. Out of the layout above while they are here.
-    pub detached: BTreeMap<PanelId, crate::app::tool_windows::WindowPlacement>,
+    pub detached: BTreeMap<PanelId, crate::ui::dock::WindowPlacement>,
     /// Desktop: where each dialog's window of its own last was, by dialog
     /// name.
-    pub tool_windows: BTreeMap<String, crate::app::tool_windows::WindowPlacement>,
+    pub tool_windows: BTreeMap<String, crate::ui::dock::WindowPlacement>,
     /// What the icon strips show per pallet: its icon, its icon and name,
     /// or its name. Older configs stored `strip_labels: bool` (`true` reads
     /// as icons and names).
@@ -608,6 +634,7 @@ impl Default for DockState {
             right: vec![DockGroup::single(PanelId::BlockPalette)],
             shown: (0, 0),
             auto_hide: (false, false),
+            folded: (false, false),
             floating: Vec::new(),
             panels: BTreeMap::new(),
             detached: BTreeMap::new(),
@@ -761,6 +788,26 @@ impl DockState {
         }
     }
 
+    /// Whether `side` is folded to its icon strip.
+    pub fn folded(&self, side: DockSide) -> bool {
+        match side {
+            DockSide::Left => self.folded.0,
+            DockSide::Right => self.folded.1,
+        }
+    }
+
+    /// Fold `side` to its icon strip, or unfold it. Returns whether it
+    /// changed.
+    pub fn set_folded(&mut self, side: DockSide, on: bool) -> bool {
+        let slot = match side {
+            DockSide::Left => &mut self.folded.0,
+            DockSide::Right => &mut self.folded.1,
+        };
+        let changed = *slot != on;
+        *slot = on;
+        changed
+    }
+
     /// Whether `id` auto-hides where it is: by its edge's setting when
     /// docked, by its own when floating.
     pub fn auto_hides(&self, id: PanelId) -> bool {
@@ -778,6 +825,10 @@ impl DockState {
             Some((DockSide::Left, _)) => self.auto_hide.0 = on,
             Some((DockSide::Right, _)) => self.auto_hide.1 = on,
             None => self.set_auto_collapse(id, on),
+        }
+        // Either way the edge is no longer folded.
+        if let Some((side, _)) = self.location(id) {
+            self.set_folded(side, false);
         }
         on
     }
@@ -848,7 +899,7 @@ impl DockState {
 
     /// Take pallet `id` out of the layout into a window of its own at
     /// `placement`. It stays out until it comes back (`detached` cleared).
-    pub fn separate(&mut self, id: PanelId, placement: crate::app::tool_windows::WindowPlacement) {
+    pub fn separate(&mut self, id: PanelId, placement: crate::ui::dock::WindowPlacement) {
         self.detach(id);
         self.detached.insert(id, placement);
     }
@@ -900,6 +951,7 @@ impl DockState {
         let index = index.min(groups.len());
         groups.insert(index, DockGroup::single(id));
         self.show_group(side, index);
+        self.set_folded(side, false);
         *self != before
     }
 
@@ -914,7 +966,7 @@ impl DockState {
         // A pallet alone in its group has nowhere to move within it (and
         // detaching it would remove the group being joined).
         if self.groups(side)[group].panels == [id] {
-            return self.show_group(side, group);
+            return self.show_group(side, group) | self.set_folded(side, false);
         }
         let before = self.clone();
         let mut group = group;
@@ -933,6 +985,7 @@ impl DockState {
         }
         self.groups_mut(side)[group].insert(index, id, weight);
         self.show_group(side, group);
+        self.set_folded(side, false);
         *self != before
     }
 
@@ -960,6 +1013,7 @@ impl DockState {
         let index = index.min(dest.len());
         dest.insert(index, g);
         self.show_group(to, index);
+        self.set_folded(to, false);
         true
     }
 
@@ -1678,9 +1732,43 @@ impl iced::widget::canvas::Program<crate::app::Message> for VerticalLabel {
     }
 }
 
+/// Where a window of its own last was: its position in physical screen
+/// pixels, which mean the same on every screen whatever its scale, and its
+/// size in logical pixels. A NaN position (not placed yet) is written as
+/// `null` and read back as NaN.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WindowPlacement {
+    #[serde(deserialize_with = "nan_when_null")]
+    pub x: f32,
+    #[serde(deserialize_with = "nan_when_null")]
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+pub(crate) fn nan_when_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    use serde::Deserialize;
+    Ok(Option::<f32>::deserialize(d)?.unwrap_or(f32::NAN))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dock tabs of the two palettes show the icon of the command that
+    /// opens them (`modules::registry` tests those icons).
+    #[test]
+    fn palette_tabs_show_the_icon_of_their_command() {
+        use crate::modules::registry::command_icon;
+        assert_eq!(
+            Some(PanelId::AuthoringPalettes.icon()),
+            command_icon("BAUTHORPALETTE")
+        );
+        assert_eq!(
+            Some(PanelId::ToolPalettes.icon()),
+            command_icon("TOOLPALETTES")
+        );
+    }
 
     #[test]
     fn external_references_allows_double_max_width() {

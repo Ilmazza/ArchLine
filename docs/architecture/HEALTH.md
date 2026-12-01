@@ -1,21 +1,24 @@
 # Code health
 
-Open CAD Studio measures its own code health on every release and on every pull request. The results are on the wiki's **Code Health** page; each pull request's checks summary has a **Code health** section. Nothing here blocks a merge. The point is to make each pull request's effect visible, thank the ones that improve things, and give contributors small, concrete cleanups to pick up.
+Open CAD Studio measures its own code health on every release and on every pull request. The results are on the wiki's [Code Health](https://github.com/HakanSeven12/OpenCADStudio/wiki/Code-Health) page; each pull request's checks summary has a **Code health** section. Nothing here blocks a merge. The point is to make each pull request's effect visible, thank the ones that improve things, and give contributors small, concrete cleanups to pick up.
 
 ## Where to see it
 
-- **Code Health wiki page**: the scorecard, the trend over recent releases, thanks to the pull requests that improved a measure, and a list of cleanups anyone can pick up. Rebuilt on every release by `.github/workflows/wiki.yml`.
+- **Code Health wiki page**: the scorecard, the trend over recent releases, what blocks each crate planned in [`TARGET.md`](TARGET.md) (*Crate readiness*), thanks to the pull requests that improved a measure, and a list of cleanups anyone can pick up. Rebuilt on every release by `.github/workflows/wiki.yml`.
 - **Your pull request**: the `health (informational)` job compares your branch with the commit it merges into and lists what got better and what got worse, with the file and line, including the tests you add. If you edit a file that no test runs yet (as of the last release), it says so: a test there counts toward the coverage goal. The lint job lists clippy and rustfmt warnings in the files you touched only, so the list is about your change, not the whole tree.
 
 ## The measures
 
 Goals, baselines and the reason for each measure are in [`health-goals.json`](health-goals.json). Goals are milestones: each count's next milestone is half the previous one, so progress shows release by release. Changing a goal is a reviewed pull request, like changing the layer rules.
 
+The source measures (size, robustness, process-wide state) and coverage read the root package's code: `src/` and each crate of [`TARGET.md`](TARGET.md) that exists under `crates/`, such as `crates/ocs_base`. Code that moves into one of these crates is still counted, so a move does not change a value. The other workspace crates are not counted. The upward dependencies are counted in `src/` only: between crates, Cargo enforces the layers.
+
 ### Structure
 
 - **Upward dependencies**: code that uses a module in a higher layer, counted in files and in module pairs. The layers and how they are counted are in [`RULES.md`](RULES.md).
 - <a id="modules-that-use-each-other"></a>**Modules that use each other**: top-level modules A and B where A uses B and B uses A (any reference, not only upward ones). Such modules can only be changed and understood together.
 - <a id="size"></a>**Files over 3,000 lines** and **functions over 150 lines** (from `fn` to the closing brace, production code only). Large units are hard to review and collect merge conflicts. Generated files (an opening comment that says `Generated` or `@generated`, such as `src/locale_catalog.rs`) are left out of both size measures: their size comes from the generator. **Top-level `Message` variants** counts the variants of the app's message enum.
+- <a id="process-wide-state"></a>**Process-wide mutable statics** and **`thread_local!` blocks**: state held for the whole process or for one thread, in production code. A static counts when its value can change after start: `static mut`, or a type with `Atomic…`, `Mutex`, `RwLock`, `OnceLock`, `OnceCell`, `Cell`, `RefCell`, `UnsafeCell` or `Condvar` in it. A constant table (`static NAMES: &[&str]`) does not count. Each `thread_local!` block counts once; the statics inside it are not counted again. Step 3 of [`TARGET.md`](TARGET.md) moves this state into the session or the app state. The wiki page lists it by module.
 
 ### Robustness
 
@@ -33,7 +36,7 @@ Goals, baselines and the reason for each measure are in [`health-goals.json`](he
 ### Coverage
 
 - <a id="coverage"></a>**Line coverage of the core layers**: the share of production lines in layers 0 to 4 (see [`RULES.md`](RULES.md)) that the test suite runs, measured with `cargo llvm-cov` on each release. The long-term target is 100%; milestones are every 5 points.
-- **What counts:** production lines only. Test files and lines inside `#[cfg(test)]` / `#[cfg(all(test, ...))]` modules are left out (counting them would read about six points high), and so are generated files and the paths listed under `coverage.exclude` in [`health-goals.json`](health-goals.json), each with its reason (today: GPU rendering, which needs a graphics device, and the profiling aid `src/perf.rs`). An exclusion is a folder (it ends with a slash) or one exact file, so a new file is never excluded by accident. The release measurement runs on Linux; code for other platforms is not compiled there and not counted.
+- **What counts:** production lines only. Test files and lines inside `#[cfg(test)]` / `#[cfg(all(test, ...))]` modules are left out (counting them would read about six points high), and so are generated files and the paths listed under `coverage.exclude` in [`health-goals.json`](health-goals.json), each with its reason (today: GPU rendering, which needs a graphics device). An exclusion is a folder (it ends with a slash) or one exact file, so a new file is never excluded by accident. The release measurement runs on Linux; code for other platforms is not compiled there and not counted.
 - **On the wiki page:** coverage per layer, and **Add tests here**: the core files with the most lines no test runs, weighted by how often each changed in the last 28 days, plus the files no test runs at all.
 - Coverage is measured on releases only, because it runs the whole test suite again. Pull requests see the test functions they add instead.
 

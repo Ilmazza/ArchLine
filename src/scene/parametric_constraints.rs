@@ -4,6 +4,7 @@ use super::named_parameters::DrivingValue;
 use document::types::{Handle, Vector3};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+pub(crate) use crate::entities::dimension::{is_dynamic_dimension_layer, DYNAMIC_DIMENSION_LAYER};
 
 /// One endpoint a constraint attaches to: an entity plus which sub-element
 /// of it.
@@ -432,17 +433,6 @@ pub const DYNAMIC_DIMENSION_GLYPH: &str = "\u{1F512}";
 /// The on-screen text height of a dynamic dimension, in pixels.
 pub const DYNAMIC_DIMENSION_TEXT_PX: f32 = 12.0;
 
-/// The layer the reference keeps dynamic dimensions on; an annotational
-/// dimensional constraint sits on an ordinary layer instead.
-pub(crate) const DYNAMIC_DIMENSION_LAYER: &str = "*ADSK_CONSTRAINTS";
-
-/// Whether `layer` holds dynamic dimensions. Drawings from the first
-/// parametric release keep them on `*LayerNameForDynamicConstraint`.
-pub(crate) fn is_dynamic_dimension_layer(layer: &str) -> bool {
-    layer.eq_ignore_ascii_case(DYNAMIC_DIMENSION_LAYER)
-        || layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint")
-}
-
 /// The text a dynamic dimension shows: CONSTRAINTNAMEFORMAT 0 = name,
 /// 1 = value, 2 = name=value, the value with its trailing zeros dropped
 /// (`d9=80`, `d1=111.8034`). A parameter defined by a formula shows the
@@ -668,18 +658,38 @@ fn dynamic_dimension_follow_points(
     if same(current_first, first) && same(current_second, second) {
         return false;
     }
+    // The dimension line keeps its distance from the geometry it measures,
+    // so it travels with the profile instead of staying where it was.
+    let up = glam::DVec3::Z;
+    let definition = to_dvec(definition);
+    let definition = match axis {
+        None => {
+            let normal =
+                |a: Vector3, b: Vector3| up.cross(to_dvec(b) - to_dvec(a)).normalize_or_zero();
+            let offset =
+                (definition - to_dvec(current_first)).dot(normal(current_first, current_second));
+            to_dvec(first) + normal(first, second) * offset
+        }
+        Some(axis) => {
+            let normal = up.cross(axis).normalize_or_zero();
+            let moved = (to_dvec(first) - to_dvec(current_first) + to_dvec(second)
+                - to_dvec(current_second))
+                * 0.5;
+            definition + normal * moved.dot(normal)
+        }
+    };
     let text = dimension.base().user_text.clone();
     let rebuilt = match axis {
-        None => crate::modules::annotate::aligned_dim::aligned_dimension_entity(
+        None => crate::entities::dimension::build::aligned::aligned_dimension_entity(
             to_dvec(first),
             to_dvec(second),
-            to_dvec(definition),
+            definition,
             text,
         ),
-        Some(axis) => crate::modules::annotate::linear_dim::linear_dimension_entity(
+        Some(axis) => crate::entities::dimension::build::linear::linear_dimension_entity(
             to_dvec(first),
             to_dvec(second),
-            to_dvec(definition),
+            definition,
             axis,
             text,
         ),
@@ -770,7 +780,7 @@ fn dynamic_dimension_follow_radial(
             let direction = to_dvec(d.definition_point) - to_dvec(d.angle_vertex);
             let direction = direction.try_normalize().unwrap_or(glam::DVec3::X);
             (
-                crate::modules::annotate::radius_dim::radius_constraint_entity(
+                crate::entities::dimension::build::radial::radius_constraint_entity(
                     center,
                     radius,
                     center + direction * radius.max(1.0e-9),
@@ -783,7 +793,7 @@ fn dynamic_dimension_follow_radial(
             let direction = to_dvec(d.angle_vertex) - to_dvec(d.definition_point);
             let direction = direction.try_normalize().unwrap_or(glam::DVec3::X);
             (
-                crate::modules::annotate::diameter_dim::diameter_constraint_entity(
+                crate::entities::dimension::build::radial::diameter_constraint_entity(
                     center,
                     radius,
                     center + direction * radius.max(1.0e-9),
@@ -847,7 +857,7 @@ fn dynamic_dimension_follow_angle(
             {
                 return false;
             }
-            crate::modules::annotate::angular_dim::angular_two_line_entity(
+            crate::entities::dimension::build::angular::angular_two_line_entity(
                 to_dvec(*a),
                 to_dvec(*b),
                 to_dvec(*c),
@@ -863,7 +873,7 @@ fn dynamic_dimension_follow_angle(
             {
                 return false;
             }
-            crate::modules::annotate::angular_dim::angular_three_point_entity(
+            crate::entities::dimension::build::angular::angular_three_point_entity(
                 to_dvec(*vertex),
                 to_dvec(*first),
                 to_dvec(*second),
@@ -1120,7 +1130,7 @@ pub enum ConstraintKind {
     RigidSet,
 }
 
-pub type ConstraintId = u32;
+pub use crate::entities::object::ConstraintId;
 
 pub(crate) mod distance_direction_type {
     pub const UNDIRECTED: u8 = 0;
@@ -2780,7 +2790,13 @@ impl super::Scene {
     /// overrides are a display matter and stay out of the file, and so does
     /// what resolving an external reference merged in (its geometry, nested
     /// blocks and styles), which the file never stores.
-    pub(crate) fn document_for_save(&self) -> document::Document {
+    ///
+    /// `strip_xrefs` takes out what resolving the external references merged
+    /// in; the file code supplies it (`io::xref::strip_resolved_xref_content`).
+    pub(crate) fn document_for_save_with(
+        &self,
+        strip_xrefs: fn(&mut document::Document),
+    ) -> document::Document {
         use crate::entities::dim_override as ov;
         let mut document = self.document.clone();
         for set in &self.parametric_constraints {
@@ -2802,7 +2818,7 @@ impl super::Scene {
                 }
             }
         }
-        crate::io::xref::strip_resolved_xref_content(&mut document);
+        strip_xrefs(&mut document);
         // Centre marks and centre lines go out in their stored form.
         crate::scene::center_native::export(&mut document);
         crate::entities::field::stamp_save_dates(&mut document);
@@ -2960,6 +2976,15 @@ impl super::Scene {
                     );
                 }
             }
+            // A stored picture was drawn at the size of an earlier view.
+            // Drawn from it, the text would keep that size while the lock
+            // mark is placed for the new one. Only the reference goes: the
+            // next save draws the picture again.
+            if let Some(document::EntityType::Dimension(dimension)) =
+                self.document.get_entity_mut(handle)
+            {
+                dimension.base_mut().block_name.clear();
+            }
             changes.push((handle, super::ChangeKind::Modified));
         }
         // Only the dimensions' look changed: no solve, no associative pass and
@@ -3061,7 +3086,7 @@ impl super::Scene {
         &self,
         scope: ParametricScope,
         handles: &[Handle],
-        settings: &crate::app::settings::AutoConstrainSettings,
+        settings: &crate::scene::auto_constrain::AutoConstrainSettings,
     ) -> Vec<(ConstraintKind, Vec<ParametricRef>)> {
         use ocs_geom::geom2d::{
             infer_constraints_with_settings, Arc, Circle, ConstraintEndpoint, InferenceKind,
@@ -3177,16 +3202,17 @@ impl super::Scene {
             ConstraintEndpoint::Start => 0usize,
             ConstraintEndpoint::End => 1usize,
         };
+        use crate::scene::auto_constrain::AutoConstraintKind as Auto;
         let kind = |kind| match kind {
-            crate::app::settings::AutoConstraintKind::Coincident => InferenceKind::Coincident,
-            crate::app::settings::AutoConstraintKind::Collinear => InferenceKind::Collinear,
-            crate::app::settings::AutoConstraintKind::Parallel => InferenceKind::Parallel,
-            crate::app::settings::AutoConstraintKind::Perpendicular => InferenceKind::Perpendicular,
-            crate::app::settings::AutoConstraintKind::Tangent => InferenceKind::Tangent,
-            crate::app::settings::AutoConstraintKind::Concentric => InferenceKind::Concentric,
-            crate::app::settings::AutoConstraintKind::Horizontal => InferenceKind::Horizontal,
-            crate::app::settings::AutoConstraintKind::Vertical => InferenceKind::Vertical,
-            crate::app::settings::AutoConstraintKind::Equal => InferenceKind::Equal,
+            Auto::Coincident => InferenceKind::Coincident,
+            Auto::Collinear => InferenceKind::Collinear,
+            Auto::Parallel => InferenceKind::Parallel,
+            Auto::Perpendicular => InferenceKind::Perpendicular,
+            Auto::Tangent => InferenceKind::Tangent,
+            Auto::Concentric => InferenceKind::Concentric,
+            Auto::Horizontal => InferenceKind::Horizontal,
+            Auto::Vertical => InferenceKind::Vertical,
+            Auto::Equal => InferenceKind::Equal,
         };
         let inference_settings = InferenceSettings {
             priority: settings
@@ -3867,6 +3893,122 @@ mod tests {
         Handle::new(v)
     }
 
+    /// A dynamic dimension keeps its text at one size on screen: the view's
+    /// zoom rewrites its size overrides. A picture stored for it (creating a
+    /// dimensional constraint and a save both store one) was drawn at the
+    /// earlier size, so it must not draw the dimension after the zoom, or the
+    /// text keeps the old size while the lock mark is placed for the new one.
+    #[test]
+    fn a_zoom_drops_the_picture_of_a_dynamic_dimension() {
+        use crate::entities::dim_override as ov;
+        let mut scene = super::super::Scene::new();
+        let mut line = document::entities::Line::from_points(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(100.0, 0.0, 0.0),
+        );
+        line.common.handle = h(1);
+        scene
+            .document
+            .add_entity(document::EntityType::Line(line))
+            .unwrap();
+        let dimension = crate::entities::dimension::build::linear::linear_dimension_entity(
+            glam::DVec3::new(0.0, 0.0, 0.0),
+            glam::DVec3::new(100.0, 0.0, 0.0),
+            glam::DVec3::new(50.0, 20.0, 0.0),
+            glam::DVec3::X,
+            None,
+        );
+        let mut dimension = match dimension {
+            document::EntityType::Dimension(dimension) => dimension,
+            _ => panic!("the builder must return a dimension"),
+        };
+        dimension.base_mut().common.handle = h(2);
+        dimension.base_mut().common.layer = DYNAMIC_DIMENSION_LAYER.to_string();
+        scene
+            .document
+            .add_entity(document::EntityType::Dimension(dimension))
+            .unwrap();
+        let set = scene.parametric_constraint_set_mut(ParametricScope::ModelSpace);
+        let id = set.add(
+            ConstraintKind::DistanceX,
+            vec![ParametricRef::point(h(1), 0), ParametricRef::point(h(1), 1)],
+            Some(DrivingValue::Named("d1".to_string())),
+        );
+        set.dimensions.insert(id, h(2));
+        scene.refresh_dynamic_dimension_texts();
+
+        // (override scale, drawn from a picture, the picture's text height)
+        let state = |scene: &super::super::Scene| {
+            let entity = scene.document.get_entity(h(2)).expect("the dimension");
+            let base = crate::entities::dimension::as_dimension(entity)
+                .expect("a dimension")
+                .base();
+            let scale = ov::real(&base.common.extended_data, ov::DIMSCALE).expect("a scale");
+            let from_picture =
+                crate::entities::block_ref::entity_render_block_uses(&scene.document, entity, 1.0)
+                    .iter()
+                    .any(|block_use| block_use.active);
+            let picture_text = scene
+                .document
+                .block_records
+                .get(base.block_name.trim())
+                .and_then(|record| {
+                    record.entity_handles.iter().find_map(|handle| {
+                        match scene.document.get_entity(*handle) {
+                            Some(document::EntityType::Text(text)) => Some(text.height),
+                            Some(document::EntityType::MText(text)) => Some(text.height),
+                            _ => None,
+                        }
+                    })
+                });
+            (scale, from_picture, picture_text)
+        };
+        let zoom = |scene: &mut super::super::Scene, world_per_pixel: f32| {
+            scene.last_world_per_pixel.set(world_per_pixel);
+            scene.camera_generation += 1;
+            scene.refresh_dynamic_dimension_scales(false);
+        };
+
+        zoom(&mut scene, 0.1);
+        crate::scene::explode::bake_dimension_blocks(&mut scene.document);
+        let (scale, from_picture, picture_text) = state(&scene);
+        assert!(from_picture, "a stored picture draws the dimension");
+        let picture_text = picture_text.expect("the picture holds the text");
+        // 12 px at 0.1 units per pixel.
+        assert!(
+            (picture_text - 1.2).abs() < 1e-6,
+            "picture text {picture_text}"
+        );
+
+        // The same view again: nothing changed, the picture stays.
+        zoom(&mut scene, 0.1);
+        let (same_scale, from_picture, _) = state(&scene);
+        assert!((same_scale - scale).abs() < 1e-9);
+        assert!(from_picture, "an unchanged view keeps the picture");
+
+        // Zoomed out five times: the override follows, the picture does not.
+        zoom(&mut scene, 0.5);
+        let (zoomed_scale, from_picture, _) = state(&scene);
+        assert!(
+            (zoomed_scale / scale - 5.0).abs() < 1e-6,
+            "scale {scale} -> {zoomed_scale}"
+        );
+        assert!(
+            !from_picture,
+            "the picture drawn for the earlier view must not draw the dimension"
+        );
+
+        // A picture stored now is drawn at the size of this view.
+        crate::scene::explode::bake_dimension_blocks(&mut scene.document);
+        let (_, from_picture, picture_text) = state(&scene);
+        assert!(from_picture);
+        let picture_text = picture_text.expect("the picture holds the text");
+        assert!(
+            (picture_text - 6.0).abs() < 1e-5,
+            "picture text {picture_text}"
+        );
+    }
+
     /// The label a dynamic constraint shows is this function's output, and
     /// nothing else in the suite reads it: pin every form the name-format
     /// variable and the constraint's own state can select.
@@ -3951,7 +4093,7 @@ mod tests {
             .document
             .add_entity(document::EntityType::Line(line))
             .unwrap();
-        let dimension = crate::modules::annotate::linear_dim::linear_dimension_entity(
+        let dimension = crate::entities::dimension::build::linear::linear_dimension_entity(
             glam::DVec3::new(700.0, 200.0, 0.0),
             glam::DVec3::new(740.0, 240.0, 0.0),
             glam::DVec3::new(740.0, 260.0, 0.0),
@@ -4674,7 +4816,7 @@ mod tests {
         let inferred = scene.inferred_parametric_constraints(
             ParametricScope::ModelSpace,
             &[first, second],
-            &crate::app::settings::AutoConstrainSettings::default(),
+            &crate::scene::auto_constrain::AutoConstrainSettings::default(),
         );
 
         assert!(!inferred.iter().any(|(kind, refs)| {

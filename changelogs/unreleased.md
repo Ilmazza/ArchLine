@@ -1,3 +1,3 @@
-# OpenCADStudio - Unreleased (2026-11-22 to Present)
+# OpenCADStudio - Unreleased (2026-11-29 to Present)
 
 > **Summary:** Nothing yet.

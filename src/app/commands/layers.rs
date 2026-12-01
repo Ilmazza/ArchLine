@@ -219,8 +219,20 @@ impl OpenCADStudio {
                 self.command_line.push_info(&c.prompt());
                 self.tabs[i].active_cmd = Some(Box::new(c));
             }
+            // `DWGUNITS <unit>` asks whether to scale the objects;
+            // `DWGUNITS <unit> Yes|No` answers it.
             cmd if cmd.starts_with("DWGUNITS ") => {
-                return Some(self.convert_drawing_units(cmd.trim_start_matches("DWGUNITS").trim()));
+                let args: Vec<&str> = cmd["DWGUNITS".len()..].split_whitespace().collect();
+                match args.as_slice() {
+                    [unit] => self.ask_drawing_units_scale(unit),
+                    [unit, answer] => {
+                        let scale = !answer.to_ascii_uppercase().starts_with('N');
+                        return Some(self.convert_drawing_units(unit, scale));
+                    }
+                    _ => self.command_line.push_error(
+                        crate::t!("DWGUNITS: usage DWGUNITS <unit> [Yes|No].").as_ref(),
+                    ),
+                }
             }
 
             // LAYTRANS — translate this drawing's layers onto a set taken from
@@ -1769,7 +1781,32 @@ impl OpenCADStudio {
     /// makes this different from picking a unit off the status bar. Unitless
     /// measures nothing, so a drawing coming from or going to it is relabelled
     /// and left alone.
-    pub(in crate::app) fn convert_drawing_units(&mut self, name: &str) -> Task<Message> {
+    /// Ask whether DWGUNITS scales the objects to `name`. A change that has
+    /// nothing to scale (the same unit, or unitless) needs no answer.
+    fn ask_drawing_units_scale(&mut self, name: &str) {
+        use crate::modules::draw::units;
+        let i = self.active_tab;
+        let from = self.tabs[i].scene.document.header.insertion_units;
+        let scales = units::code_for_keyword(name).is_some_and(|to| {
+            to != from
+                && units::conversion_factor(from, to).is_some_and(|f| (f - 1.0).abs() > 1e-12)
+        });
+        if !scales {
+            let _ = self.convert_drawing_units(name, true);
+            return;
+        }
+        let c = DrawingUnitsScaleCommand {
+            unit: name.to_string(),
+        };
+        self.command_line.push_info(&c.prompt());
+        self.tabs[i].active_cmd = Some(Box::new(c));
+    }
+
+    pub(in crate::app) fn convert_drawing_units(
+        &mut self,
+        name: &str,
+        scale: bool,
+    ) -> Task<Message> {
         use crate::command::EntityTransform;
         use crate::modules::draw::units;
 
@@ -1793,6 +1830,13 @@ impl OpenCADStudio {
 
         let factor = units::conversion_factor(from, to).filter(|f| (f - 1.0).abs() > 1e-12);
         let (from_label, to_label) = (units::label(from), units::label(to));
+        if !scale && factor.is_some() {
+            self.tabs[i].dirty = true;
+            self.command_line.push_output(
+                crate::tf!("DWGUNITS: now {to_label}. The objects were not scaled.").as_ref(),
+            );
+            return Task::none();
+        }
         let Some(factor) = factor else {
             self.tabs[i].dirty = true;
             self.command_line.push_output(
@@ -2235,15 +2279,27 @@ impl OpenCADStudio {
         use document::objects::{KnownXRecordKind as Kind, XRecordValue as Value};
         use document::EntityType;
         let scene = &mut self.tabs[i].scene;
-        let viewport = scene.active_viewport.filter(|handle| {
-            scene.current_layout != "Model"
-                && matches!(
-                    scene.document.get_entity(*handle),
-                    Some(EntityType::Viewport(_))
-                )
-        });
+        // The active viewport, or else the viewports selected on the sheet:
+        // a state picked with a viewport selected drives that viewport (#3673).
+        let viewports: Vec<document::Handle> = if scene.current_layout == "Model" {
+            Vec::new()
+        } else if let Some(active) = scene.active_viewport.filter(|handle| {
+            matches!(
+                scene.document.get_entity(*handle),
+                Some(EntityType::Viewport(_))
+            )
+        }) {
+            vec![active]
+        } else {
+            scene
+                .selected_entities()
+                .into_iter()
+                .filter(|(_, entity)| matches!(entity, EntityType::Viewport(_)))
+                .map(|(handle, _)| handle)
+                .collect()
+        };
         let document = &mut scene.document;
-        let Some(viewport) = viewport else {
+        if viewports.is_empty() {
             let Some(mask) = only else {
                 return document.restore_layer_state(name).unwrap_or(0);
             };
@@ -2312,109 +2368,115 @@ impl OpenCADStudio {
                 }
             }
             return restored;
-        };
+        }
         let Some(state) = document.layer_state(name) else {
             return 0;
         };
         let mask = only.unwrap_or(state.mask);
         let mut restored = 0;
-        let (mut freeze, mut thaw) = (Vec::new(), Vec::new());
-        for saved in &state.layers {
-            let found = document
-                .layers
-                .iter()
-                .find(|layer| !saved.layer_handle.is_null() && layer.handle == saved.layer_handle)
-                .or_else(|| document.layers.get(&saved.layer_name))
-                .map(|layer| layer.name.clone());
-            let Some(layer_name) = found else {
-                continue;
-            };
-            let line_type_handle = document
-                .line_types
-                .iter()
-                .find(|line_type| line_type.name.eq_ignore_ascii_case(&saved.line_type))
-                .map(|line_type| line_type.handle);
-            let Some(layer) = document.layers.get_mut(&layer_name) else {
-                continue;
-            };
-            restored += 1;
-            if mask.contains(Mask::LOCKED) {
-                layer.flags.locked = saved.locked;
+        for &viewport in &viewports {
+            restored = 0;
+            let (mut freeze, mut thaw) = (Vec::new(), Vec::new());
+            for saved in &state.layers {
+                let found = document
+                    .layers
+                    .iter()
+                    .find(|layer| {
+                        !saved.layer_handle.is_null() && layer.handle == saved.layer_handle
+                    })
+                    .or_else(|| document.layers.get(&saved.layer_name))
+                    .map(|layer| layer.name.clone());
+                let Some(layer_name) = found else {
+                    continue;
+                };
+                let line_type_handle = document
+                    .line_types
+                    .iter()
+                    .find(|line_type| line_type.name.eq_ignore_ascii_case(&saved.line_type))
+                    .map(|line_type| line_type.handle);
+                let Some(layer) = document.layers.get_mut(&layer_name) else {
+                    continue;
+                };
+                restored += 1;
+                if mask.contains(Mask::LOCKED) {
+                    layer.flags.locked = saved.locked;
+                }
+                if mask.contains(Mask::PLOT) {
+                    layer.is_plottable = saved.plottable;
+                }
+                if mask.contains(Mask::NEW_VIEWPORT) {
+                    layer.flags.frozen_in_new_viewport = saved.new_viewport_frozen;
+                }
+                let layer = layer.clone();
+                // On / off has no per-viewport form; a layer the state turns off
+                // is frozen in this viewport instead, so other viewports keep
+                // their own visibility.
+                let (by_freeze, by_off) = (mask.contains(Mask::FROZEN), mask.contains(Mask::ON));
+                if by_freeze || by_off {
+                    let hidden = (by_freeze && saved.frozen) || (by_off && saved.off);
+                    if hidden { &mut freeze } else { &mut thaw }.push(layer.handle);
+                }
+                // (kind, saved value, whether it differs from the layer's own)
+                let mut overrides: Vec<(Kind, Option<Value>, bool)> = Vec::new();
+                if mask.contains(Mask::COLOR) {
+                    let packed =
+                        crate::scene::view::render::pack_layer_override_color(&saved.color);
+                    overrides.push((
+                        Kind::LayerViewportColorOverride,
+                        packed.map(Value::Int32),
+                        saved.color != layer.color,
+                    ));
+                }
+                if mask.contains(Mask::LINE_TYPE) {
+                    overrides.push((
+                        Kind::LayerViewportLinetypeOverride,
+                        line_type_handle.map(Value::Handle),
+                        !saved.line_type.eq_ignore_ascii_case(&layer.line_type),
+                    ));
+                }
+                if mask.contains(Mask::LINE_WEIGHT) {
+                    overrides.push((
+                        Kind::LayerViewportLineweightOverride,
+                        Some(Value::Int32(saved.line_weight.value() as i32)),
+                        saved.line_weight != layer.line_weight,
+                    ));
+                }
+                if let (true, Some(transparency)) =
+                    (mask.contains(Mask::TRANSPARENCY), saved.transparency)
+                {
+                    // The opacity byte under the "by alpha" method, as the format packs it.
+                    let packed = 0x0200_0000u32 | (255 - transparency.alpha()) as u32;
+                    overrides.push((
+                        Kind::LayerViewportAlphaOverride,
+                        Some(Value::Int32(packed as i32)),
+                        transparency != layer.transparency,
+                    ));
+                }
+                // An override is written where the state differs from the layer,
+                // and where one already exists for this viewport, so it cannot
+                // keep an older value.
+                let overrides: Vec<(Kind, Value)> = overrides
+                    .into_iter()
+                    .filter_map(|(kind, value, differs)| {
+                        let existing = document
+                            .layer_viewport_overrides(layer.handle, kind)
+                            .iter()
+                            .any(|(handle, _)| *handle == viewport);
+                        value
+                            .filter(|_| differs || existing)
+                            .map(|value| (kind, value))
+                    })
+                    .collect();
+                for (kind, value) in overrides {
+                    document.set_layer_viewport_override(layer.handle, kind, viewport, value);
+                }
             }
-            if mask.contains(Mask::PLOT) {
-                layer.is_plottable = saved.plottable;
-            }
-            if mask.contains(Mask::NEW_VIEWPORT) {
-                layer.flags.frozen_in_new_viewport = saved.new_viewport_frozen;
-            }
-            let layer = layer.clone();
-            // On / off has no per-viewport form; a layer the state turns off
-            // is frozen in this viewport instead, so other viewports keep
-            // their own visibility.
-            let (by_freeze, by_off) = (mask.contains(Mask::FROZEN), mask.contains(Mask::ON));
-            if by_freeze || by_off {
-                let hidden = (by_freeze && saved.frozen) || (by_off && saved.off);
-                if hidden { &mut freeze } else { &mut thaw }.push(layer.handle);
-            }
-            // (kind, saved value, whether it differs from the layer's own)
-            let mut overrides: Vec<(Kind, Option<Value>, bool)> = Vec::new();
-            if mask.contains(Mask::COLOR) {
-                let packed = crate::scene::view::render::pack_layer_override_color(&saved.color);
-                overrides.push((
-                    Kind::LayerViewportColorOverride,
-                    packed.map(Value::Int32),
-                    saved.color != layer.color,
-                ));
-            }
-            if mask.contains(Mask::LINE_TYPE) {
-                overrides.push((
-                    Kind::LayerViewportLinetypeOverride,
-                    line_type_handle.map(Value::Handle),
-                    !saved.line_type.eq_ignore_ascii_case(&layer.line_type),
-                ));
-            }
-            if mask.contains(Mask::LINE_WEIGHT) {
-                overrides.push((
-                    Kind::LayerViewportLineweightOverride,
-                    Some(Value::Int32(saved.line_weight.value() as i32)),
-                    saved.line_weight != layer.line_weight,
-                ));
-            }
-            if let (true, Some(transparency)) =
-                (mask.contains(Mask::TRANSPARENCY), saved.transparency)
-            {
-                // The opacity byte under the "by alpha" method, as the format packs it.
-                let packed = 0x0200_0000u32 | (255 - transparency.alpha()) as u32;
-                overrides.push((
-                    Kind::LayerViewportAlphaOverride,
-                    Some(Value::Int32(packed as i32)),
-                    transparency != layer.transparency,
-                ));
-            }
-            // An override is written where the state differs from the layer,
-            // and where one already exists for this viewport, so it cannot
-            // keep an older value.
-            let overrides: Vec<(Kind, Value)> = overrides
-                .into_iter()
-                .filter_map(|(kind, value, differs)| {
-                    let existing = document
-                        .layer_viewport_overrides(layer.handle, kind)
-                        .iter()
-                        .any(|(handle, _)| *handle == viewport);
-                    value
-                        .filter(|_| differs || existing)
-                        .map(|value| (kind, value))
-                })
-                .collect();
-            for (kind, value) in overrides {
-                document.set_layer_viewport_override(layer.handle, kind, viewport, value);
-            }
-        }
-        if let Some(EntityType::Viewport(vp)) = document.get_entity_mut(viewport) {
-            vp.frozen_layers.retain(|handle| !thaw.contains(handle));
-            for handle in freeze {
-                if !vp.frozen_layers.contains(&handle) {
-                    vp.frozen_layers.push(handle);
+            if let Some(EntityType::Viewport(vp)) = document.get_entity_mut(viewport) {
+                vp.frozen_layers.retain(|handle| !thaw.contains(handle));
+                for handle in freeze {
+                    if !vp.frozen_layers.contains(&handle) {
+                        vp.frozen_layers.push(handle);
+                    }
                 }
             }
         }
@@ -2925,3 +2987,58 @@ impl OpenCADStudio {
 #[cfg(test)]
 #[path = "laymrg_tests.rs"]
 mod laymrg_tests;
+
+use crate::command::CmdResult;
+
+/// DWGUNITS' second step: scale the objects to the new unit, or only
+/// change the unit. Dispatches `DWGUNITS <unit> Yes|No`; Enter is Yes.
+struct DrawingUnitsScaleCommand {
+    unit: String,
+}
+
+impl DrawingUnitsScaleCommand {
+    fn answer(&self, scale: bool) -> CmdResult {
+        let answer = if scale { "Yes" } else { "No" };
+        CmdResult::Dispatch(format!("DWGUNITS {} {answer}", self.unit))
+    }
+}
+
+impl crate::command::CadCommand for DrawingUnitsScaleCommand {
+    fn name(&self) -> &'static str {
+        "DWGUNITS"
+    }
+
+    fn prompt(&self) -> String {
+        crate::t!("DWGUNITS  Scale objects in the current drawing to the new unit? <Yes>:")
+            .into_owned()
+    }
+
+    fn options(&self) -> Vec<crate::command::CmdOption> {
+        vec![
+            crate::command::CmdOption::new("Yes", "YES"),
+            crate::command::CmdOption::new("No", "NO"),
+        ]
+    }
+
+    fn wants_text_input(&self) -> bool {
+        true
+    }
+
+    fn on_text_input(&mut self, text: &str) -> Option<CmdResult> {
+        let t = text.trim().trim_start_matches('_').to_ascii_uppercase();
+        match t.as_str() {
+            "" => None,
+            "Y" | "YES" => Some(self.answer(true)),
+            "N" | "NO" => Some(self.answer(false)),
+            _ => Some(CmdResult::NeedPoint),
+        }
+    }
+
+    fn on_point(&mut self, _pt: glam::DVec3) -> CmdResult {
+        CmdResult::NeedPoint
+    }
+
+    fn on_enter(&mut self) -> CmdResult {
+        self.answer(true)
+    }
+}

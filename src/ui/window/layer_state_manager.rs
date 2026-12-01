@@ -1,11 +1,15 @@
 //! Layer State Manager — native DWG/DXF named layer-state UI.
 
-use crate::app::{LayerStateLayerFlag, LayerStateProperty, Message};
+use crate::app::Message;
+
+use crate::ui::messages::LayerStateLayerFlag;
+
+use crate::ui::messages::LayerStateProperty;
 use crate::t;
-use crate::ui::properties::{lw_options, LwItem};
-use crate::ui::style::form::{hdivider, LABEL_WIDTH};
+use crate::ui::properties::{LwItem, lw_options};
+use crate::ui::style::form::{LABEL_WIDTH, hdivider};
 use document::{LayerState, LayerStateMask};
-use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input, Space};
+use iced::widget::{Space, button, checkbox, column, container, row, scrollable, text, text_input};
 use iced::{Background, Border, Element, Fill, Length, Theme};
 use std::borrow::Cow;
 use std::fmt;
@@ -426,7 +430,7 @@ fn editor_layer_row<'a>(
         },
         move |color| Message::LayerStateEditorLayerColor(index, color),
         Message::LayerStateEditorLayerColorToggle(index),
-        Message::OpenColorWindow(crate::app::ColorPickTarget::LayerState(index), layer.color),
+        Message::OpenColorWindow(crate::ui::messages::ColorPickTarget::LayerState(index), layer.color),
     );
 
     container(

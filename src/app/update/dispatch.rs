@@ -210,6 +210,10 @@ impl OpenCADStudio {
                 self.control_screenshot(path, screenshot);
                 Task::none()
             }
+            Message::ControlOffscreenCaptureDone(result) => {
+                self.control_offscreen_capture_done(result);
+                Task::none()
+            }
             Message::ControlCaptureFrame { redrew } => self.on_control_capture_frame(redrew),
             Message::Graph(message) => self.on_graph(message),
             Message::GraphFileRead(read) => self.finish_graph_file_read(*read),
@@ -230,7 +234,7 @@ impl OpenCADStudio {
                 for line in add_line.lines().chain(config.lines()) {
                     self.command_line.push_info(line);
                 }
-                iced::clipboard::write(config).discard()
+                crate::sys::clipboard_write(config)
             }
             // Drain plugin-to-host requests that arrived outside of a host call.
             // This runs on a periodic timer so long-lived plugin sessions such
@@ -435,7 +439,7 @@ impl OpenCADStudio {
                         recovery_read_stats: None,
                         recovery_bytes: None,
                     });
-                    Task::perform(crate::io::open_recent_web(path, state), move |outcome| {
+                    Task::perform(crate::loader::open_recent_web(path, state), move |outcome| {
                         Message::WebFileOpened(open_id, outcome)
                     })
                 }
@@ -656,6 +660,11 @@ impl OpenCADStudio {
                 Task::none()
             }
 
+            Message::RecentTogglePin(path) => {
+                self.toggle_recent_pin(&path);
+                Task::none()
+            }
+
             Message::SetRecentLimit(limit) => {
                 self.set_recent_limit(limit);
                 // Resync the input box to the clamped, applied value.
@@ -724,7 +733,7 @@ impl OpenCADStudio {
                 Task::batch([
                     sdi_close,
                     Task::perform(
-                        crate::io::open_path_with_phase(path, progress, model_bg),
+                        crate::loader::open_path_with_phase(path, progress, model_bg),
                         move |result| Message::FileOpened(open_id, result),
                     ),
                 ])
@@ -792,7 +801,7 @@ impl OpenCADStudio {
                     recovery_bytes: None,
                 });
                 Task::perform(
-                    crate::io::web_drop::open_dropped(name, bytes, state),
+                    crate::loader::open_dropped(name, bytes, state),
                     move |outcome| Message::WebFileOpened(open_id, outcome),
                 )
             }
@@ -974,7 +983,7 @@ impl OpenCADStudio {
                         e.message,
                         total_ms,
                     );
-                    report.persist();
+                    report.persist(&crate::BUILD_INFO);
                     self.recovery_report = Some(report);
                     // The report modal holds the open queue; an automation
                     // client already has the error and must be able to open
@@ -1182,7 +1191,7 @@ impl OpenCADStudio {
                         }
                         self.missing_fonts_path = None;
                         self.close_active_modal();
-                        self.command_line.push_error(crate::t!(
+                        self.command_line.push_warning(crate::t!(
                             "None of the requested fonts are available from the selected source. Substitute fonts remain active; this notice will not repeat during this session."
                         ).as_ref());
                     }
@@ -1325,11 +1334,12 @@ impl OpenCADStudio {
                             let handle = crate::sys::file_dialog()
                                 .set_title(crate::t!("Select External Reference File").as_ref())
                                 .add_filter(
-                                    crate::t!("CAD Files").as_ref(),
-                                    &["dwg", "dxf", "bak", "DWG", "DXF", "BAK"],
+                                    crate::tr!("ifc2plan", "reference-files"),
+                                    &["dwg", "dxf", "bak", "ifc", "DWG", "DXF", "BAK", "IFC"],
                                 )
                                 .add_filter(crate::t!("DWG Files").as_ref(), &["dwg", "DWG"])
                                 .add_filter(crate::t!("DXF Files").as_ref(), &["dxf", "DXF"])
+                                .add_filter("IFC (*.ifc)", &["ifc", "IFC"])
                                 .add_filter(crate::t!("Backup Files").as_ref(), &["bak", "BAK"])
                                 .pick_file()
                                 .await;
@@ -1360,6 +1370,12 @@ impl OpenCADStudio {
             }
 
             Message::WblockSave(block_name) => {
+                if self.read_only {
+                    self.command_line.push_error(
+                        crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+                    );
+                    return Task::none();
+                }
                 let name = block_name.clone();
                 let title = if block_name == "-" {
                     crate::t!("Create Drawing File").into_owned()
@@ -1372,6 +1388,7 @@ impl OpenCADStudio {
                             .set_title(&title)
                             .set_file_name("block.dwg")
                             .add_filter(crate::t!("DWG Files").as_ref(), &["dwg"])
+                            .add_filter(crate::t!("DXF Files").as_ref(), &["dxf"])
                             .save_file()
                             .await
                             .map(|h| crate::sys::handle_path(&h));
@@ -1543,7 +1560,25 @@ impl OpenCADStudio {
                 self.on_attout_save(text, path);
                 Task::none()
             }
+            Message::AlignmentPointFilePicked(None) => Task::none(),
+            Message::AlignmentPointFilePicked(Some(text)) => {
+                use crate::command::CadCommand;
+                let i = self.active_tab;
+                let c = crate::modules::civil::point_alignment::AlignmentPointCommand::import(text);
+                if let Some(menu) = c.intro() {
+                    self.command_line.push_output(&menu);
+                }
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+                Task::none()
+            }
             Message::AttOutSave(_, None) | Message::AttInPicked(None) => Task::none(),
+            Message::TableCellsPaste(text) => {
+                if let Some(text) = text {
+                    self.paste_into_table_cells(&text);
+                }
+                Task::none()
+            }
             Message::AttInPicked(Some(text)) => {
                 self.on_attin_text(text);
                 Task::none()
@@ -1726,6 +1761,7 @@ impl OpenCADStudio {
                     crate::sys::file_dialog()
                         .set_title(crate::t!("Import OBJ Mesh").as_ref())
                         .add_filter(crate::t!("Wavefront OBJ").as_ref(), &["obj", "OBJ"])
+                        .add_filter("glTF", &["gltf", "glb", "GLTF", "GLB"])
                         .add_filter(crate::t!("All Files").as_ref(), &["*"])
                         .pick_file()
                         .await
@@ -1746,12 +1782,13 @@ impl OpenCADStudio {
                         let handle = crate::sys::file_dialog()
                             .set_title(crate::t!("Import OBJ Mesh").as_ref())
                             .add_filter(crate::t!("Wavefront OBJ").as_ref(), &["obj", "OBJ"])
+                        .add_filter("glTF", &["gltf", "glb", "GLTF", "GLB"])
                             .add_filter(crate::t!("All Files").as_ref(), &["*"])
                             .pick_file()
                             .await?;
                         let path = crate::sys::handle_path(&handle);
                         let bytes = handle.read().await;
-                        let result = crate::io::obj::parse_obj(&String::from_utf8_lossy(&bytes))
+                        let result = crate::io::obj::parse_mesh_file(&path, &bytes, None, None)
                             .ok_or_else(|| "no usable geometry in file".to_string());
                         Some((tab_id, path, result))
                     },
@@ -1943,12 +1980,18 @@ impl OpenCADStudio {
             Message::DimInspect(message) => self.update_dim_inspect(message),
             Message::TableCellDialog(message) => self.update_table_cell_dialog(message),
             Message::AnnoScalePrompt(message) => self.on_anno_scale_prompt(message),
+            Message::SurfaceList(message) => self.on_surface_list(message),
+            Message::PointGroup(message) => self.on_point_group(message),
+            Message::PointTool(message) => self.on_point_tool(message),
             Message::MTextDialog(message) => self.on_mtext_dialog(message),
             Message::HyperlinkDialog(message) => self.update_hyperlink_dialog(message),
             Message::Spell(message) => self.update_spell(message),
             Message::PdfShxDialog(message) => self.update_pdf_shx_dialog(message),
             Message::PcManager(message) => self.update_pc_manager(message),
             Message::Count(message) => self.on_count(message),
+            Message::GeometryCleanup(message) => self.on_geometry_cleanup(message),
+            Message::BricscadVisibility(message) => self.on_bricscad_visibility(message),
+            Message::FilesPalette(message) => self.on_files_palette(message),
             Message::Laywalk(message) => self.on_layer_walk(message),
             Message::QuickCalc(message) => self.on_quick_calc(message),
             Message::Assistant(message) => self.on_assistant(message),
@@ -2076,6 +2119,10 @@ impl OpenCADStudio {
                 follow.map_or_else(Task::none, Task::done)
             }
 
+            Message::PointsMenu(msg) => {
+                self.points_menu.update(msg);
+                Task::none()
+            }
             Message::RibbonToolClick { tool_id, event } => {
                 // A tool clicked in a minimized ribbon's popup closes it.
                 self.ribbon.close_popup();
@@ -2088,18 +2135,165 @@ impl OpenCADStudio {
                     // the command line would upper-case the whole string and
                     // mangle case-sensitive paths on Linux/macOS.
                     let line = format!("{} {}", command, path.to_string_lossy());
-                    let i = self.active_tab;
-                    if !crate::plugin::try_dispatch(self, i, &line) {
-                        self.command_line
-                            .push_error(crate::tf!("No plugin handled: {command}").as_ref());
+                    if let Some(task) = self.defer_plugin_line(&line, || {
+                        crate::app::plugin_frame::Resume::Direct(line.clone())
+                    }) {
+                        return task;
                     }
+                    return self.dispatch_plugin_answer(&line, false);
+                }
+                Task::none()
+            }
+
+            Message::PanelSurfacePointer {
+                owner,
+                panel,
+                pointer,
+                element,
+                pos,
+            } => {
+                // The router owns the semantics (click vs drag, coalescing,
+                // settle/cancel). Delivery is owner-targeted and
+                // best-effort — the same law as every v4 notification.
+                // Desktop-only: the web runtime has no plugin host, so its
+                // routed events simply die here (honest no-op — the paired
+                // stub convention; no scene surface can exist on web).
+                let routed =
+                    self.panel_event_router
+                        .on_pointer(&panel, pointer, element, pos);
+                #[cfg(not(target_arch = "wasm32"))]
+                for ev in routed {
+                    crate::plugin::v4_support::publish_surface_event_to_plugin(
+                        &owner, ev.panel_id, ev.sequence, ev.event,
+                    );
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = (owner, routed);
+                Task::none()
+            }
+
+            Message::PanelWidgetNodeActivated {
+                owner,
+                panel,
+                node,
+            } => {
+                // Activation is the one widget gesture the plugin needs:
+                // best-effort, owner-targeted, sequence-identified.
+                let routed = self.panel_event_router.on_node_activated(&panel, node);
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::plugin::v4_support::publish_surface_event_to_plugin(
+                    &owner, routed.panel_id, routed.sequence, routed.event,
+                );
+                #[cfg(target_arch = "wasm32")]
+                let _ = (owner, routed);
+                Task::none()
+            }
+            Message::PanelWidgetExpandToggled {
+                owner,
+                panel,
+                node,
+            } => {
+                // Host-local toggle; ONLY expanding an `Unloaded` row
+                // notifies the plugin — it is the data source for those
+                // children (lazy expansion, finding F4).
+                let children = self
+                    .panel_surfaces
+                    .widget(&owner, &panel)
+                    .and_then(|surface| surface.rows.get(&node))
+                    .map(|row| row.children.clone());
+                let ui = self.panel_widget_ui.entry(panel.clone()).or_default();
+                let notify = match children.as_ref() {
+                    Some(children) => ui.toggle_expanded(node, children),
+                    None => false,
+                };
+                if notify {
+                    let routed = self.panel_event_router.on_node_expanded(&panel, node);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    crate::plugin::v4_support::publish_surface_event_to_plugin(
+                        &owner, routed.panel_id, routed.sequence, routed.event,
+                    );
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = routed;
+                }
+                Task::none()
+            }
+
+            Message::PanelTableCellDraft {
+                owner,
+                panel,
+                row,
+                column,
+                text,
+            } => {
+                // Host-local draft state; the stored table is untouched.
+                self.panel_table_ui
+                    .entry(panel.clone())
+                    .or_default()
+                    .set_draft(row, column, text);
+                let _ = owner;
+                Task::none()
+            }
+            Message::PanelTableCellSelected { owner, panel, row, column } => {
+                self.panel_table_ui
+                    .entry(panel.clone())
+                    .or_default()
+                    .select((row, column));
+                let _ = owner;
+                Task::none()
+            }
+            Message::PanelTableCellCommitted {
+                owner,
+                panel,
+                row,
+                column,
+            } => {
+                // Typed-commit rule: the edited value takes the existing
+                // cell's type; a failed parse keeps the draft. A commit
+                // notifies the plugin (best-effort, owner-targeted) — the
+                // plugin stays the data authority and canonicalizes with
+                // its own table patch.
+                let stored = self
+                    .panel_surfaces
+                    .table(&owner, &panel)
+                    .and_then(|surface| {
+                        let index = surface.columns.iter().position(|c| c.id == column)?;
+                        surface
+                            .rows
+                            .get(&row)
+                            .and_then(|cells| cells.get(index))
+                            .cloned()
+                    });
+                let value = self
+                    .panel_table_ui
+                    .entry(panel.clone())
+                    .or_default()
+                    .commit_draft(row, column, stored.as_ref());
+                if let Ok(value) = value {
+                    let routed = self
+                        .panel_event_router
+                        .on_cell_edited(&panel, row, column, value);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    crate::plugin::v4_support::publish_surface_event_to_plugin(
+                        &owner, routed.panel_id, routed.sequence, routed.event,
+                    );
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = routed;
                 }
                 Task::none()
             }
 
             Message::PluginDialogTextChange(id, val) => {
+                // Each edit reaches the plugin as a "change", as a panel's
+                // text field and a dialog's file field already report it,
+                // so it can follow the input (filter a list, check a name).
+                // A Number field reports its text as typed, partial or not.
                 if let Some(state) = &mut self.plugin_dialog_state {
-                    state.text_values.insert(id, val);
+                    state.text_values.insert(id.clone(), val.clone());
+                    return self.dispatch_plugin_dialog_action(
+                        id,
+                        "change".to_string(),
+                        Some(ocs_plugin_api::dialog::DialogValue::Text(val)),
+                    );
                 }
                 Task::none()
             }
@@ -2185,62 +2379,26 @@ impl OpenCADStudio {
                 Task::none()
             }
             Message::PluginDialogFilePick(id) => {
-                let (is_save, extensions) = if let Some(state) = &self.plugin_dialog_state {
-                    fn find_fp(
-                        ctrls: &[ocs_plugin_api::dialog::DialogControl],
-                        target: &str,
-                    ) -> Option<(bool, Vec<String>)> {
-                        for c in ctrls {
-                            match c {
-                                ocs_plugin_api::dialog::DialogControl::FilePicker {
-                                    id: cid,
-                                    extensions,
-                                    save,
-                                    ..
-                                } if cid == target => return Some((*save, extensions.clone())),
-                                ocs_plugin_api::dialog::DialogControl::Fields {
-                                    controls, ..
-                                }
-                                | ocs_plugin_api::dialog::DialogControl::Row { controls, .. }
-                                | ocs_plugin_api::dialog::DialogControl::Column {
-                                    controls, ..
-                                } => {
-                                    if let Some(res) = find_fp(controls, target) {
-                                        return Some(res);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        None
-                    }
-                    state
-                        .def
-                        .rows
-                        .iter()
-                        .find_map(|r| find_fp(&r.controls, &id))
-                        .unwrap_or((false, Vec::new()))
-                } else {
-                    (false, Vec::new())
+                use crate::ui::window::plugin_dialog::{pick_path, pick_target, PickTarget};
+                let (target, start) = match &self.plugin_dialog_state {
+                    Some(state) => (
+                        state
+                            .def
+                            .rows
+                            .iter()
+                            .find_map(|r| pick_target(&r.controls, &id)),
+                        state.file_values.get(&id).map(std::path::PathBuf::from),
+                    ),
+                    None => (None, None),
                 };
+                let target = target.unwrap_or(PickTarget::File {
+                    save: false,
+                    extensions: Vec::new(),
+                });
                 let id_clone = id.clone();
-                iced::Task::perform(
-                    async move {
-                        let mut dialog = rfd::AsyncFileDialog::new();
-                        if !extensions.is_empty() {
-                            let ext_strs: Vec<&str> =
-                                extensions.iter().map(|s| s.as_str()).collect();
-                            dialog = dialog.add_filter("Files", &ext_strs);
-                        }
-                        let handle = if is_save {
-                            dialog.save_file().await
-                        } else {
-                            dialog.pick_file().await
-                        };
-                        handle.map(|h| crate::sys::handle_path(&h))
-                    },
-                    move |path| Message::PluginDialogFilePicked(id_clone, path),
-                )
+                iced::Task::perform(pick_path(target, start), move |path| {
+                    Message::PluginDialogFilePicked(id_clone, path)
+                })
             }
             Message::PluginDialogFilePicked(id, path) => {
                 if let Some(p) = path {
@@ -2255,6 +2413,42 @@ impl OpenCADStudio {
                     );
                 }
                 Task::none()
+            }
+            Message::PluginDialogDate(id, msg) => {
+                let Some(state) = &mut self.plugin_dialog_state else {
+                    return Task::none();
+                };
+                let dismissed = msg == crate::ui::window::date_field::DateMsg::Close
+                    && state
+                        .open_calendar
+                        .as_ref()
+                        .is_some_and(|(o, _, _)| *o == id);
+                if dismissed {
+                    self.calendar_dismissed = Some(iced::time::Instant::now());
+                }
+                let Some(state) = &mut self.plugin_dialog_state else {
+                    return Task::none();
+                };
+                let controls: Vec<_> = state
+                    .def
+                    .rows
+                    .iter()
+                    .flat_map(|r| r.controls.iter().cloned())
+                    .collect();
+                match crate::ui::window::date_field::step(
+                    &mut state.open_calendar,
+                    &mut state.text_values,
+                    &controls,
+                    &id,
+                    msg,
+                ) {
+                    Some(picked) => self.dispatch_plugin_dialog_action(
+                        id,
+                        "pick".to_string(),
+                        Some(ocs_plugin_api::dialog::DialogValue::Text(picked)),
+                    ),
+                    None => Task::none(),
+                }
             }
             Message::PluginDialogFileTextChange(id, val) => {
                 if let Some(state) = &mut self.plugin_dialog_state {
@@ -2617,16 +2811,61 @@ impl OpenCADStudio {
                 Task::none()
             }
             Message::PluginPanelFilePick(panel_id, control_id) => {
+                use crate::ui::window::plugin_dialog::{pick_path, pick_target, PickTarget};
+                // A panel's file field opens files without a filter, as
+                // before; its folder field the folder dialog.
+                let panel = self.plugin_panels.get(&panel_id);
+                let folder = panel.is_some_and(|p| {
+                    pick_target(&p.def.controls, &control_id) == Some(PickTarget::Folder)
+                });
+                let target = if folder {
+                    PickTarget::Folder
+                } else {
+                    PickTarget::File {
+                        save: false,
+                        extensions: Vec::new(),
+                    }
+                };
+                let start = panel
+                    .and_then(|p| p.file_values.get(&control_id))
+                    .map(std::path::PathBuf::from);
                 let pid = panel_id.clone();
                 let cid = control_id.clone();
-                iced::Task::perform(
-                    async move {
-                        let dialog = rfd::AsyncFileDialog::new();
-                        let handle = dialog.pick_file().await;
-                        handle.map(|h| crate::sys::handle_path(&h))
-                    },
-                    move |path| Message::PluginPanelFilePicked(pid, cid, path),
-                )
+                iced::Task::perform(pick_path(target, start), move |path| {
+                    Message::PluginPanelFilePicked(pid, cid, path)
+                })
+            }
+            Message::PluginPanelDate(panel_id, control_id, msg) => {
+                let Some(panel) = self.plugin_panels.get_mut(&panel_id) else {
+                    return Task::none();
+                };
+                if msg == crate::ui::window::date_field::DateMsg::Close
+                    && panel
+                        .open_calendar
+                        .as_ref()
+                        .is_some_and(|(o, _, _)| *o == control_id)
+                {
+                    self.calendar_dismissed = Some(iced::time::Instant::now());
+                }
+                let Some(panel) = self.plugin_panels.get_mut(&panel_id) else {
+                    return Task::none();
+                };
+                let controls = panel.def.controls.clone();
+                if let Some(picked) = crate::ui::window::date_field::step(
+                    &mut panel.open_calendar,
+                    &mut panel.text_values,
+                    &controls,
+                    &control_id,
+                    msg,
+                ) {
+                    crate::plugin::v4_support::publish_panel_action(
+                        panel_id,
+                        control_id,
+                        "pick".to_string(),
+                        Some(ocs_plugin_api::dialog::DialogValue::Text(picked)),
+                    );
+                }
+                Task::none()
             }
             Message::PluginPanelFilePicked(panel_id, control_id, path) => {
                 if let Some(p) = path {
@@ -2932,6 +3171,13 @@ impl OpenCADStudio {
             }
 
             Message::DocTabSaveAll => self.dispatch_command("SAVEALL"),
+            Message::RetryWindowView(window_id) => {
+                self.failed_views
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|failed| *failed != window_id);
+                Task::none()
+            }
 
             // Both close-* variants resolve ids against the live tab list at
             // handling time (like `TabClose` above), so a batch that closed
@@ -3109,6 +3355,7 @@ impl OpenCADStudio {
                         };
 
                     self.command_line.set_contextual_suggestions(suggestions);
+                    self.refresh_content_suggestions();
 
                     if should_update {
                         self.command_line.set_step_options(opts);
@@ -3153,6 +3400,10 @@ impl OpenCADStudio {
                 {
                     return Task::none();
                 }
+                let (cycled, moved) = self.cycle_object_snap();
+                if cycled {
+                    return Task::batch([moved, self.focus_cmd_input()]);
+                }
 
                 let i = self.active_tab;
                 let n = self.tabs[i].dyn_fields.len();
@@ -3162,7 +3413,7 @@ impl OpenCADStudio {
                     // to the constrained point now (#356).
                     self.refresh_active_cmd_preview(i);
                 }
-                self.focus_cmd_input()
+                Task::batch([moved, self.focus_cmd_input()])
             }
 
             Message::DynTabPrev => {
@@ -3174,8 +3425,10 @@ impl OpenCADStudio {
                 }
                 if self.command_line.has_contextual_suggestions() {
                     self.command_line.autocomplete_prev();
+                    return self.focus_cmd_input();
                 }
-                self.focus_cmd_input()
+                let moved = self.cycle_object_snap_back();
+                Task::batch([moved, self.focus_cmd_input()])
             }
 
             Message::SplitModelViewport(horizontal) => {
@@ -3530,7 +3783,7 @@ impl OpenCADStudio {
                 if text.is_empty() {
                     Task::none()
                 } else {
-                    iced::clipboard::write(text).discard()
+                    crate::sys::clipboard_write(text)
                 }
             }
 
@@ -3574,6 +3827,11 @@ impl OpenCADStudio {
                 self.command_line.input.clear();
                 self.command_line.autocomplete_cursor = None;
                 self.dispatch_command(&value)
+            }
+
+            Message::ContentSuggestionPick(item) => {
+                self.command_line.close_history();
+                self.run_content_suggestion(item)
             }
 
             Message::CommandOptionPick(kw) => {
@@ -3749,11 +4007,13 @@ impl OpenCADStudio {
                     SelectExtend::Single
                 };
                 self.xref_manager.click_select(&id, extend);
+                self.xref_manager.keys_active = true;
                 Task::none()
             }
             Message::XrefRowRightClick(id) => {
                 self.xref_manager.row_change_path_open = false;
                 self.xref_manager.right_click_select(&id);
+                self.xref_manager.keys_active = true;
                 Task::none()
             }
             Message::XrefManagerToggleTree => {
@@ -5212,6 +5472,19 @@ impl OpenCADStudio {
             }
 
             Message::ViewportLeftRelease => self.on_viewport_left_release(),
+            Message::ViewportLeftReleaseCaptured => {
+                // The press that closed a popup reached the viewport, its
+                // release did not: without this the held press turns every
+                // later move into a lasso that no click can end.
+                let i = self.active_tab;
+                let mut sel = self.tabs[i].scene.selection.borrow_mut();
+                if sel.input.left_down {
+                    sel.clear_left_selection_gesture();
+                    drop(sel);
+                    self.drag_move = None;
+                }
+                Task::none()
+            }
 
             Message::ViewportRightPress => {
                 self.graphic_attributes.open_menu = None;
@@ -5399,7 +5672,27 @@ impl OpenCADStudio {
             // after the first resize.
             Message::WindowOpened(id, w, h) => {
                 if Some(id) == self.main_window {
-                    return self.update(Message::WindowResized(w, h));
+                    let resized = self.update(Message::WindowResized(w, h));
+                    // The drawn maximize button answers as the system's own,
+                    // for the Snap Layouts flyout.
+                    #[cfg(target_os = "windows")]
+                    if self.draws_title_bar() {
+                        use iced::window::raw_window_handle::RawWindowHandle;
+                        let snap = iced::window::run(id, |window| {
+                            if let Ok(handle) = window.window_handle() {
+                                if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+                                    // Without it the app draws the edges
+                                    // and the button stays its own.
+                                    if !crate::ui::title_bar::windows::install(handle.hwnd.get()) {
+                                        log::warn!("title bar: subclassing the main window failed");
+                                    }
+                                }
+                            }
+                        })
+                        .discard();
+                        return Task::batch([resized, snap]);
+                    }
+                    return resized;
                 }
                 Task::none()
             }
@@ -5407,7 +5700,17 @@ impl OpenCADStudio {
                 self.vp_size = ((w - 440.0).max(200.0), h);
                 self.win_size = (w, h);
                 self.ribbon.set_window_size((w, h));
-                Task::none()
+                // A resize may have maximized or restored the window (a
+                // double click, a snap, the system menu): the title bar's
+                // maximize button follows.
+                match self.main_window {
+                    Some(id) if self.draws_title_bar() => {
+                        iced::window::is_maximized(id).map(|max| {
+                            Message::TitleBar(crate::ui::title_bar::TitleBarMsg::Maximized(max))
+                        })
+                    }
+                    _ => Task::none(),
+                }
             }
 
             Message::ViewCubeSnap(region) => self.on_view_cube_snap(region),
@@ -5498,6 +5801,16 @@ impl OpenCADStudio {
                 Task::none()
             }
 
+            Message::PluginFrameDrawn => {
+                self.on_plugin_frame_drawn();
+                Task::none()
+            }
+            Message::PluginFrameResume => self.resume_plugin_frame(),
+            Message::PluginRunWake => self.on_plugin_run_wake(),
+            Message::PluginRunCancel => {
+                self.cancel_plugin_run();
+                Task::none()
+            }
             Message::LayoutSettled => {
                 // Restore the scene after the notice redraw.
                 self.layout_settling = false;
@@ -5665,6 +5978,8 @@ impl OpenCADStudio {
             Message::ToggleGridSnap => {
                 self.snapper.toggle_grid_snap();
                 self.sync_vport_display(self.active_tab);
+                let snap_on = self.snapper.grid_snap();
+                self.show_toggle_in_drafting_settings(|state| state.snap_on = snap_on);
                 Task::none()
             }
             Message::ToggleIsometricDrafting => {
@@ -5706,6 +6021,8 @@ impl OpenCADStudio {
             Message::ToggleGrid => {
                 self.show_grid ^= true;
                 self.sync_vport_display(self.active_tab);
+                let grid_on = self.show_grid;
+                self.show_toggle_in_drafting_settings(|state| state.grid_on = grid_on);
                 Task::none()
             }
             Message::ToggleOrtho => {
@@ -6804,6 +7121,17 @@ impl OpenCADStudio {
                         &self.tabs[i].scene.document.header,
                     ),
                 );
+                // Same relabel-only note as the status-bar unit menu: a new
+                // unit with the geometry sitting still reads as a no-op. (#3683)
+                if state.insertion_units != units_before {
+                    let label = crate::modules::draw::units::label(state.insertion_units);
+                    self.command_line.push_output(
+                        crate::tf!(
+                            "Drawing unit is now {label}. Geometry unchanged — use DWGUNITS to convert it."
+                        )
+                        .as_ref(),
+                    );
+                }
                 Task::none()
             }
             Message::BlockDefName(name) => {
@@ -7168,6 +7496,14 @@ impl OpenCADStudio {
                 Task::none()
             }
             Message::WblockApply => {
+                if self.read_only {
+                    self.wblock = None;
+                    self.active_modal = None;
+                    self.command_line.push_error(
+                        crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+                    );
+                    return Task::none();
+                }
                 let Some(state) = self.wblock.as_mut() else {
                     return Task::none();
                 };
@@ -7334,6 +7670,19 @@ impl OpenCADStudio {
                     )
                     .as_ref(),
                 );
+                // Engineering / Architectural lengths read as feet and inches
+                // whatever the unit, so a metric unit alone still shows inches
+                // while drawing (#3683).
+                let metric = matches!(code, 4..=7 | 12..=17);
+                let lunits = self.tabs[i].scene.document.header.linear_unit_format;
+                if metric && matches!(lunits, 3 | 4) {
+                    self.command_line.push_output(
+                        crate::t!(
+                            "Lengths still show in feet and inches: set Length type to Decimal in UNITS."
+                        )
+                        .as_ref(),
+                    );
+                }
                 Task::none()
             }
             Message::ToggleIsolatePopup => {
@@ -7956,21 +8305,7 @@ impl OpenCADStudio {
                 }
                 let handles: Vec<_> = self.tabs[i].scene.selected.iter().cloned().collect();
                 if !handles.is_empty() {
-                    // Erase is delta-safe unless a target is in a group (group
-                    // cleanup rewrites document.objects).
-                    let delta_safe = self.delta_erase_safe(i, &handles);
-                    let pending = self.begin_undo(i, "ERASE", handles.len(), delta_safe);
-                    // Stash the erased entities so OOPS can restore them.
-                    self.oops_cache = handles
-                        .iter()
-                        .filter_map(|h| self.tabs[i].scene.document.get_entity_arc(*h))
-                        .collect();
-                    self.tabs[i].scene.erase_entities(&handles);
-                    self.tabs[i].dirty = true;
-                    self.refresh_properties();
-                    if let Some(pd) = pending {
-                        self.commit_undo_delta(i, pd);
-                    }
+                    self.erase_selected_handles(i, &handles);
                 }
                 Task::none()
             }
@@ -8515,6 +8850,23 @@ impl OpenCADStudio {
                 use super::super::PasteFocus;
                 if focus == PasteFocus::Field {
                     Task::none()
+                } else if self.mtext_editor.is_none()
+                    && self.tabs[self.active_tab].scene.table_cells.is_some()
+                {
+                    // Selected cells take the clipboard text; the command
+                    // line's own paste of it is undone.
+                    if focus == PasteFocus::CommandLine {
+                        self.command_line.input.clear();
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    return Task::perform(
+                        crate::sys::read_clipboard_text(),
+                        Message::TableCellsPaste,
+                    );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    iced::clipboard::read_text().map(|result| {
+                        Message::TableCellsPaste(result.ok().map(|text| (*text).clone()))
+                    })
                 } else if !self.clipboard.is_empty() {
                     self.update(Message::Command("PASTECLIP".to_string()))
                 } else if focus == PasteFocus::CommandLine
@@ -9071,14 +9423,9 @@ impl OpenCADStudio {
                 let i = self.active_tab;
                 let handles = self.property_target_handles(i);
                 if handles.is_empty() {
-                    if self.has_property_selection(i) {
-                        return Task::none();
-                    }
-                    self.tabs[i].scene.document.header.current_line_weight = lw.value();
-                    self.tabs[i].dirty = true;
-                    self.ribbon.active_lineweight = lw;
+                    let task = self.on_ribbon_lineweight_changed(lw);
                     self.refresh_properties();
-                    return Task::none();
+                    return task;
                 }
                 self.apply_property_op(i, "CHPROP", &handles, |app, handle| {
                     if let Some(entity) = app.tabs[i].scene.document.get_entity_mut(handle) {
@@ -10475,7 +10822,19 @@ impl OpenCADStudio {
                 if key == "ESCAPE" && self.cancel_layer_manager_edit() {
                     return Task::none();
                 }
+                if self.mtext_navigation_key(&key) {
+                    return Task::none();
+                }
+                if let Some(task) = self.mtext_editing_key(&key) {
+                    return task;
+                }
+                if self.table_cell_line_break(&key) {
+                    return Task::none();
+                }
                 if let Some(task) = self.layer_manager_key(&key) {
+                    return task;
+                }
+                if let Some(task) = self.xref_manager_key(&key) {
                     return task;
                 }
                 if let Some(task) = self.quick_calc_shortcut(&key) {
@@ -10522,7 +10881,7 @@ impl OpenCADStudio {
                 let selected = (!self.ribbon.custom_panels().is_empty()).then_some(0);
                 self.ribbon_customize = Some(crate::ui::window::ribbon_customize::State {
                     selected,
-                    draft: String::new(),
+                    ..Default::default()
                 });
                 self.active_modal = Some(crate::app::ModalKind::RibbonCustomize);
                 Task::none()
@@ -11265,6 +11624,12 @@ impl OpenCADStudio {
                 Task::none()
             }
 
+            Message::AutoSnapMagnetChanged(on) => {
+                self.autosnap_magnet = on;
+                self.persist_settings_if_changed();
+                Task::none()
+            }
+
             Message::GripColorChanged(color) => {
                 self.model_space.grip_color = color;
                 self.sync_model_space_theme(false);
@@ -11434,6 +11799,22 @@ impl OpenCADStudio {
                 Task::none()
             }
 
+            Message::TitleBar(msg) => self.on_title_bar(msg),
+
+            Message::Interface(msg) => self.on_interface(msg),
+
+            Message::MenuBarPositionChanged(position) => self.on_interface(
+                crate::ui::interface_settings::InterfaceMsg::MenuBarPosition(position),
+            ),
+
+            Message::QatPositionChanged(position) => self.on_interface(
+                crate::ui::interface_settings::InterfaceMsg::QatPosition(position),
+            ),
+
+            Message::StatusBarChanged(shown) => self.on_interface(
+                crate::ui::interface_settings::InterfaceMsg::StatusBarShown(shown),
+            ),
+
             Message::RibbonVisibleChanged(shown) => {
                 self.ribbon_closed = !shown;
                 self.persist_settings_if_changed();
@@ -11460,6 +11841,12 @@ impl OpenCADStudio {
 
             Message::TouchpadPanChanged(enabled) => {
                 self.touchpad_pan = enabled;
+                self.persist_settings_if_changed();
+                Task::none()
+            }
+
+            Message::KeypadDecimalPointChanged(enabled) => {
+                crate::app::view::set_keypad_decimal_point(enabled);
                 self.persist_settings_if_changed();
                 Task::none()
             }
@@ -11638,9 +12025,17 @@ impl OpenCADStudio {
             }
 
             Message::OpenFolder(path) => {
-                // The fonts folder exists only once something is put in it.
-                let _ = std::fs::create_dir_all(&path);
-                crate::sys::open_url(&path, None)
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    // The fonts folder exists only once something is put in it.
+                    let _ = std::fs::create_dir_all(&path);
+                    crate::sys::open_local_path(std::path::Path::new(&path), None)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = path;
+                    Task::none()
+                }
             }
 
             #[cfg(target_arch = "wasm32")]
@@ -12039,7 +12434,7 @@ impl OpenCADStudio {
                             .unwrap_or(0);
                         self.close_active_modal();
                         return Task::perform(
-                            crate::io::open_path_with_phase(path, progress, model_bg),
+                            crate::loader::open_path_with_phase(path, progress, model_bg),
                             move |result| Message::FileOpened(open_id, result),
                         );
                     }
@@ -12071,7 +12466,7 @@ impl OpenCADStudio {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     Task::perform(
-                        crate::io::recover_path_with_phase(
+                        crate::loader::recover_path_with_phase(
                             path,
                             progress,
                             model_bg,
@@ -12089,7 +12484,7 @@ impl OpenCADStudio {
                         return self.drain_pending_open();
                     };
                     Task::perform(
-                        crate::io::recover_web_bytes(
+                        crate::loader::recover_web_bytes(
                             path.to_string_lossy().into_owned(),
                             bytes,
                             progress,
@@ -12147,7 +12542,7 @@ impl OpenCADStudio {
                 #[cfg(target_arch = "wasm32")]
                 {
                     let name = report.suggested_download_name();
-                    let body = report.log_text();
+                    let body = report.log_text(&crate::BUILD_INFO);
                     crate::sys::download_bytes(&name, body.as_bytes());
                 }
                 Task::none()
@@ -12572,9 +12967,9 @@ impl OpenCADStudio {
                 self.tabs[i].layers.filter = f;
                 Task::none()
             }
-            Message::LayerColumnsMenu(open) => {
-                let i = self.active_tab;
-                self.tabs[i].layers.columns_menu = open;
+            Message::LayerColumnsShowAll => {
+                crate::ui::window::layers::show_all_columns();
+                self.save_config();
                 Task::none()
             }
             Message::LayerColumnToggle(col) => {
@@ -12582,8 +12977,8 @@ impl OpenCADStudio {
                 self.save_config();
                 Task::none()
             }
-            Message::LayerColumnMove(col, step) => {
-                crate::ui::window::layers::move_column(col, step);
+            Message::LayerColumnMove(col, past) => {
+                crate::ui::window::layers::move_column(col, past);
                 self.save_config();
                 Task::none()
             }
@@ -12651,15 +13046,7 @@ impl OpenCADStudio {
 
             Message::AboutCopyInfo => {
                 let info = crate::ui::window::about::report();
-                #[cfg(target_arch = "wasm32")]
-                {
-                    crate::sys::write_clipboard_text(&info);
-                    Task::none()
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    iced::clipboard::write(info).discard()
-                }
+                crate::sys::clipboard_write(info)
             }
 
             // ── Plugin Manager window ─────────────────────────────────────
@@ -13349,16 +13736,10 @@ impl OpenCADStudio {
                 panel.filter_menu = !panel.filter_menu;
                 Task::none()
             }
-            Message::ParametersManagerHeaderMenu => {
-                let panel = &mut self.tabs[self.active_tab].parameters_panel;
-                panel.header_menu = !panel.header_menu;
-                Task::none()
-            }
             Message::ParametersManagerColumn(column) => {
                 let panel = &mut self.tabs[self.active_tab].parameters_panel;
                 let index = column.index();
                 panel.columns[index] = !panel.columns[index];
-                panel.header_menu = false;
                 Task::none()
             }
             Message::ParametersManagerSearch(value) => {
@@ -13757,10 +14138,10 @@ impl OpenCADStudio {
                         return Task::done(Message::PrintAllPdfPath(None));
                     };
                     iced::window::run(window_id, move |parent| {
-                        crate::io::pdf_export::pick_plot_path_owned(
+                        crate::output::pdf_export::pick_plot_path_owned(
                             stem,
                             parent,
-                            crate::io::pdf_export::PlotFileKind::Pdf,
+                            crate::output::pdf_export::PlotFileKind::Pdf,
                         )
                     })
                     .map(Message::PrintAllPdfPath)
@@ -13768,9 +14149,9 @@ impl OpenCADStudio {
                 #[cfg(target_os = "windows")]
                 {
                     Task::perform(
-                        crate::io::pdf_export::pick_plot_path_async(
+                        crate::output::pdf_export::pick_plot_path_async(
                             stem,
-                            crate::io::pdf_export::PlotFileKind::Pdf,
+                            crate::output::pdf_export::PlotFileKind::Pdf,
                         ),
                         Message::PrintAllPdfPath,
                     )
@@ -13778,7 +14159,7 @@ impl OpenCADStudio {
                 #[cfg(target_arch = "wasm32")]
                 {
                     Task::perform(
-                        crate::io::pdf_export::pick_plot_path_owned(stem),
+                        crate::output::pdf_export::pick_plot_path_owned(stem),
                         Message::PrintAllPdfPath,
                     )
                 }
@@ -13846,12 +14227,14 @@ impl OpenCADStudio {
                 // SVG choice proposes `stem.svg` up front; EXPORTDWF
                 // proposes `stem.dwf`.
                 #[cfg(not(target_arch = "wasm32"))]
-                let svg = if dwf {
-                    crate::io::pdf_export::PlotFileKind::Dwf
+                let svg = if self.plot_dialog.file_image && !dwf {
+                    crate::output::pdf_export::PlotFileKind::Image
+                } else if dwf || self.plot_dialog.file_dwf {
+                    crate::output::pdf_export::PlotFileKind::Dwf
                 } else if self.plot_dialog.file_svg {
-                    crate::io::pdf_export::PlotFileKind::Svg
+                    crate::output::pdf_export::PlotFileKind::Svg
                 } else {
-                    crate::io::pdf_export::PlotFileKind::Pdf
+                    crate::output::pdf_export::PlotFileKind::Pdf
                 };
                 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
                 {
@@ -13859,21 +14242,21 @@ impl OpenCADStudio {
                         return Task::done(Message::PlotExportPath(None));
                     };
                     iced::window::run(window_id, move |parent| {
-                        crate::io::pdf_export::pick_plot_path_owned(stem, parent, svg)
+                        crate::output::pdf_export::pick_plot_path_owned(stem, parent, svg)
                     })
                     .map(Message::PlotExportPath)
                 }
                 #[cfg(target_os = "windows")]
                 {
                     Task::perform(
-                        crate::io::pdf_export::pick_plot_path_async(stem, svg),
+                        crate::output::pdf_export::pick_plot_path_async(stem, svg),
                         Message::PlotExportPath,
                     )
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
                     Task::perform(
-                        crate::io::pdf_export::pick_plot_path_owned(stem),
+                        crate::output::pdf_export::pick_plot_path_owned(stem),
                         Message::PlotExportPath,
                     )
                 }
@@ -13887,10 +14270,14 @@ impl OpenCADStudio {
                     return Task::done(Message::PlotWindowExportPath(Some(path)));
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                let svg = if self.plot_dialog.file_svg {
-                    crate::io::pdf_export::PlotFileKind::Svg
+                let svg = if self.plot_dialog.file_image {
+                    crate::output::pdf_export::PlotFileKind::Image
+                } else if self.plot_dialog.file_dwf {
+                    crate::output::pdf_export::PlotFileKind::Dwf
+                } else if self.plot_dialog.file_svg {
+                    crate::output::pdf_export::PlotFileKind::Svg
                 } else {
-                    crate::io::pdf_export::PlotFileKind::Pdf
+                    crate::output::pdf_export::PlotFileKind::Pdf
                 };
                 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
                 {
@@ -13898,21 +14285,21 @@ impl OpenCADStudio {
                         return Task::done(Message::PlotWindowExportPath(None));
                     };
                     iced::window::run(window_id, move |parent| {
-                        crate::io::pdf_export::pick_plot_path_owned(stem, parent, svg)
+                        crate::output::pdf_export::pick_plot_path_owned(stem, parent, svg)
                     })
                     .map(Message::PlotWindowExportPath)
                 }
                 #[cfg(target_os = "windows")]
                 {
                     Task::perform(
-                        crate::io::pdf_export::pick_plot_path_async(stem, svg),
+                        crate::output::pdf_export::pick_plot_path_async(stem, svg),
                         Message::PlotWindowExportPath,
                     )
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
                     Task::perform(
-                        crate::io::pdf_export::pick_plot_path_owned(stem),
+                        crate::output::pdf_export::pick_plot_path_owned(stem),
                         Message::PlotWindowExportPath,
                     )
                 }
@@ -13934,6 +14321,9 @@ impl OpenCADStudio {
             Message::BackgroundTaskFailed { context, detail } => {
                 self.command_line
                     .push_error(crate::tf!("{context} failed: {detail}").as_ref());
+                if context == crate::app::commands::GEOMETRY_CLEANUP_SCAN_TASK {
+                    self.geometry_cleanup_stop_scan();
+                }
                 Task::none()
             }
             Message::UnderlayRastersDrawn(tab_id, generation, done) => {

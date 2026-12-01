@@ -182,6 +182,7 @@ impl CadModule for InsertModule {
                             items: vec![
                                 ("PDFIMPORT;FILE", "PDF Import", underlay_layers::ICON),
                                 ("DGNIMPORT", "DGN Import", underlay_layers::ICON),
+                                ("IFC2PLAN", "IFC Floor Plan", IMPORT_ICON),
                                 ("IMPORT", "Import…", IMPORT_ICON),
                             ],
                             default: "PDFIMPORT;FILE",
@@ -195,7 +196,7 @@ impl CadModule for InsertModule {
                         RibbonItem::LabeledTool(ToolDef {
                             id: "PDFSHXTEXT_SETTINGS",
                             label: "Recognition Settings",
-                            icon: IconKind::Svg(crate::ui::icons::GEAR),
+                            icon: IconKind::Svg(crate::icon_assets::GEAR),
                             event: ModuleEvent::Command("PDFSHXTEXT;SETTINGS".to_string()),
                         }),
                         RibbonItem::LargeTool(ToolDef {

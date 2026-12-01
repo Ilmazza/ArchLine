@@ -122,7 +122,7 @@ impl Scene {
         }
         // Complex-linetype glyphs ride the host entity's wire.
         let lt = crate::scene::view::render::linetype_name_for(&self.document, entity);
-        crate::io::linetypes::resolve_complex_lt(&self.document, lt).is_some()
+        crate::catalog::linetypes::resolve_complex_lt(&self.document, lt).is_some()
     }
 
     /// Stage the cache categories an entity belongs to before erase removes the
@@ -195,6 +195,15 @@ impl Scene {
         category: u16,
         in_category: impl Fn(Handle) -> bool,
     ) -> bool {
+        self.category_cache_valid_with_kind(cached_epoch, category, |handle, _| in_category(handle))
+    }
+
+    pub(super) fn category_cache_valid_with_kind(
+        &self,
+        cached_epoch: u64,
+        category: u16,
+        mut in_category: impl FnMut(Handle, ChangeKind) -> bool,
+    ) -> bool {
         if cached_epoch == self.geometry_epoch {
             return true;
         }
@@ -216,7 +225,7 @@ impl Scene {
                             return false;
                         }
                     }
-                    ChangeKind::Added | ChangeKind::Modified if in_category(handle) => {
+                    ChangeKind::Added | ChangeKind::Modified if in_category(handle, kind) => {
                         return false;
                     }
                     ChangeKind::Added | ChangeKind::Modified => {}
@@ -268,6 +277,15 @@ impl Scene {
     /// Whether a delta-undo recording is currently open.
     pub fn is_recording_undo(&self) -> bool {
         self.undo_recording.is_some()
+    }
+
+    /// Whether the open recording (if any) can be undone as an entity delta:
+    /// it recorded a change, and the command touched no state that such a
+    /// delta cannot restore.
+    pub fn open_undo_recording_is_a_plain_delta(&self) -> bool {
+        self.undo_recording
+            .as_ref()
+            .is_some_and(|recording| !recording.is_empty() && !recording.is_poisoned())
     }
 
     /// Finish and return the open recording (if any) for the app to build a
@@ -1227,7 +1245,32 @@ impl Scene {
                     self.constraint_network_moves
                         .extend(moved.into_iter().filter(|handle| !named.contains(handle)));
                 }
+                // The solve moved geometry the refreshes above never saw (a
+                // changed dimensional value resizes the profile), so what is
+                // associated with it follows those moves too.
+                let mut solved = refreshed.clone();
                 Self::absorb_refreshed(&mut changes, &mut refreshed_handles, refreshed);
+                if !solved.is_empty() {
+                    let mut members = None;
+                    if self.associative_centers_possible(&solved) {
+                        self.note_center_disassociations(&solved);
+                        let followed = self.refresh_associative_centerlines(&solved);
+                        Self::absorb_refreshed(&mut solved, &mut members, followed);
+                        let followed = self.refresh_associative_center_marks(&solved);
+                        Self::absorb_refreshed(&mut solved, &mut members, followed);
+                    }
+                    let followed = self.refresh_associative_dimensions(&solved);
+                    Self::absorb_refreshed(&mut solved, &mut members, followed);
+                    let followed = self.refresh_associative_hatches(&solved);
+                    Self::absorb_refreshed(&mut solved, &mut members, followed);
+                    let followed = self.refresh_associative_sweeps(&solved);
+                    Self::absorb_refreshed(&mut solved, &mut members, followed);
+                    let followed = self.refresh_associative_surfaces(&solved);
+                    Self::absorb_refreshed(&mut solved, &mut members, followed);
+                    let followed = self.refresh_associative_path_arrays(&solved);
+                    Self::absorb_refreshed(&mut solved, &mut members, followed);
+                    Self::absorb_refreshed(&mut changes, &mut refreshed_handles, solved);
+                }
             }
         }
         if sync_native_graph
@@ -1706,7 +1749,7 @@ impl Scene {
         if let Some(t) = inst.tile_idx {
             0x1000_0000_0000_0000 | (t as u64)
         } else if inst.paper_sheet {
-            0x2000_0000_0000_0000
+            0x2000_0000_0000_0000 | u64::from(inst.sheet_over)
         } else {
             0x3000_0000_0000_0000 | inst.handle.value()
         }
@@ -1734,6 +1777,7 @@ impl Scene {
                 }
             } else {
                 set.insert(0x2000_0000_0000_0000); // sheet
+                set.insert(0x2000_0000_0000_0001); // its pass over the viewports
                 let (_sheet, _sheet_h, content) = self.paper_viewport_handles();
                 for h in content.iter() {
                     set.insert(0x3000_0000_0000_0000 | h.value());
@@ -1747,6 +1791,7 @@ impl Scene {
                 }
                 None => {
                     set.insert(0x2000_0000_0000_0000);
+                    set.insert(0x2000_0000_0000_0001);
                 }
             }
         } else {

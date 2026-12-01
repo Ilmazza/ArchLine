@@ -10,6 +10,8 @@ use std::sync::Arc;
 use hayro::hayro_syntax::object::{Array, Dict, Name, ObjectIdentifier};
 
 use super::pdf_raster::{register_derived_source, source_bytes};
+pub use crate::entities::underlay::{hidden_layers, DGN_OVERRIDE_PLACEHOLDER, LAYER_OVERRIDE_APP};
+pub(crate) use crate::media::pdf_source::text_string;
 
 /// An optional-content group (layer) of a PDF.
 #[derive(Clone, Debug, PartialEq)]
@@ -18,34 +20,6 @@ pub struct PdfLayer {
     /// Shown by the file's default configuration.
     pub on_by_default: bool,
     object: (u32, i32),
-}
-
-/// A PDF text string: UTF-16 with a byte-order mark (big-endian per the
-/// standard; some producers write little-endian), UTF-8 with its mark, else
-/// PDFDocEncoding read as Latin-1. Trailing NULs some producers append are
-/// dropped.
-pub(crate) fn text_string(bytes: &[u8]) -> String {
-    let utf16 = |rest: &[u8], le: bool| {
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| {
-                let pair = [c[0], c[1]];
-                if le {
-                    u16::from_le_bytes(pair)
-                } else {
-                    u16::from_be_bytes(pair)
-                }
-            })
-            .collect();
-        String::from_utf16_lossy(&units)
-    };
-    let text = match bytes {
-        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
-        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
-        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
-        _ => bytes.iter().map(|&b| b as char).collect(),
-    };
-    text.trim_end_matches(char::from(0)).to_string()
 }
 
 /// The layers a PDF declares, in file order.
@@ -251,30 +225,6 @@ fn without_key(dict: &str, key: &str) -> Option<String> {
         }
     };
     Some(format!("{}{}", &dict[..start], &rest[lead + length..]))
-}
-
-/// Layer names an underlay has switched off: the strings of its
-/// `AdeskUnderlayLayerOverrideData` extended data, as the reference stores
-/// them.
-pub const LAYER_OVERRIDE_APP: &str = "AdeskUnderlayLayerOverrideData";
-
-/// The first string of a DGN underlay's layer overrides, before the names.
-pub const DGN_OVERRIDE_PLACEHOLDER: &str = "???DGN_Placeholder???";
-
-pub fn hidden_layers(u: &document::entities::Underlay) -> Vec<String> {
-    u.common
-        .extended_data
-        .records()
-        .iter()
-        .filter(|r| r.application_name.eq_ignore_ascii_case(LAYER_OVERRIDE_APP))
-        .flat_map(|r| r.values.iter())
-        .filter_map(|v| match v {
-            document::xdata::XDataValue::String(s) if s != DGN_OVERRIDE_PLACEHOLDER => {
-                Some(s.clone())
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 /// The source an underlay's page is read from, with its layer overrides.

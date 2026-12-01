@@ -142,9 +142,28 @@ pub struct SelectionMenu {
     /// `Option` mirrors `open_at`'s discipline: the transient popup state
     /// belongs to the selection boundary, and [`SelectionMenu::open`] /
     /// [`SelectionMenu::close`] reset it exactly like the context-menu state.
-    pub quad: Option<crate::ui::popup::quad_menu::QuadUi>,
+    pub quad: Option<QuadUi>,
     /// The open menu is POPMENU's: only the user's own commands.
     pub user: bool,
+    /// Where the open menu was first fitted on screen. Later layouts keep it
+    /// there instead of fitting it again, so the menu does not move under the
+    /// pointer when the command line's notifications fade or a submenu opens.
+    pub placed: MenuPlacement,
+}
+
+/// The top-left corner an open popup was first fitted at; shared between the
+/// menu state and the overlay that lays the popup out.
+#[derive(Clone, Default)]
+pub struct MenuPlacement(std::sync::Arc<std::sync::Mutex<Option<Point>>>);
+
+impl MenuPlacement {
+    pub fn get(&self) -> Option<Point> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set(&self, at: Option<Point>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    }
 }
 
 impl SelectionMenu {
@@ -156,6 +175,7 @@ impl SelectionMenu {
         self.ui = ContextMenuUi::default();
         self.quad = None;
         self.user = false;
+        self.placed.set(None);
     }
 
     /// Close the context menu (no-op when it is not open). A disruptive
@@ -166,6 +186,7 @@ impl SelectionMenu {
         self.ui = ContextMenuUi::default();
         self.quad = None;
         self.user = false;
+        self.placed.set(None);
     }
 }
 
@@ -182,7 +203,7 @@ pub struct SelectionOrbit {
 #[derive(Clone, Default)]
 pub struct ContextMenuUi {
     /// The accordion submenu currently expanded (at most one).
-    pub open_submenu: Option<crate::ui::popup::context_menu::SubmenuId>,
+    pub open_submenu: Option<SubmenuId>,
     /// Keyboard highlight as an index into `ContextMenu::selectable()`.
     /// `None` until an arrow key / mnemonic is pressed, so a mouse user is
     /// never shown a highlighted row that is not under the pointer.
@@ -209,5 +230,66 @@ impl SelectionState {
         }
         self.input.clear_left_buttons();
         self.gesture.clear_left();
+    }
+}
+
+/// Transient quad window state next to the context-menu state in
+/// `SelectionMenu` (the "selection boundary owns transient popup state"
+/// convention).
+#[derive(Debug, Clone)]
+pub struct QuadUi {
+    /// Screen position the quad is anchored at (cursor position).
+    pub anchor: Point,
+    pub mode: QuadMode,
+    /// Collapsed = single default icon; expanded = the panel grid with tabs.
+    pub expanded: bool,
+    /// Index into the open quad's panel list — over ALL panels, primary =
+    /// `0` (tabs carry their real panel index); a collapsed quad keeps `0`.
+    pub active_tab: usize,
+}
+
+/// Which cursor situation the quad was opened for (docs/quad-menu.md §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuadMode {
+    /// Dwell on a hovered entity (quad-on-hover flag).
+    Hover,
+    /// A selection set exists (quad-on-select flag).
+    Selection,
+    /// Nothing under the cursor: creation / recent quad.
+    NoSelection,
+}
+
+/// Identifies an inline-expanding (accordion) submenu. Only one is open at a
+/// time; the open one is tracked in `SelectionMenu::ui`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmenuId {
+    RecentInput,
+    Clipboard,
+    DrawOrder,
+    Isolate,
+    SnapOverrides,
+    /// 3D Osnap ▸, nested inside Snap Overrides.
+    Osnap3d,
+    /// Point Filters ▸, nested inside Snap Overrides.
+    PointFilters,
+    SavedFilters,
+    /// A submenu of a menu-bar menu opened from the keyboard.
+    MenuBar(u16),
+}
+
+impl SubmenuId {
+    /// The submenu this one opens inside, if it is nested. A nested submenu
+    /// being open means its parent is open too.
+    pub fn parent(self) -> Option<SubmenuId> {
+        match self {
+            Self::Osnap3d | Self::PointFilters => Some(Self::SnapOverrides),
+            _ => None,
+        }
+    }
+
+    /// Whether this submenu is showing when `open` is the open id: it is the
+    /// open one, or the open one is nested inside it.
+    pub fn is_open_in(self, open: Option<SubmenuId>) -> bool {
+        open == Some(self) || open.and_then(Self::parent) == Some(self)
     }
 }

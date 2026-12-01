@@ -34,6 +34,7 @@
 // draw-order-preserving multi-batch split) and no per-wire scissor (paper content
 // viewports). Mixed 2D/3D or scissored sets fall back to the batched path.
 
+use super::gpu_upload::{rebuild_is_cheaper, write_all, WriteBatch};
 use super::wire_gpu::{
     emit_wire_native, emit_wire_packed, wire_draw_depth, PackedWireInstance, WireConst, WireGpu,
     WireInstance,
@@ -473,6 +474,49 @@ struct RunBounds {
     z: [f32; 2],
 }
 
+/// The projection used for both full scans and visibility checks on edited slabs.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct WireCullView {
+    projection: glam::Mat4,
+    eye: glam::DVec3,
+    width: u32,
+    height: u32,
+    ignores_depth: bool,
+}
+
+impl WireCullView {
+    pub(crate) fn new(projection: glam::Mat4, eye: glam::DVec3, width: u32, height: u32) -> Self {
+        Self {
+            projection,
+            eye,
+            width,
+            height,
+            ignores_depth: super::parallel_view_ignores_depth(projection),
+        }
+    }
+
+    fn offscreen(&self, bounds: RunBounds) -> bool {
+        let [x0, y0, x1, y1] = bounds.aabb.map(f64::from);
+        let [z0, z1] = bounds.z.map(f64::from);
+        super::box_offscreen(
+            [x0, y0, z0, x1, y1, z1],
+            self.ignores_depth,
+            self.projection,
+            self.eye,
+            self.width,
+            self.height,
+        )
+    }
+
+    fn check_patch(reuse: &mut Option<Self>, slab: &Slab, bounds: RunBounds) {
+        if slab.inst_len != 0
+            && reuse.is_some_and(|view| view.offscreen(slab.bounds) != view.offscreen(bounds))
+        {
+            *reuse = None;
+        }
+    }
+}
+
 /// Bench hook: the bounds the arena stores with each entity's slab.
 #[doc(hidden)]
 pub fn wire_run_bounds(wires: &[&WireModel]) -> ([f32; 4], [f32; 2]) {
@@ -831,24 +875,24 @@ impl WireArena {
         })
     }
 
-    fn write_insts(&self, queue: &wgpu::Queue, off: u32, data: &[WireInstance]) {
-        if data.is_empty() {
-            return;
-        }
+    /// Hold back the instances written at `off`: they reach the buffer at the
+    /// end of the patch, joined with the ones beside them.
+    fn write_insts(writes: &mut WriteBatch, off: u32, data: &[WireInstance]) {
         let sz = std::mem::size_of::<WireInstance>() as u64;
-        queue.write_buffer(&self.inst_buf, off as u64 * sz, bytemuck::cast_slice(data));
+        writes.push(off as u64 * sz, bytemuck::cast_slice(data));
     }
 
     /// Apply the changed handles in place; returns false (⇒ full rebuild) when the
     /// arena can't absorb the change: not eligible, a transparent append, a
     /// capacity overflow, or too much tombstone waste.
-    pub fn patch(
+    pub(crate) fn patch(
         &mut self,
         queue: &wgpu::Queue,
         changes: &[(Handle, ChangeKind)],
         runs: &FxHashMap<Handle, Vec<&WireModel>>,
         new_handles_are_suffix: bool,
         depth_map: &FxHashMap<u64, [f32; 2]>,
+        reuse_cull: &mut Option<WireCullView>,
     ) -> bool {
         // Prepare and validate every visible run before mutating either GPU
         // buffer. Growing/shrinking a Modified slab used to tombstone the old
@@ -924,6 +968,8 @@ impl WireArena {
         // merged spans: a layer toggle touches ~10^5 slabs, and a write per
         // slab cost more than the change itself.
         let mut dirty_consts: Vec<(u32, u32)> = Vec::new();
+        // So are the instances, which a move of that many objects rewrites.
+        let mut inst_writes = WriteBatch::default();
         for &(h, kind) in changes {
             let run = runs.get(&h).map(Vec::as_slice).unwrap_or(&[]);
 
@@ -933,6 +979,7 @@ impl WireArena {
             // isn't in its slabs, so this is a no-op for it.
             if matches!(kind, ChangeKind::Removed) || run.is_empty() {
                 if let Some(slab) = self.slabs.remove(&h) {
+                    *reuse_cull = None;
                     let start = slab.const_off as usize;
                     let end = start + slab.const_len as usize;
                     for cst in &mut self.consts_cpu[start..end] {
@@ -969,6 +1016,7 @@ impl WireArena {
                     .get(&h)
                     .is_some_and(|s| s.inst_len == inst_len && s.const_len == const_len)
             {
+                *reuse_cull = None;
                 let slab = self.vacant.remove(&h).unwrap();
                 self.tombstoned = self.tombstoned.saturating_sub(slab.inst_len);
                 self.slabs.insert(h, slab);
@@ -988,7 +1036,7 @@ impl WireArena {
                     for w in insts.iter_mut() {
                         w.wire_id += const_off;
                     }
-                    self.write_insts(queue, inst_off, &insts);
+                    Self::write_insts(&mut inst_writes, inst_off, &insts);
                 }
                 for (k, c) in csts.iter().enumerate() {
                     self.consts_cpu[const_off as usize + k] = *c;
@@ -998,6 +1046,7 @@ impl WireArena {
                 // or a re-show would never reach the shader.
                 dirty_consts.push((const_off, const_off + const_len));
                 let slab = self.slabs.get_mut(&h).unwrap();
+                WireCullView::check_patch(reuse_cull, slab, bounds);
                 slab.base_depth = base_depth;
                 slab.bounds = bounds;
                 slab.content = content;
@@ -1008,6 +1057,7 @@ impl WireArena {
             // the terminal slab. Resize that slab at the same offsets instead
             // of tombstoning it and rebuilding the whole arena as its segment
             // count grows on every click.
+            *reuse_cull = None;
             let can_resize_tail = self.slabs.get(&h).is_some_and(|slab| {
                 can_resize_terminal_slab(
                     slab,
@@ -1028,15 +1078,10 @@ impl WireArena {
                 for instance in &mut insts {
                     instance.wire_id += const_off;
                 }
-                self.write_insts(queue, inst_off, &insts);
+                Self::write_insts(&mut inst_writes, inst_off, &insts);
                 self.consts_cpu.truncate(const_off as usize);
                 self.consts_cpu.extend(csts.iter().copied());
-                let csz = std::mem::size_of::<WireConst>() as u64;
-                queue.write_buffer(
-                    &self.const_buf,
-                    const_off as u64 * csz,
-                    bytemuck::cast_slice(&csts),
-                );
+                dirty_consts.push((const_off, const_off + const_len));
                 self.inst_tail = inst_off + inst_len;
                 self.const_tail = const_off + const_len;
                 let slab = self.slabs.get_mut(&h).unwrap();
@@ -1069,7 +1114,7 @@ impl WireArena {
             self.vacant.remove(&h);
             if let Some(s) = self.slabs.remove(&h) {
                 let blanks = vec![blank_instance(); s.inst_len as usize];
-                self.write_insts(queue, s.inst_off, &blanks);
+                Self::write_insts(&mut inst_writes, s.inst_off, &blanks);
                 self.tombstoned += s.inst_len;
             }
             let inst_off = self.inst_tail;
@@ -1077,20 +1122,13 @@ impl WireArena {
             for w in insts.iter_mut() {
                 w.wire_id += const_off;
             }
-            self.write_insts(queue, inst_off, &insts);
+            Self::write_insts(&mut inst_writes, inst_off, &insts);
             for c in &csts {
                 self.consts_cpu.push(*c);
             }
             // Appended instances immediately reference these constant slots.
             // Keep the GPU buffer in sync without relying on a full-scene upload.
-            if !csts.is_empty() {
-                let const_size = std::mem::size_of::<WireConst>() as u64;
-                queue.write_buffer(
-                    &self.const_buf,
-                    const_off as u64 * const_size,
-                    bytemuck::cast_slice(&csts),
-                );
-            }
+            dirty_consts.push((const_off, const_off + const_len));
             self.inst_tail += inst_len;
             self.const_tail += const_len;
             self.slabs.insert(
@@ -1108,6 +1146,11 @@ impl WireArena {
             self.order_sensitive |= run_order_sensitive;
         }
 
+        let inst_writes = inst_writes.writes();
+        if rebuild_is_cheaper(inst_writes.len(), self.inst_tail as u64) {
+            return false;
+        }
+        write_all(queue, &self.inst_buf, &inst_writes);
         for (start, end) in merge_const_ranges(dirty_consts) {
             let size = std::mem::size_of::<WireConst>() as u64;
             queue.write_buffer(
@@ -1284,25 +1327,14 @@ pub fn visible_wire_ranges(
     clip_w: u32,
     clip_h: u32,
 ) -> Vec<(u32, u32)> {
-    let depth_ignored = super::parallel_view_ignores_depth(view_rot);
+    let view = WireCullView::new(view_rot, eye, clip_w, clip_h);
     let mut ranges: Vec<(u32, u32)> = slabs
         .filter(|slab| {
             slab.inst_len > 0
-                && !super::box_offscreen(
-                    [
-                        slab.aabb[0] as f64,
-                        slab.aabb[1] as f64,
-                        slab.z[0] as f64,
-                        slab.aabb[2] as f64,
-                        slab.aabb[3] as f64,
-                        slab.z[1] as f64,
-                    ],
-                    depth_ignored,
-                    view_rot,
-                    eye,
-                    clip_w,
-                    clip_h,
-                )
+                && !view.offscreen(RunBounds {
+                    aabb: slab.aabb,
+                    z: slab.z,
+                })
         })
         .map(|slab| (slab.inst_off, slab.inst_off + slab.inst_len))
         .collect();
@@ -1431,16 +1463,10 @@ impl PackedWireArena {
         })
     }
 
-    fn write_insts(&self, queue: &wgpu::Queue, off: u32, data: &[PackedWireInstance]) {
-        if data.is_empty() {
-            return;
-        }
+    /// Hold back the instances written at `off`, as [`WireArena::write_insts`].
+    fn write_insts(writes: &mut WriteBatch, off: u32, data: &[PackedWireInstance]) {
         let size = std::mem::size_of::<PackedWireInstance>() as u64;
-        queue.write_buffer(
-            &self.inst_buf,
-            off as u64 * size,
-            bytemuck::cast_slice(data),
-        );
+        writes.push(off as u64 * size, bytemuck::cast_slice(data));
     }
 
     fn patch(
@@ -1450,6 +1476,7 @@ impl PackedWireArena {
         runs: &FxHashMap<Handle, Vec<&WireModel>>,
         new_handles_are_suffix: bool,
         depth_map: &FxHashMap<u64, [f32; 2]>,
+        reuse_cull: &mut Option<WireCullView>,
     ) -> bool {
         let mut prepared: FxHashMap<Handle, PreparedPackedPatchRun> = FxHashMap::default();
         for &(handle, kind) in changes {
@@ -1498,12 +1525,14 @@ impl PackedWireArena {
             );
         }
 
+        let mut inst_writes = WriteBatch::default();
         for &(handle, kind) in changes {
             let run = runs.get(&handle).map(Vec::as_slice).unwrap_or(&[]);
             if matches!(kind, ChangeKind::Removed) || run.is_empty() {
                 if let Some(slab) = self.slabs.remove(&handle) {
+                    *reuse_cull = None;
                     let blanks = vec![blank_packed_instance(); slab.inst_len as usize];
-                    self.write_insts(queue, slab.inst_off, &blanks);
+                    Self::write_insts(&mut inst_writes, slab.inst_off, &blanks);
                     self.tombstoned += slab.inst_len;
                     if matches!(kind, ChangeKind::Modified) {
                         self.vacant.insert(handle, slab);
@@ -1531,6 +1560,7 @@ impl PackedWireArena {
                     .get(&handle)
                     .is_some_and(|slab| slab.inst_len == inst_len)
             {
+                *reuse_cull = None;
                 let slab = self.vacant.remove(&handle).unwrap();
                 self.tombstoned = self.tombstoned.saturating_sub(slab.inst_len);
                 self.slabs.insert(handle, slab);
@@ -1542,13 +1572,15 @@ impl PackedWireArena {
                 .is_some_and(|slab| slab.inst_len == inst_len)
             {
                 let inst_off = self.slabs[&handle].inst_off;
-                self.write_insts(queue, inst_off, &insts);
+                Self::write_insts(&mut inst_writes, inst_off, &insts);
                 let slab = self.slabs.get_mut(&handle).unwrap();
+                WireCullView::check_patch(reuse_cull, slab, bounds);
                 slab.base_depth = base_depth;
                 slab.bounds = bounds;
                 continue;
             }
 
+            *reuse_cull = None;
             let can_resize_tail = self.slabs.get(&handle).is_some_and(|slab| {
                 can_resize_packed_terminal_slab(
                     slab,
@@ -1560,7 +1592,7 @@ impl PackedWireArena {
             });
             if can_resize_tail {
                 let inst_off = self.slabs[&handle].inst_off;
-                self.write_insts(queue, inst_off, &insts);
+                Self::write_insts(&mut inst_writes, inst_off, &insts);
                 self.inst_tail = inst_off + inst_len;
                 let slab = self.slabs.get_mut(&handle).unwrap();
                 slab.inst_len = inst_len;
@@ -1583,11 +1615,11 @@ impl PackedWireArena {
             self.vacant.remove(&handle);
             if let Some(slab) = self.slabs.remove(&handle) {
                 let blanks = vec![blank_packed_instance(); slab.inst_len as usize];
-                self.write_insts(queue, slab.inst_off, &blanks);
+                Self::write_insts(&mut inst_writes, slab.inst_off, &blanks);
                 self.tombstoned += slab.inst_len;
             }
             let inst_off = self.inst_tail;
-            self.write_insts(queue, inst_off, &insts);
+            Self::write_insts(&mut inst_writes, inst_off, &insts);
             self.inst_tail += inst_len;
             self.slabs.insert(
                 handle,
@@ -1604,6 +1636,11 @@ impl PackedWireArena {
             self.order_sensitive |= run_order_sensitive;
         }
 
+        let inst_writes = inst_writes.writes();
+        if rebuild_is_cheaper(inst_writes.len(), self.inst_tail as u64) {
+            return false;
+        }
+        write_all(queue, &self.inst_buf, &inst_writes);
         self.tombstoned <= self.inst_tail / 2
     }
 
@@ -1732,18 +1769,26 @@ impl PersistentWireArena {
         Some(Self { inner })
     }
 
-    pub fn patch(
+    pub(crate) fn patch(
         &mut self,
         queue: &wgpu::Queue,
         changes: &[(Handle, ChangeKind)],
         runs: &FxHashMap<Handle, Vec<&WireModel>>,
         new_handles_are_suffix: bool,
         depth_map: &FxHashMap<u64, [f32; 2]>,
+        reuse_cull: &mut Option<WireCullView>,
     ) -> bool {
         match &mut self.inner {
             PersistentWireArenaKind::Indexed(arenas) => {
                 if let [arena] = arenas.as_mut_slice() {
-                    return arena.patch(queue, changes, runs, new_handles_are_suffix, depth_map);
+                    return arena.patch(
+                        queue,
+                        changes,
+                        runs,
+                        new_handles_are_suffix,
+                        depth_map,
+                        reuse_cull,
+                    );
                 }
                 let last = arenas.len() - 1;
                 let mut by_arena = vec![Vec::new(); arenas.len()];
@@ -1766,11 +1811,18 @@ impl PersistentWireArena {
                 }
                 arenas.iter_mut().zip(by_arena).all(|(arena, changes)| {
                     changes.is_empty()
-                        || arena.patch(queue, &changes, runs, new_handles_are_suffix, depth_map)
+                        || arena.patch(
+                            queue,
+                            &changes,
+                            runs,
+                            new_handles_are_suffix,
+                            depth_map,
+                            reuse_cull,
+                        )
                 })
             }
             PersistentWireArenaKind::Packed(arena) => {
-                arena.patch(queue, changes, runs, new_handles_are_suffix, depth_map)
+                arena.patch(queue, changes, runs, new_handles_are_suffix, depth_map, reuse_cull)
             }
         }
     }

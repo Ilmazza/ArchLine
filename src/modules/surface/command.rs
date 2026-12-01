@@ -9,6 +9,8 @@ use document::{EntityType, Handle};
 use glam::DVec3;
 
 use crate::command::{CadCommand, CmdOption, CmdResult, SelectionEntity};
+pub use crate::command::requests::SurfaceRequest;
+pub(crate) use crate::entities::civil::civil_class;
 
 /// What a gathering step keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,17 +39,15 @@ pub enum Filter {
     Paths,
     /// Lines, 2D and 3D polylines; a step of them may be passed with none selected.
     OptionalPaths,
-}
-
-/// The Civil 3D class of `entity`, if it is one.
-pub fn civil_class(entity: &EntityType) -> Option<&str> {
-    match entity {
-        EntityType::Extended(x) => match &x.data {
-            document::entities::ExtendedEntityData::Arch(a) => Some(a.dxf_name.as_str()),
-            _ => None,
-        },
-        _ => None,
-    }
+    /// Subdivision meshes.
+    Meshes,
+    /// Subdivision meshes, polygon meshes and polyface meshes.
+    AnyMeshes,
+    /// What converts to a subdivision mesh: solids, surfaces, regions, 3D faces, polygon and
+    /// polyface meshes.
+    MeshSources,
+    /// What converts to a surface: meshes, solids and regions.
+    SurfaceSources,
 }
 
 impl Filter {
@@ -78,6 +78,15 @@ impl Filter {
             Filter::SampleLineGroups => |e| civil_class(e) == Some("AECC_SAMPLE_LINE_GROUP"),
             Filter::TinSurfaces => |e| civil_class(e) == Some("AECC_TIN_SURFACE"),
             Filter::FeatureLines => |e| civil_class(e) == Some("AECC_FEATURE_LINE"),
+            Filter::Meshes => |e| matches!(e, EntityType::Mesh(_)),
+            Filter::AnyMeshes => |e| matches!(e, EntityType::Mesh(_) | EntityType::PolygonMesh(_) | EntityType::PolyfaceMesh(_)),
+            Filter::MeshSources => crate::modules::mesh::mesh_source,
+            Filter::SurfaceSources => |e| {
+                matches!(
+                    e,
+                    EntityType::Mesh(_) | EntityType::PolygonMesh(_) | EntityType::PolyfaceMesh(_) | EntityType::Solid3D(_) | EntityType::Region(_)
+                )
+            },
             Filter::Paths | Filter::OptionalPaths => |e| {
                 matches!(e, EntityType::Line(_) | EntityType::LwPolyline(_) | EntityType::Polyline2D(_) | EntityType::Polyline3D(_))
             },
@@ -124,17 +133,6 @@ pub enum Step {
     Value { prompt: &'static str, key: &'static str, default: f64 },
     /// The closing prompt: Enter carries the command out; an option sets its value first.
     Accept { prompt: &'static str, options: &'static [Opt] },
-}
-
-/// Everything a surface command gathered.
-#[derive(Clone, Debug, Default)]
-pub struct SurfaceRequest {
-    pub command: &'static str,
-    pub objects: [Vec<Handle>; 3],
-    pub picks: [Vec<(Handle, DVec3)>; 3],
-    pub points: Vec<DVec3>,
-    pub values: HashMap<&'static str, f64>,
-    pub texts: HashMap<&'static str, String>,
 }
 
 impl SurfaceRequest {
@@ -317,11 +315,18 @@ impl CadCommand for SurfaceCommand {
             ) => {
                 crate::t!(prompt).into_owned()
             }
-            Some(Step::Value { prompt, key, default }) => format!(
-                "{} <{}>:",
-                crate::t!(prompt),
-                crate::entities::common::format_length(self.current(key, default))
-            ),
+            Some(Step::Value { prompt, key, default }) => {
+                let current = self.current(key, default);
+                let shown = if key == "crease" && current < 0.0 {
+                    crate::t!("Always").into_owned()
+                } else if matches!(key, "start" | "angle" | "level" | "crease") || key.starts_with("DIVMESH") {
+                    // Counts and angles, not lengths.
+                    format!("{current}")
+                } else {
+                    crate::entities::common::format_length(current)
+                };
+                format!("{} <{}>:", crate::t!(prompt), shown)
+            }
             None => String::new(),
         }
     }
@@ -366,6 +371,11 @@ impl CadCommand for SurfaceCommand {
             return Some(CmdResult::NeedPoint);
         }
         match self.step()? {
+            // A crease value may be Always: sharp at every smoothness level.
+            Step::Value { key: "crease", .. } if "ALWAYS".starts_with(&text.to_ascii_uppercase()) => {
+                self.set("crease", -1.0);
+                Some(self.advance())
+            }
             Step::Value { key, .. } => match number(text) {
                 Some(value) => {
                     self.set(key, value);

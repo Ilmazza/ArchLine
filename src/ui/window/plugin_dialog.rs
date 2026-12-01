@@ -4,18 +4,23 @@
 //! widget trees with rows, columns, inputs, checkboxes, pick lists, and buttons,
 //! matching the OpenCADStudio design system and theme.
 
-use std::collections::{HashMap, HashSet};
 use iced::widget::{
-    button, checkbox, column, container, pick_list, row, rule, scrollable, text, text_input, Space,
+    Space, button, checkbox, column, container, pick_list, row, rule, scrollable, text, text_input,
 };
 use iced::{Element, Fill, Length, Theme};
 use ocs_plugin_api::dialog::{
     DialogControl, DialogDef, DialogResponse, DialogValue, HorizontalAlign, TextStyle,
     VerticalAlign,
 };
+use std::collections::{HashMap, HashSet};
 
 use crate::app::Message;
 use crate::ui::style::form::{button_style, dialog_button, field_style};
+
+/// Height cap of a long table's scroll box in a plugin dialog.
+const TABLE_MAX_HEIGHT_PX: f32 = 420.0;
+/// Tables up to this many rows take their natural height.
+const TABLE_SHRINK_ROWS: usize = 14;
 
 /// State backing an active declarative plugin modal dialog.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +42,8 @@ pub struct PluginDialogState {
     /// Parsed-once handles of the dialog's [`DialogControl::Svg`] images,
     /// by control id (see [`collect_svg_handles`]).
     pub svg_handles: HashMap<String, iced::widget::svg::Handle>,
+    /// The date field whose calendar is open, and the month it shows.
+    pub open_calendar: crate::ui::window::date_field::OpenCalendar,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +55,75 @@ pub struct ChoiceOption {
 impl std::fmt::Display for ChoiceOption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.label)
+    }
+}
+
+/// What the Browse button of a dialog or panel path field picks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PickTarget {
+    /// A file (`FilePicker`): saved or opened, with its extension filter.
+    File { save: bool, extensions: Vec<String> },
+    /// A folder (`FolderPicker`, API v32).
+    Folder,
+}
+
+/// The pick target of path field `id` among `controls`, searching rows,
+/// columns and field groups.
+pub fn pick_target(controls: &[DialogControl], id: &str) -> Option<PickTarget> {
+    controls.iter().find_map(|c| match c {
+        DialogControl::FilePicker {
+            id: cid,
+            extensions,
+            save,
+            ..
+        } if cid == id => Some(PickTarget::File {
+            save: *save,
+            extensions: extensions.clone(),
+        }),
+        DialogControl::FolderPicker { id: cid, .. } if cid == id => Some(PickTarget::Folder),
+        DialogControl::Fields { controls, .. }
+        | DialogControl::Row { controls, .. }
+        | DialogControl::Column { controls, .. } => pick_target(controls, id),
+        _ => None,
+    })
+}
+
+/// Open the system's dialog for `target`, starting in `start` where that is a
+/// folder. A browser picks files only, so a folder pick there gives nothing.
+pub async fn pick_path(
+    target: PickTarget,
+    start: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    match target {
+        PickTarget::File { save, extensions } => {
+            let mut dialog = rfd::AsyncFileDialog::new();
+            if !extensions.is_empty() {
+                let ext_strs: Vec<&str> = extensions.iter().map(|s| s.as_str()).collect();
+                dialog = dialog.add_filter("Files", &ext_strs);
+            }
+            let handle = if save {
+                dialog.save_file().await
+            } else {
+                dialog.pick_file().await
+            };
+            handle.map(|h| crate::sys::handle_path(&h))
+        }
+        #[cfg(target_arch = "wasm32")]
+        PickTarget::Folder => {
+            let _ = start;
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        PickTarget::Folder => {
+            let mut dialog = rfd::AsyncFileDialog::new();
+            if let Some(dir) = start.filter(|d| d.is_dir()) {
+                dialog = dialog.set_directory(dir);
+            }
+            dialog
+                .pick_folder()
+                .await
+                .map(|h| crate::sys::handle_path(&h))
+        }
     }
 }
 
@@ -187,7 +263,8 @@ impl PluginDialogState {
                     text_values.insert(id.clone(), text.clone());
                 }
                 DialogControl::Button { .. } => {}
-                DialogControl::Text { id, default, .. } => {
+                DialogControl::Text { id, default, .. }
+                | DialogControl::Date { id, default, .. } => {
                     text_values.insert(id.clone(), default.clone());
                 }
                 DialogControl::Number { id, default, .. } => {
@@ -205,6 +282,9 @@ impl PluginDialogState {
                     color_values.insert(id.clone(), *default);
                 }
                 DialogControl::FilePicker {
+                    id, default_path, ..
+                }
+                | DialogControl::FolderPicker {
                     id, default_path, ..
                 } => {
                     file_values.insert(id.clone(), default_path.clone());
@@ -287,6 +367,7 @@ impl PluginDialogState {
             hidden_controls: HashSet::new(),
             dynamic_choice_options: HashMap::new(),
             svg_handles,
+            open_calendar: None,
         }
     }
 
@@ -355,7 +436,7 @@ impl PluginDialogState {
             | DialogControl::Button { .. }
             | DialogControl::Row { .. }
             | DialogControl::Column { .. } => None,
-            DialogControl::Text { id, default, .. } => {
+            DialogControl::Text { id, default, .. } | DialogControl::Date { id, default, .. } => {
                 let val = self
                     .text_values
                     .get(id)
@@ -387,8 +468,17 @@ impl PluginDialogState {
                 let val = self.bool_values.get(id).copied().unwrap_or(*default);
                 Some((id.clone(), DialogValue::Bool(val)))
             }
-            DialogControl::Choice { id, options, default_index, .. } => {
-                let idx = self.choice_values.get(id).copied().unwrap_or(*default_index);
+            DialogControl::Choice {
+                id,
+                options,
+                default_index,
+                ..
+            } => {
+                let idx = self
+                    .choice_values
+                    .get(id)
+                    .copied()
+                    .unwrap_or(*default_index);
                 let effective_options = self.dynamic_choice_options.get(id).unwrap_or(options);
                 let text = effective_options.get(idx).cloned().unwrap_or_default();
                 Some((id.clone(), DialogValue::Choice { index: idx, text }))
@@ -398,6 +488,9 @@ impl PluginDialogState {
                 Some((id.clone(), DialogValue::Color(val)))
             }
             DialogControl::FilePicker {
+                id, default_path, ..
+            }
+            | DialogControl::FolderPicker {
                 id, default_path, ..
             } => {
                 let val = self
@@ -528,7 +621,10 @@ impl PluginDialogState {
 
             let mut any_visible = false;
             for control in &r.controls {
-                if control.id().is_some_and(|id| self.hidden_controls.contains(id)) {
+                if control
+                    .id()
+                    .is_some_and(|id| self.hidden_controls.contains(id))
+                {
                     continue;
                 }
                 any_visible = true;
@@ -540,15 +636,18 @@ impl PluginDialogState {
             }
 
             let row_container: Element<'a, Message> = match r.align_h {
-                Some(HorizontalAlign::Left) => {
-                    container(row_widget).width(Fill).align_x(iced::alignment::Horizontal::Left).into()
-                }
-                Some(HorizontalAlign::Center) => {
-                    container(row_widget).width(Fill).align_x(iced::alignment::Horizontal::Center).into()
-                }
-                Some(HorizontalAlign::Right) => {
-                    container(row_widget).width(Fill).align_x(iced::alignment::Horizontal::Right).into()
-                }
+                Some(HorizontalAlign::Left) => container(row_widget)
+                    .width(Fill)
+                    .align_x(iced::alignment::Horizontal::Left)
+                    .into(),
+                Some(HorizontalAlign::Center) => container(row_widget)
+                    .width(Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .into(),
+                Some(HorizontalAlign::Right) => container(row_widget)
+                    .width(Fill)
+                    .align_x(iced::alignment::Horizontal::Right)
+                    .into(),
                 None => row_widget.into(),
             };
 
@@ -610,7 +709,19 @@ impl PluginDialogState {
             hidden_controls: &self.hidden_controls,
             dynamic_choice_options: &self.dynamic_choice_options,
             svg_handles: &self.svg_handles,
+            open_calendar: &self.open_calendar,
         }
+    }
+}
+
+/// The message a text-like field of a dialog (`panel_id` `None`) or a
+/// form panel sends for each edit.
+fn text_change(panel_id: &Option<String>, id: &str) -> impl Fn(String) -> Message + 'static {
+    let pid = panel_id.clone();
+    let cid = id.to_string();
+    move |val| match &pid {
+        Some(p) => Message::PluginPanelTextChange(p.clone(), cid.clone(), val),
+        None => Message::PluginDialogTextChange(cid.clone(), val),
     }
 }
 
@@ -629,9 +740,39 @@ pub(crate) struct FormControlView<'a> {
     pub hidden_controls: &'a HashSet<String>,
     pub dynamic_choice_options: &'a HashMap<String, Vec<String>>,
     pub svg_handles: &'a HashMap<String, iced::widget::svg::Handle>,
+    pub open_calendar: &'a crate::ui::window::date_field::OpenCalendar,
 }
 
 impl<'a> FormControlView<'a> {
+    /// A date field: its text input and calendar button, the calendar under
+    /// them while it is open.
+    fn date_field(
+        &self,
+        id: &'a str,
+        format: &'a str,
+        input: iced::widget::TextInput<'a, Message>,
+        is_disabled: bool,
+    ) -> Element<'a, Message> {
+        use crate::ui::window::date_field::{calendar_button, with_calendar};
+        let current = self.text_values.get(id).map(|s| s.as_str()).unwrap_or("");
+        let shown = self
+            .open_calendar
+            .as_ref()
+            .filter(|(open, _, _)| open == id)
+            .map(|(_, year, month)| (*year, *month));
+        let pid = self.panel_id.map(str::to_string);
+        let cid = id.to_string();
+        let on_date = move |msg| match &pid {
+            Some(p) => Message::PluginPanelDate(p.clone(), cid.clone(), msg),
+            None => Message::PluginDialogDate(cid.clone(), msg),
+        };
+        let field = row![input, calendar_button(is_disabled, &on_date)]
+            .spacing(4)
+            .align_y(iced::Alignment::Center)
+            .into();
+        with_calendar(field, format, current, shown, on_date)
+    }
+
     fn view_field_item(
         &self,
         control: &'a DialogControl,
@@ -642,11 +783,32 @@ impl<'a> FormControlView<'a> {
                 return Space::new().width(0).height(0).into();
             }
         }
-        let is_disabled =
-            parent_disabled || control.id().is_some_and(|id| self.disabled_controls.contains(id));
+        let is_disabled = parent_disabled
+            || control
+                .id()
+                .is_some_and(|id| self.disabled_controls.contains(id));
         let panel_id = self.panel_id.map(str::to_string);
         const LABEL_WIDTH: f32 = 110.0;
         match control {
+            DialogControl::Date {
+                id, label, format, ..
+            } => {
+                let current = self.text_values.get(id).map(|s| s.as_str()).unwrap_or("");
+                let input = text_input("", current)
+                    .padding([3, 6])
+                    .size(12)
+                    .style(field_style)
+                    .width(Fill)
+                    .on_input_maybe((!is_disabled).then(|| text_change(&panel_id, id)));
+                row![
+                    container(text(label).size(11)).width(Length::Fixed(LABEL_WIDTH)),
+                    self.date_field(id, format, input, is_disabled)
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)
+                .width(Fill)
+                .into()
+            }
             DialogControl::Text { id, label, .. } | DialogControl::Number { id, label, .. } => {
                 let current = self.text_values.get(id).map(|s| s.as_str()).unwrap_or("");
                 let id_clone = id.clone();
@@ -678,10 +840,7 @@ impl<'a> FormControlView<'a> {
                 let current = self.bool_values.get(id).copied().unwrap_or(false);
                 let id_clone = id.clone();
                 let pid = panel_id.clone();
-                let mut cb = checkbox(current)
-                    .label(label)
-                    .size(14)
-                    .text_size(12);
+                let mut cb = checkbox(current).label(label).size(14).text_size(12);
                 if !is_disabled {
                     cb = cb.on_toggle(move |checked| {
                         if let Some(p) = pid.clone() {
@@ -744,15 +903,19 @@ impl<'a> FormControlView<'a> {
             }
             DialogControl::Color { id, label, .. } => {
                 let rgb = self.color_values.get(id).copied().unwrap_or([255, 0, 0]);
-                let color_preview = container(Space::new().width(24).height(16))
-                    .style(move |theme: &Theme| container::Style {
-                        background: Some(iced::Background::Color(iced::Color::from_rgb8(rgb[0], rgb[1], rgb[2]))),
-                        border: iced::Border {
-                            color: theme.palette().background.neutral.color,
-                            width: 1.0,
-                            radius: 2.0.into(),
-                        },
-                        ..Default::default()
+                let color_preview =
+                    container(Space::new().width(24).height(16)).style(move |theme: &Theme| {
+                        container::Style {
+                            background: Some(iced::Background::Color(iced::Color::from_rgb8(
+                                rgb[0], rgb[1], rgb[2],
+                            ))),
+                            border: iced::Border {
+                                color: theme.palette().background.neutral.color,
+                                width: 1.0,
+                                radius: 2.0.into(),
+                            },
+                            ..Default::default()
+                        }
                     });
 
                 row![
@@ -769,7 +932,8 @@ impl<'a> FormControlView<'a> {
                 .width(Fill)
                 .into()
             }
-            DialogControl::FilePicker { id, label, .. } => {
+            DialogControl::FilePicker { id, label, .. }
+            | DialogControl::FolderPicker { id, label, .. } => {
                 let current = self.file_values.get(id).map(|s| s.as_str()).unwrap_or("");
                 let id_clone = id.clone();
                 let id_for_pick = id.clone();
@@ -790,7 +954,7 @@ impl<'a> FormControlView<'a> {
                     });
                 }
 
-                let mut browse_btn = button(text("Browse...").size(11))
+                let mut browse_btn = button(text(crate::tr!("plugin-dialog", "browse")).size(11))
                     .style(button_style(false))
                     .padding([3, 6]);
                 if !is_disabled {
@@ -827,8 +991,10 @@ impl<'a> FormControlView<'a> {
                 return Space::new().width(0).height(0).into();
             }
         }
-        let is_disabled =
-            parent_disabled || control.id().is_some_and(|id| self.disabled_controls.contains(id));
+        let is_disabled = parent_disabled
+            || control
+                .id()
+                .is_some_and(|id| self.disabled_controls.contains(id));
         let panel_id = self.panel_id.map(str::to_string);
         match control {
             DialogControl::InfoText { text: msg, align_h }
@@ -839,9 +1005,11 @@ impl<'a> FormControlView<'a> {
                     .id()
                     .and_then(|id| self.text_values.get(id))
                     .map_or(msg.as_str(), String::as_str);
-                let mut t = text(display_msg).size(12).style(|theme: &Theme| text::Style {
-                    color: Some(crate::ui::style::readable::muted_text(theme)),
-                });
+                let mut t = text(display_msg)
+                    .size(12)
+                    .style(|theme: &Theme| text::Style {
+                        color: Some(crate::ui::style::readable::muted_text(theme)),
+                    });
                 if let Some(h) = align_h {
                     match h {
                         HorizontalAlign::Left => {
@@ -892,15 +1060,18 @@ impl<'a> FormControlView<'a> {
                     row_el = row_el.push(self.view_control_inner(c, is_disabled));
                 }
                 match align_h {
-                    Some(HorizontalAlign::Left) => {
-                        container(row_el).width(Fill).align_x(iced::alignment::Horizontal::Left).into()
-                    }
-                    Some(HorizontalAlign::Center) => {
-                        container(row_el).width(Fill).align_x(iced::alignment::Horizontal::Center).into()
-                    }
-                    Some(HorizontalAlign::Right) => {
-                        container(row_el).width(Fill).align_x(iced::alignment::Horizontal::Right).into()
-                    }
+                    Some(HorizontalAlign::Left) => container(row_el)
+                        .width(Fill)
+                        .align_x(iced::alignment::Horizontal::Left)
+                        .into(),
+                    Some(HorizontalAlign::Center) => container(row_el)
+                        .width(Fill)
+                        .align_x(iced::alignment::Horizontal::Center)
+                        .into(),
+                    Some(HorizontalAlign::Right) => container(row_el)
+                        .width(Fill)
+                        .align_x(iced::alignment::Horizontal::Right)
+                        .into(),
                     None => row_el.width(Fill).into(),
                 }
             }
@@ -929,15 +1100,18 @@ impl<'a> FormControlView<'a> {
                     col_el = col_el.push(self.view_control_inner(c, is_disabled));
                 }
                 match align_v {
-                    Some(VerticalAlign::Top) => {
-                        container(col_el).height(Fill).align_y(iced::alignment::Vertical::Top).into()
-                    }
-                    Some(VerticalAlign::Middle) => {
-                        container(col_el).height(Fill).align_y(iced::alignment::Vertical::Center).into()
-                    }
-                    Some(VerticalAlign::Bottom) => {
-                        container(col_el).height(Fill).align_y(iced::alignment::Vertical::Bottom).into()
-                    }
+                    Some(VerticalAlign::Top) => container(col_el)
+                        .height(Fill)
+                        .align_y(iced::alignment::Vertical::Top)
+                        .into(),
+                    Some(VerticalAlign::Middle) => container(col_el)
+                        .height(Fill)
+                        .align_y(iced::alignment::Vertical::Center)
+                        .into(),
+                    Some(VerticalAlign::Bottom) => container(col_el)
+                        .height(Fill)
+                        .align_y(iced::alignment::Vertical::Bottom)
+                        .into(),
                     None => col_el.into(),
                 }
             }
@@ -988,6 +1162,24 @@ impl<'a> FormControlView<'a> {
                 }
                 btn.into()
             }
+            DialogControl::Date {
+                id, label, format, ..
+            } => {
+                let current = self.text_values.get(id).map(|s| s.as_str()).unwrap_or("");
+                let input = text_input("", current)
+                    .padding(5)
+                    .size(12)
+                    .style(field_style)
+                    .width(Fill)
+                    .on_input_maybe((!is_disabled).then(|| text_change(&panel_id, id)));
+                column![
+                    text(label).size(11),
+                    self.date_field(id, format, input, is_disabled)
+                ]
+                .spacing(4)
+                .width(Fill)
+                .into()
+            }
             DialogControl::Text { id, label, .. } | DialogControl::Number { id, label, .. } => {
                 let current = self.text_values.get(id).map(|s| s.as_str()).unwrap_or("");
                 let id_clone = id.clone();
@@ -1015,10 +1207,7 @@ impl<'a> FormControlView<'a> {
                 let current = self.bool_values.get(id).copied().unwrap_or(false);
                 let id_clone = id.clone();
                 let pid = panel_id.clone();
-                let mut cb = checkbox(current)
-                    .label(label)
-                    .size(14)
-                    .text_size(12);
+                let mut cb = checkbox(current).label(label).size(14).text_size(12);
                 if !is_disabled {
                     cb = cb.on_toggle(move |checked| {
                         if let Some(p) = pid.clone() {
@@ -1072,15 +1261,19 @@ impl<'a> FormControlView<'a> {
             }
             DialogControl::Color { id, label, .. } => {
                 let rgb = self.color_values.get(id).copied().unwrap_or([255, 0, 0]);
-                let color_preview = container(Space::new().width(24).height(18))
-                    .style(move |theme: &Theme| container::Style {
-                        background: Some(iced::Background::Color(iced::Color::from_rgb8(rgb[0], rgb[1], rgb[2]))),
-                        border: iced::Border {
-                            color: theme.palette().background.neutral.color,
-                            width: 1.0,
-                            radius: 2.0.into(),
-                        },
-                        ..Default::default()
+                let color_preview =
+                    container(Space::new().width(24).height(18)).style(move |theme: &Theme| {
+                        container::Style {
+                            background: Some(iced::Background::Color(iced::Color::from_rgb8(
+                                rgb[0], rgb[1], rgb[2],
+                            ))),
+                            border: iced::Border {
+                                color: theme.palette().background.neutral.color,
+                                width: 1.0,
+                                radius: 2.0.into(),
+                            },
+                            ..Default::default()
+                        }
                     });
 
                 column![
@@ -1095,7 +1288,8 @@ impl<'a> FormControlView<'a> {
                 .spacing(4)
                 .into()
             }
-            DialogControl::FilePicker { id, label, .. } => {
+            DialogControl::FilePicker { id, label, .. }
+            | DialogControl::FolderPicker { id, label, .. } => {
                 let current = self.file_values.get(id).map(|s| s.as_str()).unwrap_or("");
                 let id_clone = id.clone();
                 let id_for_pick = id.clone();
@@ -1116,7 +1310,7 @@ impl<'a> FormControlView<'a> {
                     });
                 }
 
-                let mut browse_btn = button(text("Browse...").size(11))
+                let mut browse_btn = button(text(crate::tr!("plugin-dialog", "browse")).size(11))
                     .style(button_style(false))
                     .padding([4, 8]);
                 if !is_disabled {
@@ -1166,7 +1360,7 @@ impl<'a> FormControlView<'a> {
                             text(t).size(12),
                         ]
                         .spacing(6)
-                        .align_y(iced::Alignment::Center)
+                        .align_y(iced::Alignment::Center),
                     )
                     .on_press(toggle_msg)
                     .style(button::text)
@@ -1246,7 +1440,7 @@ impl<'a> FormControlView<'a> {
                                     radius: 0.0.into(),
                                 },
                                 ..Default::default()
-                            })
+                            }),
                     );
                 }
                 if *allow_delete {
@@ -1268,7 +1462,7 @@ impl<'a> FormControlView<'a> {
                                 ..Default::default()
                             }
                         })
-                        .width(Fill)
+                        .width(Fill),
                 );
 
                 // Table data rows
@@ -1383,9 +1577,10 @@ impl<'a> FormControlView<'a> {
                         if *allow_delete {
                             let id_del = id.clone();
                             let pid_del = panel_id.clone();
-                            let mut del_btn = button(
-                                crate::ui::icons::themed_secondary(crate::ui::icons::CLOSE, 10.0)
-                            )
+                            let mut del_btn = button(crate::ui::icons::themed_secondary(
+                                crate::ui::icons::CLOSE,
+                                10.0,
+                            ))
                             .style(button::text)
                             .padding([3, 8]);
                             if !is_disabled {
@@ -1422,11 +1617,19 @@ impl<'a> FormControlView<'a> {
                     }
                 }
 
+                // Bounded like the dock panel tables: a full-height table of
+                // thousands of rows exhausts memory on every repaint.
+                let long_table =
+                    self.table_values.get(id).map_or(0, |rows| rows.len()) > TABLE_SHRINK_ROWS;
                 let scrollable_rows = scrollable(rows_list)
                     .direction(scrollable::Direction::Vertical(
                         scrollable::Scrollbar::default(),
                     ))
-                    .height(Length::Shrink)
+                    .height(if long_table {
+                        Length::Fixed(TABLE_MAX_HEIGHT_PX)
+                    } else {
+                        Length::Shrink
+                    })
                     .width(Fill);
 
                 grid_col = grid_col.push(scrollable_rows);
@@ -1464,9 +1667,7 @@ impl<'a> FormControlView<'a> {
                         };
                         add_btn = add_btn.on_press(msg);
                     }
-                    table_col = table_col.push(
-                        row![Space::new().width(Fill), add_btn].width(Fill)
-                    );
+                    table_col = table_col.push(row![Space::new().width(Fill), add_btn].width(Fill));
                 }
 
                 container(table_col)
@@ -1531,10 +1732,8 @@ pub(crate) fn styled_text<'a>(
         }),
         TextStyle::Strong => text(msg).size(12).font(bold),
         TextStyle::Heading => text(msg).size(15).font(bold),
-        TextStyle::Success | TextStyle::Warning | TextStyle::Danger => text(msg)
-            .size(12)
-            .font(bold)
-            .style(move |theme: &Theme| {
+        TextStyle::Success | TextStyle::Warning | TextStyle::Danger => {
+            text(msg).size(12).font(bold).style(move |theme: &Theme| {
                 let palette = theme.palette();
                 let accent = match style {
                     TextStyle::Success => palette.success.base.color,
@@ -1544,7 +1743,8 @@ pub(crate) fn styled_text<'a>(
                 text::Style {
                     color: Some(crate::ui::style::readable::icon_accent(accent, theme)),
                 }
-            }),
+            })
+        }
     };
     match align_h {
         Some(h) => {
@@ -1582,7 +1782,7 @@ mod tests {
     use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogValue};
 
     #[test]
-    fn test_dialog_state_update_values_inplace() {
+    fn dialog_state_update_values_inplace() {
         let def = DialogDef::new("Test Dialog")
             .with_control(DialogControl::Text {
                 id: "status".to_string(),
@@ -1631,7 +1831,10 @@ mod tests {
         assert_eq!(state.choice_option_text("nested_choice", 1), "Static B");
 
         let mut updates = HashMap::new();
-        updates.insert("status".to_string(), DialogValue::Text("Updated Status".to_string()));
+        updates.insert(
+            "status".to_string(),
+            DialogValue::Text("Updated Status".to_string()),
+        );
         updates.insert(
             "scripts".to_string(),
             DialogValue::Table(vec![vec!["C:/path/script1.lsp".to_string()]]),
@@ -1639,7 +1842,11 @@ mod tests {
         updates.insert(
             "category".to_string(),
             DialogValue::ChoiceOptions {
-                options: vec!["Opt A".to_string(), "Opt B".to_string(), "Opt C".to_string()],
+                options: vec![
+                    "Opt A".to_string(),
+                    "Opt B".to_string(),
+                    "Opt C".to_string(),
+                ],
                 selected_index: 2,
             },
         );
@@ -1656,7 +1863,11 @@ mod tests {
         assert_eq!(*state.choice_values.get("category").unwrap(), 2);
         assert_eq!(
             state.dynamic_choice_options.get("category").unwrap(),
-            &vec!["Opt A".to_string(), "Opt B".to_string(), "Opt C".to_string()]
+            &vec![
+                "Opt A".to_string(),
+                "Opt B".to_string(),
+                "Opt C".to_string()
+            ]
         );
         assert_eq!(state.choice_option_text("category", 2), "Opt C");
         assert!(state.disabled_controls.contains("apply_btn"));
@@ -1678,31 +1889,30 @@ mod tests {
     }
 
     #[test]
-    fn test_panel_state_shares_update_values_and_choice_lookup() {
+    fn panel_state_shares_update_values_and_choice_lookup() {
         use crate::ui::window::plugin_panel::PluginPanelState;
         use ocs_plugin_api::dialog::PanelDef;
 
-        let def = PanelDef::new("my_panel", "My Panel")
-            .with_control(DialogControl::Fields {
-                id: "sec1".to_string(),
-                title: Some("Section".to_string()),
-                controls: vec![
-                    DialogControl::Choice {
-                        id: "p_choice".to_string(),
-                        label: "Choice".to_string(),
-                        options: vec!["One".to_string(), "Two".to_string()],
-                        default_index: 0,
-                    },
-                    DialogControl::Button {
-                        id: "p_btn".to_string(),
-                        label: "Click".to_string(),
-                        action: None,
-                        align_h: None,
-                        width: None,
-                    },
-                ],
-                collapsed: false,
-            });
+        let def = PanelDef::new("my_panel", "My Panel").with_control(DialogControl::Fields {
+            id: "sec1".to_string(),
+            title: Some("Section".to_string()),
+            controls: vec![
+                DialogControl::Choice {
+                    id: "p_choice".to_string(),
+                    label: "Choice".to_string(),
+                    options: vec!["One".to_string(), "Two".to_string()],
+                    default_index: 0,
+                },
+                DialogControl::Button {
+                    id: "p_btn".to_string(),
+                    label: "Click".to_string(),
+                    action: None,
+                    align_h: None,
+                    width: None,
+                },
+            ],
+            collapsed: false,
+        });
 
         let mut panel = PluginPanelState::from_def(def);
         assert_eq!(panel.choice_option_text("p_choice", 1), "Two");
@@ -1724,5 +1934,113 @@ mod tests {
         assert_eq!(panel.choice_option_text("p_choice", 1), "Beta");
         assert!(panel.disabled_controls.contains("p_btn"));
         assert!(panel.hidden_controls.contains("p_choice"));
+    }
+
+    /// A folder field (API v32) holds its path like a file field and
+    /// answers it as a `FilePath`; its Browse button picks a folder, found
+    /// inside rows and field groups too.
+    #[test]
+    fn a_folder_picker_holds_its_path_and_picks_a_folder() {
+        let folder = DialogControl::FolderPicker {
+            id: "out".to_string(),
+            label: "Folder".to_string(),
+            default_path: "/plots".to_string(),
+        };
+        let file = DialogControl::FilePicker {
+            id: "src".to_string(),
+            label: "File".to_string(),
+            default_path: String::new(),
+            filter_name: "Drawings".to_string(),
+            extensions: vec!["dwg".to_string()],
+            save: true,
+        };
+        let row = DialogControl::row(vec![file, folder]);
+        let mut state = PluginDialogState::new(DialogDef::new("Export").with_control(row.clone()));
+        assert_eq!(state.file_values.get("out").unwrap(), "/plots");
+        state
+            .file_values
+            .insert("out".to_string(), "/plots/2026".to_string());
+        assert_eq!(
+            state.collect_response_map().get("out"),
+            Some(&DialogValue::FilePath("/plots/2026".to_string()))
+        );
+
+        let controls = [DialogControl::Fields {
+            id: "paths".to_string(),
+            title: None,
+            controls: vec![row],
+            collapsed: false,
+        }];
+        assert_eq!(pick_target(&controls, "out"), Some(PickTarget::Folder));
+        assert_eq!(
+            pick_target(&controls, "src"),
+            Some(PickTarget::File {
+                save: true,
+                extensions: vec!["dwg".to_string()],
+            })
+        );
+        assert_eq!(pick_target(&controls, "paths"), None);
+    }
+
+    /// A dialog draws a folder field like a file field – its label, the
+    /// path and a Browse button – and Browse asks to pick for that field.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_folder_picker_shows_its_path_and_a_browse_button() {
+        use iced_test::simulator::Simulator;
+        let state = PluginDialogState::new(DialogDef::new("Export").with_control(
+            DialogControl::FolderPicker {
+                id: "out".to_string(),
+                label: "Output folder".to_string(),
+                default_path: "/plots".to_string(),
+            },
+        ));
+        let mut ui = Simulator::with_size(iced::Settings::default(), (700.0, 400.0), state.view());
+        ui.find("Output folder").expect("the label");
+        ui.find("/plots").expect("the path");
+        ui.click("Browse...").expect("the Browse button");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::PluginDialogFilePick(id) if id == "out")),
+            "{messages:?}"
+        );
+    }
+
+    /// A date field's open calendar shows its month, the weekdays and the
+    /// days; a click on a day asks to pick it in the field's format.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_date_fields_calendar_shows_its_month_and_picks_a_day() {
+        use crate::ui::window::date_field::DateMsg;
+        use iced_test::simulator::Simulator;
+        let mut state =
+            PluginDialogState::new(DialogDef::new("Sheet").with_control(DialogControl::Date {
+                id: "issued".to_string(),
+                label: "Issued".to_string(),
+                default: "26.11.2026".to_string(),
+                format: "DD.MM.YYYY".to_string(),
+            }));
+        let mut ui = Simulator::with_size(iced::Settings::default(), (700.0, 500.0), state.view());
+        ui.find("26.11.2026").expect("the field");
+        assert!(ui.find("November 2026").is_err(), "closed until asked");
+        drop(ui);
+        state.open_calendar = Some(("issued".to_string(), 2026, 11));
+        let mut ui = Simulator::with_size(iced::Settings::default(), (700.0, 500.0), state.view());
+        ui.find("November 2026").expect("the month");
+        ui.find("Mo").expect("the weekdays");
+        ui.find("30").expect("the last day");
+        assert!(ui.find("31").is_err(), "November has 30 days");
+        ui.click("3").expect("a day");
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            messages.iter().any(|m| matches!(
+                m,
+                Message::PluginDialogDate(id, DateMsg::Pick(text))
+                    if id == "issued" && text == "03.11.2026"
+            )),
+            "{messages:?}"
+        );
     }
 }

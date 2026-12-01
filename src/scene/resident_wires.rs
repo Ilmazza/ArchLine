@@ -1,5 +1,9 @@
 use super::*;
 
+/// How many new entities a patch looks at to tell whether it has to decline,
+/// before it stops asking and goes on.
+const DECLINE_PROBES: usize = 4;
+
 impl Scene {
     /// Unified static-hold wire builder — the ONE tessellation path every
     /// space renders through (Model tiles, BEDIT, the paper sheet block, and
@@ -221,6 +225,8 @@ impl Scene {
         self.last_tess_ms
             .set(t_tess.elapsed().as_secs_f32() * 1000.0);
         self.last_tess_wires.set(wires.len());
+        self.resident_full_builds
+            .set(self.resident_full_builds.get() + 1);
         let arc = Arc::new(wires);
         // The memo keeps one copy of what this set holds; read before the
         // previous set is evicted below, which may hold runs it still needs.
@@ -259,7 +265,8 @@ impl Scene {
             0
         } else {
             self.paper_viewport_handles().2.len()
-        };
+        }
+        .max(self.transient_prune_floor.get());
         let cur_epoch = self.geometry_epoch;
         let mut sets = self.resident_wire_sets.borrow_mut();
         let evicted = sets.insert(
@@ -285,7 +292,7 @@ impl Scene {
     pub(crate) fn low_memory_viewing() -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            crate::cli::low_memory_viewing()
+            crate::config::low_memory_viewing()
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -689,6 +696,103 @@ impl Scene {
             == tess_memo_guard(None, anno, annotation_scale_handle, all_visible, bg, avp)
             && self.resident_tess_atlas.get() == crate::scene::text::sdf_atlas::generation()
             && self.resident_tess_complex_lt.get() == self.viewport_complex_lt_guard();
+        let tessellate = {
+            let document = &self.document;
+            let selection = &empty_sel;
+            let block_cache: &cache::block_cache::BlockCache = &blk;
+            let viewport_lt = self.viewport_lt_for(anno_scale_override);
+            let reference_only = self.reference_only.handles();
+            move |e: &EntityType| {
+                tessellate_entity(
+                    document,
+                    selection,
+                    avp,
+                    bg,
+                    anno,
+                    annotation_scale_handle,
+                    e,
+                    Some(block_cache),
+                    None,
+                    None,
+                    viewport_lt,
+                    reference_only,
+                )
+            }
+        };
+        // A new run can only go in at the tail (see the placement below). A
+        // new entity that the order update below will list before a run this
+        // patch leaves alone therefore declines the patch, unless it is
+        // hidden or draws nothing. One such entity is enough to tell, before
+        // every changed entity is looked up and tessellated for a patch that
+        // will not go in: undoing an erase the set had since been built again
+        // without spent 0.6 s on 100,000 of them, and the full build then
+        // tessellated them again.
+        {
+            let has_run = |handle: &Handle| {
+                layout.ranges.contains_key(handle) || layout.vacant.contains_key(handle)
+            };
+            let is_new = |&(handle, kind): &(Handle, ChangeKind)| {
+                !matches!(kind, ChangeKind::Removed) && !has_run(&handle)
+            };
+            if deltas.iter().any(is_new) {
+                let changed: HashSet<Handle> = deltas.iter().map(|&(handle, _)| handle).collect();
+                let cache = self.sort_cache.borrow();
+                let sort_map = cache.as_ref().and_then(|(_, index)| index.get(&block));
+                let effective = |handle: Handle| {
+                    sort_map
+                        .and_then(|map| map.get(&handle.value()))
+                        .copied()
+                        .unwrap_or(handle.value())
+                };
+                // The last run in the order that the patch leaves alone.
+                let kept = layout.order.iter().rposition(|handle| {
+                    !changed.contains(handle) && layout.ranges.contains_key(handle)
+                });
+                if let Some(kept) = kept {
+                    let kept_key = effective(layout.order[kept]);
+                    let mut probes = 0;
+                    for &(handle, _) in deltas.iter().filter(|delta| is_new(delta)) {
+                        // The usual add: a key after every listed one.
+                        let key = effective(handle);
+                        if key >= kept_key {
+                            continue;
+                        }
+                        let place = layout
+                            .order
+                            .partition_point(|&existing| effective(existing) <= key);
+                        if place > kept {
+                            continue;
+                        }
+                        if probes == DECLINE_PROBES {
+                            break;
+                        }
+                        probes += 1;
+                        // One the order already lists stands where it is, and
+                        // is left to the placement.
+                        if layout.order.contains(&handle) {
+                            continue;
+                        }
+                        let Some(entity) = self.document.get_entity(handle) else {
+                            continue;
+                        };
+                        if !self.resident_entity_visible(
+                            entity,
+                            block,
+                            frozen_layers,
+                            annotation_scale_handle,
+                            all_visible,
+                        ) {
+                            continue;
+                        }
+                        self.resident_patch_tessellated
+                            .set(self.resident_patch_tessellated.get() + 1);
+                        if !tessellate(entity).is_empty() {
+                            return declined("new-run-not-at-the-tail");
+                        }
+                    }
+                }
+            }
+        }
         // References to a block re-expanded after its definition changed
         // share one prototype: the first one comes back with the full run
         // and the others as a stub of it. Longest runs first gives the full
@@ -767,32 +871,10 @@ impl Scene {
         // references at once: tessellate on all cores, as the full build does.
         let tessellated: Vec<(Handle, Vec<WireModel>)> = {
             use crate::par::prelude::*;
-            let document = &self.document;
-            let selection = &empty_sel;
-            let block_cache: &cache::block_cache::BlockCache = &blk;
-            let viewport_lt = self.viewport_lt_for(anno_scale_override);
-            let reference_only = self.reference_only.handles();
+            let tessellate = &tessellate;
             groups
                 .par_iter()
-                .flat_map_iter(move |group| {
-                    group.iter().map(move |&(h, e)| {
-                        let wires = tessellate_entity(
-                            document,
-                            selection,
-                            avp,
-                            bg,
-                            anno,
-                            annotation_scale_handle,
-                            e,
-                            Some(block_cache),
-                            None,
-                            None,
-                            viewport_lt,
-                            reference_only,
-                        );
-                        (h, wires)
-                    })
-                })
+                .flat_map_iter(move |group| group.iter().map(move |&(h, e)| (h, tessellate(e))))
                 .collect()
         };
         for (h, mut raw) in tessellated {
@@ -818,6 +900,8 @@ impl Scene {
             new_runs.insert(h, faded);
         }
         let tessellated = memo_updates.len();
+        self.resident_patch_tessellated
+            .set(self.resident_patch_tessellated.get() + tessellated as u64);
         {
             let mut memo = self.resident_tess_memo.borrow_mut();
             for (h, run) in memo_updates {
@@ -825,6 +909,7 @@ impl Scene {
             }
         }
         let tess_done = t_patch.elapsed();
+        let old_capacity = owned.capacity();
         // Capture whether any replaced/removed OLD run fed the Face3D/fill
         // pass before blanking its resident slots. Treating every removal as a
         // face change made deleting an ordinary line rescan/re-upload the whole
@@ -860,7 +945,7 @@ impl Scene {
         // the same effective SortEntitiesTable key used by the full builder;
         // hidden Modified entities retain a zero-length placeholder so grip
         // commit restores them at their original position.
-        {
+        let append_start = {
             let cache = self.sort_cache.borrow();
             let sort_map = cache.as_ref().and_then(|(_, index)| index.get(&block));
             let effective = |handle: Handle| {
@@ -876,7 +961,10 @@ impl Scene {
             let has_run = |handle: &Handle| {
                 layout.ranges.contains_key(handle) || layout.vacant.contains_key(handle)
             };
-            let needs_lookup = visible_changed.iter().any(|handle| !has_run(handle));
+            let last_key = layout.order.last().copied().map(effective);
+            let needs_lookup = visible_changed.iter().any(|handle| {
+                !has_run(handle) && last_key.is_some_and(|key| effective(*handle) <= key)
+            });
             let ordered: HashSet<Handle> = if needs_lookup {
                 layout.order.iter().copied().collect()
             } else {
@@ -907,13 +995,15 @@ impl Scene {
                 .map(|&(handle, _)| (effective(handle), handle))
                 .collect();
             unlisted.sort_unstable_by_key(|&(key, handle)| (key, handle.value()));
+            let append_start = (!needs_lookup).then_some(layout.order.len());
             for (key, handle) in unlisted {
                 let position = layout
                     .order
                     .partition_point(|&existing| effective(existing) <= key);
                 layout.order.insert(position, handle);
             }
-        }
+            append_start
+        };
 
         // Patch changed runs without shifting the resident Vec. Delete/hide
         // blanks the old slots; same-shaped Undo/Redo restores them in place.
@@ -955,9 +1045,10 @@ impl Scene {
             let mut new_in_order: Vec<(usize, Handle, ChangeKind)> = Vec::new();
             if !new_handles.is_empty() {
                 let kinds: HashMap<Handle, ChangeKind> = deltas.iter().copied().collect();
-                for (index, handle) in layout.order.iter().enumerate() {
+                let start = append_start.unwrap_or(0);
+                for (offset, handle) in layout.order[start..].iter().enumerate() {
                     if new_handles.contains(handle) {
-                        new_in_order.push((index, *handle, kinds[handle]));
+                        new_in_order.push((start + offset, *handle, kinds[handle]));
                     }
                 }
             }
@@ -981,7 +1072,8 @@ impl Scene {
             if placed >= known && next_run_start.is_none() {
                 let mut after = None;
                 let mut starts = HashMap::default();
-                for listed in layout.order.iter().rev() {
+                let start = append_start.unwrap_or(0);
+                for listed in layout.order[start..].iter().rev() {
                     if new_handles.contains(listed) {
                         starts.insert(*listed, after);
                     } else if let Some(range) = layout.ranges.get(listed) {
@@ -1154,12 +1246,18 @@ impl Scene {
             .collect();
         let mut saw_added = false;
         let mut new_handles_are_suffix = true;
-        for handle in &layout.order {
-            if added.contains(handle) {
-                saw_added = true;
-            } else if saw_added && layout.ranges.contains_key(handle) {
-                new_handles_are_suffix = false;
-                break;
+        let all_additions_appended = !added.is_empty() && append_start.is_some_and(|start| {
+            layout.order[start..].iter().filter(|handle| added.contains(handle)).count()
+                == added.len()
+        });
+        if !added.is_empty() && !all_additions_appended {
+            for handle in &layout.order {
+                if added.contains(handle) {
+                    saw_added = true;
+                } else if saw_added && layout.ranges.contains_key(handle) {
+                    new_handles_are_suffix = false;
+                    break;
+                }
             }
         }
         let face_pass_changed = old_face_pass_changed
@@ -1225,7 +1323,23 @@ impl Scene {
             }
         }
         let gpu_done = t_patch.elapsed();
-        if shareable {
+        if backed_here && all_additions_appended && added.len() == deltas.len() {
+            // An append keeps the offsets of every existing run. Advance the
+            // memo to the patched set and bind only the newly added runs.
+            let mut memo = self.resident_tess_memo.borrow_mut();
+            let mut backing = self.resident_memo_backing.borrow_mut();
+            for handle in added {
+                if let Some(&range) = layout.ranges.get(&handle) {
+                    backing.ranges.insert(handle, range);
+                    if let Some(run) = memo.get_mut(&handle) {
+                        *run = MemoRun::InSet;
+                    }
+                } else if matches!(memo.get(&handle), Some(MemoRun::Pending)) {
+                    memo.remove(&handle);
+                }
+            }
+            backing.set = Arc::downgrade(&arc);
+        } else if shareable {
             self.bind_memo_to_set(&arc, &layout.ranges);
         }
         let bind_done = t_patch.elapsed();
@@ -1237,7 +1351,8 @@ impl Scene {
             0
         } else {
             self.paper_viewport_handles().2.len()
-        };
+        }
+        .max(self.transient_prune_floor.get());
         let mut sets = self.resident_wire_sets.borrow_mut();
         sets.insert(
             key,
@@ -1256,7 +1371,7 @@ impl Scene {
                 to.saturating_sub(from).as_secs_f64() * 1000.0
             };
             crate::perf_record!(
-                "[perf] resident-patch {:>7.1}ms [blk_cache={:.1} tess={:.1} place={:.1} gpu_patch={:.1} memo_bind={:.1}] wires={} changes={} tessellated={} from_memo={}",
+                "[perf] resident-patch {:>7.1}ms [blk_cache={:.1} tess={:.1} place={:.1} gpu_patch={:.1} memo_bind={:.1}] wires={} changes={} tessellated={} from_memo={} capacity={}->{}",
                 t_patch.elapsed().as_secs_f64() * 1000.0,
                 blk_done.as_secs_f64() * 1000.0,
                 ms(blk_done, tess_done),
@@ -1267,8 +1382,35 @@ impl Scene {
                 deltas.len(),
                 tessellated,
                 from_memo,
+                old_capacity,
+                arc.capacity(),
             );
         }
         Some(arc)
+    }
+}
+
+/// The work that the display did, for the work count tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DisplayWork {
+    /// Resident sets assembled whole.
+    pub full_builds: u64,
+    /// Resident sets brought up to date by a patch.
+    pub patches: u64,
+    /// Tessellation contexts resolved on this thread (a scan of the
+    /// drawing's objects each).
+    pub contexts: u64,
+}
+
+#[cfg(test)]
+impl Scene {
+    /// The counters now. Subtract two readings for the work of a step.
+    pub(crate) fn display_work(&self) -> DisplayWork {
+        DisplayWork {
+            full_builds: self.resident_full_builds.get(),
+            patches: self.resident_patch_hits.get(),
+            contexts: TESSELLATION_CONTEXTS.with(|count| count.get()) as u64,
+        }
     }
 }

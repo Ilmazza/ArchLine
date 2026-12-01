@@ -196,7 +196,7 @@ fn logical_row<'a>(
 fn more_colors_row<'a>(active_color: AcadColor) -> Element<'a, Message> {
     button(row![text(t!("Select Color...")).size(ui_text::UI)].align_y(iced::Center))
         .on_press(Message::OpenColorWindow(
-            crate::app::ColorPickTarget::Ribbon,
+            crate::ui::messages::ColorPickTarget::Ribbon,
             active_color,
         ))
         .style(crate::ui::kit::dropdown_row_style)
@@ -226,7 +226,7 @@ pub fn layer_color_dropdown_panel<'a>(
             color,
         },
         Message::OpenColorWindow(_, color) => Message::OpenColorWindow(
-            crate::app::ColorPickTarget::RibbonLayer(layer.clone()),
+            crate::ui::messages::ColorPickTarget::RibbonLayer(layer.clone()),
             color,
         ),
         message => message,
@@ -334,13 +334,13 @@ mod tests {
         ui.click(t!("Select Color...").as_ref()).unwrap();
         assert!(ui.into_messages().any(|m| matches!(
             m,
-            Message::OpenColorWindow(crate::app::ColorPickTarget::RibbonLayer(layer), _)
+            Message::OpenColorWindow(crate::ui::messages::ColorPickTarget::RibbonLayer(layer), _)
                 if layer == "Walls"
         )));
     }
 
     #[test]
-    fn test_quick_pick_grid_dimensions() {
+    fn quick_pick_grid_dimensions() {
         assert_eq!(QUICK_PICK_GRID.len(), 5);
         for row in &QUICK_PICK_GRID {
             assert_eq!(row.len(), 9);
@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn test_panel_geometry() {
+    fn panel_geometry() {
         assert_eq!(PANEL_W, 202.0);
         let grid_width = 9.0 * SWATCH_SIZE + 8.0 * SWATCH_GAP;
         assert_eq!(grid_width, 178.0);

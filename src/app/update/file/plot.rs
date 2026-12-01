@@ -63,7 +63,7 @@ pub(in crate::app) fn native_paths_match(left: &std::path::Path, right: &std::pa
     }
 }
 
-use crate::io::pdf_export::{PdfPageInput, PlotContent};
+use crate::output::pdf_export::{PdfPageInput, PlotContent};
 
 /// The dialog's sheet orientation as a catalogue value.
 pub(crate) fn plot_dialog_orientation(
@@ -225,11 +225,38 @@ pub(crate) fn ratio_scale_name(factor: f64) -> String {
     }
 }
 
+/// The raster format a plot file's extension asks for, `None` for a vector one.
+pub(crate) fn raster_file_format(path: &std::path::Path) -> Option<image::ImageFormat> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(image::ImageFormat::Png),
+        "jpg" | "jpeg" => Some(image::ImageFormat::Jpeg),
+        "bmp" => Some(image::ImageFormat::Bmp),
+        "tif" | "tiff" => Some(image::ImageFormat::Tiff),
+        _ => None,
+    }
+}
+
+/// Write `page` as a raster image at the page's raster DPI (300 when the
+/// dialog leaves it blank), so the sheet comes out at print resolution
+/// rather than at screen size as JPGOUT/PNGOUT do.
+fn plot_page_raster(
+    page: &PdfPageInput,
+    format: image::ImageFormat,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let dpi = f64::from(page.options.raster_dpi.unwrap_or(300).clamp(10, 2400));
+    let pixels = |mm: f64| ((mm / 25.4 * dpi).round() as u32).max(1);
+    let (w, h) = (page.paper_w.max(1.0), page.paper_h.max(1.0));
+    let bytes = raster_page(page, pixels(w), pixels(h), format)?;
+    write_export(path, &bytes)
+}
+
 /// The plot device the dialog currently targets.
 pub(crate) fn plot_dialog_device(
     d: &crate::ui::window::plot::PlotDialogState,
-) -> crate::io::plot_device::PlotDevice {
-    use crate::io::plot_device::PlotDevice;
+) -> crate::output::plot_device::PlotDevice {
+    use crate::output::plot_device::PlotDevice;
     if d.to_file {
         PlotDevice::Pdf
     } else {
@@ -248,8 +275,24 @@ pub(crate) fn device_name_for_settings(
     d: &crate::ui::window::plot::PlotDialogState,
     stored: &document::objects::PlotSettings,
 ) -> String {
-    use crate::io::plot_device::PlotDevice;
+    use crate::output::plot_device::PlotDevice;
     let device = plot_dialog_device(d);
+    let image = d.to_file && d.file_image;
+    if image != crate::output::plot_device::is_image_device(&stored.printer_name) {
+        return if image {
+            crate::output::plot_device::IMAGE_DEVICE_NAME.to_string()
+        } else {
+            device.canonical_name()
+        };
+    }
+    let dwf = d.to_file && d.file_dwf && !image;
+    if dwf != crate::output::plot_device::is_dwf_device(&stored.printer_name) {
+        return if dwf {
+            crate::output::plot_device::DWF_DEVICE_NAME.to_string()
+        } else {
+            device.canonical_name()
+        };
+    }
     let (stored_device, keep_stored) = PlotDevice::from_stored_name(&stored.printer_name);
     if keep_stored && stored_device == device {
         stored.printer_name.clone()
@@ -266,7 +309,7 @@ pub(crate) fn margins_for_settings(
     d: &crate::ui::window::plot::PlotDialogState,
     stored: &document::objects::PlotSettings,
 ) -> document::objects::PaperMargin {
-    use crate::io::plot_device::PlotDevice;
+    use crate::output::plot_device::PlotDevice;
     let device = plot_dialog_device(d);
     let (stored_device, _) = PlotDevice::from_stored_name(&stored.printer_name);
     if paper_unchanged(d, stored) && stored_device == device {
@@ -428,7 +471,7 @@ pub(crate) fn plot_scene_content(
                 }
                 plot_owner_aci(scene, &mut wire);
                 wire.resample_plot_curve();
-                crate::io::pdf_export::PlotWire { wire, draw_depth }
+                crate::output::pdf_export::PlotWire { wire, draw_depth }
             })
             .collect::<Vec<_>>()
     };
@@ -438,7 +481,7 @@ pub(crate) fn plot_scene_content(
     let paper_wipeouts = scene.paper_plot_wipeouts().as_ref().clone();
     let paper_images = scene.paper_plot_images();
     if scene.current_layout == "Model" {
-        let splits = crate::io::pdf_export::PlotGroupSplits {
+        let splits = crate::output::pdf_export::PlotGroupSplits {
             wires: paper_wires.len(),
             hatches: paper_hatches.len(),
             wipeouts: paper_wipeouts.len(),
@@ -456,6 +499,8 @@ pub(crate) fn plot_scene_content(
             group_splits: splits,
             entity_layers,
             entity_plot_styles,
+            links: plot_links(scene),
+            destination: None,
         };
     }
     let (mut model_pattern_wires, model_hatches, model_wipeouts, model_images) =
@@ -465,12 +510,12 @@ pub(crate) fn plot_scene_content(
         .into_iter()
         .map(|(mut wire, draw_depth)| {
             plot_owner_aci(scene, &mut wire);
-            crate::io::pdf_export::PlotWire { wire, draw_depth }
+            crate::output::pdf_export::PlotWire { wire, draw_depth }
         })
         .collect::<Vec<_>>();
 
     let (wires, hatches, wipeouts, images, splits) = if paper_space_last {
-        let splits = crate::io::pdf_export::PlotGroupSplits {
+        let splits = crate::output::pdf_export::PlotGroupSplits {
             wires: model_wires.len() + model_pattern_wires.len(),
             hatches: model_hatches.len(),
             wipeouts: model_wipeouts.len(),
@@ -487,7 +532,7 @@ pub(crate) fn plot_scene_content(
         images.extend(paper_images);
         (wires, hatches, wipeouts, images, splits)
     } else {
-        let splits = crate::io::pdf_export::PlotGroupSplits {
+        let splits = crate::output::pdf_export::PlotGroupSplits {
             wires: paper_wires.len(),
             hatches: paper_hatches.len(),
             wipeouts: paper_wipeouts.len(),
@@ -514,14 +559,222 @@ pub(crate) fn plot_scene_content(
         group_splits: splits,
         entity_layers,
         entity_plot_styles,
+        links: plot_links(scene),
+        destination: None,
     }
+}
+
+/// The hyperlinks the plot of the current layout carries, as the reference
+/// application exports them: those of the layout's own objects, and of the
+/// model-space objects a viewport of the layout shows (their area mapped onto
+/// the sheet and cut to the viewport), on layers that plot. Block members
+/// and attributes take no part. A relative file address is taken from
+/// HYPERLINKBASE, else from the drawing's folder.
+pub(crate) fn plot_links(scene: &crate::scene::Scene) -> Vec<crate::output::plot::PlotLink> {
+    let doc = &scene.document;
+    let owner = scene.current_layout_block_handle();
+    let base = match doc.header.hyperlink_base.trim() {
+        "" => scene.material_base_dir.clone(),
+        base => Some(std::path::PathBuf::from(base)),
+    };
+    let linked = |entity: &document::EntityType| {
+        let common = entity.common();
+        if common.invisible {
+            return None;
+        }
+        let link = crate::scene::hyperlink::Link::of(entity).filter(|link| !link.is_empty())?;
+        doc.layers
+            .get(&common.layer)
+            .is_none_or(|layer| layer.is_plottable && !layer.flags.frozen && !layer.flags.off)
+            .then_some(link)
+    };
+    let plot_link =
+        |link: crate::scene::hyperlink::Link, entity, bounds| crate::output::plot::PlotLink {
+            entity,
+            bounds,
+            url: link.url,
+            location: link.location,
+            base: base.clone(),
+            destination: None,
+        };
+    let mut links = Vec::new();
+    for entity in doc.entities() {
+        if entity.common().owner_handle != owner {
+            continue;
+        }
+        if let Some(link) = linked(entity) {
+            links.push(plot_link(
+                link,
+                Some(entity.common().handle),
+                link_bounds(entity),
+            ));
+        }
+    }
+    if scene.current_layout == "Model" {
+        return links;
+    }
+    let model = doc.header.model_space_block_handle;
+    let (_, _, viewports) = scene.paper_viewport_handles();
+    for &handle in viewports.iter() {
+        let Some(document::EntityType::Viewport(viewport)) = doc.get_entity(handle) else {
+            continue;
+        };
+        if viewport.common.owner_handle != owner || !viewport.is_on() {
+            continue;
+        }
+        let Some(frame) = scene.viewport_frame(handle) else {
+            continue;
+        };
+        let (cx, cy) = (viewport.center.x, viewport.center.y);
+        let (hw, hh) = (viewport.width / 2.0, viewport.height / 2.0);
+        for entity in doc.entities() {
+            if entity.common().owner_handle != model {
+                continue;
+            }
+            let Some(link) = linked(entity) else {
+                continue;
+            };
+            let Some([x0, y0, x1, y1]) = link_bounds(entity) else {
+                continue;
+            };
+            let mut area = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                let p = frame.model_to_paper(glam::DVec3::new(x, y, 0.0));
+                area = [
+                    area[0].min(p.x),
+                    area[1].min(p.y),
+                    area[2].max(p.x),
+                    area[3].max(p.y),
+                ];
+            }
+            let area = [
+                area[0].max(cx - hw),
+                area[1].max(cy - hh),
+                area[2].min(cx + hw),
+                area[3].min(cy + hh),
+            ];
+            if area[2] > area[0] && area[3] > area[1] {
+                links.push(plot_link(link, None, Some(area)));
+            }
+        }
+    }
+    links
+}
+
+/// Pages of one drawing's layouts written into one file: a link to one of
+/// these layouts (an address naming no file, or this drawing) opens its page.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn link_layouts_within(
+    pages: &mut [crate::output::pdf_export::PdfPageInput],
+    names: &[String],
+    own: Option<&std::path::Path>,
+) {
+    let canonical =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let own_file = own.map(canonical);
+    let destination = |layout: &str| format!("OcsLayout {layout}");
+    let mut targets = std::collections::HashSet::new();
+    for page in pages.iter_mut() {
+        for link in &mut page.content.links {
+            let this_drawing = link.url.trim().is_empty()
+                || link
+                    .drawing(own)
+                    .is_some_and(|target| own_file.as_ref() == Some(&canonical(&target)));
+            if !this_drawing {
+                continue;
+            }
+            let layout = link.layout_candidates().into_iter().find_map(|candidate| {
+                names
+                    .iter()
+                    .find(|name| name.eq_ignore_ascii_case(candidate))
+            });
+            if let Some(layout) = layout {
+                link.destination = Some(destination(layout));
+                targets.insert(layout.clone());
+            }
+        }
+    }
+    for (page, name) in pages.iter_mut().zip(names) {
+        if targets.contains(name) {
+            page.content.destination = Some(destination(name));
+        }
+    }
+}
+
+/// The area of a linked object that plots no ink, such as a text of spaces
+/// stretched over a table row as the link of that row. A text between two
+/// points (fit, aligned) spans them, from below its baseline to above its
+/// height as the reference application sizes it (0.226 and 0.834 of the
+/// height); other objects their extents, a flat text given its height.
+fn link_bounds(entity: &document::EntityType) -> Option<[f64; 4]> {
+    use document::entities::TextHorizontalAlignment as Horizontal;
+    let (below, above) = (0.226, 0.834);
+    let corners: Vec<[f64; 2]> = match entity {
+        document::EntityType::Text(text)
+            if matches!(
+                text.horizontal_alignment,
+                Horizontal::Fit | Horizontal::Aligned
+            ) =>
+        {
+            let start = text.insertion_point;
+            let end = text.alignment_point?;
+            let (dx, dy) = (end.x - start.x, end.y - start.y);
+            let length = dx.hypot(dy);
+            if length <= 0.0 {
+                return None;
+            }
+            // Up is to the left of the baseline.
+            let (ux, uy) = (-dy / length * text.height, dx / length * text.height);
+            [(start.x, start.y), (end.x, end.y)]
+                .into_iter()
+                .flat_map(|(x, y)| {
+                    [
+                        [x - ux * below, y - uy * below],
+                        [x + ux * above, y + uy * above],
+                    ]
+                })
+                .collect()
+        }
+        _ => {
+            let (min, max) = crate::scene::convert::tess::entity_bounds(entity);
+            let (mut y0, mut y1) = (min[1], max[1]);
+            if let document::EntityType::Text(text) = entity {
+                if y1 - y0 <= 0.0 {
+                    y0 -= text.height * below;
+                    y1 += text.height * above;
+                }
+            }
+            vec![[min[0], y0], [max[0], y1]]
+        }
+    };
+    let mut bounds = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for [x, y] in corners {
+        bounds = [
+            bounds[0].min(x),
+            bounds[1].min(y),
+            bounds[2].max(x),
+            bounds[3].max(y),
+        ];
+    }
+    (bounds.iter().all(|v| v.is_finite()) && bounds[2] > bounds[0] && bounds[3] > bounds[1])
+        .then_some(bounds)
 }
 
 /// Resolve the object style and ByLayer or ByBlock inheritance for the
 /// plotted occurrence. Block wires keep the member and the outer INSERT.
 pub(crate) fn plot_entity_styles(
     scene: &crate::scene::Scene,
-    wires: &[crate::io::pdf_export::PlotWire],
+    wires: &[crate::output::pdf_export::PlotWire],
     hatches: &[crate::scene::model::hatch_model::HatchModel],
     wipeouts: &[crate::scene::model::hatch_model::HatchModel],
 ) -> std::collections::HashMap<(document::Handle, Option<document::Handle>), String> {
@@ -587,7 +840,7 @@ pub(crate) fn plot_occurrence_style(
 /// this map cannot represent one definition inserted on several layers.
 pub(crate) fn plot_entity_layers(
     scene: &crate::scene::Scene,
-    wires: &[crate::io::pdf_export::PlotWire],
+    wires: &[crate::output::pdf_export::PlotWire],
     hatches: &[crate::scene::model::hatch_model::HatchModel],
     wipeouts: &[crate::scene::model::hatch_model::HatchModel],
 ) -> std::collections::HashMap<document::Handle, String> {
@@ -1034,7 +1287,7 @@ impl OpenCADStudio {
         if !all_layouts {
             self.validate_geopdf_page(&pages[0])?;
         }
-        crate::io::pdf_export::export_plot_pdf_pages(&pages, path, style.as_ref())?;
+        crate::output::pdf_export::export_plot_pdf_pages(&pages, path, style.as_ref())?;
         let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         let sheet = pages
             .first()
@@ -1065,15 +1318,15 @@ impl OpenCADStudio {
         };
         let pages = self.direct_export_pages(all_layouts)?;
         let style = self.dialog_plot_style(&self.plot_dialog);
-        let sheets: Vec<crate::io::dwf_export::DwfSheet> = pages
+        let sheets: Vec<crate::output::dwf_export::DwfSheet> = pages
             .iter()
             .zip(names.iter())
-            .map(|(page, name)| crate::io::dwf_export::DwfSheet {
+            .map(|(page, name)| crate::output::dwf_export::DwfSheet {
                 name: name.as_str(),
                 page,
             })
             .collect();
-        crate::io::dwf_export::export_dwf_pages(&sheets, path, style.as_ref())?;
+        crate::output::dwf_export::export_dwf_pages(&sheets, path, style.as_ref())?;
         let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         let sheet = pages
             .first()
@@ -1139,7 +1392,7 @@ impl OpenCADStudio {
             return Err(crate::t!("Nothing to publish: no page could be built.").into_owned());
         }
         let style = self.dialog_plot_style(&self.plot_dialog);
-        crate::io::pdf_export::export_plot_pdf_pages(&pages, path, style.as_ref())?;
+        crate::output::pdf_export::export_plot_pdf_pages(&pages, path, style.as_ref())?;
         let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         let sheets = names
             .iter()
@@ -1168,7 +1421,7 @@ impl OpenCADStudio {
             self.plot_dialog.style_name.clone()
         };
         let (paper_w, paper_h, scale) = (page.paper_w, page.paper_h, page.scale as f64);
-        crate::io::svg_export::export_svg_pages(&[page], path, style.as_ref())?;
+        crate::output::svg_export::export_svg_pages(&[page], path, style.as_ref())?;
         let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         Ok((1, bytes, (paper_w, paper_h), scale, style_name))
     }
@@ -1183,6 +1436,7 @@ impl OpenCADStudio {
         let is_dwf = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("dwf"));
+        let raster = raster_file_format(&path);
         self.refresh_current_plot_context();
         let Some(page) = self.direct_plot_page() else {
             self.command_line.push_error(
@@ -1190,7 +1444,7 @@ impl OpenCADStudio {
             );
             return Task::none();
         };
-        if !is_svg && !is_dwf {
+        if !is_svg && !is_dwf && raster.is_none() {
             if let Err(error) = self.validate_geopdf_page(&page) {
                 self.command_line.push_error(&error);
                 return Task::none();
@@ -1202,16 +1456,18 @@ impl OpenCADStudio {
         let work = move || {
             // SVG and DWF share the plot page with PDF: pick the writer from
             // the chosen extension.
-            let result = if is_svg {
-                crate::io::svg_export::export_svg(&page, &worker_path)
+            let result = if let Some(format) = raster {
+                plot_page_raster(&page, format, &worker_path)
+            } else if is_svg {
+                crate::output::svg_export::export_svg(&page, &worker_path)
             } else if is_dwf {
-                crate::io::dwf_export::export_dwf(&page, &sheet, &worker_path)
+                crate::output::dwf_export::export_dwf(&page, &sheet, &worker_path)
             } else {
-                crate::io::pdf_export::export_plot_pdf(&page, &worker_path)
+                crate::output::pdf_export::export_plot_pdf(&page, &worker_path)
             };
             if result.is_ok() && open_when_done {
                 // A viewer that cannot start leaves the file written all the same.
-                let _ = crate::io::print_to_printer::open_in_viewer(&worker_path);
+                let _ = crate::output::print_to_printer::open_in_viewer(&worker_path);
             }
             result
                 .map(|_| crate::tf!("Exported: {}", worker_path.display()).into_owned())
@@ -1232,6 +1488,7 @@ impl OpenCADStudio {
         let is_dwf = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("dwf"));
+        let raster = raster_file_format(&path);
         let job = match self.plot_dialog.area.as_str() {
             "Display" => self.display_plot_job(),
             "Extents" => self.extents_plot_job(),
@@ -1242,7 +1499,7 @@ impl OpenCADStudio {
                 .push_error(crate::t!("Plot area is empty. Pick a larger window.").as_ref());
             return Task::none();
         };
-        if !is_svg && !is_dwf {
+        if !is_svg && !is_dwf && raster.is_none() {
             if let Err(error) = self.validate_geopdf_page(&page) {
                 self.command_line.push_error(&error);
                 return Task::none();
@@ -1253,16 +1510,18 @@ impl OpenCADStudio {
         let open_when_done = self.plot_dialog.open_when_done;
         let sheet = self.tabs[self.active_tab].scene.current_layout.clone();
         let work = move || {
-            let result = if is_svg {
-                crate::io::svg_export::export_svg(&page, &worker_path)
+            let result = if let Some(format) = raster {
+                plot_page_raster(&page, format, &worker_path)
+            } else if is_svg {
+                crate::output::svg_export::export_svg(&page, &worker_path)
             } else if is_dwf {
-                crate::io::dwf_export::export_dwf(&page, &sheet, &worker_path)
+                crate::output::dwf_export::export_dwf(&page, &sheet, &worker_path)
             } else {
-                crate::io::pdf_export::export_plot_pdf(&page, &worker_path)
+                crate::output::pdf_export::export_plot_pdf(&page, &worker_path)
             };
             if result.is_ok() && open_when_done {
                 // A viewer that cannot start leaves the file written all the same.
-                let _ = crate::io::print_to_printer::open_in_viewer(&worker_path);
+                let _ = crate::output::print_to_printer::open_in_viewer(&worker_path);
             }
             result
                 .map(|_| {
@@ -1287,6 +1546,17 @@ impl OpenCADStudio {
         }
         if reopen_plot {
             self.active_modal = Some(crate::app::ModalKind::Plot);
+            // A desktop preview drew its sheet: show it in the Plot Preview window.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(page) = crate::output::print_to_printer::take_preview_page() {
+                self.plot_preview = Some(iced::widget::image::Handle::from_rgba(
+                    page.width,
+                    page.height,
+                    page.pixels.to_vec(),
+                ));
+                self.active_modal = Some(crate::app::ModalKind::PlotPreview);
+                self.reset_modal_geometry();
+            }
         }
     }
 
@@ -1353,28 +1623,39 @@ impl OpenCADStudio {
         }
     }
 
-    pub(in crate::app) fn print_all_pages(&mut self) -> Result<Vec<(String, crate::io::pdf_export::PdfPageInput)>, String> {
+    pub(in crate::app) fn print_all_pages(&mut self) -> Result<Vec<(String, crate::output::pdf_export::PdfPageInput)>, String> {
         self.stamp_plot_fields();
         let available = self.tabs[self.active_tab].scene.layout_names();
-        let selected: Vec<String> = self
+        let selected: Vec<(String, Option<document::objects::PlotSettings>)> = self
             .print_all_layouts
             .iter()
             .filter(|(name, checked)| *checked && available.contains(name))
-            .map(|(name, _)| name.clone())
+            .map(|(name, _)| (name.clone(), None))
             .collect();
         if selected.is_empty() {
             return Err(crate::t!("Select at least one layout.").into_owned());
         }
+        let mut pages = self.plot_layout_pages(&selected)?;
+        let names: Vec<String> = selected.into_iter().map(|(name, _)| name).collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        link_layouts_within(
+            &mut pages,
+            &names,
+            self.tabs[self.active_tab].current_path.as_deref(),
+        );
+        Ok(names.into_iter().zip(pages).collect())
+    }
 
+    /// The pages of `sheets` in the active drawing, each layout plotted with
+    /// its own page setup or with the page setup given beside it.
+    pub(in crate::app) fn plot_layout_pages(
+        &mut self,
+        sheets: &[(String, Option<document::objects::PlotSettings>)],
+    ) -> Result<Vec<crate::output::pdf_export::PdfPageInput>, String> {
         let i = self.active_tab;
         let original_layout = self.tabs[i].scene.current_layout.clone();
         let original_viewport = self.tabs[i].scene.active_viewport;
-        let original_psltscale = self.tabs[i]
-            .scene
-            .document
-            .header
-            .paper_space_linetype_scaling;
-        let original_plimcheck = self.tabs[i].scene.document.header.paper_space_limit_check;
+        let original_header = self.tabs[i].scene.document.header.clone();
         let original_dialog = self.plot_dialog.clone();
         let original_style = self.active_plot_style.clone();
         let original_window = self.plot_window;
@@ -1388,12 +1669,14 @@ impl OpenCADStudio {
             .print_all_settings_override
             .then(|| original_style.clone());
         let result = (|| {
-            let mut pages = Vec::with_capacity(selected.len());
-            for name in selected {
-                let page_setup = self.tabs[i]
-                    .scene
-                    .plot_settings_for(&name)
-                    .ok_or_else(|| crate::tf!("Layout '{name}' has no page setup.").into_owned())?;
+            let mut pages = Vec::with_capacity(sheets.len());
+            for (name, setup) in sheets {
+                let page_setup = match setup {
+                    Some(setup) => setup.clone(),
+                    None => self.tabs[i].scene.plot_settings_for(name).ok_or_else(|| {
+                        crate::tf!("Layout '{name}' has no page setup.").into_owned()
+                    })?,
+                };
                 {
                     let scene = &mut self.tabs[i].scene;
                     scene.current_layout = name.clone();
@@ -1405,7 +1688,8 @@ impl OpenCADStudio {
                     self.active_plot_style = override_style.clone().flatten();
                     self.plot_window = original_window;
                 } else {
-                    self.plot_dialog.paper_space = true;
+                    // A sheet list can name model space.
+                    self.plot_dialog.paper_space = name != "Model";
                     self.plot_window = None;
                     self.plot_dialog.window = None;
                     self.load_plotsettings_into_dialog(&page_setup);
@@ -1438,18 +1722,13 @@ impl OpenCADStudio {
                         crate::tf!("Layout '{name}' plot area is empty.").into_owned()
                     })?
                 };
-                pages.push((name, page));
+                pages.push(page);
             }
             Ok(pages)
         })();
         self.tabs[i].scene.current_layout = original_layout;
         self.tabs[i].scene.active_viewport = original_viewport;
-        self.tabs[i]
-            .scene
-            .document
-            .header
-            .paper_space_linetype_scaling = original_psltscale;
-        self.tabs[i].scene.document.header.paper_space_limit_check = original_plimcheck;
+        self.tabs[i].scene.document.header = original_header;
         self.plot_dialog = original_dialog;
         self.active_plot_style = original_style;
         self.plot_window = original_window;
@@ -1480,7 +1759,7 @@ impl OpenCADStudio {
         self.save_config();
         self.close_active_modal();
         let work = move || {
-            crate::io::publish::publish_pdf(pages, &worker_path, per_sheet, fallback_style.as_ref())
+            crate::output::publish::publish_pdf(pages, &worker_path, per_sheet, fallback_style.as_ref())
                 .map_err(|error| crate::tf!("Export failed: {error}").into_owned())
         };
         self.run_print_all_work(dialog.background_publish, work)
@@ -1510,7 +1789,7 @@ impl OpenCADStudio {
             let pages: Vec<_> = pages.into_iter().map(|(_, page)| page).collect();
             let stem = self.active_stem("_layouts");
             let work = move || {
-                crate::io::print_to_printer::preview_pages_pdf(&stem, &pages)
+                crate::output::print_to_printer::preview_pages_pdf(&stem, &pages)
                     .map(|_| crate::t!("Opened plot preview.").into_owned())
                     .map_err(|e| crate::tf!("Preview failed: {e}").into_owned())
             };
@@ -1520,14 +1799,14 @@ impl OpenCADStudio {
         {
             let options = self.plot_print_options(&dialog);
             let fallback_style = self.dialog_plot_style(&dialog);
-            let temp_path = crate::io::print_to_printer::temp_pdf_path("print_all");
+            let temp_path = crate::output::print_to_printer::temp_pdf_path("print_all");
             self.command_line
                 .push_info(crate::t!("Sending selected layouts to the system printer…").as_ref());
             let pages: Vec<_> = pages.into_iter().map(|(_, page)| page).collect();
             let work = move || {
-                crate::io::pdf_export::export_pdf_pages(&pages, &temp_path, fallback_style.as_ref())
+                crate::output::pdf_export::export_pdf_pages(&pages, &temp_path, fallback_style.as_ref())
                     .and_then(|_| {
-                        crate::io::print_to_printer::print_existing_pdf(&temp_path, &options)
+                        crate::output::print_to_printer::print_existing_pdf(&temp_path, &options)
                     })
                     .map(|printer| {
                         crate::tf!("Sent {} layouts to printer: {printer}", pages.len())
@@ -1764,7 +2043,9 @@ impl OpenCADStudio {
                         .min((paper_h / MARGIN) / content_h)
                         .max(1e-9)
                 } else {
-                    (plot_dialog_scale_factor(&self.plot_dialog) * mm_per_unit).max(1e-9)
+                    // Millimetres per paper unit already, as in
+                    // `area_plot_job` (#3437, #3769).
+                    plot_dialog_scale_factor(&self.plot_dialog).max(1e-9)
                 };
                 let target_x = if centered {
                     (paper_w - content_w * scale) * 0.5
@@ -1947,7 +2228,7 @@ impl OpenCADStudio {
             background_task(
                 crate::t!("Plot preview"),
                 move || {
-                    crate::io::print_to_printer::preview_page_pdf(&stem, &page)
+                    crate::output::print_to_printer::preview_page_pdf(&stem, &page)
                         .map(|_| crate::t!("Opened plot preview.").into_owned())
                         .map_err(|e| crate::tf!("Preview failed: {e}").into_owned())
                 },
@@ -1963,7 +2244,7 @@ impl OpenCADStudio {
                 crate::t!("Print to printer"),
                 move || {
                     iced::futures::executor::block_on(
-                        crate::io::print_to_printer::print_wires_with(page, options),
+                        crate::output::print_to_printer::print_wires_with(page, options),
                     )
                 },
                 Message::PrintResult,
@@ -2087,12 +2368,22 @@ impl OpenCADStudio {
         let path = folder
             .filter(|folder| std::fs::create_dir_all(folder).is_ok())
             .map(|folder| {
-                let ext = if self.plot_dialog.file_svg {
+                let ext = if self.plot_dialog.file_image {
+                    "png"
+                } else if self.plot_dialog.file_dwf {
+                    "dwf"
+                } else if self.plot_dialog.file_svg {
                     "svg"
                 } else {
                     "pdf"
                 };
-                folder.join(format!("{stem}.{ext}"))
+                // A plot never replaces an earlier one: several sheets of
+                // one drawing share its name, so the next free number is
+                // added (#3575).
+                std::iter::once(folder.join(format!("{stem}.{ext}")))
+                    .chain((2..).map(|n| folder.join(format!("{stem}-{n}.{ext}"))))
+                    .find(|path| !path.exists())
+                    .expect("an unused name")
             });
         (stem, path)
     }
@@ -2142,7 +2433,7 @@ impl OpenCADStudio {
             .collect();
         // Keep session-only choices while loading drawing fields from the layout.
         let d = &mut self.plot_dialog;
-        match crate::io::print_to_printer::list_printers() {
+        match crate::output::print_to_printer::list_printers() {
             Ok(printers) => {
                 d.printers = printers;
                 d.printers_error = None;
@@ -2152,7 +2443,7 @@ impl OpenCADStudio {
                 d.printers_error = Some(error);
             }
         }
-        d.default_printer = crate::io::plot_device::default_printer_name();
+        d.default_printer = crate::output::plot_device::default_printer_name();
         d.plot_styles = crate::io::plot_style::available_table_names();
         d.scales = scales;
         d.plot_views = plot_views;
@@ -2320,7 +2611,7 @@ impl OpenCADStudio {
         // stored paper untouched.
         self.plot_reconcile_printer_media = reconcile.then(|| printer.clone());
 
-        if let Some(caps) = crate::io::plot_device::cached_printer_capabilities(&printer) {
+        if let Some(caps) = crate::output::plot_device::cached_printer_capabilities(&printer) {
             self.plot_dialog.printer_media = Some(caps);
 
             if reconcile {
@@ -2335,7 +2626,7 @@ impl OpenCADStudio {
 
         background_task(
             crate::t!("Printer capabilities"),
-            move || crate::io::plot_device::printer_capabilities(&printer),
+            move || crate::output::plot_device::printer_capabilities(&printer),
             move |caps| {
                 Message::PlotDlg(crate::ui::window::plot::PlotDlgMsg::PrinterMedia(
                     name, caps,
@@ -2467,7 +2758,7 @@ impl OpenCADStudio {
             let name = printer.clone();
             background_task(
                 crate::t!("Printer options"),
-                move || crate::io::print_to_printer::printer_options(&printer),
+                move || crate::output::print_to_printer::printer_options(&printer),
                 move |result| {
                     Message::PlotDlg(crate::ui::window::plot::PlotDlgMsg::PrinterOptionsLoaded(
                         name, result,
@@ -2481,7 +2772,7 @@ impl OpenCADStudio {
     /// preferences for `printer`, or — without one — a settings panel on
     /// Linux, the printers control panel on Windows, System Settings on macOS.
     pub(in crate::app) fn open_printer_settings(&mut self, printer: Option<&str>) {
-        match crate::io::print_to_printer::open_printer_properties(printer) {
+        match crate::output::print_to_printer::open_printer_properties(printer) {
             Ok(()) => self
                 .command_line
                 .push_info(crate::t!("Opened printer properties.").as_ref()),
@@ -2503,7 +2794,8 @@ impl OpenCADStudio {
         msg: crate::ui::window::plot::PlotDlgMsg,
     ) -> Task<Message> {
         use crate::ui::window::plot::{
-            PlotDlgMsg as M, PlotFlag, OUT_DEFAULT, OUT_PDF, OUT_SVG, STYLE_NONE,
+            PlotDlgMsg as M, PlotFlag, OUT_DEFAULT, OUT_DWF, OUT_IMAGE, OUT_PDF, OUT_SVG,
+            STYLE_NONE,
         };
         match msg {
             M::Close => {
@@ -2517,7 +2809,9 @@ impl OpenCADStudio {
                 // Driver choices belong to a printer; the editor closes when
                 // the target changes.
                 self.plot_dialog.printer_editor = None;
-                if s == OUT_PDF {
+                self.plot_dialog.file_dwf = s == OUT_DWF;
+                self.plot_dialog.file_image = s == OUT_IMAGE;
+                if s == OUT_PDF || s == OUT_DWF || s == OUT_IMAGE {
                     self.plot_dialog.to_file = true;
                     self.plot_dialog.file_svg = false;
                 } else if s == OUT_SVG {
@@ -2794,7 +3088,8 @@ impl OpenCADStudio {
                     }
                     PlotFlag::GeoPdf
                         if (d.to_file || cfg!(target_arch = "wasm32"))
-                            && (!d.file_svg || cfg!(target_arch = "wasm32"))
+                            && (!(d.file_svg || d.file_dwf || d.file_image)
+                                || cfg!(target_arch = "wasm32"))
                             && !d.paper_space
                             && d.area != "Layout" =>
                     {
@@ -3013,6 +3308,16 @@ impl OpenCADStudio {
                 Task::none()
             }
             M::Preview => self.on_plot_dlg_commit(true),
+            M::PreviewClose => {
+                self.plot_preview = None;
+                self.active_modal = Some(crate::app::ModalKind::Plot);
+                Task::none()
+            }
+            M::PreviewPlot => {
+                self.plot_preview = None;
+                self.active_modal = Some(crate::app::ModalKind::Plot);
+                self.on_plot_dlg_commit(false)
+            }
             M::Commit if self.print_all_options => {
                 if self.plot_dialog.style_missing && self.plot_dialog.apply_plot_styles {
                     self.command_line.push_error(
@@ -3067,6 +3372,8 @@ impl OpenCADStudio {
             let d = &mut self.plot_dialog;
             d.to_file = true;
             d.file_svg = false;
+            d.file_dwf = false;
+            d.file_image = false;
             let a4 = crate::io::paper_catalog::default_paper();
             d.paper = a4.canonical.to_string();
             d.orientation = "Landscape".into();
@@ -3302,20 +3609,28 @@ impl OpenCADStudio {
             _ => "Normal",
         }
         .into();
-        match crate::io::plot_device::PlotDevice::from_stored_name(&ps.printer_name).0 {
-            crate::io::plot_device::PlotDevice::Pdf => {
+        match crate::output::plot_device::PlotDevice::from_stored_name(&ps.printer_name).0 {
+            crate::output::plot_device::PlotDevice::Pdf => {
                 d.to_file = true;
                 d.file_svg = false;
+                // ponytail: DWF has no PlotDevice of its own; the stored
+                // DWF6 name is recognised here and kept by the stored-name rule.
+                d.file_dwf = crate::output::plot_device::is_dwf_device(&ps.printer_name);
+                d.file_image = crate::output::plot_device::is_image_device(&ps.printer_name);
                 d.printer = None;
             }
-            crate::io::plot_device::PlotDevice::Printer(name) => {
+            crate::output::plot_device::PlotDevice::Printer(name) => {
                 d.to_file = false;
                 d.file_svg = false;
+                d.file_dwf = false;
+                d.file_image = false;
                 d.printer = Some(name);
             }
-            crate::io::plot_device::PlotDevice::None => {
+            crate::output::plot_device::PlotDevice::None => {
                 d.to_file = false;
                 d.file_svg = false;
+                d.file_dwf = false;
+                d.file_image = false;
                 d.printer = None;
             }
         }
@@ -3406,7 +3721,7 @@ impl OpenCADStudio {
         if d.geopdf
             && !preview
             && to_file
-            && (!d.file_svg || cfg!(target_arch = "wasm32"))
+            && (!(d.file_svg || d.file_dwf || d.file_image) || cfg!(target_arch = "wasm32"))
             && d.area != "Layout"
         {
             // Missing CRS or units means the ordinary plain-PDF fallback; only
@@ -3452,7 +3767,10 @@ impl OpenCADStudio {
                 self.active_modal = Some(crate::app::ModalKind::Plot);
                 return Task::none();
             };
-            if !preview && to_file && (!d.file_svg || cfg!(target_arch = "wasm32")) {
+            if !preview
+                && to_file
+                && (!(d.file_svg || d.file_dwf || d.file_image) || cfg!(target_arch = "wasm32"))
+            {
                 if let Err(error) = self.validate_geopdf_page(&page) {
                     self.command_line.push_error(&error);
                     self.active_modal = Some(crate::app::ModalKind::Plot);
@@ -3464,7 +3782,7 @@ impl OpenCADStudio {
             if preview {
                 let stem = self.active_stem("");
                 let work = move || {
-                    crate::io::print_to_printer::preview_page_pdf(&stem, &page)
+                    crate::output::print_to_printer::preview_page_pdf(&stem, &page)
                         .map(|_| crate::t!("Opened plot preview.").into_owned())
                         .map_err(|e| crate::tf!("Preview failed: {e}").into_owned())
                 };
@@ -3474,11 +3792,11 @@ impl OpenCADStudio {
                 // Tested clipped export (opens a save dialog).
                 return Task::done(Message::PlotWindowExport);
             }
-            let tmp = crate::io::print_to_printer::temp_pdf_path("print");
+            let tmp = crate::output::print_to_printer::temp_pdf_path("print");
             let opts = self.plot_print_options(&d);
             let work = move || {
-                crate::io::pdf_export::export_pdf(&page, &tmp)
-                    .and_then(|_| crate::io::print_to_printer::print_existing_pdf(&tmp, &opts))
+                crate::output::pdf_export::export_pdf(&page, &tmp)
+                    .and_then(|_| crate::output::print_to_printer::print_existing_pdf(&tmp, &opts))
                     .map(|printer| crate::tf!("Sent to printer: {printer}").into_owned())
                     .map_err(|e| crate::tf!("Print failed: {e}").into_owned())
             };
@@ -3490,7 +3808,7 @@ impl OpenCADStudio {
         if preview {
             let stem = self.active_stem("");
             let work = move || {
-                crate::io::print_to_printer::preview_page_pdf(&stem, &page)
+                crate::output::print_to_printer::preview_page_pdf(&stem, &page)
                     .map(|_| crate::t!("Opened plot preview.").into_owned())
                     .map_err(|e| crate::tf!("Preview failed: {e}").into_owned())
             };
@@ -3499,14 +3817,18 @@ impl OpenCADStudio {
 
         if to_file {
             // Reuse the tested PDF export flow (it opens a save dialog).
-            return Task::done(Message::PlotExport);
+            return Task::done(if d.file_dwf && cfg!(not(target_arch = "wasm32")) {
+                Message::PlotExportDwf
+            } else {
+                Message::PlotExport
+            });
         }
 
         let opts = self.plot_print_options(&d);
         self.command_line
             .push_info(crate::t!("Sending to system printer…").as_ref());
         let work = move || {
-            iced::futures::executor::block_on(crate::io::print_to_printer::print_wires_with(
+            iced::futures::executor::block_on(crate::output::print_to_printer::print_wires_with(
                 page, opts,
             ))
             .map(|printer| crate::tf!("Sent to printer: {printer}").into_owned())
@@ -3515,13 +3837,13 @@ impl OpenCADStudio {
         self.run_plot_work(true, false, work)
     }
 
-    /// Build a [`PrintOptions`](crate::io::print_to_printer::PrintOptions) from
+    /// Build a [`PrintOptions`](crate::output::print_to_printer::PrintOptions) from
     /// the dialog state.
     pub(in crate::app) fn plot_print_options(
         &self,
         d: &crate::ui::window::plot::PlotDialogState,
-    ) -> crate::io::print_to_printer::PrintOptions {
-        crate::io::print_to_printer::PrintOptions {
+    ) -> crate::output::print_to_printer::PrintOptions {
+        crate::output::print_to_printer::PrintOptions {
             printer: d.printer.clone(),
             copies: d.copies.trim().parse::<u32>().unwrap_or(1).max(1),
             quality: Some(d.quality.clone()),
@@ -3541,8 +3863,8 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn pdf_plot_options(
         d: &crate::ui::window::plot::PlotDialogState,
-    ) -> crate::io::pdf_export::PdfPlotOptions {
-        crate::io::pdf_export::PdfPlotOptions {
+    ) -> crate::output::pdf_export::PdfPlotOptions {
+        crate::output::pdf_export::PdfPlotOptions {
             object_lineweights: d.lineweights,
             scale_lineweights: d.scale_lw && !d.fit_to_paper,
             // PLOTTRANSPARENCYOVERRIDE: 0 never, 2 always, 1 as the dialog says.
@@ -3553,9 +3875,9 @@ impl OpenCADStudio {
             },
             stamp: d.stamp,
             merge_lines: d.merge_lines,
-            quality: crate::io::pdf_export::PlotQuality::from_dialog(&d.quality),
-            raster_dpi: crate::io::plot::parse_dpi(&d.raster_dpi),
-            vector_dpi: crate::io::plot::parse_dpi(&d.vector_dpi),
+            quality: crate::output::pdf_export::PlotQuality::from_dialog(&d.quality),
+            raster_dpi: crate::output::plot::parse_dpi(&d.raster_dpi),
+            vector_dpi: crate::output::plot::parse_dpi(&d.vector_dpi),
             text_as_outlines: d.text_as_outlines,
             non_scaling_stroke: d.non_scaling_stroke,
             layer_attributes: d.layer_attributes,
@@ -3608,7 +3930,7 @@ impl OpenCADStudio {
             let bytes = session_table(&format!("{hash}/{name}"))
                 .or_else(|| {
                     session_table(name)
-                        .filter(|bytes| format!("{:x}", Sha256::digest(bytes.as_slice())) == hash)
+                        .filter(|bytes| crate::io::recovery::hex_digest(Sha256::digest(bytes.as_slice())) == hash)
                 })
                 .ok_or_else(|| {
                     format!(
@@ -3778,7 +4100,7 @@ impl OpenCADStudio {
         (x0, y0, x1, y1): (f64, f64, f64, f64),
     ) -> (f64, f64, f64, f64) {
         let [x0, y0, x1, y1] =
-            crate::io::plot::turned_bounds(-self.model_plot_twist(), [x0, y0, x1, y1]);
+            crate::output::plot::turned_bounds(-self.model_plot_twist(), [x0, y0, x1, y1]);
         (x0, y0, x1, y1)
     }
 
@@ -3874,7 +4196,7 @@ impl OpenCADStudio {
     pub(in crate::app) fn geopdf_frame_for_window(
         &self,
         window: (f64, f64, f64, f64),
-    ) -> Result<Option<crate::io::geopdf_export::GeoPdfFrame>, String> {
+    ) -> Result<Option<crate::output::geopdf_export::GeoPdfFrame>, String> {
         if !self.plot_dialog.geopdf {
             return Ok(None);
         }
@@ -3888,7 +4210,7 @@ impl OpenCADStudio {
                 .header
                 .insertion_units,
         );
-        crate::io::geopdf_export::GeoPdfFrame::for_window(&crs, units, window).map(Some)
+        crate::output::geopdf_export::GeoPdfFrame::for_window(&crs, units, window).map(Some)
     }
 
     /// `area_plot_job` has an established Option-returning API, so its callers
@@ -3928,12 +4250,11 @@ impl OpenCADStudio {
         } else {
             let factor = plot_dialog_scale_factor(&self.plot_dialog);
             if factor > 0.0 {
-                let mm_per_unit = if self.tabs[i].scene.current_layout == "Model" {
-                    1.0
-                } else {
-                    1.0 / self.tabs[i].scene.paper_space_unit_factor().max(1e-9)
-                };
-                PlotScale::Ratio(factor * mm_per_unit)
+                // The factor is already millimetres per drawing unit in paper
+                // space too: a layout's paper unit comes from its own plot
+                // scale, so applying that again plotted a 1:200 window at
+                // 1:40000 (#3437).
+                PlotScale::Ratio(factor)
             } else {
                 PlotScale::Fit
             }
@@ -3956,13 +4277,13 @@ impl OpenCADStudio {
         // touches in world space.
         let twist = self.model_plot_twist();
         let [wx0, wy0, wx1, wy1] =
-            crate::io::plot::turned_bounds(twist, [x0, y0, x1, y1]).map(|v| v as f32);
+            crate::output::plot::turned_bounds(twist, [x0, y0, x1, y1]).map(|v| v as f32);
         let mut content = plot_scene_content(
             scene,
             self.plot_dialog.paperspace_last,
             plot_render_mode_override(&self.plot_dialog),
         );
-        let in_window = |wire: &crate::io::pdf_export::PlotWire| {
+        let in_window = |wire: &crate::output::pdf_export::PlotWire| {
             wire.name != "paper_printable_area"
                 && wire.aabb[0] <= wx1
                 && wire.aabb[2] >= wx0
@@ -4045,7 +4366,7 @@ impl OpenCADStudio {
                 .push_error(crate::t!("Choose a valid plot lineweight.").as_ref());
             return Task::none();
         };
-        if lineweight != 255 && lineweight as usize >= crate::io::plot_style::LW_TABLE.len() {
+        if lineweight != 255 && lineweight as usize > crate::io::plot_style::LW_TABLE.len() {
             self.command_line
                 .push_error(crate::t!("Choose a valid plot lineweight.").as_ref());
             return Task::none();

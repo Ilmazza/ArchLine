@@ -1,0 +1,30 @@
+//! Open CAD Studio's foundations: localisation, configuration, platform
+//! glue and small helpers that know nothing about CAD.
+
+/// The application's display version (2026.47, 2026.47.1).
+pub const APP_VERSION: &str = env!("OCS_APP_VERSION");
+
+/// What the application binary was built from, for its reports: the full
+/// version with build metadata, the source revision, the build profile and
+/// the enabled features. The application fills it from its build script.
+#[derive(Clone, Copy, Debug)]
+pub struct BuildInfo {
+    pub full_version: &'static str,
+    pub revision: &'static str,
+    pub profile: &'static str,
+    pub features: &'static str,
+}
+
+pub mod config;
+pub mod i18n;
+pub mod icon_assets;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod network;
+pub mod par;
+pub mod paths;
+pub mod perf;
+pub mod schema_validation;
+pub mod sys;
+pub mod sysinfo;
+pub mod wildcard;
+pub mod xml_depth;

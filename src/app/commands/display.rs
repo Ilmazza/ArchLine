@@ -650,8 +650,9 @@ impl OpenCADStudio {
             }
             // ── TOOLBAR — the ribbon's panels as floating toolbars ──────────────
             // TOOLBAR lists them; TOOLBAR / -TOOLBAR <tab/panel | panel>
-            // [Show|Hide] shows one over the drawing or puts it back (a bare
-            // name toggles it). They stay while the ribbon is closed.
+            // [Show|Hide|Left|Right|Float] shows one over the drawing, docks
+            // it at a window side or puts it back (a bare name toggles it).
+            // They stay while the ribbon is closed.
             cmd if cmd == "TOOLBAR"
                 || cmd == "-TOOLBAR"
                 || cmd.starts_with("TOOLBAR ")
@@ -681,15 +682,18 @@ impl OpenCADStudio {
                 let (name, action) = match words.last().map(|w| w.to_ascii_uppercase()) {
                     Some(last)
                         if words.len() > 1
-                            && matches!(last.as_str(), "SHOW" | "S" | "HIDE" | "H") =>
+                            && matches!(
+                                last.as_str(),
+                                "SHOW" | "S" | "HIDE" | "H" | "LEFT" | "L" | "RIGHT" | "R"
+                                    | "FLOAT" | "F"
+                            ) =>
                     {
-                        (
-                            words[..words.len() - 1].join(" "),
-                            Some(last.starts_with('S')),
-                        )
+                        (words[..words.len() - 1].join(" "), Some(last))
                     }
                     _ => (words.join(" "), None),
                 };
+                // A name with spaces may come quoted, as in a script.
+                let name = name.trim_matches('"').to_string();
                 match self.ribbon.find_toolbar(&name) {
                     Some((module, title)) => {
                         let shown = self
@@ -698,10 +702,23 @@ impl OpenCADStudio {
                             .into_iter()
                             .any(|(m, t, shown)| m == module && t == title && shown);
                         let origin = self.toolbar_origin();
-                        if self
-                            .ribbon
-                            .show_toolbar(module, title, action.unwrap_or(!shown), origin)
-                        {
+                        use crate::ui::ribbon::ToolbarEdge;
+                        let changed = match action.as_deref().and_then(|a| a.chars().next()) {
+                            Some('L') => {
+                                self.ribbon.dock_toolbar(module, title, ToolbarEdge::Left)
+                            }
+                            Some('R') => {
+                                self.ribbon.dock_toolbar(module, title, ToolbarEdge::Right)
+                            }
+                            // Show keeps a docked toolbar where it is.
+                            Some('S') if shown => false,
+                            Some('S' | 'F') => {
+                                self.ribbon.show_toolbar(module, title, true, origin)
+                            }
+                            Some(_) => self.ribbon.show_toolbar(module, title, false, origin),
+                            None => self.ribbon.show_toolbar(module, title, !shown, origin),
+                        };
+                        if changed {
                             self.save_config();
                         }
                     }
@@ -722,22 +739,9 @@ impl OpenCADStudio {
                     .trim()
                     .to_ascii_uppercase();
                 match value.as_str() {
-                    "CLASSIC" | "C" => {
-                        self.ribbon_closed = true;
-                        self.show_menu_bar = true;
-                        if !self.ribbon.toolbars().iter().any(|(_, _, shown)| *shown) {
-                            let origin = self.toolbar_origin();
-                            for title in ["Draw", "Modify", "Layers", "Properties"] {
-                                self.ribbon.show_toolbar("draw", title, true, origin);
-                            }
-                        }
-                        self.persist_settings_if_changed();
-                        self.save_config();
-                    }
-                    "RIBBON" | "R" => {
-                        self.ribbon_closed = false;
-                        self.persist_settings_if_changed();
-                    }
+                    // The Toolbar and Ribbon layouts of Interface Settings.
+                    "CLASSIC" | "C" => self.set_interface_layout(true),
+                    "RIBBON" | "R" => self.set_interface_layout(false),
                     _ => {
                         let current = if self.ribbon_closed {
                             "Classic"
@@ -758,6 +762,10 @@ impl OpenCADStudio {
                 return Some(Task::done(Message::Toolbar(
                     crate::ui::toolbar_dock::ToolbarMsg::Reset,
                 )));
+            }
+            // ── INTERFACESETTINGS — the Interface Settings popover ──────────────
+            "INTERFACESETTINGS" => {
+                return Some(self.on_interface(crate::ui::interface_settings::InterfaceMsg::Open));
             }
             // ── RIBBON / RIBBONCLOSE — show or hide the ribbon ───────────────────
             "RIBBON" | "RIBBONCLOSE" => {
@@ -1185,12 +1193,17 @@ impl OpenCADStudio {
             "PRINTALL" | "PUBLISH" => {
                 return Some(Task::done(Message::PrintAllOpen));
             }
+            // A sheet list PUBLISH's step between two drawings.
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::app::sheet_publish::NEXT_STEP => {
+                return Some(self.sheet_publish_step());
+            }
             // PRINTERS — what the system reports about printing, on the
             // command line: the default printer, every printer it lists (or
             // why it could not), and how a plot will reach them. The report
             // a user pastes into a bug report instead of a screenshot.
             "PRINTERS" => {
-                for line in crate::io::print_to_printer::printer_report() {
+                for line in crate::output::print_to_printer::printer_report() {
                     self.command_line.push_output(&line);
                 }
             }
@@ -1199,7 +1212,7 @@ impl OpenCADStudio {
             // offline network queue).
             cmd if cmd.starts_with("PRINTERS ") => {
                 let name = cmd["PRINTERS ".len()..].trim();
-                for line in crate::io::print_to_printer::printer_media_report(name) {
+                for line in crate::output::print_to_printer::printer_media_report(name) {
                     self.command_line.push_output(&line);
                 }
             }
@@ -1265,6 +1278,13 @@ impl OpenCADStudio {
                     .split_once(char::is_whitespace)
                     .map(|(_, rest)| rest.trim())
                     .unwrap_or("");
+                // PUBLISH <list.dsd>: the sheets of a sheet list, from every
+                // drawing it names.
+                #[cfg(not(target_arch = "wasm32"))]
+                if crate::io::dsd::is_sheet_list_path(rest) {
+                    let path = std::path::PathBuf::from(rest.trim_matches('"'));
+                    return Some(self.start_sheet_publish(&path));
+                }
                 let (path_text, sheet_text) = if let Some(stripped) = rest.strip_prefix('"') {
                     match stripped.split_once('"') {
                         Some((path, tail)) => (path, tail.trim()),
@@ -1379,6 +1399,8 @@ impl OpenCADStudio {
             }
             "EXPORTPDF" => {
                 self.plot_dialog.file_svg = false;
+                self.plot_dialog.file_dwf = false;
+                self.plot_dialog.file_image = false;
                 return Some(Task::done(Message::PlotExport));
             }
             // EXPORTDWF <file.dwf> [ALL] — the direct form of EXPORTPDF,
@@ -1423,6 +1445,8 @@ impl OpenCADStudio {
             "EXPORTSVG" => {
                 self.plot_dialog.to_file = true;
                 self.plot_dialog.file_svg = true;
+                self.plot_dialog.file_dwf = false;
+                self.plot_dialog.file_image = false;
                 return Some(Task::done(Message::PlotExport));
             }
             // PLOTSTYLE — load or clear CTB/STB plot style table
@@ -2662,6 +2686,139 @@ impl OpenCADStudio {
             }
 
             "ULAYERS" => self.open_underlay_layers_dialog(i),
+            crate::ui::points_menu::OPEN_COMMAND => self.points_menu.open = !self.points_menu.open,
+            "CREATEPOINTGROUP" => self.open_point_group_window(),
+            "CREATEPOINTSFROMCORRIDOR" => self.start_corridor_points(),
+            cmd if cmd.starts_with(crate::modules::civil::point_pick::CORRIDOR_PICKED) => {
+                if let Ok(h) = u64::from_str_radix(cmd[crate::modules::civil::point_pick::CORRIDOR_PICKED.len()..].trim(), 16) {
+                    self.open_corridor_points(document::Handle::new(h));
+                }
+            }
+            cmd if cmd.starts_with(crate::modules::civil::point_pick::CORRIDOR_RANGE_PICKED) => {
+                self.corridor_range_picked(&cmd[crate::modules::civil::point_pick::CORRIDOR_RANGE_PICKED.len()..]);
+            }
+            "CREATEBLOCKSFROMPOINTS" => self.open_point_blocks(),
+            cmd if cmd.starts_with(crate::modules::civil::point_pick::WINDOW_PICKED) => {
+                self.point_blocks_window(&cmd[crate::modules::civil::point_pick::WINDOW_PICKED.len()..]);
+            }
+            "REPLACELEGACYPOINTBLOCKS" => self.start_legacy_points(),
+            super::point_tools::LEGACY_GATHERED => self.legacy_points_gathered(),
+            "CONVERTCADPOINTS" => {
+                let c = crate::modules::civil::point_convert::selection();
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+            crate::modules::civil::point_convert::GATHERED => {
+                let points: Vec<(document::Handle, glam::DVec3)> = self.tabs[i]
+                    .scene
+                    .selected_entities()
+                    .into_iter()
+                    .filter_map(|(h, e)| match e {
+                        document::EntityType::Point(p) => Some((h, glam::DVec3::new(p.location.x, p.location.y, p.location.z))),
+                        _ => None,
+                    })
+                    .collect();
+                self.tabs[i].scene.deselect_all();
+                self.refresh_properties();
+                self.refresh_selected_grips();
+                // Enter on nothing ends the command.
+                if !points.is_empty() {
+                    let c = crate::modules::civil::point_convert::DescribePointsCommand::new(points);
+                    self.command_line.push_info(&c.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(c));
+                }
+            }
+            super::point_tools::PICK_INCLUDE => self.point_group_picked(false),
+            super::point_tools::PICK_EXCLUDE => self.point_group_picked(true),
+            "CREATEPOINTMANUAL" | "CREATEPOINTNORTHINGEASTING" | "CREATEPOINTBEARING" | "CREATEPOINTAZIMUTH" | "CREATEPOINTANGLE" | "CREATEPOINTDEFLECTION" => {
+                use crate::modules::civil::point_manual::{CreatePointManualCommand, Mode};
+                let mode = match cmd {
+                    "CREATEPOINTNORTHINGEASTING" => Mode::NorthingEasting,
+                    "CREATEPOINTBEARING" => Mode::Bearing,
+                    "CREATEPOINTAZIMUTH" => Mode::Azimuth,
+                    "CREATEPOINTANGLE" => Mode::Angle,
+                    "CREATEPOINTDEFLECTION" => Mode::Deflection,
+                    _ => Mode::Manual,
+                };
+                let c = CreatePointManualCommand::with_mode(mode);
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+            // Needs the drawing's coordinate system (refused without one).
+            "CREATEPTGEODETICDIR" => match crate::io::crs::document_crs(&self.tabs[i].scene.document) {
+                Ok(Some(crs)) if !crs.is_geographic() => {
+                    use crate::modules::civil::point_geodetic::{GeodeticDirectCommand, LocalGrid};
+                    // A transformation the drawing settings switch off leaves
+                    // the drawing coordinates as grid coordinates.
+                    let document = &self.tabs[i].scene.document;
+                    let applied = document::classes::civil::transformation_applied(document) != Some(false);
+                    let transform = crate::io::crs::model_space_geo_data(document).filter(|_| applied).and_then(LocalGrid::of);
+                    let c = GeodeticDirectCommand::new(crs, transform);
+                    self.command_line.push_info(&c.prompt());
+                    self.tabs[i].active_cmd = Some(Box::new(c));
+                }
+                _ => self.command_line.push_error(&crate::t!("Coordinate transformations must be enabled for this command.")),
+            },
+            cmd if crate::modules::civil::point_object::Kind::of(cmd).is_some() => {
+                let kind = crate::modules::civil::point_object::Kind::of(cmd).unwrap();
+                let c = crate::modules::civil::point_object::ObjectPointCommand::new(kind);
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+            // Import from File reads the station/offset file first.
+            "CREATEPOINTIMPORTFROMFILE" => {
+                return Some(Task::perform(
+                    async {
+                        let handle = crate::sys::file_dialog()
+                            .set_title(crate::t!("Import Alignment Station and Offset File").as_ref())
+                            .add_filter(crate::t!("Text/Template/Extract File (*.txt)").as_ref(), &["txt"])
+                            .pick_file()
+                            .await?;
+                        Some(String::from_utf8_lossy(&handle.read().await).into_owned())
+                    },
+                    Message::AlignmentPointFilePicked,
+                ));
+            }
+            cmd if crate::modules::civil::point_slope::Kind::of(cmd).is_some() => {
+                let kind = crate::modules::civil::point_slope::Kind::of(cmd).unwrap();
+                let c = crate::modules::civil::point_slope::SlopePointCommand::new(kind, &self.tabs[i].scene.document);
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+            cmd if crate::modules::civil::point_surface::Kind::of(cmd).is_some() => {
+                let kind = crate::modules::civil::point_surface::Kind::of(cmd).unwrap();
+                let c = crate::modules::civil::point_surface::SurfacePointCommand::new(kind, &self.tabs[i].scene.document);
+                if let Some(line) = c.intro() {
+                    self.command_line.push_output(&line);
+                }
+                if c.ends_at_once() {
+                    return Some(Task::none());
+                }
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+            cmd if crate::modules::civil::point_alignment::Kind::of(cmd).is_some() => {
+                let kind = crate::modules::civil::point_alignment::Kind::of(cmd).unwrap();
+                let c = crate::modules::civil::point_alignment::AlignmentPointCommand::new(kind);
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+            cmd if crate::modules::civil::point_interp::Kind::of(cmd).is_some() => {
+                let kind = crate::modules::civil::point_interp::Kind::of(cmd).unwrap();
+                let c = crate::modules::civil::point_interp::InterpolatePointCommand::new(kind, &self.tabs[i].scene.document);
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+            cmd if crate::modules::civil::point_intersect::Kind::of(cmd).is_some() => {
+                let kind = crate::modules::civil::point_intersect::Kind::of(cmd).unwrap();
+                let c = crate::modules::civil::point_intersect::IntersectionPointCommand::new(kind);
+                self.command_line.push_info(&c.prompt());
+                self.tabs[i].active_cmd = Some(Box::new(c));
+            }
+            cmd if crate::ui::points_menu::is_pending(cmd) => {
+                self.command_line
+                    .push_info(crate::tf!("{cmd}: not yet implemented.").as_ref());
+            }
             "RECAP" | "SYNCPVIEWPORTS" => {
                 self.command_line
                     .push_info(crate::tf!("{cmd}: not yet implemented.").as_ref());
@@ -3414,6 +3571,7 @@ mod tests {
     fn stale_mesh() -> crate::scene::model::mesh_model::MeshLodSet {
         crate::scene::model::mesh_model::MeshLodSet {
             lods: Vec::new(),
+            triangle_bvhs: Default::default(),
             effective_layer: None,
             material: None,
             face_materials: Default::default(),
@@ -3432,6 +3590,7 @@ mod tests {
             instance_color: None,
             edge_color: None,
             instance_aabb: None,
+            cached_interaction_aabb: Default::default(),
             display_lods: Default::default(),
         }
     }

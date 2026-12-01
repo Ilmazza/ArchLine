@@ -18,6 +18,7 @@ use crate::scene::parametric_constraints::ConstraintId;
 use crate::scene::pick::grip::GripEditMode;
 use crate::snap::SnapType;
 use crate::t;
+pub use crate::scene::pick::selection_state::SubmenuId;
 
 /// Fixed row height used by the renderer, so `ContextMenu::default_row_y`
 /// (which anchors the default row under the cursor) agrees with the layout.
@@ -39,41 +40,6 @@ const CHECK_W: f32 = 10.0;
 const CARET_W: f32 = 9.0;
 /// How many recent entries the Recent Input / Repeat lists show.
 pub const RECENT_LIMIT: usize = 10;
-
-/// Identifies an inline-expanding (accordion) submenu. Only one is open at a
-/// time; the open one is tracked in `SelectionMenu::ui`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubmenuId {
-    RecentInput,
-    Clipboard,
-    DrawOrder,
-    Isolate,
-    SnapOverrides,
-    /// 3D Osnap ▸, nested inside Snap Overrides.
-    Osnap3d,
-    /// Point Filters ▸, nested inside Snap Overrides.
-    PointFilters,
-    SavedFilters,
-    /// A submenu of a menu-bar menu opened from the keyboard.
-    MenuBar(u16),
-}
-
-impl SubmenuId {
-    /// The submenu this one opens inside, if it is nested. A nested submenu
-    /// being open means its parent is open too.
-    pub fn parent(self) -> Option<SubmenuId> {
-        match self {
-            Self::Osnap3d | Self::PointFilters => Some(Self::SnapOverrides),
-            _ => None,
-        }
-    }
-
-    /// Whether this submenu is showing when `open` is the open id: it is the
-    /// open one, or the open one is nested inside it.
-    pub fn is_open_in(self, open: Option<SubmenuId>) -> bool {
-        open == Some(self) || open.and_then(Self::parent) == Some(self)
-    }
-}
 
 /// Glyph drawn in a row's icon gutter (commercial solutions show one for object snaps
 /// and the navigation rows).
@@ -487,6 +453,9 @@ pub enum MenuContext {
         single_hatch: bool,
         /// Exactly one multileader is selected: its leader rows are offered.
         single_mleader: bool,
+        /// Exactly one block reference is selected: its block rows are
+        /// offered; `Some(true)` when it is a dynamic block (Reset Block).
+        single_block: Option<bool>,
         selected_constraint: Option<ConstraintId>,
         isolation_active: bool,
         /// Recently run commands, newest first.
@@ -514,6 +483,7 @@ pub fn build_context_menu(ctx: &MenuContext, open_submenu: Option<SubmenuId>) ->
             has_selection,
             single_hatch,
             single_mleader,
+            single_block,
             selected_constraint,
             isolation_active,
             recent_cmds,
@@ -526,6 +496,7 @@ pub fn build_context_menu(ctx: &MenuContext, open_submenu: Option<SubmenuId>) ->
             *has_selection,
             *single_hatch,
             *single_mleader,
+            *single_block,
             *selected_constraint,
             *isolation_active,
             recent_cmds,
@@ -767,6 +738,7 @@ fn idle_rows(
     has_selection: bool,
     single_hatch: bool,
     single_mleader: bool,
+    single_block: Option<bool>,
     selected_constraint: Option<ConstraintId>,
     isolation_active: bool,
     recent_cmds: &[String],
@@ -814,6 +786,7 @@ fn idle_rows(
             cmd(t!("Cut").into_owned(), "CUTCLIP").enabled(has_selection),
             cmd(t!("Copy").into_owned(), "COPYCLIP").enabled(has_selection),
             cmd(t!("Copy with Base Point").into_owned(), "COPYBASE").enabled(has_selection),
+            cmd(t!("Cut with Base Point").into_owned(), "CUTBASE").enabled(has_selection),
             cmd(t!("Paste").into_owned(), "PASTECLIP").enabled(clipboard_nonempty),
             cmd(t!("Paste as Block").into_owned(), "PASTEBLOCK").enabled(clipboard_nonempty),
             cmd(
@@ -868,6 +841,22 @@ fn idle_rows(
                 t!("Remove Leader").into_owned(),
                 "AIMLEADEREDITREMOVE",
             )));
+        }
+        if let Some(dynamic) = single_block {
+            rows.push(MenuRow::Item(cmd(
+                t!("Block Editor").into_owned(),
+                "BEDIT",
+            )));
+            rows.push(MenuRow::Item(cmd(
+                t!("Edit Block In-place").into_owned(),
+                "REFEDIT",
+            )));
+            if dynamic {
+                rows.push(MenuRow::Item(cmd(
+                    t!("Reset Block").into_owned(),
+                    "RESETBLOCK",
+                )));
+            }
         }
         rows.push(MenuRow::Item(
             MenuItem::new(t!("Erase").into_owned(), MenuAction::DeleteSelected)
@@ -1292,6 +1281,7 @@ mod tests {
             has_selection,
             single_hatch: false,
             single_mleader: false,
+            single_block: None,
             selected_constraint: None,
             isolation_active: false,
             recent_cmds: vec!["LINE".into(), "CIRCLE".into()],
@@ -1374,6 +1364,19 @@ mod tests {
             .find(|s| s.action == MenuAction::Command("CUTCLIP".into()))
             .expect("cut row");
         assert!(!cut.enabled);
+    }
+
+    #[test]
+    fn cut_with_base_point_row_needs_a_selection() {
+        for has_selection in [false, true] {
+            let menu = build_context_menu(&idle_ctx(has_selection), Some(SubmenuId::Clipboard));
+            let row = menu
+                .selectable()
+                .into_iter()
+                .find(|s| s.action == MenuAction::Command("CUTBASE".into()))
+                .expect("cut with base point row");
+            assert_eq!(row.enabled, has_selection);
+        }
     }
 
     #[test]
@@ -1603,6 +1606,7 @@ mod customization_tests {
             has_selection: true,
             single_hatch: false,
             single_mleader: false,
+            single_block: None,
             selected_constraint: None,
             isolation_active: false,
             recent_cmds: vec!["LINE".into()],

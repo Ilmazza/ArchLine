@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) use crate::entities::block_ref::normalize_block_terminators;
 
 #[derive(Debug, Clone)]
 pub struct CreateBlockOptions {
@@ -7,7 +8,7 @@ pub struct CreateBlockOptions {
     pub base_point: glam::DVec3,
     pub world_to_block: document::types::Transform,
     pub block_to_world: document::types::Transform,
-    pub mode: crate::ui::window::block_definition::BlockObjectMode,
+    pub mode: BlockObjectMode,
     pub annotative: bool,
     pub match_orientation: bool,
     pub scale_uniformly: bool,
@@ -280,7 +281,6 @@ impl Scene {
 
     /// Batch-add several entities, publishing geometry changes once at the end.
     /// This is the fast path used by plugin `add_entities` requests.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn add_entities(&mut self, entities: Vec<EntityType>) -> Vec<Handle> {
         let mut handles = Vec::with_capacity(entities.len());
         let mut changes = Vec::with_capacity(entities.len());
@@ -452,12 +452,7 @@ impl Scene {
     /// by the block editor, by a definition replace, by a pasted definition's
     /// twin — rather than left to whichever command set it first.
     pub(crate) fn sync_attribute_flag(document: &mut document::Document, name: &str) {
-        let holds_definitions = document
-            .entities_in_block(name)
-            .any(|entity| matches!(entity, EntityType::AttributeDefinition(_)));
-        if let Some(record) = document.block_records.get_mut(name) {
-            record.flags.has_attributes = holds_definitions;
-        }
+        crate::entities::doc_edit::sync_attribute_flag(document, name);
     }
 
     fn add_entity_internal(&mut self, mut entity: EntityType, bump: bool) -> Handle {
@@ -503,7 +498,7 @@ impl Scene {
                 | EntityType::PolyfaceMesh(_)
         ) {
             let color = self.render_style(&entity).0;
-            crate::entities::solid3d::tessellate_volume(
+            crate::scene::convert::solid3d_tess::tessellate_volume(
                 &entity,
                 color,
                 facet_res,
@@ -586,6 +581,26 @@ impl Scene {
         } else {
             self.document.add_entity(entity).unwrap_or(Handle::NULL)
         };
+        // Delta-undo: the new handle's before-image is "nothing" (it did not
+        // exist). Poison the recording if this add also mutated non-entity
+        // state (a new layer, application ID, or block). This is the first
+        // step after the document has the entity: a panic in a later step
+        // (the display models, the material) then leaves an entity that the
+        // undo history can take back.
+        if !handle.is_null() && self.is_recording_undo() {
+            self.record_undo_before(handle, None);
+            if creates_layer
+                || creates_app_id
+                || mutates_block_structure
+                || creates_section_structure
+            {
+                self.poison_undo_recording();
+            }
+        }
+        #[cfg(test)]
+        if super::TEST_PANIC_AFTER_DOCUMENT_ADD.with(|point| point.replace(false)) {
+            panic!("test panic after the document add");
+        }
 
         if !handle.is_null() {
             Self::adopt_attributes(&mut self.document, handle);
@@ -628,19 +643,6 @@ impl Scene {
                     );
                 }
                 self.meshes.insert(handle, model);
-            }
-            // Delta-undo: the new handle's before-image is "nothing" (it did not
-            // exist). Poison the recording if this add also mutated non-entity
-            // state (a new layer, application ID, or block).
-            if self.is_recording_undo() {
-                self.record_undo_before(handle, None);
-                if creates_layer
-                    || creates_app_id
-                    || mutates_block_structure
-                    || creates_section_structure
-                {
-                    self.poison_undo_recording();
-                }
             }
             if bump {
                 if affects_blocks {
@@ -903,7 +905,7 @@ impl Scene {
                 | EntityType::PolyfaceMesh(_)
         ) {
             let color = self.render_style(&entity).0;
-            crate::entities::solid3d::tessellate_volume(
+            crate::scene::convert::solid3d_tess::tessellate_volume(
                 &entity,
                 color,
                 facet_res,
@@ -1188,7 +1190,7 @@ impl Scene {
         let built: Vec<(Handle, MeshLodSet, bool)> = entries
             .into_par_iter()
             .filter_map(|(handle, entity, color, top_level)| {
-                crate::entities::solid3d::tessellate_volume(
+                crate::scene::convert::solid3d_tess::tessellate_volume(
                     entity.as_ref(),
                     color,
                     facet_res,
@@ -1250,15 +1252,18 @@ impl Scene {
     /// would advertise a block nobody made. Sorted by name, ignoring case,
     /// as the block lists show them.
     pub fn custom_block_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .document
+        let mut names: Vec<String> = self.placeable_block_names().map(str::to_string).collect();
+        names.sort_by_cached_key(|name| name.to_lowercase());
+        names
+    }
+
+    /// The names of [`Self::custom_block_names`], unsorted and not copied.
+    pub fn placeable_block_names(&self) -> impl Iterator<Item = &str> {
+        self.document
             .block_records
             .iter()
             .filter(|br| !br.is_standard() && !br.is_layout() && !br.is_anonymous())
-            .map(|br| br.name.clone())
-            .collect();
-        names.sort_by_cached_key(|name| name.to_lowercase());
-        names
+            .map(|br| br.name.as_str())
     }
 
     pub fn create_block_from_entities(
@@ -1274,7 +1279,7 @@ impl Scene {
             base_point: glam::DVec3::ZERO,
             world_to_block: *world_to_block,
             block_to_world: *block_to_world,
-            mode: crate::ui::window::block_definition::BlockObjectMode::Convert,
+            mode: BlockObjectMode::Convert,
             annotative: false,
             match_orientation: false,
             scale_uniformly: false,
@@ -1403,7 +1408,7 @@ impl Scene {
         let local = EntityTransform::Affine(options.world_to_block);
         for (old_handle, mut entity) in source_entities {
             view::dispatch::apply_transform(&mut entity, &local);
-            entity = crate::modules::draw::modify::explode::normalize_entity_for_block(entity);
+            entity = crate::scene::explode::normalize_entity_for_block(entity);
             if matches!(&entity, EntityType::Table(_)) {
                 Self::reset_clone_subhandles(&mut self.document, &mut entity);
             }
@@ -1420,7 +1425,7 @@ impl Scene {
             // An image draws from its cached model, not the entity (#2149).
             self.reseed_derived_caches(handle);
             member_changes.push((handle, ChangeKind::Added));
-            if options.mode != crate::ui::window::block_definition::BlockObjectMode::Retain {
+            if options.mode != BlockObjectMode::Retain {
                 self.erase_entities(&[old_handle]);
             }
         }
@@ -1445,7 +1450,7 @@ impl Scene {
 
         let mut insert_handle = Handle::NULL;
         // An empty definition has nothing to convert into a reference.
-        if options.mode == crate::ui::window::block_definition::BlockObjectMode::Convert
+        if options.mode == BlockObjectMode::Convert
             && !options.handles.is_empty()
         {
             let mut insert = DxfInsert::new(name, document::types::Vector3::ZERO);
@@ -1871,7 +1876,7 @@ impl Scene {
         let mut entity_handles = Vec::with_capacity(entities.len());
         for mut entity in entities {
             view::dispatch::apply_transform(&mut entity, &local);
-            entity = crate::modules::draw::modify::explode::normalize_entity_for_block(entity);
+            entity = crate::scene::explode::normalize_entity_for_block(entity);
             Self::reset_clone_subhandles(&mut self.document, &mut entity);
             entity.common_mut().handle = Handle::NULL;
             entity.common_mut().owner_handle = br_handle;
@@ -2889,6 +2894,7 @@ impl Scene {
         .with_annotation_scale(self.annotation_scale);
         let mut models = Vec::new();
         let mut wipeout_sources = rustc_hash::FxHashMap::default();
+        let mut wipeout_block_memo = std::collections::HashMap::new();
         graph.walk_root(
             self.render_scene_root(target_block),
             |entity, context| {
@@ -2896,7 +2902,27 @@ impl Scene {
                 if plot_only && !self.layer_plottable_in_context(entity, context) {
                     return false;
                 }
-                context.is_instanced() || !self.entity_temporarily_hidden(common.handle)
+                if context.is_instanced() {
+                    return true;
+                }
+                if self.entity_temporarily_hidden(common.handle) {
+                    return false;
+                }
+                // Skip the placements of blocks that hold no mask, as the
+                // hatch walk does: they are most of a large drawing.
+                let block_uses: Vec<_> =
+                    crate::scene::render_graph::entity_render_block_uses(&self.document, entity, 1.0)
+                        .into_iter()
+                        .filter(|block_use| block_use.active)
+                        .collect();
+                block_uses.is_empty()
+                    || block_uses.into_iter().any(|block_use| {
+                        crate::scene::render_graph::block_contains_wipeout(
+                            &self.document,
+                            &block_use.insert.block_name,
+                            &mut wipeout_block_memo,
+                        )
+                    })
             },
             |entity, context| {
                 let EntityType::Wipeout(source) = entity else {
@@ -3197,7 +3223,8 @@ impl Scene {
         // (bit 4), and any loop one level in — a selected island of island
         // the reference flags 0 is not filled, while a first island flagged
         // 0 by another writer still cuts its hole — Outer those flagged
-        // external or outermost, Ignore only
+        // external or outermost, and a first island flagged 0 too (the
+        // hole a band such as a bent bar's outline leaves, #3503), Ignore only
         // those flagged external. A counter stored as an external loop is a
         // hole even with Ignore. When no loop carries the flag the style
         // needs, nesting depth picks them instead.
@@ -3229,7 +3256,11 @@ impl Scene {
         {
             let keep = if by_flags {
                 style_keeps(path)
-                    || (dxf.style == document::entities::HatchStyleType::Normal && depth <= 1)
+                    || (matches!(
+                        dxf.style,
+                        document::entities::HatchStyleType::Normal
+                            | document::entities::HatchStyleType::Outer
+                    ) && depth <= 1)
             } else {
                 match dxf.style {
                     document::entities::HatchStyleType::Normal => true,
@@ -3872,7 +3903,7 @@ impl Scene {
         let built: Vec<(Handle, MeshLodSet, bool)> = entries
             .into_par_iter()
             .filter_map(|(handle, entity, color, top_level)| {
-                crate::entities::solid3d::tessellate_volume(
+                crate::scene::convert::solid3d_tess::tessellate_volume(
                     &entity,
                     color,
                     facet_res,
@@ -4246,9 +4277,9 @@ impl Scene {
     /// What a blank document gets on top of the codec's defaults: the
     /// standard linetypes and a compatible page setup on every paper layout.
     pub fn populate_new_drawing_defaults(&mut self) {
-        crate::io::linetypes::populate_document(&mut self.document);
+        crate::catalog::linetypes::populate_document(&mut self.document);
         // The visual styles of the reference's new drawing.
-        crate::io::visual_styles::populate_document(&mut self.document);
+        crate::catalog::visual_styles::populate_document(&mut self.document);
         // A new drawing is metric, as the reference's new drawing: metre
         // insertion units, metric measurement, and the ISO-25 dimension style
         // current. Standard stays available for imperial work.
@@ -4595,65 +4626,12 @@ mod gradient_fill_tests {
     }
 }
 
-/// Move the terminator of every definition that grew in place. A path that
-/// appends entities into an existing definition — a reloaded external
-/// reference, a rebuilt representation — can leave the ENDBLK below them;
-/// records already terminated after their body are not touched. Model and
-/// paper space are laid out by the document layer and stay as they are.
-pub(crate) fn normalize_block_terminators(document: &mut document::Document) {
-    let model_space = document.header.model_space_block_handle;
-    let paper_space = document.header.paper_space_block_handle;
-    let names: Vec<String> = document
-        .block_records
-        .iter()
-        .filter(|record| record.handle != model_space && record.handle != paper_space)
-        .filter(|record| {
-            let end = record.block_end_handle;
-            let last_body = record
-                .entity_handles
-                .iter()
-                .map(|handle| handle.value())
-                .max()
-                .unwrap_or(0);
-            !end.is_null()
-                && (end.value() <= last_body
-                    || !matches!(document.get_entity(end), Some(EntityType::BlockEnd(_))))
-        })
-        .map(|record| record.name.clone())
-        .collect();
-    for name in names {
-        let Some(br_handle) = document.block_records.get(&name).map(|br| br.handle) else {
-            continue;
-        };
-        let stale = document
-            .block_records
-            .get(&name)
-            .map(|br| br.block_end_handle)
-            .filter(|handle| {
-                matches!(
-                    document.get_entity(*handle),
-                    Some(EntityType::BlockEnd(block))
-                        if block.common.owner_handle.is_null()
-                            || block.common.owner_handle == br_handle
-                )
-            });
-        let end_handle = document.allocate_handle();
-        let mut block_end = BlockEnd::new();
-        block_end.common.handle = end_handle;
-        block_end.common.owner_handle = br_handle;
-        if document
-            .add_entity(EntityType::BlockEnd(block_end))
-            .is_err()
-        {
-            continue;
-        }
-        if let Some(stale) = stale {
-            document.remove_entity(stale);
-        }
-        if let Some(record) = document.block_records.get_mut(&name) {
-            record.block_end_handle = end_handle;
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BlockObjectMode {
+    Retain,
+    #[default]
+    Convert,
+    Delete,
 }
 
 #[cfg(test)]
@@ -5280,6 +5258,31 @@ mod hatch_single_loop_depth_tests {
             let (_, fill_mesh) = model.fill_mesh();
             assert!(!fill_mesh.is_empty(), "{style:?}: fill mesh is built");
         }
+    }
+
+    /// An Outer hatch whose island is stored without flags, as the band of
+    /// a bent bar is (#3503): the island still cuts its hole.
+    #[test]
+    fn an_unflagged_first_island_cuts_its_hole_in_an_outer_hatch() {
+        let mut hatch = single_loop_hatch(HatchStyleType::Outer, true);
+        let mut island = BoundaryPath::new();
+        island.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+            vec![
+                Vector2::new(2.0, 2.0),
+                Vector2::new(8.0, 2.0),
+                Vector2::new(8.0, 8.0),
+                Vector2::new(2.0, 8.0),
+            ],
+            true,
+        )));
+        hatch.paths.push(island);
+        let model = Scene::hatch_model_from_dxf(&hatch, [1.0, 1.0, 1.0, 1.0])
+            .expect("the hatch renders");
+        let exterior = model
+            .boundary_exterior
+            .as_ref()
+            .expect("loop exterior flags stored");
+        assert_eq!(exterior.as_ref(), &[true, false], "the island is kept as a hole");
     }
 
     #[test]

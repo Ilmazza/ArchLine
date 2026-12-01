@@ -242,6 +242,16 @@ pub(crate) fn resolve_effective_block(
         }
     }
 
+    // 5. Fallback: a copy BricsCAD made of one of its parametric blocks, for a
+    // reference in another state, names that block in its own objects. The
+    // steps above find nothing for it or the copy itself.
+    if let Some(original) = evaluated_handle
+        .filter(|copy| def_handle.is_none_or(|definition| definition == *copy))
+        .and_then(|copy| crate::scene::bricscad_parameters::original_block(doc, copy))
+    {
+        def_handle = Some(original);
+    }
+
     if let Some(def_h) = def_handle {
         if let Some(def_rec) = doc.block_records.iter().find(|r| r.handle == def_h) {
             let true_name = doc
@@ -258,7 +268,7 @@ pub(crate) fn resolve_effective_block(
         }
     }
 
-    // 5. Fallback: check AcDbDynamicBlockTrueName XData on Insert or evaluated BlockRecord
+    // 6. Fallback: check AcDbDynamicBlockTrueName XData on Insert or evaluated BlockRecord
     let xdata_true_name = insert
         .common
         .extended_data
@@ -339,42 +349,6 @@ pub(crate) fn detach_representation(doc: &mut Document, insert: Handle) {
                 .retain(|(key, _)| !key.eq_ignore_ascii_case("AcDbBlockRepresentation"));
         }
     }
-}
-
-/// Case-insensitive wildcard glob matcher supporting `*` and `?`.
-pub(crate) fn glob_match_ci(pattern: &str, text: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let pat: Vec<char> = pattern.chars().flat_map(|c| c.to_lowercase()).collect();
-    let txt: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
-
-    let (mut p_idx, mut t_idx) = (0, 0);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0;
-
-    while t_idx < txt.len() {
-        if p_idx < pat.len() && (pat[p_idx] == '?' || pat[p_idx] == txt[t_idx]) {
-            p_idx += 1;
-            t_idx += 1;
-        } else if p_idx < pat.len() && pat[p_idx] == '*' {
-            star_idx = Some(p_idx);
-            match_idx = t_idx;
-            p_idx += 1;
-        } else if let Some(s_idx) = star_idx {
-            p_idx = s_idx + 1;
-            match_idx += 1;
-            t_idx = match_idx;
-        } else {
-            return false;
-        }
-    }
-
-    while p_idx < pat.len() && pat[p_idx] == '*' {
-        p_idx += 1;
-    }
-
-    p_idx == pat.len()
 }
 
 fn clean_text(raw: &str, is_mtext: bool) -> String {
@@ -1018,8 +992,8 @@ impl OpenCADStudio {
 
             // Match against `names` glob patterns
             if !patterns.iter().any(|pat| {
-                glob_match_ci(pat, &effective_name)
-                    || (include_anonymous && glob_match_ci(pat, &ins.block_name))
+                crate::wildcard::wildcard_match(&effective_name, pat)
+                    || (include_anonymous && crate::wildcard::wildcard_match(&ins.block_name, pat))
             }) {
                 continue;
             }

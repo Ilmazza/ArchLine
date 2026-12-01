@@ -2022,7 +2022,7 @@ mod tests {
             height: None,
             varco: false,
         };
-        crate::app::define_block_raw_doc(
+        crate::entities::doc_edit::define_block_raw_doc(
             &mut src,
             "BLOCCO_ZONA",
             Vector3::ZERO,
@@ -2356,7 +2356,7 @@ mod tests {
         let mut src = doc_with_zones();
         let image = image_entity(&mut src);
         let image = src.add_entity(image).unwrap();
-        crate::app::define_block_raw_doc(&mut src, "XREF_A", Vector3::ZERO, &[]);
+        crate::entities::doc_edit::define_block_raw_doc(&mut src, "XREF_A", Vector3::ZERO, &[]);
         src.block_records.get_mut("XREF_A").unwrap().flags.is_xref = true;
         let xref = src
             .add_entity(EntityType::Insert(Insert::new("XREF_A", Vector3::ZERO)))
@@ -2367,7 +2367,7 @@ mod tests {
         // Un blocco qualunque con un'immagine dentro: l'INSERT non si porta
         // intero.
         let inner_image = image_entity(&mut src);
-        crate::app::define_block_raw_doc(&mut src, "CON_FOTO", Vector3::ZERO, &[inner_image]);
+        crate::entities::doc_edit::define_block_raw_doc(&mut src, "CON_FOTO", Vector3::ZERO, &[inner_image]);
         let with_image = src
             .add_entity(EntityType::Insert(Insert::new("CON_FOTO", Vector3::ZERO)))
             .unwrap();
@@ -2377,7 +2377,7 @@ mod tests {
             .unwrap();
         // Un blocco normale (con una linea) si copia.
         let line = lines_on(&src, LAYER_MURI)[0].clone();
-        crate::app::define_block_raw_doc(
+        crate::entities::doc_edit::define_block_raw_doc(
             &mut src,
             "NORMALE",
             Vector3::ZERO,
@@ -2864,7 +2864,7 @@ mod tests {
 
         // Il blocco della quota, come lo scrive AutoCAD: le frecce sono
         // INSERT di blocchi (qui uno che lo stile non nomina).
-        crate::app::define_block_raw_doc(
+        crate::entities::doc_edit::define_block_raw_doc(
             &mut src,
             "*D7",
             Vector3::ZERO,

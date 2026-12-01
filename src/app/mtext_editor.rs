@@ -681,17 +681,14 @@ fn word_range(cells: &[Cell], off: usize) -> (usize, usize) {
 use crate::scene::convert::tessellate;
 use crate::scene::model::wire_model::WireModel;
 
-fn vertical_caret_target(
+/// Where the caret at `caret` stands: its x and the bottom and top of its
+/// line, as the preview draws it (the leading edge of the cell after it, or
+/// the trailing edge of the cell before it).
+fn caret_anchor(
     boxes: &[crate::entities::text_support::GlyphBox],
     caret: usize,
-    visible_count: usize,
-    direction: i8,
-) -> usize {
-    if boxes.is_empty() || direction == 0 {
-        return caret.min(visible_count);
-    }
-
-    let anchor = boxes
+) -> Option<(f32, f32, f32)> {
+    boxes
         .iter()
         .find(|item| item.vis == caret)
         .map(|item| {
@@ -720,8 +717,43 @@ fn vertical_caret_target(
                     item.ymax,
                 )
             })
-        });
-    let Some((anchor_x, anchor_y, anchor_top)) = anchor else {
+        })
+}
+
+/// The caret at the start (`end` false) or the end of the caret's line.
+fn line_edge_caret(
+    boxes: &[crate::entities::text_support::GlyphBox],
+    caret: usize,
+    visible_count: usize,
+    end: bool,
+) -> usize {
+    let Some((_, anchor_y, anchor_top)) = caret_anchor(boxes, caret) else {
+        return caret.min(visible_count);
+    };
+    let line_epsilon = ((anchor_top - anchor_y).abs() * 0.15).max(1e-5);
+    let line = boxes
+        .iter()
+        .filter(|item| (item.ymin - anchor_y).abs() <= line_epsilon);
+    let edge = if end {
+        // A zero-width slot (an empty line's start) is the caret place itself.
+        line.map(|item| item.vis + usize::from(item.xmax > item.xmin))
+            .max()
+    } else {
+        line.map(|item| item.vis).min()
+    };
+    edge.unwrap_or(caret).min(visible_count)
+}
+
+fn vertical_caret_target(
+    boxes: &[crate::entities::text_support::GlyphBox],
+    caret: usize,
+    visible_count: usize,
+    direction: i8,
+) -> usize {
+    if boxes.is_empty() || direction == 0 {
+        return caret.min(visible_count);
+    }
+    let Some((anchor_x, anchor_y, anchor_top)) = caret_anchor(boxes, caret) else {
         return caret.min(visible_count);
     };
 
@@ -870,6 +902,7 @@ impl super::OpenCADStudio {
             self.tabs[self.active_tab].scene.set_mtext_editor_hidden(Some(h));
         }
         self.mtext_editor = Some(state);
+        self.refresh_selected_grips();
         // Open centred at the editor's natural size: it renders through the
         // shared modal frame, which `modal_offset` positions and `modal_resize`
         // grows (both draggable, so reset on open).
@@ -1237,6 +1270,76 @@ impl super::OpenCADStudio {
         }
     }
 
+    /// Home / End / Page Up / Page Down in the editor: the start or end of
+    /// the caret's line, or with Ctrl (and the page keys) of the whole text.
+    /// Shift extends the selection. `false` when the editor is closed or the
+    /// key is another one.
+    pub(in crate::app) fn mtext_navigation_key(&mut self, key: &str) -> bool {
+        let Some(ed) = self.mtext_editor.as_mut().filter(|ed| ed.show_preview) else {
+            return false;
+        };
+        let mut parts: Vec<&str> = key.split('+').collect();
+        let Some(name) = parts.pop() else {
+            return false;
+        };
+        if parts.iter().any(|part| !matches!(*part, "SHIFT" | "CTRL")) {
+            return false;
+        }
+        let extend_selection = parts.contains(&"SHIFT");
+        let whole = parts.contains(&"CTRL");
+        let visible_count = doc_to_cells(&ed.doc).len();
+        let caret = match name {
+            "PAGEUP" => 0,
+            "PAGEDOWN" => visible_count,
+            "HOME" if whole => 0,
+            "END" if whole => visible_count,
+            "HOME" | "END" => {
+                line_edge_caret(&ed.glyph_boxes, ed.caret, visible_count, name == "END")
+            }
+            _ => return false,
+        };
+        ed.typing_format = Default::default();
+        ed.caret = caret;
+        if extend_selection {
+            ed.sel = Some((ed.sel_anchor.min(caret), ed.sel_anchor.max(caret)));
+        } else {
+            ed.sel = Some((caret, caret));
+            ed.sel_anchor = caret;
+        }
+        ed.caret_blink_on = true;
+        true
+    }
+
+    /// Tab and the formatting keys in the editor: Tab types a tab (makes a
+    /// list item, or in a table cell goes to the next cell), Ctrl+B / Ctrl+I / Ctrl+U toggle bold, italic and
+    /// underline. `None` when the editor is closed or the key is another one.
+    pub(in crate::app) fn mtext_editing_key(
+        &mut self,
+        key: &str,
+    ) -> Option<iced::Task<crate::app::Message>> {
+        if !self.mtext_editor.as_ref().is_some_and(|ed| ed.show_preview) {
+            return None;
+        }
+        if key == "TAB" {
+            // In a table cell Tab moves on to the next cell.
+            if self.table_cell_editor.is_some() {
+                return None;
+            }
+            if let Some(task) = self.table_cell_tab(true) {
+                return Some(task);
+            }
+            self.mtext_type("\t");
+            return Some(iced::Task::none());
+        }
+        let fmt = match key.strip_prefix(super::shortcuts::ACCEL)?.strip_prefix('+')? {
+            "B" => MTextFmt::Bold,
+            "I" => MTextFmt::Italic,
+            "U" => MTextFmt::Underline,
+            _ => return None,
+        };
+        Some(self.update(crate::app::Message::MTextFmt(fmt)))
+    }
+
     /// Visible-character count of the current text.
     pub(super) fn mtext_vis_count(&self) -> usize {
         self.mtext_editor
@@ -1369,6 +1472,9 @@ impl super::OpenCADStudio {
         let tab_id = self.mtext_editor.as_mut().and_then(|ed| ed.hidden_source_tab.take());
         if let Some(tab) = tab_id.and_then(|id| self.tabs.iter_mut().find(|tab| tab.id == id)) {
             tab.scene.set_mtext_editor_hidden(None);
+        }
+        if tab_id.is_some() {
+            self.refresh_selected_grips();
         }
     }
 

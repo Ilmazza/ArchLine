@@ -28,9 +28,9 @@ pub(crate) fn space_rebound_off_commandspace(bindings: &FxHashMap<String, String
 }
 
 #[cfg(target_os = "macos")]
-const ACCEL: &str = "CMD";
+pub(super) const ACCEL: &str = "CMD";
 #[cfg(not(target_os = "macos"))]
-const ACCEL: &str = "CTRL";
+pub(super) const ACCEL: &str = "CTRL";
 
 /// Every active binding shipped with a fresh configuration. Values are command
 /// names where possible; the small set of input actions is resolved below.
@@ -55,6 +55,9 @@ pub(super) fn default_bindings() -> BTreeMap<String, String> {
         // The next and the previous open drawing.
         ("CTRL+TAB".to_string(), "NEXTDRAWING"),
         ("CTRL+SHIFT+TAB".to_string(), "PREVDRAWING"),
+        // The next and the previous layout tab of the drawing.
+        (format!("{ACCEL}+PAGEDOWN"), "NEXTLAYOUT"),
+        (format!("{ACCEL}+PAGEUP"), "PREVLAYOUT"),
         (format!("{ACCEL}+0"), "CLEANSCREEN"),
         (format!("{ACCEL}+9"), "COMMANDLINETOGGLE"),
         (format!("{ACCEL}+1"), "PROPERTIES"),
@@ -75,6 +78,7 @@ pub(super) fn default_bindings() -> BTreeMap<String, String> {
         (format!("{ACCEL}+C"), "COPYCLIP"),
         (format!("{ACCEL}+SHIFT+C"), "COPYBASE"),
         (format!("{ACCEL}+X"), "CUTCLIP"),
+        (format!("{ACCEL}+SHIFT+X"), "CUTBASE"),
         (format!("{ACCEL}+V"), "PASTECLIP"),
         (format!("{ACCEL}+SHIFT+V"), "PASTEBLOCK"),
         // Group selection on and off (PICKSTYLE bit 1), as in AutoCAD.
@@ -323,7 +327,7 @@ pub(super) fn is_global_key(key: &str) -> bool {
             && !matches!(key.rsplit('+').next(), Some("A" | "C" | "V" | "X")))
 }
 
-fn is_named_key(key: &str) -> bool {
+pub(super) fn is_named_key(key: &str) -> bool {
     matches!(
         key,
         "ENTER"
@@ -378,6 +382,8 @@ pub(super) const INPUT_ACTIONS: &[&str] = &[
     "QUADTOGGLE",
     "NEXTDRAWING",
     "PREVDRAWING",
+    "NEXTLAYOUT",
+    "PREVLAYOUT",
 ];
 
 impl OpenCADStudio {
@@ -524,6 +530,24 @@ impl OpenCADStudio {
         Task::done(Message::EnterViewport(next))
     }
 
+    /// The layout tab after (`forward`) or before the current one, in tab
+    /// order with Model first; it wraps around at the ends. None on the
+    /// Start tab and in the block editor, where a layout switch closes the
+    /// editor.
+    fn neighbour_layout(&self, forward: bool) -> Option<String> {
+        let tab = &self.tabs[self.active_tab];
+        if tab.is_start || tab.active_block_edit.is_some() {
+            return None;
+        }
+        let names = tab.scene.cached_layout_names();
+        let count = names.len();
+        let index = names
+            .iter()
+            .position(|name| *name == tab.scene.current_layout)?;
+        let step = if forward { 1 } else { count - 1 };
+        Some(names[(index + step) % count].clone())
+    }
+
     pub(super) fn run_shortcut(&mut self, key: &str) -> Task<Message> {
         // Configurations saved before these keys were bound still switch
         // drawings with them, rather than falling back to plain Tab.
@@ -637,6 +661,11 @@ impl OpenCADStudio {
                 };
                 Message::TabSwitch((self.active_tab + step) % count)
             }
+            // Ctrl+PgDn / Ctrl+PgUp (Cmd on macOS): the next / previous layout tab.
+            "NEXTLAYOUT" | "PREVLAYOUT" => match self.neighbour_layout(action == "NEXTLAYOUT") {
+                Some(name) => Message::LayoutSwitch(name),
+                None => return Task::none(),
+            },
             "SELECTALL" => Message::SelectAllShortcut,
             "PASTECLIP" => Message::PasteShortcut,
 
@@ -766,8 +795,8 @@ mod suggestion_tests {
         assert_eq!(shown(&typed, "Apply"), Some(apply_before), "Apply moved");
     }
 
-    /// The lowest row the window shows has no room under it: its list still
-    /// shows whole, above the action bar.
+    /// The lowest row the table shows: its list still shows whole, and
+    /// never covers the Apply buttons.
     #[test]
     fn the_lowest_row_shows_its_whole_list() {
         let plain = editor_with_typed(0, "");
@@ -778,13 +807,23 @@ mod suggestion_tests {
             .expect("a row shows");
         assert!(lowest > 5 && lowest < ROWS - 1, "the table scrolls: {lowest}");
 
+        // The list floats over what lies under the table (it may reach the
+        // footer row), but shows whole, inside the window, and never covers
+        // the Apply buttons.
+        let apply_exit = shown(&plain, "Apply & Exit").expect("Apply & Exit shows");
         let typed = editor_with_typed(lowest, "lin");
         for name in &offered(&typed, "lin") {
             let row = shown(&typed, name).unwrap_or_else(|| panic!("{name} does not show"));
             assert!(
-                row.height > 10.0 && row.y + row.height <= apply.y,
-                "{name} {row:?} is cut off or over the action bar {apply:?}"
+                row.height > 10.0 && row.y + row.height <= 900.0,
+                "{name} {row:?} is cut off"
             );
+            for button in [apply, apply_exit] {
+                assert!(
+                    row.intersection(&button).is_none(),
+                    "{name} {row:?} covers an Apply button {button:?}"
+                );
+            }
         }
     }
 
@@ -1118,6 +1157,43 @@ mod tests {
         assert!(app.quad, "SHIFT+F12 toggles the quad via QUADTOGGLE");
     }
 
+    /// #3154: a settings file saved before `known_defaults` existed has no
+    /// such field. It gets every default it lacks, and keeps its own rows.
+    #[test]
+    fn a_settings_file_without_known_defaults_gets_the_new_defaults() {
+        let saved = r#"{"shortcuts":{"bindings":{"F1":"LINE","F2":"COMMANDHISTORY"}}}"#;
+        let cfg: crate::app::config::AppConfig = serde_json::from_str(saved).unwrap();
+        let mut app = OpenCADStudio::new_for_test();
+        app.apply_config(cfg);
+        assert_eq!(
+            app.shortcut_bindings["F1"], "LINE",
+            "the user's own row stays"
+        );
+        for (key, action) in default_bindings()
+            .into_iter()
+            .filter(|(key, _)| key != "F1")
+        {
+            assert_eq!(app.shortcut_bindings.get(&key), Some(&action), "{key}");
+        }
+    }
+
+    /// A settings file with `known_defaults` keeps a default the user
+    /// removed removed.
+    #[test]
+    fn a_removed_default_stays_removed() {
+        let key = format!("{ACCEL}+9");
+        let saved = serde_json::json!({
+            "shortcuts": {
+                "bindings": {"F1": "HELP"},
+                "known_defaults": default_bindings().into_keys().collect::<Vec<_>>(),
+            }
+        });
+        let cfg: crate::app::config::AppConfig = serde_json::from_value(saved).unwrap();
+        let mut app = OpenCADStudio::new_for_test();
+        app.apply_config(cfg);
+        assert!(!app.shortcut_bindings.contains_key(&key));
+    }
+
     #[test]
     fn ctrl_tab_switches_drawings_also_without_a_binding() {
         let mut app = OpenCADStudio::new_for_test();
@@ -1133,6 +1209,119 @@ mod tests {
         app.shortcut_bindings.remove("CTRL+TAB");
         let _ = app.update(Message::ShortcutPressed("CTRL+TAB".into()));
         assert_eq!(app.active_tab, (start + 1) % count);
+    }
+
+    /// A new drawing with three paper layouts whose tab order is not their
+    /// creation order: the last one made is moved to the front.
+    fn drawing_with_reordered_layouts() -> (OpenCADStudio, Vec<String>) {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        while app.tabs[i].scene.layout_names().len() < 4 {
+            let _ = app.update(Message::LayoutCreate);
+        }
+        let paper = app.tabs[i].scene.layout_names()[1..].to_vec();
+        let _ = app.update(Message::LayoutReorder {
+            from: paper[2].clone(),
+            to: paper[0].clone(),
+            after: false,
+        });
+        let names = app.tabs[i].scene.layout_names();
+        assert_eq!(names[1], paper[2], "the reorder must change the tab order");
+        let _ = app.update(Message::LayoutSwitch("Model".into()));
+        (app, names)
+    }
+
+    fn current_layout(app: &OpenCADStudio) -> &str {
+        &app.tabs[app.active_tab].scene.current_layout
+    }
+
+    fn press(app: &mut OpenCADStudio, key: &str) {
+        let _ = app.update(Message::ShortcutPressed(format!("{ACCEL}+{key}")));
+    }
+
+    /// Ctrl+PgDn and Ctrl+PgUp (Cmd on macOS) move to the next and the
+    /// previous layout tab, in the order of the tabs, not the order the
+    /// layouts were made in.
+    #[test]
+    fn page_keys_step_through_the_layout_tabs_in_tab_order() {
+        let (mut app, names) = drawing_with_reordered_layouts();
+        for name in &names[1..] {
+            press(&mut app, "PAGEDOWN");
+            assert_eq!(current_layout(&app), name);
+        }
+        for name in names[..names.len() - 1].iter().rev() {
+            press(&mut app, "PAGEUP");
+            assert_eq!(current_layout(&app), name);
+        }
+    }
+
+    /// As Ctrl+Tab does with drawings, the keys wrap around: from the last
+    /// tab to Model, and from Model to the last tab.
+    #[test]
+    fn page_keys_wrap_around_at_the_first_and_the_last_tab() {
+        let (mut app, names) = drawing_with_reordered_layouts();
+        let last = names.last().unwrap();
+        press(&mut app, "PAGEUP");
+        assert_eq!(current_layout(&app), last);
+        press(&mut app, "PAGEDOWN");
+        assert_eq!(current_layout(&app), "Model");
+    }
+
+    /// A settings file saved before the keys were bound gets them: its
+    /// bindings and its `known_defaults` are the other defaults.
+    #[test]
+    fn page_keys_reach_a_configuration_saved_before_them() {
+        let (mut app, names) = drawing_with_reordered_layouts();
+        let new_keys = [format!("{ACCEL}+PAGEDOWN"), format!("{ACCEL}+PAGEUP")];
+        let older: BTreeMap<String, String> = default_bindings()
+            .into_iter()
+            .filter(|(key, _)| !new_keys.contains(key))
+            .collect();
+        let saved = serde_json::json!({
+            "shortcuts": {
+                "known_defaults": older.keys().collect::<Vec<_>>(),
+                "bindings": older,
+            }
+        });
+        app.apply_config(serde_json::from_value(saved).unwrap());
+        press(&mut app, "PAGEDOWN");
+        assert_eq!(current_layout(&app), names[1]);
+        press(&mut app, "PAGEUP");
+        assert_eq!(current_layout(&app), "Model");
+    }
+
+    /// In the block editor the keys do nothing: a layout switch there closes
+    /// the editor, and a key must not do that.
+    #[test]
+    fn page_keys_do_not_leave_the_block_editor() {
+        let (mut app, _) = drawing_with_reordered_layouts();
+        let i = app.active_tab;
+        app.tabs[i].scene.define_block_raw(
+            "KEYS",
+            document::types::Vector3::ZERO,
+            vec![document::EntityType::Line(
+                document::entities::Line::from_points(
+                    document::types::Vector3::ZERO,
+                    document::types::Vector3::UNIT_X,
+                ),
+            )],
+        );
+        let reference = app.tabs[i]
+            .scene
+            .document
+            .add_entity(document::EntityType::Insert(
+                document::entities::Insert::new("KEYS", document::types::Vector3::ZERO),
+            ))
+            .unwrap();
+        let _ = app.dispatch_command(&format!("BEDIT_BEGIN:{}", reference.value()));
+        assert!(app.tabs[i].active_block_edit.is_some());
+        press(&mut app, "PAGEDOWN");
+        press(&mut app, "PAGEUP");
+        assert!(
+            app.tabs[i].active_block_edit.is_some(),
+            "the editor stays open"
+        );
     }
 
     /// #2805: Ctrl+Shift+A turns group selection on and off.

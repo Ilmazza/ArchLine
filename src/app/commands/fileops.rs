@@ -143,6 +143,12 @@ impl OpenCADStudio {
                 return Some(Task::none());
             }
             "SAVEAS" if self.file_prompts_on_command_line() => {
+                if self.read_only {
+                    self.command_line.push_error(
+                        crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+                    );
+                    return Some(Task::none());
+                }
                 let doc = &self.tabs[i].scene.document;
                 let is_dxf = crate::io::source_is_dxf(self.tabs[i].current_path.as_deref(), doc);
                 let format = if is_dxf {
@@ -165,6 +171,12 @@ impl OpenCADStudio {
             "SAVEAS" => return Some(Task::done(Message::SaveAs)),
             // DXFOUT: Save As with the DXF format already chosen.
             "DXFOUT" => {
+                if self.read_only {
+                    self.command_line.push_error(
+                        crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+                    );
+                    return Some(Task::none());
+                }
                 if self.file_prompts_on_command_line() {
                     let path = self.tabs[i]
                         .current_path
@@ -667,6 +679,16 @@ impl OpenCADStudio {
             self.script_paused = true;
             return Task::none();
         }
+        // Rows run back to back; before one that starts a plugin command the
+        // window draws once, and the row waits for it in the queue (#3650).
+        if let Some(line) = self.script_queue.front().cloned() {
+            if let Some(task) =
+                self.defer_plugin_row(&line, || crate::app::plugin_frame::Resume::ScriptRow)
+            {
+                self.script_running = true;
+                return task;
+            }
+        }
         let Some(line) = self.script_queue.pop_front() else {
             self.script_running = false;
             return Task::none();
@@ -676,14 +698,15 @@ impl OpenCADStudio {
             .chain(Task::done(Message::ScriptPump))
     }
 
-    /// An open or a save is still running.
+    /// An open, a save or a plugin command running beside the window is not
+    /// done yet.
     pub(in crate::app) fn script_busy(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         let saving =
             !self.active_save_jobs.is_empty() || self.pending_native_thumbnail_save.is_some();
         #[cfg(target_arch = "wasm32")]
         let saving = false;
-        self.opening.is_some() || !self.pending_opens.is_empty() || saving
+        self.opening.is_some() || !self.pending_opens.is_empty() || saving || self.plugin_running()
     }
 
     /// File commands ask on the command line, not in a dialog.
@@ -786,14 +809,14 @@ impl OpenCADStudio {
                 _ => (String::new(), rest.to_string()),
             },
         };
+        if self.read_only {
+            self.command_line.push_error(
+                crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+            );
+            return Task::none();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.read_only {
-                self.command_line.push_error(
-                    crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
-                );
-                return Task::none();
-            }
             let mut path = std::path::PathBuf::from(path.trim().trim_matches('"'));
             let dxf = format.eq_ignore_ascii_case("DXF");
             let version = crate::io::parse_target_version(&format)
@@ -1418,7 +1441,7 @@ mod tests {
     }
 
     #[test]
-    fn test_script_scr_draws_all_entities() {
+    fn script_scr_draws_all_entities() {
         let mut app = fresh_app();
         let i = app.active_tab;
         const SCRIPT: &str = r#"
@@ -1534,7 +1557,7 @@ ZOOM EXTENTS
         let mut archive =
             zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(output).unwrap())).unwrap();
         assert!(archive.len() >= 2);
-        assert_eq!(archive.by_index(0).unwrap().name(), "root.dxf");
+        assert_eq!(archive.by_index(0).unwrap().name().unwrap(), "root.dxf");
         let mut drawing = Vec::new();
         std::io::Read::read_to_end(&mut archive.by_index(0).unwrap(), &mut drawing).unwrap();
         assert_eq!(drawing, expected);
@@ -1542,7 +1565,8 @@ ZOOM EXTENTS
             archive
                 .by_name(crate::io::transmit::REPORT_FILE)
                 .unwrap()
-                .name(),
+                .name()
+                .unwrap(),
             crate::io::transmit::REPORT_FILE
         );
         assert!(!dir.join("root_archive").exists());

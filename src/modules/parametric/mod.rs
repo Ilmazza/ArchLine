@@ -99,23 +99,23 @@ impl CadModule for ParametricModule {
                         RibbonItem::LabeledDropdown {
                             id: "GCVISIBILITY",
                             label: "Show/Hide",
-                            icon: IconKind::Svg(crate::ui::icons::EYE),
+                            icon: IconKind::Svg(crate::icon_assets::EYE),
                             items: vec![
-                                ("GCSHOW", "Show", IconKind::Svg(crate::ui::icons::EYE)),
-                                ("GCHIDE", "Hide", IconKind::Svg(crate::ui::icons::EYE_OFF)),
-                                ("GCRESET", "Reset", IconKind::Svg(crate::ui::icons::EYE)),
+                                ("GCSHOW", "Show", IconKind::Svg(crate::icon_assets::EYE)),
+                                ("GCHIDE", "Hide", IconKind::Svg(crate::icon_assets::EYE_OFF)),
+                                ("GCRESET", "Reset", IconKind::Svg(crate::icon_assets::EYE)),
                             ],
                             default: "GCSHOW",
                         },
                         RibbonItem::LabeledTool(command(
                             "GCSHOWALL",
                             "Show All",
-                            crate::ui::icons::EYE_ALL,
+                            crate::icon_assets::EYE_ALL,
                         )),
                         RibbonItem::LabeledTool(command(
                             "GCHIDEALL",
                             "Hide All",
-                            crate::ui::icons::EYE_OFF,
+                            crate::icon_assets::EYE_OFF,
                         )),
                     ],
                 },
@@ -148,22 +148,22 @@ impl CadModule for ParametricModule {
                         RibbonItem::LabeledDropdown {
                             id: "DCVISIBILITY",
                             label: "Show/Hide",
-                            icon: IconKind::Svg(crate::ui::icons::EYE),
+                            icon: IconKind::Svg(crate::icon_assets::EYE),
                             items: vec![
-                                ("DCSHOW", "Show", IconKind::Svg(crate::ui::icons::EYE)),
-                                ("DCHIDE", "Hide", IconKind::Svg(crate::ui::icons::EYE_OFF)),
+                                ("DCSHOW", "Show", IconKind::Svg(crate::icon_assets::EYE)),
+                                ("DCHIDE", "Hide", IconKind::Svg(crate::icon_assets::EYE_OFF)),
                             ],
                             default: "DCSHOW",
                         },
                         RibbonItem::LabeledTool(command(
                             "DCSHOWALL",
                             "Show All",
-                            crate::ui::icons::EYE_ALL,
+                            crate::icon_assets::EYE_ALL,
                         )),
                         RibbonItem::LabeledTool(command(
                             "DCHIDEALL",
                             "Hide All",
-                            crate::ui::icons::EYE_OFF,
+                            crate::icon_assets::EYE_OFF,
                         )),
                     ],
                 },
@@ -179,6 +179,12 @@ impl CadModule for ParametricModule {
                             "PARAMETERS",
                             "Parameters Manager",
                             include_bytes!("../../../assets/icons/constrain/parameters.svg"),
+                        )),
+                        // The visibility states of a BricsCAD parametric block.
+                        RibbonItem::LargeTool(command(
+                            "VISIBILITYSTATESPANELOPEN",
+                            "Visibility States",
+                            crate::icon_assets::EYE,
                         )),
                     ],
                 },
@@ -278,7 +284,7 @@ mod tests {
         );
         assert_eq!(
             groups[2].tools.iter().map(item_id).collect::<Vec<_>>(),
-            ["DELCONSTRAINT", "PARAMETERS"]
+            ["DELCONSTRAINT", "PARAMETERS", "VISIBILITYSTATESPANELOPEN"]
         );
 
         let RibbonItem::LargeDropdown { items, default, .. } = &groups[1].tools[0] else {

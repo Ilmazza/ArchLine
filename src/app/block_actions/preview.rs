@@ -17,6 +17,11 @@ impl OpenCADStudio {
         cursor: DVec3,
     ) -> Option<ParameterPreview> {
         let tab = &self.tabs[i];
+        let typed = tab
+            .dyn_fields
+            .first()
+            .filter(|field| field.component == crate::app::tab_document::DynComponent::Scalar)
+            .and_then(|field| field.buffer.as_deref());
         let CmdResult::EvaluateBlockParameter {
             grip,
             insert,
@@ -24,7 +29,7 @@ impl OpenCADStudio {
             definition,
             parameter,
             value,
-        } = tab.active_cmd.as_ref()?.block_parameter_preview(cursor)?
+        } = tab.active_cmd.as_ref()?.block_parameter_preview(cursor, typed)?
         else {
             return None;
         };
@@ -55,8 +60,9 @@ impl OpenCADStudio {
         } else {
             tab.block_test.as_ref()?.baseline.as_ref()
         };
-        if tab.selected_handle != Some(handle)
-            || !tab.scene.selected.contains(&handle)
+        // `selected_handle` names only a single selected object; a grip of
+        // any selected reference previews (#3506).
+        if !tab.scene.selected.contains(&handle)
             || tab.scene.is_layer_locked(handle)
             || !actions::has_action(source, definition, parameter)
             || grip.is_some_and(|id| {

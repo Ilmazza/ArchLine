@@ -744,7 +744,9 @@ single undo group. Use generic REST `POST /api/v1/entities_set` or MCP
 
 `{"op":"entities_delete","handles":[…]}` — every handle must exist
 (`entity_absent` lists the missing ones and nothing is erased). One undo
-step; `result.erased` counts.
+step; `result.erased` counts the objects that are gone, and
+`result.skipped` lists the ones that stay with a `reason` (`locked`,
+`not_editable`, `sheet_viewport`). A repeated handle counts once.
 
 ### `entities_transform` — move, rotate, scale, mirror
 
@@ -1056,10 +1058,13 @@ its object `handle`.
 {"protocol":1,"op":"selection_set_load","request_id":"s-2","document_id":1,"name":"frame-set","select":false}
 ```
 
-Named handle sets are **session-scoped** by design (like a held
-`SelectionSet` object id, they live while the session lives). `save` stores
-and returns the handle list; `load` recalls it and, with `"select":true`
-(the default), also makes the entities the current selection
+Named sets are saved in the drawing (dictionary `OCS_NAMED_SELECTIONS`), so
+they open with the file; they are the sets the `NAMEDSEL` command saves and
+recalls. `save` keeps the handles of objects that are in the drawing, in one
+undo step, and returns them (`count`); a name that exists already (without
+case) is replaced. A bad name is `invalid_value`, and no live handle is
+`entity_absent`. `load` finds the name without case and, with
+`"select":true` (the default), also makes the entities the current selection
 (`result.selected` counts). Unknown names are `selection_set_missing`.
 
 ### `user_select` — ask the person at the screen to pick entities

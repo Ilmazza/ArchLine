@@ -35,13 +35,28 @@ pub(crate) fn linetype_library_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 mod revcloud_vars;
+pub(crate) use layer_variable::command_layer_variable;
 pub(crate) use purge::purge_pass;
 mod block_editor_vars;
+mod bricscad_visibility;
 mod bvisibility;
 mod count;
+#[cfg(test)]
+mod cutbase_tests;
 mod dash;
 mod dgn_import;
+mod geometry_cleanup;
+#[cfg(test)]
+mod geometry_cleanup_tests;
+mod ifc_plan;
+#[cfg(test)]
+mod layer_variable_tests;
+mod named_selections;
+#[cfg(test)]
+mod named_selections_tests;
 pub(in crate::app) use dgn_import::read_reference_drawings;
+pub(in crate::app) use geometry_cleanup::SCAN_TASK as GEOMETRY_CLEANUP_SCAN_TASK;
+pub(in crate::app) use named_selections::NamedSelectionSaveError;
 mod dim;
 mod dim_cmd;
 mod dim_inspect;
@@ -56,6 +71,8 @@ mod hatch_dialogs;
 mod hatch_vars;
 mod hatch_dialog;
 mod hatch_gradient;
+mod modemacro;
+pub(in crate::app) use modemacro::diesel;
 mod layer_variable;
 mod log_file;
 mod mleader_layer;
@@ -64,6 +81,8 @@ pub(crate) use log_file::{
     log_file_folder_setting, log_file_mode, set_log_file_folder, set_log_file_mode,
 };
 mod anno_scale_prompt;
+mod surface_list;
+pub(super) mod point_tools;
 mod hyperlink;
 pub(crate) use group_display::{group_display_mode, set_group_display_mode};
 pub(crate) use anno_scale_prompt::{annotation_scale_prompt, set_annotation_scale_prompt};
@@ -116,6 +135,16 @@ mod xref_attach;
 // the module root to keep that path valid.
 pub(crate) use view::DrawOrderCommand;
 
+/// A point modifier a toolbar button sends (`_ENDP`, `_FROM`, ...): only
+/// these macro words, so a button running INSERT or INTERSECT stays a command.
+pub(in crate::app) fn is_point_modifier_token(cmd: &str) -> bool {
+    const WORDS: [&str; 17] = [
+        "_ENDP", "_MID", "_INT", "_APPINT", "_EXT", "_CEN", "_GCEN", "_QUA", "_TAN", "_PER",
+        "_PAR", "_INS", "_NOD", "_NEA", "_NON", "_FROM", "_M2P",
+    ];
+    WORDS.iter().any(|word| cmd.trim().eq_ignore_ascii_case(word))
+}
+
 impl OpenCADStudio {
     /// First `"{prefix}{n}"` (n ≥ 1) not already used by a block record in the
     /// active drawing. Used to auto-name a paste-as-block definition.
@@ -162,6 +191,7 @@ impl OpenCADStudio {
         // accepted snaps must not leak into it.
         self.clear_accepted_snaps();
         self.snapper.clear_override();
+        self.snapper.end_cycle();
         // Starting a command restarts the right-click cycle, so its first
         // right-click acts as Enter rather than opening the context menu.
         self.tabs[i]
@@ -178,6 +208,7 @@ impl OpenCADStudio {
         // the displayed default upper-right).
         self.dyn_user_reshaped = false;
         self.dyn_coord_absolute = self.dyn_pointer_absolute;
+        self.dyn_coord_wcs = false;
         self.tabs[i].dyn_fields.clear();
         self.tabs[i].dyn_active = 0;
     }
@@ -224,7 +255,22 @@ impl OpenCADStudio {
         if self.mtext_editor.is_some() {
             self.mtext_cancel();
         }
+        // `$M=` macro: the DIESEL string's value is the macro that runs.
+        if let Some(expr) = cmd.trim_start().strip_prefix("$M=") {
+            let i = self.active_tab;
+            let expanded = diesel(&self.tabs[i].scene.document, expr);
+            return self.dispatch_ribbon_command(&expanded);
+        }
         if !cmd.contains(';') {
+            // An object snap button (`_ENDP`, `_FROM`, ...) answers the
+            // running point prompt; with none it does nothing.
+            if is_point_modifier_token(cmd) {
+                return if self.point_modifier_step(self.active_tab) {
+                    self.feed_active_cmd(cmd.trim())
+                } else {
+                    Task::none()
+                };
+            }
             return self.dispatch_command(cmd);
         }
         let i = self.active_tab;
@@ -368,6 +414,10 @@ impl OpenCADStudio {
         cmd: &str,
         allow_suggest: bool,
     ) -> Option<Task<Message>> {
+        // A plugin command runs beside the window: nothing new until it ends.
+        if self.plugin_run_refuses(cmd) {
+            return Some(Task::none());
+        }
         if self.table_cell_editor.is_some()
             && self.field_dialog.is_none()
             && !self.commit_table_cell_editor()
@@ -621,6 +671,7 @@ impl OpenCADStudio {
         // Remove or a fixed Window sense must not quietly still be in force
         // when the next command asks for objects. (#596)
         self.select_remove_mode = false;
+        self.selection_named_set_pending = false;
         crate::modules::draw::select::set_remove_mode(false);
         {
             let mut selection = self.tabs[i].scene.selection.borrow_mut();
@@ -676,6 +727,21 @@ impl OpenCADStudio {
         self.ribbon
             .show_command(strip_command_prefixes(cmd).unwrap_or(cmd));
 
+        // A plugin command draws one frame first, naming it, then runs beside
+        // the window where it can (#3650).
+        let frame_drawn = self.plugin_frame_drawn;
+        if !self.suppress_plugin_dispatch {
+            if let Some(task) = self.defer_plugin_line(cmd, || {
+                super::plugin_frame::Resume::Command(cmd.to_string())
+            }) {
+                return Some(task);
+            }
+            if let Some(task) = self.begin_plugin_run(i, cmd, frame_drawn) {
+                self.tabs[i].last_cmd = Some(cmd.to_string());
+                self.command_line.record_recent(cmd);
+                return Some(task);
+            }
+        }
         if !self.suppress_plugin_dispatch && crate::plugin::try_dispatch(self, i, cmd) {
             // try_dispatch returns true for both finished commands and interactive
             // commands that it just installed. If no command is now active, the
@@ -800,6 +866,9 @@ impl OpenCADStudio {
         if let Some(t) = self.dispatch_hatch_var(cmd) {
             return Some(t);
         }
+        if let Some(t) = self.dispatch_modemacro_var(cmd) {
+            return Some(t);
+        }
         if let Some(t) = self.dispatch_layer_variable(cmd, i) {
             return Some(t);
         }
@@ -821,6 +890,9 @@ impl OpenCADStudio {
         if let Some(t) = self.dispatch_fileops(cmd, i) {
             return Some(t);
         }
+        if let Some(t) = self.dispatch_named_selections(cmd, i) {
+            return Some(t);
+        }
         if let Some(t) = self.dispatch_layers(cmd, i) {
             return Some(t);
         }
@@ -831,6 +903,12 @@ impl OpenCADStudio {
             return Some(t);
         }
         if let Some(t) = self.dispatch_model_import(cmd, i) {
+            return Some(t);
+        }
+        if let Some(t) = self.dispatch_bricscad_visibility(cmd, i) {
+            return Some(t);
+        }
+        if let Some(t) = self.dispatch_files_palette(cmd) {
             return Some(t);
         }
         if let Some(t) = self.dispatch_bvisibility(cmd, i) {
@@ -860,6 +938,9 @@ impl OpenCADStudio {
         if let Some(t) = self.dispatch_ole(cmd, i) {
             return Some(t);
         }
+        if let Some(t) = self.dispatch_mesh(cmd, i) {
+            return Some(t);
+        }
         if let Some(t) = self.dispatch_surface(cmd, i) {
             return Some(t);
         }
@@ -885,6 +966,9 @@ impl OpenCADStudio {
             return Some(t);
         }
         if let Some(t) = self.dispatch_count(cmd, i) {
+            return Some(t);
+        }
+        if let Some(t) = self.dispatch_geometry_cleanup(cmd, i) {
             return Some(t);
         }
         if let Some(t) = self.dispatch_attout(cmd, i) {
@@ -1021,7 +1105,17 @@ pub fn start_allowed(cmd: &str) -> bool {
     // opens the drawings it works on by path, and EXIT answers its save
     // questions from any tab.
     let verb = cmd.split_whitespace().next().unwrap_or("");
+    // A sheet list PUBLISH opens the drawings it names; PUBLISHNEXT is its
+    // step between two of them.
+    let sheet_list = verb == "PUBLISHNEXT"
+        || matches!(verb, "PUBLISH" | "-PUBLISH")
+            && cmd
+                .trim_end()
+                .trim_end_matches('"')
+                .to_ascii_lowercase()
+                .ends_with(".dsd");
     is_spacemouse_command(cmd)
+        || sheet_list
         || matches!(verb, "OPEN" | "SCRIPT" | "SCR" | "FILEDIA" | "SDI" | "EXIT")
         || matches!(
             cmd,
@@ -1048,6 +1142,9 @@ pub fn start_allowed(cmd: &str) -> bool {
             // command that opens the same dialog belongs here too.
             | "OPTIONS"
             | "OP"
+            // The popover is reachable from the title bar on the Start tab
+            // too.
+            | "INTERFACESETTINGS"
         )
 }
 
@@ -1066,6 +1163,7 @@ inventory::submit!(crate::command::CommandRegistration {
         // Dispatched commands that the alias file names (#2452).
         "CTABLESTYLE",
         "HPNAME",
+        "MODEMACRO",
         "SELHANDLES",
         "SELH",
         // Implemented command-line block forms must also validate in ALIASEDIT.
@@ -1087,6 +1185,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "-RENAME",
         "-DIMSTYLE",
         "-LAYOUT",
+        "LAYOUT",
         "-PLOT",
         "CLEANSCREEN",
         "TOOLBARRESET",
@@ -1444,6 +1543,8 @@ inventory::submit!(crate::command::CommandRegistration {
         "COMMANDLINEOPACITY",
         "NAVVCUBEOPACITY",
         "MENUBAR",
+        "STATUSBAR",
+        "INTERFACESETTINGS",
         "RIBBON",
         "RIBBONCLOSE",
         "TOOLBAR",
@@ -1589,6 +1690,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "NEW",
         "QNEW",
         "OBJIMPORT",
+        "IFC2PLAN",
         "IMPORT",
         "ACISIN",
         "WMFIN",
@@ -2214,6 +2316,102 @@ mod stretch_preselection_tests {
         assert!(xs.contains(&0.0), "left side stays: {xs:?}");
         assert!(xs.contains(&6.0), "right side moves to x = 6: {xs:?}");
         assert!(!xs.contains(&4.0), "no corner left at x = 4: {xs:?}");
+    }
+
+    /// STRETCH's crossing window keeps its first corner on the drawing when
+    /// the view pans before the second corner: the marquee was left at the
+    /// pixel the corner had, so it covered other objects than the window
+    /// that the second pick selects.
+    #[test]
+    fn the_crossing_window_marquee_follows_the_drawing_on_pan() {
+        let mut app = fresh();
+        let i = app.active_tab;
+        app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
+        let _ = app.dispatch_command("STRETCH");
+        let first = DVec3::new(3.0, 4.0, 0.0);
+        let res = app.tabs[i].active_cmd.as_mut().unwrap().on_point(first);
+        let _ = app.apply_cmd_result(res);
+        assert_eq!(
+            app.tabs[i]
+                .active_cmd
+                .as_ref()
+                .and_then(|cmd| cmd.window_first_corner()),
+            Some(first),
+            "STRETCH waits for the second corner"
+        );
+        let bounds = iced::Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let on_screen = |app: &OpenCADStudio| {
+            let p = app.tabs[i]
+                .scene
+                .camera
+                .borrow()
+                .project(first, bounds)
+                .unwrap();
+            iced::Point::new(p.x, p.y)
+        };
+        let before = on_screen(&app);
+        // the marquee as the last cursor move drew it
+        app.tabs[i].scene.selection.borrow_mut().gesture.preview_box =
+            Some((before, iced::Point::new(700.0, 500.0), true));
+
+        app.pan_active_view(i, 120.0, -80.0, std::time::Instant::now());
+
+        let after = on_screen(&app);
+        assert!(
+            (after.x - before.x).abs() > 50.0,
+            "the pan moved the drawing: {before:?} {after:?}"
+        );
+        let (anchor, _, _) = app.tabs[i]
+            .scene
+            .selection
+            .borrow()
+            .gesture
+            .preview_box
+            .unwrap();
+        assert!(
+            (anchor.x - after.x).abs() < 0.5 && (anchor.y - after.y).abs() < 0.5,
+            "marquee corner {anchor:?}, first corner now at {after:?}"
+        );
+    }
+
+    /// The window's far corner is the cursor: a pan or zoom before the next
+    /// cursor move leaves it at the cursor's place, not where the last
+    /// move drew it.
+    #[test]
+    fn the_crossing_window_far_corner_stays_at_the_cursor_on_pan() {
+        let mut app = fresh();
+        let i = app.active_tab;
+        app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
+        let _ = app.dispatch_command("STRETCH");
+        let first = DVec3::new(3.0, 4.0, 0.0);
+        let res = app.tabs[i].active_cmd.as_mut().unwrap().on_point(first);
+        let _ = app.apply_cmd_result(res);
+        let cursor = iced::Point::new(300.0, 200.0);
+        app.tabs[i].scene.selection.borrow_mut().input.last_move_pos = Some(cursor);
+        app.tabs[i].scene.selection.borrow_mut().gesture.preview_box = Some((
+            iced::Point::new(10.0, 10.0),
+            iced::Point::new(700.0, 500.0),
+            true,
+        ));
+
+        app.pan_active_view(i, 120.0, -80.0, std::time::Instant::now());
+
+        let (_, far, _) = app.tabs[i]
+            .scene
+            .selection
+            .borrow()
+            .gesture
+            .preview_box
+            .unwrap();
+        assert!(
+            (far.x - cursor.x).abs() < 0.5 && (far.y - cursor.y).abs() < 0.5,
+            "far corner {far:?}, cursor {cursor:?}"
+        );
     }
 
     #[test]

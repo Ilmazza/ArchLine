@@ -16,7 +16,7 @@ impl OpenCADStudio {
             .as_ref()
             .and_then(|command| command.hatch_gap_tolerance())
             .unwrap_or(0.0);
-        if self.hatch_boundary_warning_off {
+        if self.scripted_dispatch || self.hatch_boundary_warning_off {
             self.command_line
                 .push_output(&crate::tr!("hatch-cmd", "no-valid-boundary"));
             self.hatch_reprompt();

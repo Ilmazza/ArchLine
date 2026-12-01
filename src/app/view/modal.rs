@@ -37,6 +37,7 @@ impl OpenCADStudio {
             Some(K::Options) => crate::tr!("action", "options"),
             Some(K::FindReplace) => crate::tr!("modal", "find-replace"),
             Some(K::Overkill) => crate::t!("Delete Duplicate Objects").into_owned(),
+            Some(K::GeometryCleanupSettings) => crate::t!("Geometry Cleanup Settings").into_owned(),
             Some(K::PluginManager) => crate::tr!("modal", "plugin-manager"),
             Some(K::UpdateNotice) => crate::tr!("modal", "update-available"),
             Some(K::DonationPrompt) => crate::tr!("donation", "title"),
@@ -75,6 +76,16 @@ impl OpenCADStudio {
             Some(K::TableCellFormat) => crate::tr!("table-cells", "format-title"),
             Some(K::TableCellWarning) => crate::tr!("table-cells", "warning-title"),
             Some(K::AnnotationScalePrompt) => crate::tr!("anno-scale-prompt", "title"),
+            Some(K::SurfaceList) => crate::t!("Select a Surface").into_owned(),
+            Some(K::CorridorPoints) => crate::t!("Create COGO Points").into_owned(),
+            Some(K::PointBlocks) => crate::t!("Create Blocks from COGO Points").into_owned(),
+            Some(K::BlockDuplicate) => crate::t!("Point Blocks with Duplicate Point Numbers Found").into_owned(),
+            Some(K::DuplicatePoint) => crate::t!("Duplicate Point Number").into_owned(),
+            Some(K::PointGroup) => format!(
+                "{} - {}",
+                crate::t!("Point Group Properties"),
+                self.point_tools.point_group.as_ref().map_or("", |s| s.name.as_str())
+            ),
             Some(K::MTextDialog) => {
                 use crate::ui::window::mtext_dialogs::MTextDialog as D;
                 crate::t!(match self.mtext_dialog {
@@ -102,6 +113,7 @@ impl OpenCADStudio {
             Some(K::Spell) => crate::ui::window::spell_dialog::title(),
             Some(K::PdfImportFile) => crate::t!("Import PDF").into_owned(),
             Some(K::ImportFile) => crate::t!("Import File").into_owned(),
+            Some(K::IfcPlan) => crate::tr!("ifc2plan", "title"),
             Some(K::DgnImport) => crate::t!("DGN Import").into_owned(),
             Some(K::TdsImport) => crate::tr!("import-3ds", "title"),
             Some(K::TdsMaterial) => crate::tr!("import-3ds-alert", "title"),
@@ -121,6 +133,7 @@ impl OpenCADStudio {
             Some(K::AutoConstrainSettings) => crate::t!("Constraint Settings").into_owned(),
             Some(K::LayerStateEditor) => crate::tr!("modal", "edit-layer-state"),
             Some(K::Plot) => crate::tr!("modal", "plot"),
+            Some(K::PlotPreview) => crate::t!("Plot Preview").into_owned(),
             Some(K::PrintAll) => t!("Print All").into_owned(),
             Some(K::LayoutManager) => crate::tr!("modal", "layout-manager"),
             Some(K::ScaleManager) => crate::tr!("modal", "scale-manager"),
@@ -298,13 +311,17 @@ impl OpenCADStudio {
                             command_line_font: self.command_line.font_family().to_owned(),
                             command_line_font_size: self.command_line.font_size(),
                             show_menu_bar: self.show_menu_bar,
+                            menu_bar_position: self.menu_bar_position,
                             show_ribbon: !self.ribbon_closed,
+                            qat_position: self.ribbon.layout().qat_position,
+                            show_status_bar: !self.status_bar_hidden,
                             ribbon_centered: self.ribbon.layout().centered,
                             ribbon_wheel_tabs: self.ribbon.layout().wheel_switches_tabs,
                             hatch_associative: self.hatch_associative,
                             zoom_wheel_reversed: self.zoom_wheel_reversed,
                             navigation_style: self.navigation_style,
                             touchpad_pan: self.touchpad_pan,
+                            keypad_decimal_point: crate::app::view::keypad_decimal_point(),
                             ui_scale_percent: self.ui_scale_percent,
                             zoom_factor: self.zoom_factor,
                             texteditmode: self.texteditmode,
@@ -312,6 +329,7 @@ impl OpenCADStudio {
                             qdim_snap_priority: self.quick_dimension_snap_priority,
                             annotation_auto_scale: self.annotation_auto_scale,
                             polar_increment_deg: self.polar_increment_deg,
+                            autosnap_magnet: self.autosnap_magnet,
                             show_viewcube: self.show_viewcube,
                             show_ucs_icon: self.show_ucs_icon,
                             ucs_icon_at_origin: self.ucs_icon_at_origin,
@@ -448,6 +466,13 @@ impl OpenCADStudio {
                     crate::ui::window::overkill::view_window(state, flow)
                 })
             }
+            super::super::ModalKind::GeometryCleanupSettings => {
+                let dialog = self.geometry_cleanup.dialog.as_ref()?;
+                let rescan = self.geometry_cleanup_scan_here(self.active_tab).is_some();
+                automatic_flow(ex, |flow| {
+                    crate::ui::window::geometry_cleanup_settings::view_window(dialog, rescan, flow)
+                })
+            }
             super::super::ModalKind::FindReplace => automatic_flow(ex, |flow| {
                 crate::ui::window::find_replace::view_window(&self.find_replace, flow)
             }),
@@ -526,7 +551,8 @@ impl OpenCADStudio {
                     &self.command_line.dynamic_commands,
                     &self.command_aliases,
                 );
-                sized_flow(ex, 640, 440, |flow| {
+                let width = crate::ui::window::ribbon_customize::DIALOG_WIDTH;
+                sized_flow_min(ex, width, 440, |flow| {
                     crate::ui::window::ribbon_customize::view_window(
                         state,
                         &suggestions,
@@ -738,6 +764,31 @@ impl OpenCADStudio {
                     D::ListsToggle(d) => sized_flow(ex, 470, 220, |_| t::view_lists_toggle(d)),
                 }
             }
+            super::super::ModalKind::CorridorPoints => {
+                let state = self.point_tools.corridor.as_ref()?;
+                sized_flow(ex, 660, 620, |flow| crate::ui::window::point_tools::view_corridor(state, flow))
+            }
+            super::super::ModalKind::PointBlocks => {
+                let state = self.point_tools.blocks.as_ref()?;
+                sized_flow(ex, 520, 560, |flow| crate::ui::window::point_tools::view_blocks(state, flow))
+            }
+            super::super::ModalKind::BlockDuplicate => {
+                let number = self.point_tools.block_job.as_ref()?.pending.as_ref()?.0.number;
+                sized_flow(ex, 420, 260, |flow| crate::ui::window::point_tools::view_block_duplicate(number, flow))
+            }
+            super::super::ModalKind::DuplicatePoint => {
+                let state = self.point_tools.duplicate.as_ref()?;
+                sized_flow(ex, 400, 380, |flow| crate::ui::window::point_tools::view_duplicate(state, flow))
+            }
+            super::super::ModalKind::PointGroup => {
+                let state = self.point_tools.point_group.as_ref()?;
+                sized_flow(ex, 780, 560, |flow| crate::ui::window::point_group::view(state, flow))
+            }
+            super::super::ModalKind::SurfaceList => {
+                let state = self.surface_list.as_ref()?;
+                let height = 224 + 32 * state.names.len().min(8) as u16;
+                sized_flow(ex, 380, height, |flow| crate::ui::window::surface_list::view(state, flow))
+            }
             super::super::ModalKind::AnnotationScalePrompt => {
                 let state = self.anno_scale_prompt.as_ref()?;
                 sized_flow(ex, 440, 250, |flow| {
@@ -855,6 +906,12 @@ impl OpenCADStudio {
                 let map = self.import_dialogs.tds_maps.first()?;
                 sized_flow(ex, 460, 240, |flow| {
                     crate::ui::window::import_dialogs::view_tds_map(map, flow)
+                })
+            }
+            super::super::ModalKind::IfcPlan => {
+                let state = self.import_dialogs.ifc_plan.as_ref()?;
+                sized_flow(ex, 430, 285, |flow| {
+                    crate::ui::window::ifc_plan::view(state, flow)
                 })
             }
             super::super::ModalKind::DgnImport => {
@@ -996,19 +1053,20 @@ impl OpenCADStudio {
                 }
             }
             super::super::ModalKind::Plot => self.plot_modal_content(ex),
-            super::super::ModalKind::PrintAll => sized_flow(
-                ex,
-                520,
-                420,
-                |flow| {
-                    crate::ui::window::print_all::view_window(
-                        &self.print_all_layouts,
-                        self.print_all_per_sheet,
-                        self.plot_dialog.printer.as_deref(),
-                        flow,
-                    )
-                },
-            ),
+            super::super::ModalKind::PlotPreview => {
+                let page = self.plot_preview.as_ref()?;
+                sized_flow(ex, 900, 680, |flow| {
+                    crate::ui::window::plot::view_preview(page, flow)
+                })
+            }
+            super::super::ModalKind::PrintAll => sized_flow(ex, 520, 420, |flow| {
+                crate::ui::window::print_all::view_window(
+                    &self.print_all_layouts,
+                    self.print_all_per_sheet,
+                    self.plot_dialog.printer.as_deref(),
+                    flow,
+                )
+            }),
             super::super::ModalKind::LayoutManager => {
                 let i = self.active_tab;
                 let layouts = self.tabs[i].scene.layout_names();
@@ -2024,7 +2082,8 @@ impl OpenCADStudio {
                 &self.command_aliases,
             )
         });
-        sized_flow(ex, 720, 520, |flow| {
+        let width = crate::ui::window::shortcuts::SHORTCUTS_WIDTH;
+        sized_flow_min(ex, width, 520, |flow| {
             crate::ui::window::shortcuts::view_window(
                 &self.shortcut_editor_rows,
                 &self.shortcut_filter,
@@ -2117,6 +2176,24 @@ fn duplicate_rows(
         .collect();
     let duplicate_set = duplicates.iter().map(|(key, _)| key.clone()).collect();
     (duplicate_set, duplicates)
+}
+
+/// [`sized_flow`] at a fixed `width` that is also its minimum: the dialog
+/// never lays out narrower (capped by the window), so a footer row keeps
+/// its width.
+fn sized_flow_min<'a>(
+    extra: iced::Vector,
+    width: f32,
+    max_height: u16,
+    mut build: impl FnMut(crate::ui::modal::ModalSizing) -> Element<'a, Message>,
+) -> Element<'a, Message> {
+    crate::ui::modal::intrinsic_with_min(
+        build(crate::ui::modal::ModalSizing::INTRINSIC),
+        build(crate::ui::modal::ModalSizing::FILL),
+        iced::Size::new(width, max_height as f32),
+        extra,
+        iced::Size::new(width, 0.0),
+    )
 }
 
 /// Build a dialog with an explicit initial size cap. Use this for dense forms
@@ -2291,7 +2368,7 @@ fn unsaved_changes_dialog_window(
                     if block_edit {
                         t!("Save the changes")
                     } else {
-                        t!("Save")
+                        format!("{} (S)", t!("Save")).into()
                     },
                     if block_edit {
                         Message::BlockEditChangesSave
@@ -2305,7 +2382,7 @@ fn unsaved_changes_dialog_window(
                     if block_edit {
                         t!("Discard the changes")
                     } else {
-                        t!("Don't Save")
+                        format!("{} (N)", t!("Don't Save")).into()
                     },
                     if block_edit {
                         Message::BlockEditChangesDiscard
@@ -2316,7 +2393,11 @@ fn unsaved_changes_dialog_window(
                 ),
                 iced::widget::Space::new().width(8),
                 dialog_button(
-                    t!("Cancel"),
+                    if block_edit {
+                        t!("Cancel")
+                    } else {
+                        format!("{} (C)", t!("Cancel")).into()
+                    },
                     if block_edit {
                         Message::BlockEditChangesCancel
                     } else {

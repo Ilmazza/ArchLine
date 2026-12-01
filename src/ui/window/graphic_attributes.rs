@@ -2,7 +2,8 @@
 //! the selected objects.
 
 use crate::app::config::DockSide;
-use crate::app::{ColorPickTarget, Message};
+use crate::app::Message;
+use crate::ui::messages::ColorPickTarget;
 use crate::scene::Scene;
 use crate::ui::dock::PanelId;
 use crate::ui::kit;
@@ -12,7 +13,7 @@ use document::entities::{EntityCommon, Hatch, HatchGradientPattern};
 use document::types::{Color as AcadColor, LineWeight, Transparency};
 use document::{Document, EntityType, Handle};
 use iced::widget::{
-    button, column, combo_box, container, image, row, slider, text, text_input, Space,
+    Space, button, column, combo_box, container, image, row, slider, text, text_input,
 };
 use iced::{Background, Border, Element, Fill, Length, Theme};
 use rustc_hash::{FxHashMap, FxHashSet};

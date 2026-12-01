@@ -31,6 +31,18 @@ enum Entry {
 
 use Entry::{Cmd, Sep, Sub};
 
+/// Where the classic pull-down menus show (MENUBAR 1). Kept with the menu
+/// bar, so the views that offer the choice need nothing from the app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MenuBarPosition {
+    /// In the app's title bar, as long as the window holds them there;
+    /// otherwise in a row of their own.
+    TitleBar,
+    /// In a row of their own under the title bar.
+    #[default]
+    OwnRow,
+}
+
 /// The Toolbars submenu: each entry shows that ribbon panel as a toolbar
 /// over the drawing, or puts it back. `TOOLBAR` alone lists them all.
 const TOOLBARS: &[Entry] = &[
@@ -72,6 +84,8 @@ const MENUS: &[(&str, &[Entry])] = &[
             Cmd("Save", "QSAVE", "Ctrl+S"),
             Cmd("Save As...", "SAVEAS", "Ctrl+Shift+S"),
             Cmd("Export...", "EXPORT", ""),
+            Cmd("Export STL", "STLOUT", ""),
+            Cmd("Export STEP AP214", "STEPOUT", ""),
             Cmd("eTransmit...", "ETRANSMIT", ""),
             Sep,
             Cmd("Page Setup Manager...", "PAGESETUP", ""),
@@ -107,6 +121,7 @@ const MENUS: &[(&str, &[Entry])] = &[
             Cmd("Cut", "CUTCLIP", "Ctrl+X"),
             Cmd("Copy", "COPYCLIP", "Ctrl+C"),
             Cmd("Copy with Base Point", "COPYBASE", "Ctrl+Shift+C"),
+            Cmd("Cut with Base Point", "CUTBASE", "Ctrl+Shift+X"),
             Cmd("Copy Link", "COPYLINK", ""),
             Cmd("Paste", "PASTECLIP", "Ctrl+V"),
             Cmd("Paste as Block", "PASTEBLOCK", "Ctrl+Shift+V"),
@@ -713,8 +728,18 @@ pub struct MenuContext<'a> {
     pub is_start: bool,
 }
 
-/// The menu bar, one pull-down per menu.
+/// The menu bar, one pull-down per menu, as a row across the window.
 pub fn view<'a>(context: MenuContext<'_>) -> Element<'a, Message> {
+    menus(context, Fill)
+}
+
+/// The menu bar as wide as its menus, for the app's title bar, where the
+/// rest of the row moves the window.
+pub fn view_inline<'a>(context: MenuContext<'_>) -> Element<'a, Message> {
+    menus(context, iced::Length::Shrink)
+}
+
+fn menus<'a>(context: MenuContext<'_>, width: iced::Length) -> Element<'a, Message> {
     let menus = menu_rows(context.aliases);
     let roots = MENUS
         .iter()
@@ -764,18 +789,37 @@ pub fn view<'a>(context: MenuContext<'_>) -> Element<'a, Message> {
             path: Background::Color(chrome::hover(theme)),
             path_border: Border::default(),
         });
-    container(bar)
+    // Where the menus are, for the keyboard menu (Alt+letter) to open under
+    // its title, in the title bar or the row of its own.
+    container(crate::ui::wrap_bar::PosReport::new(MENUS_ID, bar))
         .padding(iced::Padding {
             top: 1.0,
             ..iced::Padding::ZERO
         })
         .height(ROW_H)
-        .width(Fill)
+        .width(width)
         .style(|theme: &Theme| container::Style {
             background: Some(Background::Color(chrome::bar(theme))),
             ..Default::default()
         })
         .into()
+}
+
+/// The menu titles' place on screen, as last drawn.
+pub const MENUS_ID: &str = "menu_bar_menus";
+
+/// The width the menu titles take side by side (as the bar draws them).
+pub fn menus_width(is_start: bool) -> f32 {
+    MENUS
+        .iter()
+        .filter(|(title, _)| !is_start || START_MENUS.contains(title))
+        .map(|(title, _)| title_width(&crate::t!(*title)))
+        .sum()
+}
+
+/// One menu title's width: its text and the padding on both sides.
+fn title_width(label: &str) -> f32 {
+    crate::ui::style::text_metrics::width(label, 12.0, false) + 18.0
 }
 
 /// The menu whose (translated) title starts with `letter`, for Alt+letter,
@@ -791,7 +835,7 @@ pub fn menu_for_letter(letter: char, is_start: bool) -> Option<(usize, f32)> {
         if label.chars().next().and_then(|c| c.to_uppercase().next()) == Some(letter) {
             return Some((index, x));
         }
-        x += crate::ui::style::text_metrics::width(&label, 12.0, false) + 18.0;
+        x += title_width(&label);
     }
     None
 }
@@ -1318,6 +1362,27 @@ mod tests {
     use super::MENUS;
 
     #[test]
+    fn the_title_bar_menus_leave_the_rest_of_the_row_free() {
+        use iced::Length;
+        let aliases = rustc_hash::FxHashMap::default();
+        let context = || super::MenuContext {
+            drawings: Vec::new(),
+            aliases: &aliases,
+            is_start: false,
+        };
+        // In the title bar the menus take their own width, so the rest of
+        // the row still moves the window; the row of its own spans it.
+        assert_eq!(
+            super::view_inline(context()).as_widget().size().width,
+            Length::Shrink
+        );
+        assert_eq!(
+            super::view(context()).as_widget().size().width,
+            Length::Fill
+        );
+    }
+
+    #[test]
     fn the_menu_tree_has_every_menu_of_the_design() {
         let titles: Vec<_> = MENUS.iter().map(|(title, _)| *title).collect();
         assert_eq!(
@@ -1337,5 +1402,17 @@ mod tests {
                 "Help"
             ]
         );
+    }
+
+    #[test]
+    fn the_edit_menu_has_cut_with_base_point() {
+        let (_, edit) = MENUS
+            .iter()
+            .find(|(title, _)| *title == "Edit")
+            .expect("Edit menu");
+        assert!(edit.iter().any(|entry| matches!(
+            entry,
+            super::Entry::Cmd("Cut with Base Point", "CUTBASE", "Ctrl+Shift+X")
+        )));
     }
 }

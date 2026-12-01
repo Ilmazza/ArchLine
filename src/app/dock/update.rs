@@ -18,8 +18,21 @@ impl OpenCADStudio {
             DockMsg::IconPress(id) => {
                 // An icon press shows the icon's group and may also start
                 // dragging the pallet; a plain click never passes the drag
-                // threshold.
-                if self.dock.show_group_of(id) {
+                // threshold. On an edge that does not auto-hide, a press on
+                // a folded edge unfolds it, and a click on the icon of the
+                // group it shows folds it (on release, if it was no drag).
+                let mut changed = false;
+                self.dock_fold_on_release = None;
+                if let Some((side, gi)) = self.dock.location(id) {
+                    if !self.dock.edge_auto_hide(side) {
+                        if self.dock.folded(side) {
+                            changed = self.dock.set_folded(side, false);
+                        } else if self.dock_shown_group(side) == Some(gi) {
+                            self.dock_fold_on_release = Some(side);
+                        }
+                    }
+                }
+                if self.dock.show_group_of(id) || changed {
                     self.save_config();
                 }
                 self.dock_begin(DockDrag::moving(id, None), Some(id));
@@ -193,7 +206,14 @@ impl OpenCADStudio {
             | DockMsg::HoverExit
             | DockMsg::HoverStay
             | DockMsg::HoverSettled(_) => return self.dock_hover(m),
-            DockMsg::DragMove(point) => self.dock_drag_move(point),
+            DockMsg::DragMove(point) => {
+                self.dock_drag_over(None);
+                self.dock_drag_move(point);
+            }
+            DockMsg::DragMoveIn(window, point) => {
+                self.dock_drag_over(Some(window));
+                self.dock_drag_move(point);
+            }
             DockMsg::DragRelease => self.dock_drag_release(),
         }
         iced::Task::none()
@@ -274,6 +294,17 @@ impl OpenCADStudio {
         self.dock_grip_lit = None;
     }
 
+    /// The pointer moved over `window` (`None`: the main window). Points of
+    /// two windows have different origins, so moving from one into the other
+    /// starts the drag's deltas afresh instead of jumping by the windows'
+    /// offset.
+    fn dock_drag_over(&mut self, window: Option<iced::window::Id>) {
+        if self.dock_drag_window != window {
+            self.dock_drag_window = window;
+            self.dock_drag_last = None;
+        }
+    }
+
     /// Pointer released: land what was dragged and save a changed layout.
     fn dock_drag_release(&mut self) {
         use crate::ui::dock::{DockDrag, DropTarget, FloatPanel};
@@ -288,6 +319,13 @@ impl OpenCADStudio {
             self.dock_clear_hover();
         }
         let mut changed = false;
+        // A plain click on the icon of the group its edge shows: fold the
+        // edge.
+        if let Some(side) = self.dock_fold_on_release.take() {
+            if !dragged && matches!(self.dock_drag, Some(DockDrag::Move { group: None, .. })) {
+                changed |= self.dock.set_folded(side, true);
+            }
+        }
         match self.dock_drag.take() {
             Some(DockDrag::Move {
                 group: Some((side, gi)),
@@ -332,6 +370,7 @@ impl OpenCADStudio {
             self.save_config();
         }
         self.dock_drag_last = None;
+        self.dock_drag_window = None;
         self.xref_col_drag = None;
         self.xref_col_last = None;
         self.xref_split_drag = false;
@@ -559,6 +598,11 @@ impl OpenCADStudio {
     pub(crate) fn dock_reveal(&mut self, id: crate::ui::dock::PanelId) {
         self.dock.show_group_of(id);
         self.dock_peek = Some(id);
+        if let Some((side, _)) = self.dock.location(id) {
+            if self.dock.set_folded(side, false) {
+                self.save_config();
+            }
+        }
     }
 
     /// Open or close pallet `id`, running its usual open path (refreshes,
@@ -625,7 +669,10 @@ impl OpenCADStudio {
                     }
                     PanelId::PointCloudManager => self.pc_manager.show = true,
                     PanelId::Count => self.set_count_palette(true),
+                    PanelId::GeometryCleanup => self.geometry_cleanup.show = true,
+                    PanelId::BricscadVisibility => self.set_bricscad_visibility_panel(true),
                     PanelId::SheetSetManager => self.show_sheet_set_manager(true),
+                    PanelId::Files => self.set_files_palette(true),
                     PanelId::Layers => {
                         self.sync_ribbon_layers();
                         self.show_layers = true;
@@ -722,9 +769,15 @@ impl OpenCADStudio {
                 self.count_palette.show = false;
                 self.ribbon.set_count_palette(false);
             }
+            PanelId::GeometryCleanup => self.geometry_cleanup.show = false,
+            PanelId::BricscadVisibility => self.bricscad_visibility.show = false,
             PanelId::SheetSetManager => {
                 self.sheet_set.show = false;
                 self.ribbon.set_sheet_set(false);
+            }
+            PanelId::Files => {
+                self.files_palette.show = false;
+                self.persist_settings_if_changed();
             }
             PanelId::Properties => {
                 self.show_properties = false;
@@ -873,7 +926,10 @@ impl OpenCADStudio {
             PanelId::NodeGraph => self.show_node_graph,
             PanelId::PointCloudManager => self.pc_manager.show,
             PanelId::Count => self.count_palette.show,
+            PanelId::GeometryCleanup => self.geometry_cleanup.show,
+            PanelId::BricscadVisibility => self.bricscad_visibility.show,
             PanelId::SheetSetManager => self.sheet_set.show,
+            PanelId::Files => self.files_palette.show,
             PanelId::Layers => self.show_layers,
             // The walk session is the pallet's state. While the Select Objects
             // prompt owns the pointer the pallet steps out of the way, and
@@ -979,15 +1035,17 @@ impl OpenCADStudio {
     }
 
     /// Whether `side` draws its shown group beside the icon strip: always,
-    /// unless the edge auto-hides and none of the group's icons is hovered.
+    /// unless the edge is folded, or it auto-hides and none of the group's
+    /// icons is hovered.
     pub(crate) fn dock_edge_expanded(&self, side: crate::app::config::DockSide) -> bool {
         let Some(gi) = self.dock_shown_group(side) else {
             return false;
         };
-        !self.dock.edge_auto_hide(side)
-            || self
-                .dock_peek
-                .is_some_and(|e| self.dock_group_visible(side, gi).contains(&e))
+        if !self.dock.edge_auto_hide(side) {
+            return !self.dock.folded(side);
+        }
+        self.dock_peek
+            .is_some_and(|e| self.dock_group_visible(side, gi).contains(&e))
     }
 
     /// On-screen width of group `gi` on `side`.
@@ -1287,5 +1345,26 @@ mod ui_state_tests {
         assert!(again.show_layers);
         assert!(again.show_block_palette);
         assert!(!again.show_file_tabs);
+    }
+
+    /// #3527: the External References pallet docked on the right comes back
+    /// open, in its place.
+    #[test]
+    fn external_references_pallet_survives_a_restart() {
+        use crate::ui::dock::PanelId;
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let _ = app.update(Message::ToggleXrefManager);
+        assert!(app.dock_panel_visible(PanelId::ExternalReferences));
+        let place = app.dock.location(PanelId::ExternalReferences);
+        let saved = app.current_config();
+        assert!(saved.show_external_references);
+
+        let mut again = OpenCADStudio::new_for_test();
+        again.apply_config(saved);
+        again.automation_op(r#"{"op":"new"}"#);
+        assert!(again.show_external_references);
+        assert_eq!(again.dock.location(PanelId::ExternalReferences), place);
+        assert!(again.dock_panel_visible(PanelId::ExternalReferences));
     }
 }

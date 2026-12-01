@@ -2,29 +2,10 @@ use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::io::plot_style::PlotStyleTableExt as _;
 use crate::scene::model::object::PropValue;
+pub(crate) use crate::entities::common::color_to_json as color_value;
 
 pub(crate) fn control_color(value: &Value) -> Result<document::types::Color, Value> {
-    if let Some(index) = value.as_i64().and_then(|v| i16::try_from(v).ok()) {
-        return Ok(document::types::Color::from_index(index));
-    }
-    if let Some(rgb) = value
-        .get("rgb")
-        .and_then(Value::as_array)
-        .filter(|v| v.len() == 3)
-    {
-        let component = |i: usize| rgb[i].as_u64().and_then(|v| u8::try_from(v).ok());
-        return match (component(0), component(1), component(2)) {
-            (Some(r), Some(g), Some(b)) => Ok(document::types::Color::from_rgb(r, g, b)),
-            _ => Err(failure(
-                "invalid_color",
-                "RGB components must be 0 through 255",
-            )),
-        };
-    }
-    Err(failure(
-        "invalid_color",
-        "Use an index number or {rgb:[r,g,b]}",
-    ))
+    crate::entities::common::color_from_json(value).map_err(|error| failure("invalid_color", error))
 }
 
 fn control_lineweight(value: &Value) -> Result<document::types::LineWeight, Value> {
@@ -40,13 +21,6 @@ fn control_lineweight(value: &Value) -> Result<document::types::LineWeight, Valu
         .ok_or_else(|| failure("invalid_lineweight", "Value is not a standard lineweight"))
 }
 
-pub(crate) fn color_value(color: document::types::Color) -> Value {
-    if let Some((r, g, b)) = color.true_color_rgb() {
-        json!({"rgb":[r,g,b]})
-    } else {
-        json!(color.index())
-    }
-}
 /// The id a row answers to: its parameter and component for a dynamic row,
 /// the palette's static field name otherwise.
 pub(crate) fn row_id(p: &crate::scene::model::object::Property) -> String {
@@ -175,6 +149,8 @@ pub(super) const NAMES: &[&str] = &[
     "mleader_style_dialog",
     "dimstyle_dialog",
     "anno_scale_prompt",
+    "points_tool_dialog",
+    "surface_list_dialog",
     "mtext_dialog",
     "text_style_dialog",
     "scale_list_dialog",
@@ -585,6 +561,9 @@ impl OpenCADStudio {
     /// this needs no undo snapshot. Format follows the path extension.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn control_wblock(&mut self, req: &Value) -> Result<Task<Message>, Value> {
+        if let Some(refusal) = self.read_only_save_refusal() {
+            return Err(refusal);
+        }
         if self.tabs[self.active_tab].block_test.is_some() {
             return Err(failure(
                 "temporary_document",
@@ -592,6 +571,12 @@ impl OpenCADStudio {
             ));
         }
         let path = string(req, "path")?;
+        if req["overwrite"].as_bool() != Some(true) && std::path::Path::new(path).exists() {
+            return Err(failure(
+                "destination_exists",
+                "Destination exists; set overwrite=true to replace an existing file",
+            ));
+        }
         // The export is built from the document as a save writes it: the
         // header's save stamps and the current display form of the geometry.
         let document = self.tabs[self.active_tab].document_for_save();
@@ -697,7 +682,7 @@ impl OpenCADStudio {
     /// the stored setup (layouts) or the app's plot defaults (Model).
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn control_plot(&mut self, req: &Value) -> Result<Task<Message>, Value> {
-        use crate::io::pdf_export::PdfPageInput;
+        use crate::output::pdf_export::PdfPageInput;
 
         let path = string(req, "path")?;
         let lower = path.to_ascii_lowercase();
@@ -811,7 +796,7 @@ impl OpenCADStudio {
             request.upside_down = req["upside_down"].as_bool().unwrap_or(false);
         }
         if let Some(shade) = req["shade"].as_str() {
-            request.shade = crate::io::plot::SHADE_PLOT_MODES
+            request.shade = crate::output::plot::SHADE_PLOT_MODES
                 .iter()
                 .find(|mode| mode.eq_ignore_ascii_case(shade))
                 .ok_or_else(|| failure("invalid_value", format!("Unknown shade mode '{shade}'")))?
@@ -1102,13 +1087,13 @@ impl OpenCADStudio {
                     .collect();
                 let file = format!("{stem}-{safe}.{ext}");
                 let result = if is_svg {
-                    crate::io::svg_export::export_svg_pages(
+                    crate::output::svg_export::export_svg_pages(
                         std::slice::from_ref(page),
                         std::path::Path::new(&file),
                         export_style,
                     )
                 } else {
-                    crate::io::pdf_export::export_plot_pdf_pages(
+                    crate::output::pdf_export::export_plot_pdf_pages(
                         std::slice::from_ref(page),
                         std::path::Path::new(&file),
                         export_style,
@@ -1124,13 +1109,13 @@ impl OpenCADStudio {
         // dialog's style fields, so the explicit request style rides along as
         // the export-level fallback.
         let result = if is_svg {
-            crate::io::svg_export::export_svg_pages(
+            crate::output::svg_export::export_svg_pages(
                 &pages,
                 std::path::Path::new(path),
                 export_style,
             )
         } else {
-            crate::io::pdf_export::export_plot_pdf_pages(
+            crate::output::pdf_export::export_plot_pdf_pages(
                 &pages,
                 std::path::Path::new(path),
                 export_style,
@@ -1441,6 +1426,8 @@ impl OpenCADStudio {
                         | ocs_plugin_api::dialog::DialogControl::Choice { id, .. }
                         | ocs_plugin_api::dialog::DialogControl::Color { id, .. }
                         | ocs_plugin_api::dialog::DialogControl::FilePicker { id, .. }
+                        | ocs_plugin_api::dialog::DialogControl::FolderPicker { id, .. }
+                        | ocs_plugin_api::dialog::DialogControl::Date { id, .. }
                         | ocs_plugin_api::dialog::DialogControl::Fields { id, .. }
                         | ocs_plugin_api::dialog::DialogControl::Table { id, .. }
                         | ocs_plugin_api::dialog::DialogControl::Label { id, .. }
@@ -1545,7 +1532,10 @@ impl OpenCADStudio {
                     text,
                 )))
             }
-            (DialogControl::Text { .. } | DialogControl::Number { .. }, "change") => {
+            (
+                DialogControl::Text { .. } | DialogControl::Number { .. } | DialogControl::Date { .. },
+                "change",
+            ) => {
                 // RAW: a plain string or finite number (the widget sends
                 // the draft text); tagged `{"Text": …}` / `{"Number": …}`
                 // DialogValue JSON is tolerated.
@@ -1726,6 +1716,27 @@ impl OpenCADStudio {
         outcome?;
         self.set_control_result(json!({"steps":steps}));
         Ok(Task::batch(tasks))
+    }
+
+    /// A key press as the keyboard sends it: the name is normalized the way
+    /// Customize stores bindings, then runs as `ShortcutPressed`.
+    pub(super) fn control_key(&mut self, req: &Value) -> Result<Task<Message>, Value> {
+        use crate::app::shortcuts::{is_named_key, normalize_key, ACCEL};
+        let name = string(req, "key")?;
+        let name = name
+            .split('+')
+            .map(|part| if part.trim().eq_ignore_ascii_case("ACCEL") { ACCEL } else { part })
+            .collect::<Vec<_>>()
+            .join("+");
+        let key = normalize_key(&name);
+        let base = key.rsplit('+').next().unwrap_or("");
+        let modifier = matches!(base, "CTRL" | "CMD" | "ALT" | "SHIFT");
+        if modifier || !(is_named_key(base) || base.chars().count() == 1) {
+            return Err(failure("unknown_key", &format!("Unknown key name: {name}")));
+        }
+        let task = self.update(Message::ShortcutPressed(key.clone()));
+        self.set_control_result(json!({"key": key}));
+        Ok(task)
     }
 
     pub(super) fn control_set_property(&mut self, req: &Value) -> Result<Task<Message>, Value> {
@@ -1943,12 +1954,14 @@ impl OpenCADStudio {
             "conversion_loss_back" => Message::ConversionLossBack,
             // Show a layout (or "Model"), as clicking its tab does.
             "layout_switch" => Message::LayoutSwitch(string(req, "value")?.into()),
-            // Pick the Plot dialog's output device: a printer name, "pdf" or "svg".
+            // Pick the Plot dialog's output device: a printer name, "pdf", "svg"
+            // or "image".
             "plot_printer" => {
-                use crate::ui::window::plot::{PlotDlgMsg, OUT_PDF, OUT_SVG};
+                use crate::ui::window::plot::{PlotDlgMsg, OUT_IMAGE, OUT_PDF, OUT_SVG};
                 let device = match string(req, "value")? {
                     "pdf" => OUT_PDF.to_string(),
                     "svg" => OUT_SVG.to_string(),
+                    "image" => OUT_IMAGE.to_string(),
                     other => other.to_string(),
                 };
                 Message::PlotDlg(PlotDlgMsg::Printer(device))
@@ -3616,6 +3629,204 @@ impl OpenCADStudio {
             // "load_cancel", "reload=this|all|skip|skip_rest|cancel",
             // "text_styles", "ok", "cancel". Compare:
             // "first=<style>", "second=<style|none>", "copy", "compare_close".
+            // The surface list of a Create Points > Surface command:
+            // "pick=<surface>", "pick_in_drawing", "ok", "cancel".
+            "surface_list_dialog" => {
+                use crate::ui::window::surface_list::SurfaceListMsg as S;
+                if !self.focus_dialog(crate::app::ModalKind::SurfaceList) {
+                    return Err(failure("no_dialog", "The surface list is not open"));
+                }
+                let spec = string(req, "value")?;
+                let (key, value) = spec.split_once('=').unwrap_or((spec, ""));
+                match key {
+                    "pick" => {
+                        let names = self.surface_list.as_ref().map(|s| s.names.clone()).unwrap_or_default();
+                        match names.iter().position(|n| n.eq_ignore_ascii_case(value)) {
+                            Some(k) => Message::SurfaceList(S::Pick(k)),
+                            None => return Err(failure("invalid_value", spec)),
+                        }
+                    }
+                    "ok" => Message::SurfaceList(S::Ok),
+                    "pick_in_drawing" => Message::SurfaceList(S::FromDrawing),
+                    "cancel" => Message::CloseModal,
+                    _ => return Err(failure("invalid_value", spec)),
+                }
+            }
+            // The windows of the Create Points tools, one "key=value" per
+            // call. Point Group Properties: "tab=<information|point_groups|
+            // raw_desc_matching|include|exclude|query_builder|overrides|
+            // point_list|summary>", "name=", "description=", "point_style=",
+            // "label_style=", "locked=0|1", "raw_code=<k>:0|1" (Raw Desc
+            // Matching code k), "group=<k>:0|1", "include=<k>:<text>" /
+            // "exclude=<k>:<text>" (rule k on with the text; k 0 numbers,
+            // 1 elevations, 2 names, 3 raw, 4 full descriptions),
+            // "include_off=<k>", "exclude_off=<k>", "include_all=0|1",
+            // "pick=include|exclude", "case=0|1", "modify=0|1",
+            // "insert_row", "delete_row", "select_row=<k>",
+            // "row=<k>:<set operator>:<0|1 open>:<property 0-4>:<operator>:
+            // <value>:<0|1 close>", "reset", "override=<k>:0|1",
+            // "override_text=<k>:<text>", "list_filter=<text>",
+            // "list_sort=<column title>", "list_switch=grid|full|name|raw|styles|
+            // columns", "list_pick=<number>", "list_show[=<number>]",
+            // "apply", "ok", "cancel".
+            // Create COGO Points (corridor): "range=entire|user",
+            // "baseline=<name>", "start=", "end=", "group_name=",
+            // "code=<k>:0|1", "pick_baseline", "pick_station=start|end",
+            // "drag=start|end:<0..1 along the range bar>",
+            // "ok". Create Blocks from COGO Points:
+            // "spatial=none|display|window", "pick_window", "group=<k>:0|1",
+            // "pick_groups", "picker=<k>:0|1", "picker_move=top|up|down|
+            // bottom", "picker_apply", "picker_ok", "picker_cancel",
+            // "existing=<block>", "new=<name>", "layer=<name>", "ok". The
+            // duplicate block question: "skip", "overwrite", "cancel".
+            // Duplicate Point Number: "resolution=<label>", "offset=",
+            // "sequence=", "apply_all=0|1", "ok", "cancel".
+            "points_tool_dialog" => {
+                let spec = string(req, "value")?;
+                let (key, value) = spec.split_once('=').unwrap_or((spec, ""));
+                let bad = || failure("invalid_value", spec);
+                if self.active_modal == Some(crate::app::ModalKind::PointGroup) || self.focus_dialog(crate::app::ModalKind::PointGroup) {
+                    use crate::modules::civil::point_group_query::{Attr, Joint, Op};
+                    use crate::ui::window::point_group::{PgTab, PointGroupMsg as G};
+                    let pair = || value.split_once(':').and_then(|(k, v)| Some((k.parse::<usize>().ok()?, v.to_string())));
+                    let on = |v: &str| v == "1" || v == "on";
+                    if key == "cancel" {
+                        Message::CloseModal
+                    } else {
+                    Message::PointGroup(match key {
+                        "tab" => G::Tab(PgTab::of(value).ok_or_else(bad)?),
+                        "name" => G::Name(value.into()),
+                        "description" => G::Description(value.into()),
+                        "point_style" => G::PointStyle(value.into()),
+                        "label_style" => G::LabelStyle(value.into()),
+                        "locked" => G::Locked(on(value)),
+                        "raw_code" => pair().map(|(k, v)| G::RawCode(k, on(&v))).ok_or_else(bad)?,
+                        "group" => pair().map(|(k, v)| G::Group(k, on(&v))).ok_or_else(bad)?,
+                        "include" | "exclude" => pair().map(|(k, v)| G::SetRule(key == "exclude", k, v)).ok_or_else(bad)?,
+                        "include_off" | "exclude_off" => G::Rule(key == "exclude_off", value.parse().map_err(|_| bad())?, false),
+                        "include_all" => G::IncludeAll(on(value)),
+                        "pick" => G::Pick(value == "exclude"),
+                        "case" => G::CaseSensitive(on(value)),
+                        "modify" => G::ModifyQuery(on(value)),
+                        "insert_row" => G::InsertRow,
+                        "delete_row" => G::DeleteRow,
+                        "select_row" => G::SelectRow(value.parse().map_err(|_| bad())?),
+                        "row" => {
+                            let p: Vec<&str> = value.splitn(7, ':').collect();
+                            if p.len() != 7 {
+                                return Err(bad());
+                            }
+                            let k: usize = p[0].parse().map_err(|_| bad())?;
+                            let joint = Joint::ALL.into_iter().find(|j| j.label().eq_ignore_ascii_case(p[1])).ok_or_else(bad)?;
+                            let attr = *Attr::ALL.get(p[3].parse::<usize>().map_err(|_| bad())?).ok_or_else(bad)?;
+                            let op = Op::ALL.into_iter().find(|o| o.label() == p[4]).ok_or_else(bad)?;
+                            for m in [G::RowJoint(k, joint), G::RowOpen(k, on(p[2])), G::RowAttr(k, attr), G::RowOp(k, op), G::RowValue(k, p[5].into())] {
+                                let _ = self.on_point_group(m);
+                            }
+                            G::RowClose(k, on(p[6]))
+                        }
+                        "reset" => G::Reset,
+                        "override" => pair().map(|(k, v)| G::Override(k, on(&v))).ok_or_else(bad)?,
+                        "override_text" => pair().map(|(k, v)| G::OverrideText(k, v)).ok_or_else(bad)?,
+                        "list_filter" => G::ListFilter(value.into()),
+                        "list_sort" => G::ListSort(crate::ui::window::point_group::ListCol::of(value).ok_or_else(bad)?),
+                        "list_switch" => {
+                            use crate::ui::window::point_group::ListSwitch as S;
+                            G::ListSwitch(match value {
+                                "grid" => S::Grid,
+                                "full" => S::Full,
+                                "name" => S::Name,
+                                "raw" => S::Raw,
+                                "styles" => S::Styles,
+                                "columns" => S::Columns,
+                                _ => return Err(bad()),
+                            })
+                        }
+                        "list_pick" => G::ListPick(value.parse().map_err(|_| bad())?),
+                        "list_show" => G::ListShow(value.parse().ok()),
+                        "apply" => G::Apply,
+                        "ok" => G::Ok,
+                        _ => return Err(bad()),
+                    })
+                    }
+                } else if let Some(kind) = [
+                    crate::app::ModalKind::CorridorPoints,
+                    crate::app::ModalKind::PointBlocks,
+                    crate::app::ModalKind::BlockDuplicate,
+                    crate::app::ModalKind::DuplicatePoint,
+                ]
+                .into_iter()
+                .find(|k| self.active_modal == Some(*k) || self.focus_dialog(*k))
+                {
+                    use crate::app::ModalKind as K;
+                    use crate::ui::window::point_tools::{PointToolMsg as P, Resolution, Spatial};
+                    let pair = || value.split_once(':').and_then(|(k, v)| Some((k.parse::<usize>().ok()?, v == "1" || v == "on")));
+                    if key == "cancel" {
+                        Message::CloseModal
+                    } else {
+                        Message::PointTool(match (kind, key) {
+                            (K::CorridorPoints, "range") => P::UserRange(value == "user"),
+                            (K::CorridorPoints, "baseline") => P::Baseline(value.into()),
+                            (K::CorridorPoints, "start") => P::Start(value.into()),
+                            (K::CorridorPoints, "end") => P::End(value.into()),
+                            (K::CorridorPoints, "group_name") => P::GroupName(value.into()),
+                            (K::CorridorPoints, "code") => pair().map(|(k, v)| P::Code(k, v)).ok_or_else(bad)?,
+                            (K::CorridorPoints, "pick_baseline") => P::PickBaseline,
+                            (K::CorridorPoints, "pick_station") => P::PickStation(value == "end"),
+                            // A range bar handle dragged to a fraction along the bar.
+                            (K::CorridorPoints, "drag") => {
+                                let (which, t) = value.split_once(':').ok_or_else(bad)?;
+                                let t: f64 = t.parse().map_err(|_| bad())?;
+                                let end = which == "end";
+                                let s = self.point_tools.corridor.as_ref().and_then(|w| w.drag_handle(end, t));
+                                P::RangeDrag(end, s.ok_or_else(|| failure("disabled", "The range bar has no handles unless the range is specified"))?)
+                            }
+                            (K::CorridorPoints, "ok") => P::CorridorOk,
+                            (K::PointBlocks, "spatial") => P::Spatial(match value {
+                                "display" => Spatial::CurrentDisplay,
+                                "window" => Spatial::Window,
+                                _ => Spatial::None,
+                            }),
+                            (K::PointBlocks, "pick_window") => P::PickWindow,
+                            (K::PointBlocks, "group") => pair().map(|(k, v)| P::BlockGroup(k, v)).ok_or_else(bad)?,
+                            (K::PointBlocks, "pick_groups") => P::PickGroups,
+                            (K::PointBlocks, "picker") => pair().map(|(k, v)| P::PickerRow(k, v)).ok_or_else(bad)?,
+                            (K::PointBlocks, "picker_move") => P::PickerMove(match value {
+                                "top" => crate::ui::window::point_tools::Move::Top,
+                                "up" => crate::ui::window::point_tools::Move::Up,
+                                "down" => crate::ui::window::point_tools::Move::Down,
+                                "bottom" => crate::ui::window::point_tools::Move::Bottom,
+                                _ => return Err(bad()),
+                            }),
+                            (K::PointBlocks, "picker_apply") => P::PickerApply,
+                            (K::PointBlocks, "picker_ok") => P::PickerOk,
+                            (K::PointBlocks, "picker_cancel") => P::PickerCancel,
+                            (K::PointBlocks, "existing") => {
+                                let _ = self.on_point_tool(P::UseExisting(true));
+                                P::Existing(value.into())
+                            }
+                            (K::PointBlocks, "new") => {
+                                let _ = self.on_point_tool(P::UseExisting(false));
+                                P::NewName(value.into())
+                            }
+                            (K::PointBlocks, "layer") => P::Layer(value.into()),
+                            (K::PointBlocks, "ok") => P::BlocksOk,
+                            (K::BlockDuplicate, "skip") => P::BlockSkip,
+                            (K::BlockDuplicate, "overwrite") => P::BlockOverwrite,
+                            (K::DuplicatePoint, "resolution") => P::Resolution(
+                                Resolution::ALL.into_iter().find(|r| r.label().eq_ignore_ascii_case(value)).map(|r| crate::t!(r.label()).into_owned()).ok_or_else(bad)?,
+                            ),
+                            (K::DuplicatePoint, "offset") => P::Offset(value.into()),
+                            (K::DuplicatePoint, "sequence") => P::Sequence(value.into()),
+                            (K::DuplicatePoint, "apply_all") => P::ApplyAll(value == "1" || value == "on"),
+                            (K::DuplicatePoint, "ok") => P::DuplicateOk,
+                            _ => return Err(bad()),
+                        })
+                    }
+                } else {
+                    return Err(failure("no_dialog", "No Create Points tool window is open"));
+                }
+            }
             // The annotation scale question: "pick=<scale>", "dont_ask=0|1",
             // "ok".
             "anno_scale_prompt" => {

@@ -1,5 +1,6 @@
 //! A native Stretch action freezes its vertex membership at authoring time.
 use super::*;
+use document::entities::{BoundaryEdge, Hatch};
 use document::objects::{BlockPolarStretchAction, BlockStretchAction, BlockStretchHandle};
 use document::types::Vector2;
 
@@ -69,6 +70,21 @@ pub(crate) fn control_points(e: &EntityType) -> Result<Vec<DVec3>, &'static str>
             .iter()
             .map(|v| DVec3::new(v.location.x, v.location.y, p.elevation))
             .collect(),
+        EntityType::Hatch(hatch) => {
+            let axes = hatch_stretch_axes(hatch)?;
+            let [path] = hatch.paths.as_slice() else {
+                unreachable!("validated a single hatch loop");
+            };
+            path.edges
+                .iter()
+                .map(|edge| match edge {
+                    BoundaryEdge::Line(line) => {
+                        v(axes * Vector3::new(line.start.x, line.start.y, hatch.elevation))
+                    }
+                    _ => unreachable!("validated a linear hatch loop"),
+                })
+                .collect()
+        }
         EntityType::Solid(s) if supported(e) => crate::entities::solid::wcs_corners(s)
             .into_iter()
             .map(DVec3::from_array)
@@ -79,6 +95,31 @@ pub(crate) fn control_points(e: &EntityType) -> Result<Vec<DVec3>, &'static str>
         return Err("Stretch targets need finite vertices.");
     }
     Ok(points)
+}
+
+/// A native line-loop Hatch binding numbers the corners in boundary order.
+fn hatch_stretch_axes(hatch: &Hatch) -> Result<document::types::Matrix3, &'static str> {
+    let error = "Stretch requires a planar Hatch with one closed line boundary.";
+    let [path] = hatch.paths.as_slice() else {
+        return Err(error);
+    };
+    if hatch.normal.x.abs() > 1e-10
+        || hatch.normal.y.abs() > 1e-10
+        || !hatch.normal.z.is_finite()
+        || hatch.normal.z.abs() < 1e-10
+        || path.edges.len() < 3
+    {
+        return Err(error);
+    }
+    for (edge, next) in path.edges.iter().zip(path.edges.iter().cycle().skip(1)) {
+        let (BoundaryEdge::Line(edge), BoundaryEdge::Line(next)) = (edge, next) else {
+            return Err(error);
+        };
+        if (edge.end.x - next.start.x).hypot(edge.end.y - next.start.y) > 1e-8 {
+            return Err(error);
+        }
+    }
+    Ok(document::types::Matrix3::arbitrary_axis(hatch.normal))
 }
 
 pub(crate) fn native_frame(corners: &[DVec3], plane: f64) -> Result<Vec<Vector2>, &'static str> {
@@ -432,7 +473,7 @@ pub(crate) fn apply(
     };
     match e {
         EntityType::Arc(arc) => {
-            if !crate::modules::draw::modify::stretch::stretch_arc_endpoints(
+            if !crate::entities::curve::stretch_arc_endpoints(
                 arc,
                 binding.indexes.contains(&0),
                 binding.indexes.contains(&1),
@@ -485,7 +526,7 @@ pub(crate) fn apply(
                 .map(|v| [v.location.x, v.location.y])
                 .collect::<Vec<_>>();
             for (i, v) in world.vertices.iter_mut().enumerate() {
-                v.bulge = crate::modules::draw::modify::stretch::held_bulge(
+                v.bulge = crate::entities::curve::held_bulge(
                     v.bulge,
                     &before,
                     &after,
@@ -516,13 +557,30 @@ pub(crate) fn apply(
                 .collect::<Vec<_>>();
             let closed = p.is_closed();
             for (index, vertex) in p.vertices.iter_mut().enumerate() {
-                vertex.bulge = crate::modules::draw::modify::stretch::held_bulge(
+                vertex.bulge = crate::entities::curve::held_bulge(
                     vertex.bulge,
                     &before,
                     &after,
                     index,
                     closed,
                 );
+            }
+        }
+        EntityType::Hatch(hatch) => {
+            let delta = hatch_stretch_axes(hatch)?.transpose() * native(delta);
+            let delta = Vector2::new(delta.x, delta.y);
+            let edges = &mut hatch.paths[0].edges;
+            let count = edges.len();
+            for (index, edge) in edges.iter_mut().enumerate() {
+                let BoundaryEdge::Line(line) = edge else {
+                    unreachable!("validated a linear hatch loop");
+                };
+                if binding.indexes.contains(&(index as i32)) {
+                    line.start = line.start + delta;
+                }
+                if binding.indexes.contains(&(((index + 1) % count) as i32)) {
+                    line.end = line.end + delta;
+                }
             }
         }
         EntityType::Solid(s) => {

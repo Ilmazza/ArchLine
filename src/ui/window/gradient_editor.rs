@@ -7,7 +7,7 @@ use crate::ui::style::{chrome, kit_metrics as km, text as ui_text};
 use crate::ui::window::graphic_attributes::GraphicAttributesMsg;
 use document::types::Color as AcadColor;
 use iced::widget::{
-    button, checkbox, column, container, image, mouse_area, row, slider, text, text_input, Space,
+    Space, button, checkbox, column, container, image, mouse_area, row, slider, text, text_input,
 };
 use iced::{Background, Color, Element, Fill, Length, Theme};
 
@@ -358,7 +358,7 @@ pub fn view(state: &GradientEditorState, dimmed: bool) -> Element<'_, Message> {
             .align_y(iced::Center),
         )
         .on_press(Message::OpenColorWindow(
-            crate::app::ColorPickTarget::Gradient(index),
+            crate::ui::messages::ColorPickTarget::Gradient(index),
             color,
         ))
         .style(kit::box_button_style(false))

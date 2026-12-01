@@ -1,23 +1,17 @@
 //! Cross-platform PDF underlay rasterisation.
 
-use std::collections::HashMap;
 use std::mem::size_of;
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
-use lru::LruCache;
-
-/// One rasterised PDF page. `dpi` ties its pixel size to its physical size.
-pub struct PdfPage {
-    pub pixels: Arc<Vec<u8>>,
-    pub width: u32,
-    pub height: u32,
-    pub dpi: f32,
-}
+pub use crate::media::pdf_source::{page_size_inches, register_source, PageAdjust, PdfPage};
+pub(crate) use crate::media::pdf_source::{
+    adjusted_cache, page_cache, source_bytes, source_cache, AdjustKey, BudgetedRasterCache, PageKey,
+};
+pub use crate::media::pdf_source::registered_source_bytes;
 
 const RASTER_DPI: f32 = 150.0;
 
@@ -27,130 +21,6 @@ const RASTER_DPI: f32 = 150.0;
 /// dimensions saturate at 65 535, i.e. a 17 GB allocation (abort or a
 /// multi-minute freeze).
 const MAX_PRINT_RASTER_PIXELS: f64 = 268_435_456.0;
-
-/// Source path, page, DPI bits and whether the page background is transparent.
-type PageKey = (String, String, u32, bool);
-
-/// Per-cache byte budget for the derived rasters (page and adjusted caches
-/// each get one). Every zoom band a page is shown at adds a full-page RGBA
-/// that would otherwise stay resident for the whole process lifetime; past
-/// the budget the least recently used rasters are dropped and re-rasterised
-/// on demand. Tunable with `OCS_PDF_RASTER_CACHE_MB`.
-fn raster_cache_budget_bytes() -> usize {
-    const DEFAULT_MIB: usize = 64;
-    std::env::var("OCS_PDF_RASTER_CACHE_MB")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_MIB)
-        .saturating_mul(1024 * 1024)
-}
-
-/// LRU memo with a byte budget, counted from each entry's reported cost.
-pub(crate) struct BudgetedRasterCache<K: std::hash::Hash + Eq, V> {
-    entries: LruCache<K, (V, usize)>,
-    bytes: usize,
-}
-
-impl<K: std::hash::Hash + Eq + Clone, V: Clone> BudgetedRasterCache<K, V> {
-    pub(crate) fn new() -> Self {
-        Self {
-            entries: LruCache::new(NonZeroUsize::new(4096).expect("nonzero cache capacity")),
-            bytes: 0,
-        }
-    }
-
-    pub(crate) fn get(&mut self, key: &K) -> Option<V> {
-        self.entries.get(key).map(|(value, _)| value.clone())
-    }
-
-    pub(crate) fn pop(&mut self, key: &K) -> Option<V> {
-        let (value, old_bytes) = self.entries.pop(key)?;
-        self.bytes -= old_bytes;
-        Some(value)
-    }
-
-    fn insert(&mut self, key: K, value: V, bytes: usize) {
-        self.insert_with_budget(key, value, bytes, raster_cache_budget_bytes());
-    }
-
-    pub(crate) fn insert_with_budget(&mut self, key: K, value: V, bytes: usize, budget: usize) {
-        if bytes > budget {
-            return;
-        }
-        if let Some((_, old_bytes)) = self.entries.pop(&key) {
-            self.bytes -= old_bytes;
-        }
-        while self.bytes > budget - bytes {
-            let Some((_, (_, old_bytes))) = self.entries.pop_lru() else {
-                break;
-            };
-            self.bytes -= old_bytes;
-        }
-        if let Some((_, (_, old_bytes))) = self.entries.push(key, (value, bytes)) {
-            self.bytes -= old_bytes;
-        }
-        self.bytes += bytes;
-    }
-
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
-        let stale: Vec<K> = self
-            .entries
-            .iter()
-            .filter(|(key, _)| !keep(key))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in stale {
-            if let Some((_, old_bytes)) = self.entries.pop(&key) {
-                self.bytes -= old_bytes;
-            }
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.bytes = 0;
-    }
-}
-
-fn page_cache() -> &'static Mutex<BudgetedRasterCache<PageKey, Option<Arc<PdfPage>>>> {
-    static CACHE: OnceLock<Mutex<BudgetedRasterCache<PageKey, Option<Arc<PdfPage>>>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BudgetedRasterCache::new()))
-}
-
-fn source_cache() -> &'static Mutex<HashMap<String, Arc<Vec<u8>>>> {
-    static SOURCES: OnceLock<Mutex<HashMap<String, Arc<Vec<u8>>>>> = OnceLock::new();
-    SOURCES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Bytes registered for exactly this PDF reference (the attach flow keys by
-/// the same path the underlay definition stores). The web ARCHIVE/ETRANSMIT
-/// packages the underlay into the transmittal; `None` means no PDF was
-/// picked for this reference this session.
-pub fn registered_source_bytes(path: &str) -> Option<Arc<Vec<u8>>> {
-    source_cache()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(path)
-        .cloned()
-}
-
-/// Keep bytes selected through a file dialog. Browsers expose no reusable path,
-/// while native builds also benefit by avoiding a second disk read.
-pub fn register_source(path: &str, bytes: Arc<Vec<u8>>) {
-    source_cache()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(path.to_string(), bytes);
-    page_cache()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .retain(|(cached_path, _, _, _)| cached_path != path);
-    adjusted_cache()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .retain(|key| key.0 != path);
-}
 
 /// Register bytes under a derived source name (a layer override of a
 /// file), leaving the file's own caches alone.
@@ -203,7 +73,7 @@ pub const REGION_SIDE: f64 = 4096.0;
 /// Part of a page for display at `dpi`: `region` is min x, min y, max x,
 /// max y in page inches from the lower-left corner of the shown page. The
 /// last region is kept, so other entities' reseeds do not draw it again.
-/// `None` for rotated or encrypted pages (they show the whole-page raster).
+/// `None` for encrypted pages (they show the whole-page raster).
 pub fn rasterize_page_region(
     path: &str,
     page: &str,
@@ -232,16 +102,13 @@ pub fn rasterize_page_region(
 fn region_uncached(path: &str, page: &str, region: [f64; 4], dpi: f32) -> Option<Arc<PdfPage>> {
     use hayro::hayro_syntax::page::Rotation;
     let bytes = source_bytes(path)?;
-    if super::pdf_password::is_encrypted(&bytes) {
+    if crate::media::pdf_password::is_encrypted(&bytes) {
         return None;
     }
     let index = page.trim().parse::<usize>().unwrap_or(1).max(1) - 1;
     let cropped = {
         let pdf = Pdf::new(bytes.clone()).ok()?;
         let page = pdf.pages().get(index)?;
-        if !matches!(page.rotation(), Rotation::None) {
-            return None;
-        }
         let id = page.raw().obj_id()?;
         let dict = page.raw().data();
         let close = dict.iter().rposition(|&c| c == b'>')?;
@@ -249,12 +116,18 @@ fn region_uncached(path: &str, page: &str, region: [f64; 4], dpi: f32) -> Option
             return None;
         }
         let crop = page.intersected_crop_box();
-        let r = [
-            crop.x0 + region[0] * 72.0,
-            crop.y0 + region[1] * 72.0,
-            crop.x0 + region[2] * 72.0,
-            crop.y0 + region[3] * 72.0,
-        ];
+        let [x0, y0, x1, y1] = region.map(|v| v * 72.0);
+        // `region` is on the shown page; the boxes are on the unrotated one.
+        // /Rotate turns the page clockwise, and the page keeps it, so the
+        // cropped page is drawn turned the same way.
+        let (w, h) = (crop.x1 - crop.x0, crop.y1 - crop.y0);
+        let [u0, v0, u1, v1] = match page.rotation() {
+            Rotation::None => [x0, y0, x1, y1],
+            Rotation::Horizontal => [w - y1, x0, w - y0, x1],
+            Rotation::Flipped => [w - x1, h - y1, w - x0, h - y0],
+            Rotation::FlippedHorizontal => [y0, h - x1, y1, h - x0],
+        };
+        let r = [crop.x0 + u0, crop.y0 + v0, crop.x0 + u1, crop.y0 + v1];
         if !r.iter().all(|v| v.is_finite()) || r[2] <= r[0] || r[3] <= r[1] {
             return None;
         }
@@ -336,7 +209,7 @@ pub fn rasterize_page_at_dpi_uncached(path: &str, page: &str, dpi: f32) -> Optio
 
 fn rasterize_uncached(path: &str, page: &str, dpi: f32, transparent: bool) -> Option<Arc<PdfPage>> {
     let bytes = source_bytes(path)?;
-    let pdf = super::pdf_password::open(path, bytes).ok()?;
+    let pdf = crate::media::pdf_password::open(path, bytes).ok()?;
     let page_no = page.trim().parse::<usize>().unwrap_or(1).max(1);
     raster_pdf_page(&pdf, page_no - 1, dpi, transparent)
 }
@@ -472,19 +345,8 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
 /// Number of pages in a PDF source.
 pub fn page_count(path: &str) -> Option<usize> {
     let bytes = source_bytes(path)?;
-    let pdf = super::pdf_password::open(path, bytes).ok()?;
+    let pdf = crate::media::pdf_password::open(path, bytes).ok()?;
     Some(pdf.pages().len())
-}
-
-/// Size of a 1-based page in inches (its rendered width and height at 72
-/// points per inch). An underlay is one drawing unit per page inch.
-pub fn page_size_inches(path: &str, page: &str) -> Option<(f64, f64)> {
-    let bytes = source_bytes(path)?;
-    let pdf = super::pdf_password::open(path, bytes).ok()?;
-    let page_no = page.trim().parse::<usize>().ok()?;
-    let page = pdf.pages().get(page_no.checked_sub(1)?)?;
-    let (w, h) = page.render_dimensions();
-    Some((w as f64 / 72.0, h as f64 / 72.0))
 }
 
 /// Drawing units per page inch a page imports at: the X ratio of the
@@ -495,7 +357,7 @@ pub fn page_size_inches(path: &str, page: &str) -> Option<(f64, f64)> {
 pub fn page_units_per_inch(path: &str, page: &str) -> Option<f64> {
     use hayro::hayro_syntax::object::{Array, Dict, Number};
     let bytes = source_bytes(path)?;
-    let pdf = super::pdf_password::open(path, bytes).ok()?;
+    let pdf = crate::media::pdf_password::open(path, bytes).ok()?;
     let page_no = page.trim().parse::<usize>().ok()?;
     let page = pdf.pages().get(page_no.checked_sub(1)?)?;
     let positive = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
@@ -520,34 +382,6 @@ pub fn page_units_per_inch(path: &str, page: &str) -> Option<f64> {
         .and_then(|n| positive(n.as_f64()))
         .unwrap_or(1.0);
     Some(measured.unwrap_or(1.0) * user_unit)
-}
-
-/// Display adjustments of an underlay page, applied to its display raster.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PageAdjust {
-    /// 0..=100; 100 keeps the colours, lower values pull their lightness
-    /// towards `contrast_pivot` (hue and saturation kept).
-    pub contrast: u8,
-    /// The lightness contrast 0 leaves every colour at, in thousandths:
-    /// measured 500 for PDF and 243 for DWF; a DGN model's follows its
-    /// colours.
-    pub contrast_pivot: u16,
-    pub monochrome: bool,
-    /// Lighten dark, unsaturated content on a dark background (black lines
-    /// and text become white), keeping coloured content.
-    pub adjust_for_background: bool,
-    pub dark_background: bool,
-    /// A fade blended into the colours before the contrast (a DGN
-    /// model's): the background and the share, 0..=100, of the way each
-    /// colour is taken to it.
-    pub fade_before_contrast: Option<([u8; 3], u8)>,
-}
-
-type AdjustKey = (String, String, PageAdjust);
-
-fn adjusted_cache() -> &'static Mutex<BudgetedRasterCache<AdjustKey, Arc<Vec<u8>>>> {
-    static CACHE: OnceLock<Mutex<BudgetedRasterCache<AdjustKey, Arc<Vec<u8>>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BudgetedRasterCache::new()))
 }
 
 /// One colour (0..=1 channels) with the underlay's contrast / monochrome /
@@ -726,26 +560,6 @@ pub fn rasterize_preview_pages(
         })
         .collect();
     (pages, total)
-}
-
-pub(crate) fn source_bytes(path: &str) -> Option<Arc<Vec<u8>>> {
-    if let Some(bytes) = source_cache()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(path)
-        .cloned()
-    {
-        return Some(bytes);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::fs::read(path).ok().map(Arc::new)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        None
-    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -948,6 +762,53 @@ mod tests {
             Arc::ptr_eq(&recent, &refetched),
             "the most recent raster stays cached while the sweep fits the budget"
         );
+    }
+
+    /// A zoomed-in region of a /Rotate page is the same part of the page
+    /// as on the whole-page raster (#2934: rotated pages kept the blurry
+    /// whole-page raster at any zoom).
+    #[test]
+    fn a_region_of_a_rotated_page_matches_the_whole_page_raster() {
+        for rotate in [0, 90, 180, 270] {
+            // 2 x 1 inch unrotated page, a red square in its lower-left inch.
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 144 72] /Rotate {rotate} /Contents 4 0 R >>"
+                ),
+                "<< /Length 23 >>\nstream\n1 0 0 rg 0 0 72 72 re f\nendstream".to_string(),
+            ];
+            let mut pdf = b"%PDF-1.4\n".to_vec();
+            let mut offsets = Vec::new();
+            for (i, body) in objects.iter().enumerate() {
+                offsets.push(pdf.len());
+                pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+            }
+            let xref = pdf.len();
+            pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f\r\n");
+            for o in offsets {
+                pdf.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+            }
+            pdf.extend_from_slice(
+                format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+            );
+            let path = format!("memory://rotated-region-{rotate}.pdf");
+            register_source(&path, Arc::new(pdf.clone()));
+            let whole = raster_pdf_page(&Pdf::new(Arc::new(pdf)).unwrap(), 0, 72.0, true).unwrap();
+            // The shown page's left half, inches from its lower-left corner.
+            let (w, h) = (whole.width as usize, whole.height as usize);
+            let half = [0.0, 0.0, w as f64 / 144.0, h as f64 / 72.0];
+            let part = region_uncached(&path, "1", half, 72.0).expect("rotated region");
+            assert_eq!((part.width as usize, part.height as usize), (w / 2, h), "rotate {rotate}");
+            for y in 0..h {
+                for x in 0..w / 2 {
+                    let a = part.pixels[(y * (w / 2) + x) * 4 + 3];
+                    let b = whole.pixels[(y * w + x) * 4 + 3];
+                    assert!(a.abs_diff(b) < 16, "rotate {rotate} pixel {x},{y}: {a} vs {b}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -1971,6 +1971,7 @@ mod tests {
             screen: iced::Point::ORIGIN,
             snap_type: crate::snap::SnapType::Endpoint,
             tangent_obj: None,
+            deferred: None,
             extension_base: None,
             extension_base2: None,
             extension_origin: None,

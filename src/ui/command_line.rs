@@ -14,6 +14,7 @@ use std::ops::Range;
 
 use crate::ui::style::common::accessible_accent_threshold;
 use crate::ui::style::{kit_metrics as km, text as ui_text};
+pub use crate::command::prompt::{value_prompt, value_prompt_bare, value_prompt_or_none};
 
 /// Maximum entries kept for the context menu's "Recent Input" list.
 pub const RECENT_INPUT_CAP: usize = 10;
@@ -47,6 +48,57 @@ pub fn history_max_height(window_height: f32) -> f32 {
 
 /// How many autocomplete matches the suggestion popup shows at once.
 const AUTOCOMPLETE_LIMIT: usize = 8;
+/// How many drawing names the suggestion popup shows under the commands.
+const CONTENT_LIMIT: usize = 4;
+
+/// The kind of a drawing name that the command line suggests while no
+/// command runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContentKind {
+    Layer,
+    Block,
+    HatchPattern,
+    View,
+    TextStyle,
+    DimStyle,
+    VisualStyle,
+}
+
+impl ContentKind {
+    /// The command whose icon the suggestion row shows.
+    fn icon_command(self) -> &'static str {
+        match self {
+            Self::Layer => "LAYER",
+            Self::Block => "INSERT",
+            Self::HatchPattern => "HATCH",
+            Self::View => "VIEW",
+            Self::TextStyle => "STYLE",
+            Self::DimStyle => "DIMSTYLE",
+            Self::VisualStyle => "VISUALSTYLES",
+        }
+    }
+
+    fn label(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Layer => t!("Layer"),
+            Self::Block => t!("Block"),
+            Self::HatchPattern => t!("Hatch"),
+            Self::View => t!("View"),
+            Self::TextStyle => t!("Text Style"),
+            Self::DimStyle => t!("Dimension Style"),
+            Self::VisualStyle => t!("Visual Style"),
+        }
+    }
+}
+
+/// A drawing name that contains the text typed at the command line.
+#[derive(Clone, Debug)]
+pub struct ContentMatch {
+    pub kind: ContentKind,
+    pub name: String,
+    /// A layer's colour, for the swatch.
+    pub color: Option<document::types::Color>,
+}
 
 // ── The bar's sizes ────────────────────────────────────────────────────────
 /// A history line's padding, and a suggestion row's.
@@ -58,8 +110,7 @@ const BUTTON_PAD: [f32; 2] = [
     2.0 * km::LINE,
     crate::ui::style::kit_metrics::DROPDOWN_ITEM_PAD_X,
 ];
-/// Around the "Command:" prompt, and around the autocomplete list.
-const PROMPT_PAD: [f32; 2] = [5.0, km::GRID_INSET_L];
+/// Around the autocomplete list.
 const LIST_PAD: [f32; 2] = [km::TOOL_GAP, km::GRID_INSET_L];
 /// Between a row's parts, and between the bar's buttons.
 const ITEM_GAP: f32 = km::TAB_INNER_GAP;
@@ -239,6 +290,12 @@ pub struct CommandLine {
     /// replace normal command-name autocomplete, allowing commands to offer
     /// drawing-specific values such as layers, blocks or styles.
     pub contextual_suggestions: Vec<crate::command::CommandSuggestion>,
+    /// Layers, blocks, hatch patterns, named views and styles that contain
+    /// `content_input`, shown under the command names while no command runs.
+    content_matches: Vec<ContentMatch>,
+    /// The typed text that `content_matches` were found for. When the input
+    /// changes, the popup does not show them until they are found again.
+    content_input: String,
     /// Command names contributed by loaded plugins, refreshed whenever the
     /// enabled-plugin set changes. Merged into autocomplete alongside the
     /// compile-time command registry, so runtime plugin commands are typeable
@@ -296,6 +353,8 @@ impl Default for CommandLine {
             float_offset: iced::Vector::ZERO,
             autocomplete_cursor: None,
             contextual_suggestions: Vec::new(),
+            content_matches: Vec::new(),
+            content_input: String::new(),
             dynamic_commands: Vec::new(),
             command_aliases: rustc_hash::FxHashMap::default(),
             step_prompt: None,
@@ -849,9 +908,41 @@ impl CommandLine {
         !self.contextual_suggestions.is_empty()
     }
 
+    /// Replace the drawing names found for `input`.
+    pub fn set_content_matches(&mut self, input: &str, matches: Vec<ContentMatch>) {
+        self.content_input = input.trim().to_string();
+        self.content_matches = matches;
+    }
+
+    /// The drawing names the popup shows under the command names: none
+    /// while a command offers its own suggestions, or when they were found
+    /// for other text than the input has now.
+    pub fn content_rows(&self) -> &[ContentMatch] {
+        if !self.contextual_suggestions.is_empty() || self.content_input != self.input.trim() {
+            return &[];
+        }
+        &self.content_matches
+    }
+
+    /// The highlighted drawing name, when the highlight is on one.
+    pub fn selected_content(&self) -> Option<ContentMatch> {
+        let commands = self.autocomplete_matches().len();
+        let rows = self.content_rows();
+        let index = self.autocomplete_cursor.unwrap_or(0);
+        index
+            .checked_sub(commands)
+            .and_then(|index| rows.get(index))
+            .cloned()
+    }
+
+    /// Command rows and drawing-name rows together.
+    fn row_count(&self) -> usize {
+        self.autocomplete_matches().len() + self.content_rows().len()
+    }
+
     /// Move the autocomplete highlight up one entry. Wraps to the last match.
     pub fn autocomplete_prev(&mut self) -> bool {
-        let len = self.autocomplete_matches().len();
+        let len = self.row_count();
         if len == 0 {
             return false;
         }
@@ -862,7 +953,7 @@ impl CommandLine {
 
     /// Move the autocomplete highlight down one entry. Wraps to the first match.
     pub fn autocomplete_next(&mut self) -> bool {
-        let len = self.autocomplete_matches().len();
+        let len = self.row_count();
         if len == 0 {
             return false;
         }
@@ -880,8 +971,11 @@ impl CommandLine {
         if matches.is_empty() {
             return None;
         }
-        let index = self.autocomplete_cursor.unwrap_or(0).min(matches.len() - 1);
-        matches.get(index).cloned()
+        let index = self.autocomplete_cursor.unwrap_or(0);
+        if index >= matches.len() && !self.content_rows().is_empty() {
+            return None;
+        }
+        matches.get(index.min(matches.len() - 1)).cloned()
     }
 
     /// Autocomplete suggestions for the current input — see
@@ -1109,27 +1203,12 @@ impl CommandLine {
                     col.push(container(entry_text(entry.text.clone())).padding(LINE_PAD))
                 }
             });
-        let prompt = container(
-            text(crate::tr!("command-line", "label"))
-                .size(self.font_size)
-                .font(self.font)
-                .style(|theme: &Theme| {
-                    let p = theme.palette();
-                    let color = accessible_accent_threshold(
-                        p.success.base.color,
-                        crate::ui::style::chrome::surface(theme),
-                        crate::ui::style::chrome::text(theme),
-                        4.5,
-                    );
-                    iced::widget::text::Style { color: Some(color) }
-                }),
-        )
-        .padding(PROMPT_PAD);
         // Literal-space toggle: while active, every line behaves as if it
         // started with `>` — Space stays in the line instead of submitting, so
         // arguments with spaces (text strings, paths, `UCS Z 90` as one line)
-        // can be typed. Persists until toggled off; a hand-typed leading `>`
-        // lights the button too (same mode, one line only).
+        // can be typed. Lasts until toggled off or the app closes (a lit
+        // toggle carried across sessions left Space "broken", #3646); a
+        // hand-typed leading `>` lights the button too (one line only).
         let literal_active = self.literal_spaces || self.input.starts_with('>');
         let literal_btn = button(text(">").size(ui_text::UI))
             .on_press(Message::CommandLiteralToggle)
@@ -1171,7 +1250,14 @@ impl CommandLine {
         // text field is left without an `on_input` handler so it can't
         // grab focus or swallow numeric keys — those flow through the
         // global key subscription into the dynamic-input fields instead.
-        let mut input = text_input("", &self.input).id(cmd_input_id());
+        // No fixed "Command:" label beside the field: idle, the empty field says
+        // what it is for; in a command, the step prompt sits above it (#3768).
+        let placeholder = if self.step_prompt.is_none() {
+            crate::tr!("ribbon-menu", "search-placeholder")
+        } else {
+            Default::default()
+        };
+        let mut input = text_input(&placeholder, &self.input).id(cmd_input_id());
         if !dyn_capturing {
             input = input
                 .on_input(Message::CommandInput)
@@ -1199,11 +1285,12 @@ impl CommandLine {
             });
         // Autocomplete suggestions panel, shown above the input row
         // when the user has typed a prefix that matches at least one
-        // command. Each row is a button — clicking it dispatches the
-        // command directly.
+        // command or drawing name. Each row is a button — clicking it
+        // dispatches the command directly.
         let autocomplete: Element<'_, Message> = if show_autocomplete {
             let matches = self.autocomplete_matches();
-            if matches.is_empty() {
+            let content = self.content_rows();
+            if matches.is_empty() && content.is_empty() {
                 container(column![]).height(0).into()
             } else {
                 let cursor = self.autocomplete_cursor.unwrap_or(0);
@@ -1237,23 +1324,7 @@ impl CommandLine {
                         }
 
                         if let Some(color) = details.color {
-                            let swatch_color =
-                                crate::ui::window::layers::iced_color_from_acad(&color);
-
-                            let swatch = container(text(""))
-                                .style(move |theme: &Theme| container::Style {
-                                    background: Some(Background::Color(swatch_color)),
-                                    border: Border {
-                                        color: crate::ui::style::chrome::border(theme),
-                                        width: km::line(),
-                                        radius: 1.0.into(),
-                                    },
-                                    ..Default::default()
-                                })
-                                .width(SWATCH)
-                                .height(SWATCH);
-
-                            label = label.push(swatch);
+                            label = label.push(suggestion_swatch(&color));
                         }
                     } else {
                         // Normal command autocomplete keeps its existing command icon,
@@ -1278,54 +1349,44 @@ impl CommandLine {
                         if let Some(summary) =
                             crate::command::command_summary(target.unwrap_or(cmd))
                         {
-                            label = label.push(
-                                text(summary)
-                                    .size(ui_text::UI)
-                                    .wrapping(iced::widget::text::Wrapping::None)
-                                    .style(move |theme: &Theme| {
-                                        let base = if is_selected {
-                                            crate::ui::style::chrome::strong(theme)
-                                        } else {
-                                            crate::ui::style::chrome::text(theme)
-                                        };
-                                        iced::widget::text::Style {
-                                            color: Some(Color { a: 0.7, ..base }),
-                                        }
-                                    }),
-                            );
+                            label = label
+                                .align_y(iced::Top)
+                                .push(suggestion_summary(summary, is_selected));
                         }
                     }
 
                     let row = button(label)
                         .on_press(Message::CommandSuggestionPick(cmd.clone()))
                         .width(Length::Fill)
+                        .clip(true)
                         .padding(ROW_PAD)
                         .style(move |theme: &Theme, status| {
-                            let pair = if is_selected {
-                                iced::theme::palette::Pair::new(
-                                    crate::ui::style::chrome::lit(theme),
-                                    crate::ui::style::chrome::strong(theme),
-                                )
-                            } else if matches!(
-                                status,
-                                button::Status::Hovered | button::Status::Pressed
-                            ) {
-                                iced::theme::palette::Pair::new(
-                                    crate::ui::style::chrome::hover(theme),
-                                    crate::ui::style::chrome::strong(theme),
-                                )
-                            } else {
-                                iced::theme::palette::Pair::new(
-                                    crate::ui::style::chrome::surface(theme),
-                                    crate::ui::style::chrome::text(theme),
-                                )
-                            };
-                            button::Style {
-                                background: Some(Background::Color(pair.color)),
-                                text_color: pair.text,
-                                border: Border::default(),
-                                ..Default::default()
-                            }
+                            suggestion_row_style(theme, status, is_selected)
+                        });
+                    col = col.push(row);
+                }
+                // Drawing names, under the commands: the icon of the command
+                // that uses the name, a layer's colour, the name and its kind.
+                for (offset, item) in content.iter().enumerate() {
+                    let is_selected = matches.len() + offset == cursor;
+                    let icon: Element<'_, Message> =
+                        match crate::modules::registry::command_icon(item.kind.icon_command()) {
+                            Some(bytes) => crate::ui::icons::semantic(bytes, 14.0),
+                            None => Space::new().width(ICON_SLOT).into(),
+                        };
+                    let mut label = row![icon].spacing(ITEM_GAP).align_y(iced::Center);
+                    if let Some(color) = &item.color {
+                        label = label.push(suggestion_swatch(color));
+                    }
+                    label = label
+                        .push(text(item.name.clone()).size(ui_text::UI))
+                        .push(suggestion_summary(item.kind.label(), is_selected));
+                    let row = button(label)
+                        .on_press(Message::ContentSuggestionPick(item.clone()))
+                        .width(Length::Fill)
+                        .padding(ROW_PAD)
+                        .style(move |theme: &Theme, status| {
+                            suggestion_row_style(theme, status, is_selected)
                         });
                     col = col.push(row);
                 }
@@ -1435,7 +1496,6 @@ impl CommandLine {
         );
         let input_row = row![
             move_grip,
-            prompt,
             literal_btn,
             input_with_history,
             enter_btn,
@@ -1674,6 +1734,104 @@ pub fn ranked_matches(
     matches
 }
 
+/// A layer colour's square in a suggestion row.
+fn suggestion_swatch<'a>(color: &document::types::Color) -> Element<'a, Message> {
+    let swatch_color = crate::ui::window::layers::iced_color_from_acad(color);
+    container(text(""))
+        .style(move |theme: &Theme| container::Style {
+            background: Some(Background::Color(swatch_color)),
+            border: Border {
+                color: crate::ui::style::chrome::border(theme),
+                width: km::line(),
+                radius: 1.0.into(),
+            },
+            ..Default::default()
+        })
+        .width(SWATCH)
+        .height(SWATCH)
+        .into()
+}
+
+/// The dimmed text after a suggestion's name: a command's summary, or the
+/// kind of a drawing name.
+fn suggestion_summary<'a>(
+    summary: impl iced::widget::text::IntoFragment<'a>,
+    is_selected: bool,
+) -> Element<'a, Message> {
+    text(summary)
+        .size(ui_text::UI)
+        .width(Length::Fill)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .style(move |theme: &Theme| {
+            let base = if is_selected {
+                crate::ui::style::chrome::strong(theme)
+            } else {
+                crate::ui::style::chrome::text(theme)
+            };
+            iced::widget::text::Style {
+                color: Some(Color { a: 0.7, ..base }),
+            }
+        })
+        .into()
+}
+
+/// A suggestion row: lit when highlighted, a hover colour under the pointer.
+fn suggestion_row_style(theme: &Theme, status: button::Status, is_selected: bool) -> button::Style {
+    let pair = if is_selected {
+        iced::theme::palette::Pair::new(
+            crate::ui::style::chrome::lit(theme),
+            crate::ui::style::chrome::strong(theme),
+        )
+    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        iced::theme::palette::Pair::new(
+            crate::ui::style::chrome::hover(theme),
+            crate::ui::style::chrome::strong(theme),
+        )
+    } else {
+        iced::theme::palette::Pair::new(
+            crate::ui::style::chrome::surface(theme),
+            crate::ui::style::chrome::text(theme),
+        )
+    };
+    button::Style {
+        background: Some(Background::Color(pair.color)),
+        text_color: pair.text,
+        border: Border::default(),
+        ..Default::default()
+    }
+}
+
+/// The drawing names that contain `needle`, ignoring case, for the
+/// suggestion popup: names that start with it first, then by kind (layers,
+/// blocks, hatch patterns, views, text, dimension and visual styles) and name; at most [`CONTENT_LIMIT`]. An
+/// AutoLISP line (`(`...) finds none.
+pub fn ranked_content<'a>(
+    needle: &str,
+    names: impl IntoIterator<Item = (ContentKind, &'a str, Option<document::types::Color>)>,
+) -> Vec<ContentMatch> {
+    let needle = needle.trim().to_uppercase();
+    if needle.is_empty() || needle.starts_with('(') {
+        return Vec::new();
+    }
+    let mut found: Vec<(bool, ContentKind, String, ContentMatch)> = names
+        .into_iter()
+        .filter_map(|(kind, name, color)| {
+            let upper = name.to_uppercase();
+            upper.contains(&needle).then(|| {
+                let item = ContentMatch {
+                    kind,
+                    name: name.to_string(),
+                    color,
+                };
+                (!upper.starts_with(&needle), kind, upper, item)
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    found.truncate(CONTENT_LIMIT);
+    found.into_iter().map(|(_, _, _, item)| item).collect()
+}
+
 /// Flat button style for the history dropdown's Copy / Clear strip: a subtle
 /// filled pill that brightens on hover.
 fn header_btn_style(theme: &Theme, status: button::Status) -> button::Style {
@@ -1876,6 +2034,74 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn long_suggestion_descriptions_wrap_inside_the_command_bar() {
+        use iced::widget::{container, text_editor};
+        use iced_test::simulator::Simulator;
+
+        let mut line = CommandLine::new();
+        line.clear_history();
+        line.command_aliases.clear();
+        let history = text_editor::Content::new();
+
+        for (command, width, must_wrap) in [
+            ("IMPORT", 340.0, true),
+            ("IMPORT", 720.0, false),
+            ("PASTESPEC", 720.0, true),
+        ] {
+            line.input = command.into();
+            let summary = crate::command::command_summary(command).unwrap();
+            let view =
+                container(line.view(true, false, &history, 600.0, false, false, false, false))
+                    .width(width);
+            let mut ui = Simulator::with_size(iced::Settings::default(), (900.0, 300.0), view);
+            let name_bounds = ui.find(command).expect("the command name").bounds();
+            let text_bounds = ui.find(summary).expect("the command description").bounds();
+            let wraps = text_bounds.height > name_bounds.height * 1.5;
+            assert!(!must_wrap || wraps, "{command} should wrap at {width}px");
+            if command == "IMPORT" {
+                let following = ui.find("IMPORTOBJ").expect("the next suggestion").bounds();
+                assert!(following.y >= text_bounds.y + text_bounds.height);
+            }
+            let folder = tempfile::tempdir().unwrap();
+            ui.snapshot(&iced::Theme::Dark)
+                .unwrap()
+                .matches_image(folder.path().join("autocomplete.png"))
+                .unwrap();
+            let png = std::fs::read_dir(folder.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let pixels = image::open(png).unwrap().to_rgba8();
+            let scale = pixels.width() as f32 / 900.0;
+            let outside = (width * scale).ceil() as u32 + 2;
+            let top = (text_bounds.y * scale).floor() as u32;
+            let bottom = ((text_bounds.y + text_bounds.height) * scale).ceil() as u32;
+            for y in top..bottom {
+                let background = pixels.get_pixel(pixels.width() - 1, y);
+                assert!(
+                    (outside..pixels.width()).all(|x| pixels.get_pixel(x, y) == background),
+                    "{command} description painted past the {width}px command bar"
+                );
+            }
+            if wraps {
+                let text_left = (text_bounds.x * scale).ceil() as u32;
+                let text_right = ((text_bounds.x + text_bounds.width) * scale).floor() as u32;
+                let last_line = bottom - (name_bounds.height * scale).round() as u32;
+                assert!(
+                    (last_line..bottom).any(|y| {
+                        let background = pixels.get_pixel(text_left - 3, y);
+                        (text_left..text_right).any(|x| pixels.get_pixel(x, y) != background)
+                    }),
+                    "{command} did not draw its last line"
+                );
+            }
+        }
+    }
+
     #[test]
     fn preselected_alias_target_is_returned_without_navigation() {
         // With the `LT` → `LINETYPE` alias, the forced top entry is `LINETYPE`
@@ -2076,24 +2302,112 @@ mod tests {
         assert!(last.pinned);
         assert_eq!(last.text, "ⓘ Specify first point:");
     }
-}
 
-/// `Enter new value for NAME <current>:`, the one prompt every variable asks
-/// its value with, through one catalog entry so it is translated everywhere.
-pub fn value_prompt(name: &str, current: &dyn std::fmt::Display) -> String {
-    let current = current.to_string();
-    crate::tf!("Enter new value for {name} <{current}>:").into_owned()
-}
+    fn names(found: &[super::ContentMatch]) -> Vec<(super::ContentKind, &str)> {
+        found
+            .iter()
+            .map(|item| (item.kind, item.name.as_str()))
+            .collect()
+    }
 
-/// [`value_prompt`] for a name-valued variable that `.` clears.
-pub fn value_prompt_or_none(name: &str, current: &dyn std::fmt::Display) -> String {
-    let current = current.to_string();
-    crate::tf!("Enter new value for {name}, or . for none <\"{current}\">:").into_owned()
-}
+    #[test]
+    fn drawing_names_that_start_with_the_text_rank_first_then_by_kind() {
+        use super::ContentKind::{Block, HatchPattern, Layer, View};
+        let found = super::ranked_content(
+            "door",
+            [
+                (View, "Front door", None),
+                (Block, "DOOR-36", None),
+                (Layer, "A-DOOR", None),
+                (Layer, "Doors", None),
+                (HatchPattern, "ANSI31", None),
+            ],
+        );
+        assert_eq!(
+            names(&found),
+            [
+                (Layer, "Doors"),
+                (Block, "DOOR-36"),
+                (Layer, "A-DOOR"),
+                (View, "Front door"),
+            ]
+        );
+    }
 
-/// [`value_prompt`] for a variable with no value to offer.
-pub fn value_prompt_bare(name: &str) -> String {
-    crate::tf!("Enter new value for {name}:").into_owned()
+    #[test]
+    fn at_most_four_drawing_names_and_none_for_lisp_or_no_text() {
+        use super::ContentKind::Layer;
+        let many = ["A1", "A2", "A3", "A4", "A5"].map(|name| (Layer, name, None));
+        assert_eq!(super::ranked_content("a", many).len(), 4);
+        assert!(super::ranked_content("(a", many).is_empty());
+        assert!(super::ranked_content("  ", many).is_empty());
+    }
+
+    fn line_with_content(input: &str) -> CommandLine {
+        let mut line = CommandLine::new();
+        line.clear_history();
+        line.command_aliases = FxHashMap::default();
+        line.input = input.to_string();
+        let found =
+            super::ranked_content(input, [(super::ContentKind::Layer, "LTGRAY walls", None)]);
+        line.set_content_matches(input, found);
+        line
+    }
+
+    #[test]
+    fn the_highlight_moves_from_the_commands_onto_the_drawing_names() {
+        // `LTGRAY` is no command, so the layer is the only row: Enter takes it.
+        let line = line_with_content("LTGRAY");
+        assert_eq!(line.selected_suggestion(), None);
+        assert_eq!(
+            line.selected_content().map(|item| item.name),
+            Some("LTGRAY walls".to_string())
+        );
+
+        // `LT` matches commands: the first command keeps the highlight, and
+        // the arrow keys reach the layer after the last command and wrap.
+        let mut line = line_with_content("LT");
+        let commands = line.autocomplete_matches().len();
+        assert!(commands > 0);
+        assert!(line.selected_content().is_none());
+        assert!(line.selected_suggestion().is_some());
+        for _ in 0..commands {
+            line.autocomplete_next();
+        }
+        assert_eq!(line.selected_suggestion(), None);
+        assert!(line.selected_content().is_some());
+        line.autocomplete_next();
+        assert_eq!(line.autocomplete_cursor, Some(0));
+        line.autocomplete_prev();
+        assert!(line.selected_content().is_some());
+    }
+
+    #[test]
+    fn each_kind_of_drawing_name_has_the_icon_of_its_command() {
+        use super::ContentKind::*;
+        for kind in [
+            Layer,
+            Block,
+            HatchPattern,
+            View,
+            TextStyle,
+            DimStyle,
+            VisualStyle,
+        ] {
+            assert!(
+                crate::modules::registry::command_icon(kind.icon_command()).is_some(),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drawing_names_found_for_other_text_are_not_shown() {
+        let mut line = line_with_content("LTGRAY");
+        line.input = "LTGRAYX".to_string();
+        assert!(line.content_rows().is_empty());
+        assert!(line.selected_content().is_none());
+    }
 }
 
 #[cfg(test)]

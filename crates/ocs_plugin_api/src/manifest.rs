@@ -208,7 +208,23 @@
 /// `HostRequest::GetInputKind`, `HostResponse::InputKind`, and
 /// `InteractiveEvent::TextInput`) for command-line text prompts; plugins on
 /// v3–v27 remain supported unchanged.
-pub const API_VERSION: u32 = 28;
+/// v29 appends `PluginRequest::PanelSurfacePublish`: a plugin publishes a
+/// bounded `PanelScene` (`PanelSurface::Scene`) for a panel it registered and
+/// gets the stored revision or a typed `SurfaceReject` back.
+/// v30 appends `ModuleEvent::PluginFolderDialog`: a ribbon tool asks the host
+/// for a native folder picker and gets `"<command> <folder>"` dispatched back.
+/// A v29 host cannot decode the event, so a plugin that sends it declares v30.
+/// v31 appends `BuiltinPlugin::ribbon_tabs`: more ribbon tabs per plugin,
+/// contextual ones shown while the selection matches their XDATA rule, with
+/// the `HostRequest::GetRibbonTabs` / `HostResponse::RibbonTabs` pair. Older
+/// runners cannot decode it, so the host asks only plugins declaring v31.
+/// v32 appends `DialogControl::FolderPicker`: a path field whose Browse
+/// button opens the system's folder dialog, in dialogs and dock panels. A v31
+/// host cannot decode it, so a plugin that sends it declares v32.
+/// v33 appends `DialogControl::Date`: a text field with a calendar button
+/// that writes the picked day in the plugin's format, in dialogs and dock
+/// panels. A v32 host cannot decode it, so a plugin that sends it declares v33.
+pub const API_VERSION: u32 = 33;
 
 /// Oldest plugin API major the current host still loads. This keeps previously
 /// compiled cdylibs usable as long as their vtable layout is a prefix of the
@@ -289,6 +305,7 @@ pub struct EntityClasses {
 #[cfg(test)]
 mod tests {
     use crate::test_lock::ENV_LOCK;
+    use serial_test::serial;
 
     use super::*;
 
@@ -316,6 +333,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn effective_max_defaults_to_api_version() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var(MAX_API_VERSION_ENV);
@@ -323,6 +341,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn effective_max_can_disable_v4() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var(MAX_API_VERSION_ENV, "3");
@@ -334,6 +353,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn effective_max_below_minimum_is_v3_only_mode() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var(MAX_API_VERSION_ENV, "2");
@@ -345,6 +365,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn effective_max_clamps_to_supported_range() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var(MAX_API_VERSION_ENV, "99");
@@ -355,6 +376,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn host_accepts_supported_range() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var(MAX_API_VERSION_ENV);

@@ -1010,60 +1010,7 @@ impl Scene {
     /// (LwPolyline / heavy 2D polyline) get one from the writer, so they need
     /// no fix-up here. Shared with the clipboard paste path. (#129)
     pub(crate) fn reset_clone_subhandles(doc: &mut document::Document, entity: &mut EntityType) {
-        match entity {
-            EntityType::Table(table) => {
-                // A table exclusively owns its anonymous picture block. The
-                // codec also resolves by name, so detach both references.
-                // A table drawn from its cells (no handle, the name kept)
-                // keeps the name as that mark: the scene gives the copy a
-                // block of its own and goes on drawing it from its cells.
-                let from_cells =
-                    table.block_record_handle.is_none() && !table.block_name.is_empty();
-                table.block_record_handle = None;
-                if !from_cells {
-                    table.block_name.clear();
-                }
-            }
-            EntityType::Insert(ins) => {
-                for att in ins.attributes.iter_mut() {
-                    att.common.handle = doc.allocate_handle();
-                    att.common.xdictionary_handle = None;
-                    // The text of a multiline attribute is an object of its
-                    // own inside the reference, so the copy needs a fresh
-                    // handle for it and its new attribute as owner.
-                    let owner = att.common.handle;
-                    if let Some(model) = &mut att.embedded_mtext {
-                        model.common.handle = doc.allocate_handle();
-                        model.common.owner_handle = owner;
-                    }
-                }
-                if ins.seqend_handle.is_some() {
-                    ins.seqend_handle = Some(doc.allocate_handle());
-                }
-            }
-            EntityType::Polyline3D(p) => {
-                for v in p.vertices.iter_mut() {
-                    v.handle = doc.allocate_handle();
-                }
-            }
-            EntityType::PolyfaceMesh(m) => {
-                for v in m.vertices.iter_mut() {
-                    v.common.handle = doc.allocate_handle();
-                }
-                for f in m.faces.iter_mut() {
-                    f.common.handle = doc.allocate_handle();
-                }
-                if m.seqend_handle.is_some() {
-                    m.seqend_handle = Some(doc.allocate_handle());
-                }
-            }
-            EntityType::PolygonMesh(m) => {
-                for v in m.vertices.iter_mut() {
-                    v.common.handle = doc.allocate_handle();
-                }
-            }
-            _ => {}
-        }
+        crate::entities::doc_edit::reset_clone_subhandles(doc, entity);
     }
 
     /// Give each block-member copy (and each inline ATTRIB of a copied INSERT)
@@ -1268,6 +1215,10 @@ impl Scene {
         // own pass fills its preallocated handle.
         let mut order: Vec<Handle> = Vec::new();
         let mut index = rustc_hash::FxHashMap::default();
+        // A dimension's DIMASSOC names the source dimension and its
+        // geometry: the copy gets its own from `copy_dimension_associations`
+        // (or none), so the source's is neither cloned nor listed.
+        let mut dimension_associations = rustc_hash::FxHashSet::default();
         let mut stack = vec![src_root];
         while let Some(h) = stack.pop() {
             if index.contains_key(&h) {
@@ -1282,6 +1233,19 @@ impl Scene {
                 }
                 continue;
             };
+            if h != src_root
+                && matches!(
+                    obj,
+                    document::objects::ObjectType::Associative(object)
+                        if matches!(
+                            object.data,
+                            document::objects::AssociativeData::DimensionAssociation(_)
+                        )
+                )
+            {
+                dimension_associations.insert(h);
+                continue;
+            }
             index.insert(h, order.len());
             order.push(h);
             match obj {
@@ -1349,6 +1313,8 @@ impl Scene {
                 document::objects::ObjectType::Dictionary(d) => {
                     d.handle = new_h;
                     d.owner = rewrite(d.owner);
+                    d.entries
+                        .retain(|(_, child)| !dimension_associations.contains(child));
                     for (_, child) in &mut d.entries {
                         *child = rewrite(*child);
                     }
@@ -1427,9 +1393,20 @@ impl Scene {
             }
             clones.push((new_h, obj));
         }
+        // A cloned FIELD joins the field index and the FIELDLIST too, or the
+        // copy's field is never evaluated (D3657).
+        let mut fields = Vec::new();
         for (new_h, obj) in clones {
-            doc.objects.insert(new_h, obj);
             created.push(new_h);
+            match obj {
+                document::objects::ObjectType::Field(f) => fields.push(f),
+                obj => {
+                    doc.objects.insert(new_h, obj);
+                }
+            }
+        }
+        if !fields.is_empty() {
+            doc.register_fields(fields);
         }
         doc.block_representations.extend(representations);
         Some(remap[&src_root])
@@ -1628,6 +1605,21 @@ impl Scene {
             .map(|(h, _, _, root)| (*h, *root))
             .collect::<Vec<_>>();
         let (cross, owner_of) = self.prepare_xdict_copies(&roots);
+        // A copied field joins the FIELDLIST; undo puts the list back.
+        if self.is_recording_undo() && roots.iter().any(|(_, root)| root.is_some()) {
+            let lists: Vec<(Handle, document::objects::ObjectType)> = self
+                .document
+                .objects
+                .iter()
+                .filter(|(_, object)| {
+                    matches!(object, document::objects::ObjectType::FieldList(_))
+                })
+                .map(|(handle, object)| (*handle, object.clone()))
+                .collect();
+            for (handle, before) in lists {
+                self.record_undo_object_before(handle, Some(before));
+            }
+        }
         let mut created_objects = Vec::new();
         for (src_handle, mut entity, annotation_scales, src_xdict) in clones {
             let source_attributes = match &entity {
@@ -2403,7 +2395,7 @@ impl Scene {
                     let body =
                         sweep_model::extruded_surface(&entity, direction.to_array(), *taper)?;
                     let EntityType::Surface(fresh) =
-                        crate::modules::insert::solid3d_cmds::empty_extruded_surface(
+                        crate::scene::model::sweep_model::empty_extruded_surface(
                             direction, *taper,
                         )
                     else {
@@ -2431,7 +2423,7 @@ impl Scene {
                         *start_angle,
                     )?;
                     let EntityType::Surface(fresh) =
-                        crate::modules::insert::solid3d_cmds::empty_revolved_surface(
+                        crate::scene::model::sweep_model::empty_revolved_surface(
                             &entity,
                             start,
                             end,
@@ -2659,10 +2651,10 @@ impl Scene {
             let document::entities::SurfaceData::Swept { options, .. } = &value.surface_data else {
                 continue;
             };
-            let linked = crate::command::SweepOptions {
+            let linked = crate::scene::model::sweep_model::SweepOptions {
                 align: options.sweep_alignment_flags == 1,
                 bank: options.bank,
-                ..crate::command::SweepOptions::default()
+                ..crate::scene::model::sweep_model::SweepOptions::default()
             };
             crate::scene::model::sweep_model::link_sweep_sources(
                 &mut self.document,

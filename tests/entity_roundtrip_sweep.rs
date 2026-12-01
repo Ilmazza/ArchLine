@@ -21,12 +21,15 @@ const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
     ("dxf", "polyline2d", "(type)"),
     ("dxf", "dim_radius", "base.definition_point"),
     ("dwg", "dim_radius", "base.definition_point"),
-    ("dxf", "dim_diameter", "leader_length"),
     ("dwg", "spline", "control_points"),
     ("dwg", "leader", "text_height"),
     ("dxf", "tolerance", "text_height"),
     ("dwg", "tolerance", "text_height"),
     ("dwg", "attribute_definition", "alignment_point"),
+    // The old polyline record is read back as a 3D polyline, with the same
+    // vertices.
+    ("dxf", "polyline", "(type)"),
+    ("dwg", "polyline", "(type)"),
 ];
 
 fn roundtrip(doc: &Document, ext: &str) -> Result<Document, String> {

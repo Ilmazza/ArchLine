@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::manifest::{EntityClasses, PluginManifest};
-use crate::ribbon::CadModule;
+use crate::ribbon::{CadModule, RibbonTab};
 
 // Re-export the document crate and the types that appear in the HostApi trait
 // so out-of-tree plugins can use them without adding their own document
@@ -34,6 +34,7 @@ pub use document::xdata::{ExtendedDataRecord, XDataValue};
 pub use document::{Document, EntityType, Handle};
 
 use crate::ipc::protocol::{PluginRequest, PluginResponse};
+use crate::scene::{PanelScene, PanelSurface, SceneRevision, SurfaceReject, SurfaceRejectCode};
 
 /// Thread-safe handle that can issue host requests from plugin worker threads.
 /// Out-of-process V4 plugins implement this; in-process hosts may return `None`.
@@ -572,6 +573,21 @@ pub enum HostNotification {
         snapshot: Option<DocumentDeltaSnapshot>,
         full_refresh_required: bool,
     },
+    /// A semantic panel-surface event (api v29): what the user did to
+    /// which element of `panel_id`, with the surface's monotonic event
+    /// `sequence` as the explicit event identity — identical-looking
+    /// activations are DISTINCT events, and equality is not identity.
+    /// Best-effort by contract: never acknowledged by re-publishing
+    /// values; drag moves may be coalesced (positions are absolute), but
+    /// `DragSettled` and `DragCancelled` are authoritative and never
+    /// dropped. Only routed to plugins whose manifest declares v29 — a
+    /// v28 runner cannot decode tag 16
+    /// (`notification_api_version` gate). Discriminant 16.
+    PanelSurfaceEvent {
+        panel_id: String,
+        sequence: u64,
+        event: crate::scene::SurfaceEvent,
+    },
     /// Fallback for notification variants added in future minor revisions.
     /// Carries the raw bincode payload so an older peer can ignore it without
     /// failing deserialization.
@@ -690,11 +706,14 @@ impl Serialize for HostNotification {
                 bincode::serialize_into(&mut bytes, pick_point)
                     .map_err(serde::ser::Error::custom)?;
             }
-            HostNotification::SelectionChangedDigest { tab_id, revision, count } => {
+            HostNotification::SelectionChangedDigest {
+                tab_id,
+                revision,
+                count,
+            } => {
                 bytes.push(14);
                 bincode::serialize_into(&mut bytes, tab_id).map_err(serde::ser::Error::custom)?;
-                bincode::serialize_into(&mut bytes, revision)
-                    .map_err(serde::ser::Error::custom)?;
+                bincode::serialize_into(&mut bytes, revision).map_err(serde::ser::Error::custom)?;
                 bincode::serialize_into(&mut bytes, count).map_err(serde::ser::Error::custom)?;
             }
             HostNotification::DocumentChangedDelta {
@@ -717,6 +736,16 @@ impl Serialize for HostNotification {
                 bincode::serialize_into(&mut bytes, snapshot).map_err(serde::ser::Error::custom)?;
                 bincode::serialize_into(&mut bytes, full_refresh_required)
                     .map_err(serde::ser::Error::custom)?;
+            }
+            HostNotification::PanelSurfaceEvent {
+                panel_id,
+                sequence,
+                event,
+            } => {
+                bytes.push(16);
+                bincode::serialize_into(&mut bytes, panel_id).map_err(serde::ser::Error::custom)?;
+                bincode::serialize_into(&mut bytes, sequence).map_err(serde::ser::Error::custom)?;
+                bincode::serialize_into(&mut bytes, event).map_err(serde::ser::Error::custom)?;
             }
             HostNotification::Unknown(raw) => bytes.extend_from_slice(raw),
         }
@@ -816,9 +845,13 @@ impl<'de> Deserialize<'de> for HostNotification {
                 })
             }
             14 => bincode::deserialize(rest)
-                .map(|(tab_id, revision, count)| {
-                    HostNotification::SelectionChangedDigest { tab_id, revision, count }
-                })
+                .map(
+                    |(tab_id, revision, count)| HostNotification::SelectionChangedDigest {
+                        tab_id,
+                        revision,
+                        count,
+                    },
+                )
                 .map_err(serde::de::Error::custom),
             15 => bincode::deserialize(rest)
                 .map(
@@ -842,6 +875,15 @@ impl<'de> Deserialize<'de> for HostNotification {
                             snapshot,
                             full_refresh_required,
                         }
+                    },
+                )
+                .map_err(serde::de::Error::custom),
+            16 => bincode::deserialize(rest)
+                .map(
+                    |(panel_id, sequence, event)| HostNotification::PanelSurfaceEvent {
+                        panel_id,
+                        sequence,
+                        event,
                     },
                 )
                 .map_err(serde::de::Error::custom),
@@ -1105,6 +1147,17 @@ pub trait BuiltinPlugin: Send + Sync {
         _arguments: &str,
     ) -> Result<String, String> {
         Err(format!("unknown tool '{name}'"))
+    }
+
+    /// More ribbon tabs beside [`Self::ribbon`] (API v31). A tab with
+    /// [`RibbonTab::contextual`] set is shown only while the selection holds
+    /// an entity its rule matches, the way a corridor or alignment gets its
+    /// own tab while it is selected.
+    ///
+    /// The runner only calls this for plugins whose exported
+    /// `ocs_plugin_api_version` symbol reports API major 31 or newer.
+    fn ribbon_tabs(&self) -> Vec<RibbonTab> {
+        Vec::new()
     }
 }
 
@@ -1569,8 +1622,8 @@ macro_rules! export_plugin {
         }
 
         #[no_mangle]
-        pub extern "C" fn ocs_plugin_register(
-        ) -> *mut ::std::boxed::Box<dyn $crate::host::BuiltinPlugin> {
+        pub extern "C" fn ocs_plugin_register()
+        -> *mut ::std::boxed::Box<dyn $crate::host::BuiltinPlugin> {
             // The constructor runs across a C ABI boundary; a panic unwinding
             // past it is undefined behavior. Contain it and report failure as a
             // null pointer, which the host loader treats as "registration
@@ -1658,7 +1711,7 @@ pub trait HostApi {
     /// `{"layer":"*-OPENBARE_RUIMTE_*","type":"Mesh","xdata_app":"OPENINFRA",
     /// "bounds":[x0,y0,x1,y1],"offset":0,"limit":500}`: `layer` takes `*` and
     /// `?`, `where` filters properties by JSON Pointer, and `limit` is at
-    /// most 10000. One message carries at most 64 MiB either way, so batch
+    /// most 10000. One message carries at most 1 GiB either way, so batch
     /// writes and size pages to stay under it.
     fn query_entities(&mut self, query: &str) -> Result<EntityPage, String> {
         let _ = query;
@@ -2389,6 +2442,178 @@ pub trait HostApi {
     fn remove_geo_location(&mut self) -> Result<bool, String> {
         Err("Geographic location writes are not supported by this host".to_owned())
     }
+
+    /// Publish or replace a panel's scene (API v29). A host without surface
+    /// support refuses: `InvalidSurface` for an invalid scene, otherwise
+    /// `Unattached`.
+    fn panel_surface_publish(
+        &mut self,
+        _panel_id: &str,
+        scene: PanelScene,
+    ) -> Result<SceneRevision, SurfaceReject> {
+        Err(surface_reject_default_scene(&scene))
+    }
+
+    /// [`Self::panel_surface_publish`] for the transport's authenticated
+    /// `plugin_id`.
+    fn panel_surface_publish_for_plugin(
+        &mut self,
+        _plugin_id: &str,
+        panel_id: &str,
+        scene: PanelScene,
+    ) -> Result<SceneRevision, SurfaceReject> {
+        self.panel_surface_publish(panel_id, scene)
+    }
+
+    /// Publish (or replace) a panel's WIDGET surface (API v29, additive):
+    /// the semantic tree/list the host renders with native widgets.
+    /// Independent revision space (finding F1). The default is the
+    /// transport-era stub (Unattached; nothing stored); surface-aware
+    /// hosts override [`HostApi::panel_widget_publish_for_plugin`].
+    fn panel_widget_publish(
+        &mut self,
+        _panel_id: &str,
+        _surface: crate::widget::WidgetSurface,
+    ) -> Result<crate::widget::WidgetRevision, crate::widget::WidgetReject> {
+        Err(crate::widget::WidgetReject {
+            code: crate::widget::WidgetRejectCode::Unattached,
+            current_revision: None,
+        })
+    }
+
+    /// [`Self::panel_widget_publish`] for the transport's authenticated
+    /// `plugin_id`.
+    fn panel_widget_publish_for_plugin(
+        &mut self,
+        _plugin_id: &str,
+        panel_id: &str,
+        surface: crate::widget::WidgetSurface,
+    ) -> Result<crate::widget::WidgetRevision, crate::widget::WidgetReject> {
+        self.panel_widget_publish(panel_id, surface)
+    }
+
+    /// Patch a panel's stored scene atomically (API v29, additive): the
+    /// bounded, revision-checked op list applies all-or-nothing against
+    /// the stored head; a stale base or any op failure refuses with the
+    /// typed rejection and zero mutation. The default is the
+    /// transport-era stub (same as publishing): `Unattached` for
+    /// structurally sound frames, nothing stored. Surface-aware hosts
+    /// override [`HostApi::panel_surface_patch_for_plugin`].
+    fn panel_surface_patch(
+        &mut self,
+        _panel_id: &str,
+        _patch: crate::scene::ScenePatch,
+    ) -> Result<SceneRevision, SurfaceReject> {
+        Err(SurfaceReject {
+            code: SurfaceRejectCode::Unattached,
+            current_revision: None,
+        })
+    }
+
+    /// Patch from the host's authenticated transport identity. The
+    /// default keeps the direct-host behavior; surface-aware hosts
+    /// override it.
+    fn panel_surface_patch_for_plugin(
+        &mut self,
+        _plugin_id: &str,
+        panel_id: &str,
+        patch: crate::scene::ScenePatch,
+    ) -> Result<SceneRevision, SurfaceReject> {
+        self.panel_surface_patch(panel_id, patch)
+    }
+
+    /// Install a bounded widget page into the panel's widget surface
+    /// (API v29, additive): the lazy-expansion/paging primitive. The
+    /// default is the transport-era stub (Unattached; nothing stored).
+    /// Surface-aware hosts override
+    /// [`HostApi::panel_surface_page_for_plugin`].
+    fn panel_surface_page(
+        &mut self,
+        _panel_id: &str,
+        _page: crate::widget::WidgetPage,
+    ) -> Result<crate::widget::WidgetRevision, crate::widget::WidgetReject> {
+        Err(crate::widget::WidgetReject {
+            code: crate::widget::WidgetRejectCode::Unattached,
+            current_revision: None,
+        })
+    }
+
+    /// Install from the host's authenticated transport identity. The
+    /// default keeps the direct-host behavior; surface-aware hosts
+    /// override it.
+    fn panel_surface_page_for_plugin(
+        &mut self,
+        _plugin_id: &str,
+        panel_id: &str,
+        page: crate::widget::WidgetPage,
+    ) -> Result<crate::widget::WidgetRevision, crate::widget::WidgetReject> {
+        self.panel_surface_page(panel_id, page)
+    }
+
+    /// Publish (or replace) a panel's TABLE surface (API v29, additive):
+    /// stable row keys, typed scalar cells. The default is the
+    /// transport-era stub (Unattached; nothing stored); surface-aware
+    /// hosts override [`HostApi::panel_table_publish_for_plugin`].
+    fn panel_table_publish(
+        &mut self,
+        _panel_id: &str,
+        _surface: crate::tables::TableSurface,
+    ) -> Result<crate::tables::TableRevision, crate::tables::TableReject> {
+        Err(crate::tables::TableReject {
+            code: crate::tables::TableRejectCode::Unattached,
+            current_revision: None,
+        })
+    }
+
+    /// [`Self::panel_table_publish`] for the transport's authenticated
+    /// `plugin_id`.
+    fn panel_table_publish_for_plugin(
+        &mut self,
+        _plugin_id: &str,
+        panel_id: &str,
+        surface: crate::tables::TableSurface,
+    ) -> Result<crate::tables::TableRevision, crate::tables::TableReject> {
+        self.panel_table_publish(panel_id, surface)
+    }
+
+    /// Patch a panel's stored TABLE atomically (API v29, additive):
+    /// cell/row ops apply all-or-nothing against the stored head. The
+    /// default is the transport-era stub (Unattached; nothing stored).
+    fn panel_surface_table_patch(
+        &mut self,
+        _panel_id: &str,
+        _patch: crate::tables::TablePatch,
+    ) -> Result<crate::tables::TableRevision, crate::tables::TableReject> {
+        Err(crate::tables::TableReject {
+            code: crate::tables::TableRejectCode::Unattached,
+            current_revision: None,
+        })
+    }
+
+    /// [`Self::panel_surface_table_patch`] for the transport's
+    /// authenticated `plugin_id`.
+    fn panel_surface_table_patch_for_plugin(
+        &mut self,
+        _plugin_id: &str,
+        panel_id: &str,
+        patch: crate::tables::TablePatch,
+    ) -> Result<crate::tables::TableRevision, crate::tables::TableReject> {
+        self.panel_surface_table_patch(panel_id, patch)
+    }
+}
+
+/// The answer of a host without surface support: `InvalidSurface` for an
+/// invalid scene, otherwise `Unattached`.
+pub(crate) fn surface_reject_default_scene(scene: &PanelScene) -> SurfaceReject {
+    let structural = scene.validate().is_ok();
+    SurfaceReject {
+        code: if structural {
+            SurfaceRejectCode::Unattached
+        } else {
+            SurfaceRejectCode::InvalidSurface
+        },
+        current_revision: None,
+    }
 }
 
 /// **Parametric-chain staging types (api 14, the v2 generic shapes).**
@@ -3067,7 +3292,7 @@ mod repl {
 }
 
 #[cfg(feature = "host")]
-pub use repl::{execute_code_guard, CommandSource, ExecutionResult};
+pub use repl::{CommandSource, ExecutionResult, execute_code_guard};
 
 #[cfg(all(test, feature = "host"))]
 mod tests {

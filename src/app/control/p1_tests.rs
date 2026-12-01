@@ -469,8 +469,7 @@ fn layout_lifecycle_is_case_insensitive_undoable_and_passive() {
     assert_eq!(app.tabs[i].scene.document, before_doc);
     assert_eq!(app.tabs[i].history.undo_stack.len(), before_undo);
     assert_eq!(app.tabs[i].edit_revision, before_revision);
-    let setup_before_activation =
-        app.automation_op(r#"{"op":"page_setup_get","layout":"PLAN"}"#);
+    let setup_before_activation = app.automation_op(r#"{"op":"page_setup_get","layout":"PLAN"}"#);
     let entities_before_activation = app.tabs[i].scene.document.entities().count();
     assert!(!app.tabs[i].dirty);
 
@@ -2927,7 +2926,7 @@ fn a_created_dimension_is_a_complete_record_across_a_save() {
     );
 
     // The document prepared the way a worker save prepares it before writing.
-    let document = app.tabs[i].scene.document_for_save();
+    let document = app.tabs[i].scene.document_for_save_with(crate::io::xref::strip_resolved_xref_content);
     let version = document.version;
     let prepared = crate::io::prepare_document_for_save(document, version);
     let bytes = document::DxfWriter::new(&prepared).write_to_vec().unwrap();
@@ -4296,9 +4295,114 @@ fn ifccad_undo_does_not_reissue_a_saved_linetype_handle() {
     cmd(&mut app, "-LINETYPE CREATE FIRST 1,-1");
     let first_id = saved_pattern_id(&app, "FIRST");
     assert_eq!(request(&mut app, json!({"op":"undo"}))["ok"], true);
-    assert!(app.tabs[tab].scene.document.line_types.get("FIRST").is_none());
+    assert!(app.tabs[tab]
+        .scene
+        .document
+        .line_types
+        .get("FIRST")
+        .is_none());
     cmd(&mut app, "-LINETYPE CREATE SECOND 2,-2");
     assert_ne!(saved_pattern_id(&app, "SECOND"), first_id);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn native_xref_host_source_edit_grip_undo_and_offline_save() {
+    use base64::Engine;
+    use document::{EntityType, Vector3};
+    let input = include_bytes!("../../../crates/ocs_save/tests/fixtures/xref.ifcx");
+    let original = document::ifccad::load_ifccad_bytes(input, Default::default())
+        .unwrap()
+        .into_document();
+    let (loaded, session) = ocs_save::read_ifccad_for_edit(input).unwrap();
+    let session = session.unwrap();
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let i = app.active_tab;
+    app.tabs[i].scene.document = loaded.document;
+    crate::io::normalize_block_origins(&mut app.tabs[i].scene.document);
+    app.tabs[i].ifccad_session = Some(session.clone());
+    let handle = app.tabs[i]
+        .scene
+        .document
+        .model_space_entities()
+        .find_map(|e| matches!(e, EntityType::Insert(_)).then_some(e.common().handle))
+        .unwrap();
+    for endpoint in [12., 13.] {
+        let mut source = document::Document::new();
+        source.header.insertion_units = 6;
+        source.header.model_space_insertion_base = Vector3::new(10., 20., 0.);
+        source.header.fingerprint_guid = "{E5B4A9AF-CF20-4FC9-A30F-FFB20FD987E1}".into();
+        source
+            .add_entity(EntityType::Line(document::entities::Line::from_coords(
+                10., 20., 0., endpoint, 20., 0.,
+            )))
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD
+            .encode(document::DwgWriter::write_to_vec(&source).unwrap());
+        let reply = control(
+            &mut app,
+            json!({"op":"xref_source_register","source_id":original.external_sources[0].id.0.to_string(),"file_name":"grondplan.dwg","data_base64":data}),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let doc = &app.tabs[i].scene.document;
+        let owner = doc.block_records.get("grondplan").unwrap().handle;
+        let line = doc
+            .entities()
+            .find_map(|e| match e {
+                EntityType::Line(l) if l.common.owner_handle == owner => Some(l),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(line.start, Vector3::ZERO);
+        assert_eq!(line.end, Vector3::new(endpoint - 10., 0., 0.));
+    }
+    let reply = control(
+        &mut app,
+        json!({"op":"grip_drag","handle":handle.to_string(),"grip_id":0,"point":[11000,5000,0]}),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    for op in ["undo", "redo"] {
+        let reply = control(&mut app, json!({"op":op}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    let prepared = app.tabs[i].scene.document_for_save_with(crate::io::xref::strip_resolved_xref_content);
+    let bytes = ocs_save::write_external_for_edit(
+        &prepared,
+        ocs_save::external_format("ifccad").unwrap(),
+        false,
+        Some(&session),
+    )
+    .unwrap();
+    let saved = document::ifccad::load_ifccad_bytes(&bytes, Default::default())
+        .unwrap()
+        .into_document();
+    assert_eq!(saved.external_sources, original.external_sources);
+    assert_eq!(saved.model.entities.len(), original.model.entities.len());
+    let native = saved
+        .model
+        .entities
+        .iter()
+        .filter_map(|e| e.as_native())
+        .find_map(|e| match &e.kind {
+            document::ifccad::IfccadEntityKind::Xref(x) => Some(x),
+            _ => None,
+        })
+        .unwrap();
+    for (actual, expected) in native
+        .transform
+        .placement
+        .origin
+        .iter()
+        .zip([11000., 5000., 0.])
+    {
+        assert!(
+            (actual - expected).abs() <= 0.001,
+            "grip placement {actual} vs {expected}"
+        );
+    }
+    assert_eq!(native.transform.scale, [500.; 3]);
+    assert!(saved.blocks.is_empty());
 }
 
 #[test]
@@ -4642,4 +4746,402 @@ fn ifccad_blocked_mline_survives_studio_edit_save_and_reopen() {
         let _ = std::fs::remove_file(path);
     }
     let _ = std::fs::remove_file(output.with_extension("bak"));
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn xref_placement_all_owners_refresh_graphics_grips_history_and_offline_save() {
+    use crate::scene::render_graph::{BlockRoot, BlockRootRole, RenderSceneGraph, SceneRoot};
+    use base64::Engine;
+    use document::{ifccad::*, EntityType, Vector3};
+    fn drawn(doc: &document::Document, owner: document::Handle) -> Vec<(Vector3, Vector3)> {
+        let depths = Default::default();
+        let graph = RenderSceneGraph::new(doc, None, None, true, &depths);
+        let mut points = vec![];
+        graph.walk_root(
+            SceneRoot::Block(BlockRoot {
+                record: owner,
+                role: if owner == doc.header.model_space_block_handle {
+                    BlockRootRole::ModelSpace
+                } else {
+                    BlockRootRole::PaperSpace
+                },
+            }),
+            |_, _| true,
+            |entity, context| {
+                if context
+                    .insert_path
+                    .iter()
+                    .any(|i| i.block_name.starts_with("grondplan"))
+                {
+                    if let EntityType::Line(l) = entity {
+                        points.push((
+                            context.transform.apply(l.start),
+                            context.transform.apply(l.end),
+                        ));
+                    }
+                }
+            },
+        );
+        points
+    }
+    let input = include_bytes!("../../../crates/ocs_save/tests/fixtures/xref-placement.ifcx");
+    let original = load_ifccad_bytes(input, Default::default())
+        .unwrap()
+        .into_document();
+    let (loaded, session) = ocs_save::read_ifccad_for_edit(input).unwrap();
+    let session = session.unwrap();
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let i = app.active_tab;
+    app.tabs[i].scene.document = loaded.document;
+    crate::io::normalize_block_origins(&mut app.tabs[i].scene.document);
+    app.tabs[i].ifccad_session = Some(session.clone());
+    let model = app.tabs[i].scene.document.header.model_space_block_handle;
+    let papers: Vec<_> = app.tabs[i]
+        .scene
+        .document
+        .block_records
+        .iter()
+        .filter(|b| b.is_paper_space())
+        .map(|b| b.handle)
+        .collect();
+    assert_eq!(papers.len(), 2);
+    let mut previous = None;
+    let mut last_source = String::new();
+    for endpoint in [12., 13.] {
+        let mut source = document::Document::new();
+        source.header.insertion_units = 6;
+        source.header.model_space_insertion_base = Vector3::new(10., 20., 0.);
+        source.header.fingerprint_guid = "{E5B4A9AF-CF20-4FC9-A30F-FFB20FD987E1}".into();
+        source
+            .add_entity(EntityType::Line(document::entities::Line::from_coords(
+                10., 20., 0., endpoint, 20., 0.,
+            )))
+            .unwrap();
+        let paper = source
+            .block_records
+            .iter()
+            .find(|b| b.is_paper_space())
+            .unwrap()
+            .handle;
+        let mut hidden = document::entities::Line::from_coords(9999., 9999., 0., 10000., 9999., 0.);
+        hidden.common.owner_handle = paper;
+        source.add_entity(EntityType::Line(hidden)).unwrap();
+        let data = base64::engine::general_purpose::STANDARD
+            .encode(document::DwgWriter::write_to_vec(&source).unwrap());
+        last_source = data.clone();
+        let reply = control(
+            &mut app,
+            json!({"op":"xref_source_register","source_id":"1","file_name":"Detail.dwg","data_base64":data}),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let doc = &app.tabs[i].scene.document;
+        let now = drawn(doc, model);
+        assert_eq!(now.len(), 3, "two local occurrences plus direct Model");
+        for p in &papers {
+            assert_eq!(drawn(doc, *p).len(), 1, "source Paper must not propagate");
+        }
+        let direct = now.iter().find(|(p, _)| (p.x - 10.).abs() < 1e-8).unwrap();
+        assert!(
+            (direct.0 - Vector3::new(10., 20., 30.)).length() < 1e-8,
+            "source base subtracted once: {direct:?}"
+        );
+        let want = Vector3::new(
+            10. + 2. * (endpoint - 10.) * 0.5f64.cos(),
+            20.,
+            30. - 2. * (endpoint - 10.) * 0.5f64.sin(),
+        );
+        assert!((direct.1 - want).length() < 1e-8, "{direct:?} != {want:?}");
+        if let Some(old) = previous {
+            assert_ne!(
+                now, old,
+                "refresh must change dependent occurrence graphics"
+            );
+        }
+        previous = Some(now);
+    }
+    let handles: Vec<_> = app.tabs[i]
+        .scene
+        .document
+        .entities()
+        .filter_map(|e| match e {
+            EntityType::Insert(x)
+                if (x.common.owner_handle == model
+                    && (x.block_name == "grondplan" || x.block_name == "LOCAL"))
+                    || papers.contains(&x.common.owner_handle) =>
+            {
+                Some(x.common.handle)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(handles.len(), 5);
+    for handle in handles {
+        let owner = app.tabs[i]
+            .scene
+            .document
+            .get_entity(handle)
+            .unwrap()
+            .common()
+            .owner_handle;
+        let layout = if owner == model {
+            "Model".into()
+        } else {
+            app.tabs[i]
+                .scene
+                .document
+                .block_records
+                .iter()
+                .find(|b| b.handle == owner)
+                .and_then(|b| app.tabs[i].scene.document.objects.get(&b.layout))
+                .and_then(|o| {
+                    if let document::objects::ObjectType::Layout(l) = o {
+                        Some(l.name.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap()
+        };
+        let reply = control(&mut app, json!({"op":"layout_activate","name":layout}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        // Headless tests have no real window to initialize the viewport dimensions.
+        app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1600., 800.);
+        let before = drawn(&app.tabs[i].scene.document, owner);
+        let bounds = |doc: &document::Document| {
+            crate::scene::convert::tess::entity_bounds_in(doc, doc.get_entity(handle).unwrap())
+        };
+        let before_bounds = bounds(&app.tabs[i].scene.document);
+        let reply = control(
+            &mut app,
+            json!({"op":"grip_drag","handle":handle.to_string(),"grip_id":0,"point":[15,20,30]}),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let moved = drawn(&app.tabs[i].scene.document, owner);
+        assert_ne!(before, moved);
+        let moved_bounds = bounds(&app.tabs[i].scene.document);
+        assert_ne!(
+            before_bounds, moved_bounds,
+            "occurrence bounds must move with grips"
+        );
+        let reply = control(&mut app, json!({"op":"undo"}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(drawn(&app.tabs[i].scene.document, owner), before);
+        assert_eq!(bounds(&app.tabs[i].scene.document), before_bounds);
+        let reply = control(&mut app, json!({"op":"redo"}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(drawn(&app.tabs[i].scene.document, owner), moved);
+        assert_eq!(bounds(&app.tabs[i].scene.document), moved_bounds);
+    }
+    let prepared = app.tabs[i].scene.document_for_save_with(crate::io::xref::strip_resolved_xref_content);
+    let bytes = ocs_save::write_external_for_edit(
+        &prepared,
+        ocs_save::external_format("ifccad").unwrap(),
+        false,
+        Some(&session),
+    )
+    .unwrap();
+    let saved = load_ifccad_bytes(&bytes, Default::default())
+        .unwrap()
+        .into_document();
+    assert_eq!(saved.external_sources, original.external_sources);
+    assert_eq!(saved.blocks.len(), original.blocks.len());
+    assert_eq!(saved.model.entities.len(), original.model.entities.len());
+    assert_eq!(saved.paper_layouts.len(), 2);
+    let expected_model = drawn(&app.tabs[i].scene.document, model);
+    let name = |doc: &document::Document, handle| {
+        let record = doc
+            .block_records
+            .iter()
+            .find(|b| b.handle == handle)
+            .unwrap();
+        let document::objects::ObjectType::Layout(layout) =
+            doc.objects.get(&record.layout).unwrap()
+        else {
+            panic!()
+        };
+        layout.name.clone()
+    };
+    let expected_paper: Vec<_> = papers
+        .iter()
+        .map(|p| {
+            (
+                name(&app.tabs[i].scene.document, *p),
+                drawn(&app.tabs[i].scene.document, *p),
+            )
+        })
+        .collect();
+    let (offline, next) = ocs_save::read_ifccad_for_edit(&bytes).unwrap();
+    let again = ocs_save::write_external_for_edit(
+        &offline.document,
+        ocs_save::external_format("ifccad").unwrap(),
+        false,
+        next.as_ref(),
+    )
+    .unwrap();
+    let read = load_ifccad_bytes(&again, Default::default()).unwrap();
+    assert_eq!(read.document().external_sources, saved.external_sources);
+
+    // Sources are absent on reopen. Binding again must reproduce edited graphics,
+    // including normalized local-block origins, rather than just source metadata.
+    let mut reopened = OpenCADStudio::new_for_test();
+    reopened.automation_op(r#"{"op":"new"}"#);
+    let j = reopened.active_tab;
+    reopened.tabs[j].scene.document = offline.document;
+    crate::io::normalize_block_origins(&mut reopened.tabs[j].scene.document);
+    reopened.tabs[j].ifccad_session = next;
+    let reply = control(
+        &mut reopened,
+        json!({"op":"xref_source_register","source_id":"1","file_name":"Detail.dwg","data_base64":last_source}),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    let doc = &reopened.tabs[j].scene.document;
+    let compare = |actual: Vec<(Vector3, Vector3)>, expected: &Vec<(Vector3, Vector3)>| {
+        assert_eq!(actual.len(), expected.len());
+        for ((a, b), (c, d)) in actual.iter().zip(expected) {
+            assert!(
+                (*a - *c).length() < 1e-9 && (*b - *d).length() < 1e-9,
+                "offline/rebound graphics differ: {actual:?} != {expected:?}"
+            );
+        }
+    };
+    compare(
+        drawn(doc, doc.header.model_space_block_handle),
+        &expected_model,
+    );
+    for owner in doc.block_records.iter().filter(|b| b.is_paper_space()) {
+        let key = name(doc, owner.handle);
+        let expected = &expected_paper.iter().find(|(n, _)| *n == key).unwrap().1;
+        compare(drawn(doc, owner.handle), expected);
+    }
+}
+
+#[test]
+fn read_only_blocks_wblock_node_graph_save_and_allows_plot() {
+    let mut app = OpenCADStudio::new_headless(true);
+    app.automation_op(r#"{"op":"new"}"#);
+    app.automation_op(r#"{"op":"run","cmd":"CIRCLE 5,5 3"}"#);
+    let handle = app.automation_op(r#"{"op":"query","type":"Circle","detail":"summary"}"#)
+        ["entities"][0]["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let wblock_out = std::env::temp_dir().join(format!("ocs_ro_wb_{}.dxf", std::process::id()));
+    let _ = std::fs::remove_file(&wblock_out);
+    let wb_escaped = wblock_out.to_string_lossy().replace('\\', "\\\\");
+    let wb_resp = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"wblock","request_id":"ro-wb","document_id":{{doc}},"path":"{wb_escaped}","handles":["{handle}"]}}"#
+        ),
+    );
+    assert_eq!(wb_resp["ok"], false, "{wb_resp}");
+    assert_eq!(wb_resp["code"], "read_only", "{wb_resp}");
+    assert!(!wblock_out.exists(), "wblock must not create files in read-only mode");
+
+    let ocg_out = std::env::temp_dir().join(format!("ocs_ro_ng_{}.ocg", std::process::id()));
+    let _ = std::fs::remove_file(&ocg_out);
+    let ocg_escaped = ocg_out.to_string_lossy().replace('\\', "\\\\");
+    let ng_resp = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"node_graph","request_id":"ro-ng","document_id":{{doc}},"action":"save","path":"{ocg_escaped}"}}"#
+        ),
+    );
+    assert_eq!(ng_resp["ok"], false, "{ng_resp}");
+    assert_eq!(ng_resp["code"], "read_only", "{ng_resp}");
+    assert!(!ocg_out.exists(), "node_graph save must not create .ocg in read-only mode");
+
+    // GUI and command-line write entry points are also blocked under --read-only.
+    let err_before = app.command_line.error_revision;
+    let _ = app.update(crate::app::Message::WblockSave("*".to_string()));
+    assert_ne!(app.command_line.error_revision, err_before);
+
+    let err_before = app.command_line.error_revision;
+    let _ = app.on_wblock_save_result_some("*".to_string(), wblock_out.clone());
+    assert_ne!(app.command_line.error_revision, err_before);
+    assert!(!wblock_out.exists());
+
+    let err_before = app.command_line.error_revision;
+    let _ = app.dispatch_command("WBLOCK");
+    assert_ne!(app.command_line.error_revision, err_before);
+    assert!(app.wblock.is_none());
+
+    let err_before = app.command_line.error_revision;
+    let _ = app.on_graph(crate::ui::node_graph::GraphMsg::Save);
+    assert_ne!(app.command_line.error_revision, err_before);
+
+    // Maintainer Decision #3: PDF/SVG plot exports remain allowed in --read-only.
+    let pdf_out = std::env::temp_dir().join(format!("ocs_ro_plot_{}.pdf", std::process::id()));
+    let _ = std::fs::remove_file(&pdf_out);
+    let pdf_escaped = pdf_out.to_string_lossy().replace('\\', "\\\\");
+    let plot_resp = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"plot","request_id":"ro-plot","document_id":{{doc}},"path":"{pdf_escaped}"}}"#
+        ),
+    );
+    assert_eq!(plot_resp["ok"], true, "{plot_resp}");
+    assert!(pdf_out.is_file());
+    let _ = std::fs::remove_file(&pdf_out);
+}
+
+#[test]
+fn wblock_requires_overwrite_when_destination_exists() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    app.automation_op(r#"{"op":"run","cmd":"CIRCLE 0,0 2"}"#);
+    let handle = app.automation_op(r#"{"op":"query","type":"Circle","detail":"summary"}"#)
+        ["entities"][0]["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let out = std::env::temp_dir().join(format!("ocs_wb_overwrite_{}.dxf", std::process::id()));
+    std::fs::write(&out, b"keep").unwrap();
+    let escaped = out.to_string_lossy().replace('\\', "\\\\");
+
+    let refused = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"wblock","request_id":"wb-ow-1","document_id":{{doc}},"path":"{escaped}","handles":["{handle}"]}}"#
+        ),
+    );
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["code"], "destination_exists", "{refused}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"keep");
+
+    let allowed = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"wblock","request_id":"wb-ow-2","document_id":{{doc}},"path":"{escaped}","overwrite":true,"handles":["{handle}"]}}"#
+        ),
+    );
+    assert_eq!(allowed["ok"], true, "{allowed}");
+    assert_ne!(std::fs::read(&out).unwrap(), b"keep");
+    let _ = std::fs::remove_file(&out);
+}
+
+#[test]
+fn legacy_automation_op_blocks_mutations_when_disabled() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    app.control.enabled = false;
+
+    for req_line in [
+        r#"{"op":"run","cmd":"CIRCLE 0,0 1"}"#,
+        r#"{"op":"new"}"#,
+        r#"{"op":"undo"}"#,
+        r#"{"op":"select","clear":true}"#,
+        r#"{"op":"text_replace","find":"a","replace":"b"}"#,
+    ] {
+        let resp = app.automation_op(req_line);
+        assert_eq!(resp["ok"], false, "{req_line}: {resp}");
+        assert_eq!(resp["code"], "disabled", "{req_line}: {resp}");
+    }
+
+    let read_resp = app.automation_op(r#"{"op":"layers"}"#);
+    assert_eq!(read_resp["ok"], true, "{read_resp}");
 }
