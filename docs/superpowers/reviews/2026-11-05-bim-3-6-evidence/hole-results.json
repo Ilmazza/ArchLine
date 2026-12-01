@@ -1,0 +1,37 @@
+{
+  "fixture": "zone 3.9..4.2 x 0..3; hole 3.99..4.11 x 0.99..1.91 contains entire door",
+  "expected_gross_volume": 2.1319199999999996,
+  "expected_door_deduction": 0,
+  "actual_zone_rows": [
+    {
+      "tipo": "demolizione",
+      "codice": "D1",
+      "descrizione": "Demolizione muro spessore 0,263",
+      "parti": "1,0000",
+      "lunghezza": "3,0000",
+      "larghezza": "0,2632",
+      "altezza": "2,7000",
+      "detrai": "no",
+      "quantita": "2,1319",
+      "um": "m\u00b3",
+      "stato_altezza": "ereditata",
+      "fonte": "zona 54",
+      "note": ""
+    },
+    {
+      "tipo": "detrazione demolizione",
+      "codice": "D1-P1",
+      "descrizione": "Detrazione vano P1 da D1",
+      "parti": "1,0000",
+      "lunghezza": "0,9000",
+      "larghezza": "0,1000",
+      "altezza": "2,1000",
+      "detrai": "s\u00ec",
+      "quantita": "0,1890",
+      "um": "m\u00b3",
+      "stato_altezza": "inserita",
+      "fonte": "zona 54; apertura 49",
+      "note": ""
+    }
+  ]
+}

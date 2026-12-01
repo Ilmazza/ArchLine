@@ -1,0 +1,115 @@
+{
+  "missing-height": {
+    "wall_rows": [
+      {
+        "tipo": "pareti locale di fatto",
+        "codice": "LF1-PA",
+        "descrizione": "Pareti del locale LF1 (fatto)",
+        "parti": "1,0000",
+        "lunghezza": "14,0000",
+        "larghezza": "",
+        "altezza": "2,7000",
+        "detrai": "no",
+        "quantita": "37,8000",
+        "um": "m\u00b2",
+        "stato_altezza": "ereditata",
+        "fonte": "locale LF1",
+        "note": ""
+      },
+      {
+        "tipo": "pareti locale di fatto",
+        "codice": "LF2-PA",
+        "descrizione": "Pareti del locale LF2 (fatto)",
+        "parti": "1,0000",
+        "lunghezza": "13,8000",
+        "larghezza": "",
+        "altezza": "2,7000",
+        "detrai": "no",
+        "quantita": "37,2600",
+        "um": "m\u00b2",
+        "stato_altezza": "ereditata",
+        "fonte": "locale LF2",
+        "note": ""
+      },
+      {
+        "tipo": "pareti locale di progetto",
+        "codice": "LP1-PA",
+        "descrizione": "Pareti del locale LP1 (progetto)",
+        "parti": "1,0000",
+        "lunghezza": "14,0000",
+        "larghezza": "",
+        "altezza": "2,7000",
+        "detrai": "no",
+        "quantita": "37,8000",
+        "um": "m\u00b2",
+        "stato_altezza": "ereditata",
+        "fonte": "locale LP1",
+        "note": ""
+      },
+      {
+        "tipo": "pareti locale di progetto",
+        "codice": "LP2-PA",
+        "descrizione": "Pareti del locale LP2 (progetto)",
+        "parti": "1,0000",
+        "lunghezza": "13,8000",
+        "larghezza": "",
+        "altezza": "2,7000",
+        "detrai": "no",
+        "quantita": "37,2600",
+        "um": "m\u00b2",
+        "stato_altezza": "ereditata",
+        "fonte": "locale LP2",
+        "note": ""
+      }
+    ],
+    "opening_rows": []
+  },
+  "missing-height-exit": 0,
+  "AL_MODELLO3D": {
+    "added": 92,
+    "blocked_by": null,
+    "cmd": "AL_MODELLO3D",
+    "entities": 111,
+    "ok": true,
+    "status": "completed",
+    "unconsumed": []
+  },
+  "AL_PROSPETTO 45": {
+    "added": 0,
+    "blocked_by": null,
+    "cmd": "AL_PROSPETTO 45",
+    "entities": 111,
+    "ok": true,
+    "status": "completed",
+    "unconsumed": []
+  },
+  "AL_PROSPETTO S": {
+    "added": 12,
+    "blocked_by": null,
+    "cmd": "AL_PROSPETTO S",
+    "entities": 123,
+    "ok": true,
+    "status": "completed",
+    "unconsumed": []
+  },
+  "views-and-elevation-exit": 0,
+  "source_views": [
+    "Assonometria SE",
+    "Assonometria SO",
+    "Assonometria NE",
+    "Assonometria NO",
+    "Prospettiva"
+  ],
+  "working_demolizioni-costruzioni.dwg": {
+    "views": [],
+    "faces": 0
+  },
+  "working_stato-di-fatto.dwg": {
+    "views": [],
+    "faces": 46
+  },
+  "working_stato-di-progetto.dwg": {
+    "views": [],
+    "faces": 46
+  }
+}
