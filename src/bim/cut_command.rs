@@ -58,20 +58,15 @@ impl CutCommand {
         };
         self.step = Step::Done;
         match cut_line(&cut) {
-            Some(line) => CmdResult::CommitEntitiesAndExit(vec![line]),
+            Some(line) => CmdResult::Edit(crate::command::result::DocumentEdit::CommitEntitiesAndExit(vec![line])),
             None => CmdResult::ReportError("Taglio non valido.".into()),
         }
     }
 }
 
 impl CadCommand for CutCommand {
-    /// Il taglio ha già il suo layer `AL-TAGLI`.
-    fn preserve_commit_layer(&self) -> bool {
-        true
-    }
-
-    fn preserve_commit_style(&self) -> bool {
-        true
+    fn commit_preferences(&self) -> Option<&dyn crate::command::CommitPreferences> {
+        Some(self)
     }
 
     fn name(&self) -> &'static str {
@@ -146,9 +141,22 @@ impl CadCommand for CutCommand {
     }
 }
 
+impl crate::command::CommitPreferences for CutCommand {
+    /// Il taglio ha già il suo layer `AL-TAGLI`.
+    fn preserve_commit_layer(&self) -> bool {
+        true
+    }
+
+    fn preserve_commit_style(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::command::{CommitPreferences, DragSelection, PickInjection};
 
     use crate::bim::cut::read_cut;
 
@@ -157,7 +165,7 @@ mod tests {
     }
 
     fn committed(result: CmdResult) -> Cut {
-        let CmdResult::CommitEntitiesAndExit(entities) = result else {
+        let CmdResult::Edit(crate::command::result::DocumentEdit::CommitEntitiesAndExit(entities)) = result else {
             panic!("non consegnato")
         };
         read_cut(document::Handle::NULL, &entities[0]).expect("taglio").cut

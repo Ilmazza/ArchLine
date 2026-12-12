@@ -8,18 +8,18 @@ pub fn run() -> iced::Result {
     crate::sys::startup_times::mark("run: entry");
     crate::sys::ui_font::apply(crate::sys::ui_font::detect().as_ref());
     crate::sys::startup_times::mark("run: ui_font applied");
-    iced::daemon(
-        OpenCADStudio::boot,
-        OpenCADStudio::update_root,
-        OpenCADStudio::view,
-    )
+    #[cfg(not(target_os = "android"))]
+    let view = OpenCADStudio::view;
+    #[cfg(target_os = "android")]
+    let view = view_below_status_bar;
+    iced::daemon(OpenCADStudio::boot, OpenCADStudio::update_root, view)
     .settings(iced::Settings {
         power_preference: iced::backend::PowerPreference::HighPerformance,
         ..iced::Settings::default()
     })
     .subscription(OpenCADStudio::subscription)
     .scale_factor(|state: &OpenCADStudio, _| {
-        let scale = f32::from(state.ui_scale_percent) / 100.0;
+        let scale = f32::from(state.prefs.ui_scale_percent) / 100.0;
         // Icons fit their art to the physical pixels iced draws at: the
         // window's scale times this one. Noted where iced reads it, so the
         // two never disagree.
@@ -47,7 +47,11 @@ pub fn run() -> iced::Result {
             format!("{} {}", crate::privacy::APP_NAME, env!("OCS_APP_VERSION"))
         }
     })
-    .theme(|state: &OpenCADStudio, _| state.active_theme.clone())
+    .theme(|state: &OpenCADStudio, _| {
+        crate::ui::style::readable::set_exact_icon_accents(state.theme.ui_theme.exact_icon_colors);
+        crate::ui::style::panel_look::follow_theme(&state.theme.active_theme);
+        state.theme.active_theme.clone()
+    })
     .font(iced_aw::ICED_AW_FONT_BYTES)
     .run()
     .inspect(|()| {
@@ -59,6 +63,16 @@ pub fn run() -> iced::Result {
             }
         }
     })
+}
+
+/// The window spans the status bar; the view starts below it.
+#[cfg(target_os = "android")]
+fn view_below_status_bar(state: &OpenCADStudio, window: window::Id) -> iced::Element<'_, Message> {
+    iced::widget::column![
+        iced::widget::Space::new().height(iced::android::top_inset()),
+        state.view(window),
+    ]
+    .into()
 }
 
 /// Set when the user quits through Restart (the Plugin Manager after an
@@ -88,6 +102,9 @@ pub fn run_web() -> iced::Result {
     // winit never emits DroppedFile on the web, so the document drag & drop
     // listeners are installed here and feed the control poll (#344).
     crate::io::web_drop::install();
+    // A tab opened by another web app with `?handoff=1` takes one drawing
+    // from it (#3896).
+    crate::io::web_drop::install_handoff();
     // Best-effort, fire-and-forget: ask the browser not to evict the origin's
     // storage under pressure — settings (localStorage) and the OPFS recent
     // copies / autosave snapshots live there. A denial changes nothing.
@@ -109,7 +126,11 @@ pub fn run_web() -> iced::Result {
     .title(|_state: &OpenCADStudio| {
         format!("{} {}", crate::privacy::APP_NAME, env!("OCS_APP_VERSION"))
     })
-    .theme(|state: &OpenCADStudio| state.active_theme.clone())
+    .theme(|state: &OpenCADStudio| {
+        crate::ui::style::readable::set_exact_icon_accents(state.theme.ui_theme.exact_icon_colors);
+        crate::ui::style::panel_look::follow_theme(&state.theme.active_theme);
+        state.theme.active_theme.clone()
+    })
     .backend(iced::Backend::Hardware(iced::backend::Api::OpenGL))
     // No MSAA for canvas geometry: WebGL resolves the multisampled target with
     // the last draw's scissor still on, so only that rectangle came through.

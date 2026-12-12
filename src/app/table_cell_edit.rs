@@ -4,6 +4,7 @@ use crate::command::CadCommand;
 use document::{EntityType, Handle};
 use glam::DVec3;
 use iced::Task;
+use crate::command::result::DocumentEdit;
 
 pub(crate) struct TableCellEditor {
     pub tab_id: u64,
@@ -63,7 +64,7 @@ impl OpenCADStudio {
         row: usize,
         column: usize,
     ) -> bool {
-        if self.table_cell_editor.is_some() && !self.commit_table_cell_editor() {
+        if self.table_edit_ui.table_cell_editor.is_some() && !self.commit_table_cell_editor() {
             return false;
         }
         let i = self.active_tab;
@@ -71,7 +72,7 @@ impl OpenCADStudio {
             return false;
         }
         let scene = &self.tabs[i].scene;
-        let Some(EntityType::Table(table)) = scene.document.get_entity(handle) else {
+        let Some(EntityType::Table(table)) = scene.session.document.get_entity(handle) else {
             return false;
         };
         let (row, column, _, _) =
@@ -87,17 +88,38 @@ impl OpenCADStudio {
             return false;
         }
         let Some(picture) =
-            crate::entities::table::cell_picture(&scene.document, table, row, column)
+            crate::entities::table::cell_picture(&scene.session.document, table, row, column)
         else {
             return false;
         };
         // A formula cell opens with its formula, like the reference does;
         // the value stays on screen everywhere else.
         let formula =
-            crate::entities::table::cell_formula_text(&scene.document, table, row, column);
+            crate::entities::table::cell_formula_text(&scene.session.document, table, row, column)
+                .or_else(|| {
+                    crate::entities::table::cell_formula_shown(
+                        &scene.session.document,
+                        table,
+                        row,
+                        column,
+                    )
+                });
         let initial = formula
             .clone()
             .unwrap_or_else(|| picture.text.value.clone());
+        // The fields inside a shown formula, as char ranges of `initial`.
+        let operands: Vec<_> = crate::entities::table::cell_formula_operands(
+            &scene.session.document,
+            table,
+            row,
+            column,
+        )
+        .into_iter()
+        .map(|op| {
+            let at = |b: usize| initial.get(..b).map_or(0, |s| s.chars().count());
+            (Some(at(op.range.start)..at(op.range.end)), op)
+        })
+        .collect();
         let p = picture.text.insertion_point;
         let pos = DVec3::new(p.x, p.y, p.z);
         let template = picture.text.clone();
@@ -107,13 +129,17 @@ impl OpenCADStudio {
         // The table is an existing field host; committing is routed below.
         if let Some(ed) = self.mtext_editor.as_mut() {
             ed.editing = Some(handle);
+            if formula.is_some() {
+                ed.cell_operands = operands;
+                ed.cell_operands_text = ed.content.text();
+            }
         }
         // A formula is edited as text and stored again as a formula field
         // on commit, not through the field host.
         if formula.is_none() {
             self.mtext_table_cell_fields(handle, row, column);
         }
-        self.table_cell_editor = Some(TableCellEditor {
+        self.table_edit_ui.table_cell_editor = Some(TableCellEditor {
             tab_id: self.tabs[i].id,
             handle,
             row,
@@ -129,38 +155,39 @@ impl OpenCADStudio {
             end: (row, column),
         });
         self.tabs[i].snap_result = None;
-        self.snap_dwell = None;
+        self.snap_ui.snap_dwell = None;
         self.refresh_table_cell_picture();
         true
     }
 
     pub(in crate::app) fn refresh_table_cell_picture(&mut self) {
-        let Some(cell) = self.table_cell_editor.as_ref() else {
+        let Some(cell) = self.table_edit_ui.table_cell_editor.as_ref() else {
             return;
         };
         let i = self.active_tab;
         let scene = &mut self.tabs[i].scene;
-        let Some(entity) = scene.document.get_entity(cell.handle) else {
+        let Some(entity) = scene.session.document.get_entity(cell.handle) else {
             return;
         };
         let preview = if let Some(name) = cell.picture.block_name.as_deref() {
             let excluded = cell.picture.members.iter().copied().collect();
             let cache = crate::scene::cache::block_cache::BlockCache::build_for_block_excluding(
-                &scene.document,
+                &scene.session.document,
                 name,
                 1.0,
                 None,
                 true,
-                scene.bg_color,
+                scene.view_state.bg_color,
                 None,
                 &Default::default(),
                 &excluded,
+                scene.display_settings.display_options,
             );
             crate::scene::tessellate_entity(
-                &scene.document,
+                &scene.session.document,
                 &Default::default(),
                 None,
-                scene.bg_color,
+                scene.view_state.bg_color,
                 1.0,
                 None,
                 entity,
@@ -177,17 +204,18 @@ impl OpenCADStudio {
             }
             crate::entities::table::tessellate_table(
                 &table,
-                &scene.document,
+                &scene.session.document,
                 false,
                 [0.92, 0.92, 0.92, 1.0],
                 1.0,
                 1.0,
+                scene.display_settings.display_options.field_display,
             )
         } else {
             Vec::new()
         };
         scene.set_command_preview_hidden(&[cell.handle]);
-        scene.table_cell_editing = Some(cell.handle);
+        scene.table_edit.table_cell_editing = Some(cell.handle);
         scene.set_preview_wires(preview);
     }
 
@@ -196,7 +224,7 @@ impl OpenCADStudio {
     /// the key was taken.
     pub(in crate::app) fn table_cell_line_break(&mut self, key: &str) -> bool {
         if !matches!(key, "ALT+ENTER" | "SHIFT+ENTER")
-            || self.table_cell_editor.is_none()
+            || self.table_edit_ui.table_cell_editor.is_none()
             || self.mtext_editor.is_none()
         {
             return false;
@@ -206,12 +234,12 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn close_table_cell_editor(&mut self) {
-        let Some(cell) = self.table_cell_editor.take() else {
+        let Some(cell) = self.table_edit_ui.table_cell_editor.take() else {
             return;
         };
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == cell.tab_id) {
             tab.scene.set_command_preview_hidden(&[]);
-            tab.scene.table_cell_editing = None;
+            tab.scene.table_edit.table_cell_editing = None;
             tab.scene.set_preview_wires(Vec::new());
             tab.snap_result = None;
         }
@@ -219,7 +247,7 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn commit_table_cell_editor(&mut self) -> bool {
-        let (Some(cell), Some(ed)) = (self.table_cell_editor.as_ref(), self.mtext_editor.as_ref())
+        let (Some(cell), Some(ed)) = (self.table_edit_ui.table_cell_editor.as_ref(), self.mtext_editor.as_ref())
         else {
             return false;
         };
@@ -232,23 +260,28 @@ impl OpenCADStudio {
             return false;
         }
         let value = ed.build_mtext().value;
+        // A colour over a whole formula becomes the cell's text colour (the
+        // edit command splits it off), so the checks see the formula.
+        let checked = crate::entities::table::whole_text_formula_color(&value)
+            .map_or(value.as_str(), |(formula, _)| formula)
+            .to_string();
         let fields = ed.field_host.clone();
         if value == cell.original && !fields.as_ref().is_some_and(|f| f.has_changes()) {
             self.close_table_cell_editor();
             return true;
         }
-        let Some(EntityType::Table(table)) = self.tabs[i].scene.document.get_entity(handle) else {
+        let Some(EntityType::Table(table)) = self.tabs[i].scene.session.document.get_entity(handle) else {
             self.close_table_cell_editor();
             return true;
         };
-        if !self.table_cell_entry_typed
+        if !self.table_edit_ui.table_cell_entry_typed
             && fields.is_none()
             && !crate::entities::table::typed_text_fits(
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
                 table,
                 row,
                 column,
-                &value,
+                &checked,
             )
         {
             self.ask_table_editor_value_type(handle, row, column, value);
@@ -257,12 +290,12 @@ impl OpenCADStudio {
         let mut command = crate::modules::annotate::table_cmd::TableCellEditCommand::new(
             handle, table, row, column,
         );
-        if std::mem::take(&mut self.table_cell_entry_typed) {
+        if std::mem::take(&mut self.table_edit_ui.table_cell_entry_typed) {
             let (data_type, unit_type, picture) =
-                crate::entities::table::entered_value_type(&value);
+                crate::entities::table::entered_value_type(&checked);
             command = command.with_value_type(data_type, unit_type, &picture);
         }
-        let Some(crate::command::CmdResult::ReplaceMany(mut replacements, _)) =
+        let Some(crate::command::CmdResult::Edit(DocumentEdit::ReplaceMany(mut replacements, _))) =
             command.on_text_input(&value)
         else {
             return false;
@@ -276,18 +309,18 @@ impl OpenCADStudio {
         self.push_undo_snapshot(i, "TABLE CELL");
         self.close_table_cell_editor();
         if let Some(fields) = fields {
-            if let Some(target) = self.tabs[i].scene.document.get_entity_mut(handle) {
+            if let Some(target) = self.tabs[i].scene.session.document.get_entity_mut(handle) {
                 *target = entity;
             }
             fields.save_table_cell(
-                &mut self.tabs[i].scene.document,
+                &mut self.tabs[i].scene.session.document,
                 handle,
                 row,
                 column,
                 &value,
             );
             if let Some(EntityType::Table(table)) =
-                self.tabs[i].scene.document.get_entity_mut(handle)
+                self.tabs[i].scene.session.document.get_entity_mut(handle)
             {
                 table.block_record_handle = None;
             }
@@ -295,14 +328,32 @@ impl OpenCADStudio {
                 .scene
                 .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
         } else {
-            let document = &mut self.tabs[i].scene.document;
+            let document = &mut self.tabs[i].scene.session.document;
+            // An edited formula keeps the number format the old one had.
+            let format = match document.get_entity(handle) {
+                Some(EntityType::Table(table)) => {
+                    crate::entities::table::cell_formula_format(document, table, row, column)
+                        .or_else(|| {
+                            crate::entities::table::cell_formula_shown_format(
+                                document, table, row, column,
+                            )
+                        })
+                }
+                _ => None,
+            };
             if let Some(target) = document.get_entity_mut(handle) {
                 *target = entity;
             }
             // The typed text replaced any old formula field: drop its objects,
             // then a typed formula is stored as a formula field.
             document.prune_table_fields(handle);
-            crate::entities::table::typed_formula_to_field(document, handle, row, column);
+            crate::entities::table::typed_formula_to_field_with_format(
+                document,
+                handle,
+                row,
+                column,
+                format.as_deref(),
+            );
             if let Some(EntityType::Table(table)) = document.get_entity_mut(handle) {
                 table.block_record_handle = None;
             }
@@ -320,7 +371,7 @@ impl OpenCADStudio {
     /// a tab- and line-separated block fills from the top-left one.
     pub(in crate::app) fn paste_into_table_cells(&mut self, text: &str) {
         let i = self.active_tab;
-        let Some(sel) = self.tabs[i].scene.table_cells else {
+        let Some(sel) = self.tabs[i].scene.session.selection_set.table_cells else {
             return;
         };
         let handle = sel.table;
@@ -352,7 +403,7 @@ impl OpenCADStudio {
         };
         let mut changed = false;
         for (row, column, value) in targets {
-            let document = &self.tabs[i].scene.document;
+            let document = &self.tabs[i].scene.session.document;
             let Some(EntityType::Table(table)) = document.get_entity(handle) else {
                 break;
             };
@@ -370,7 +421,7 @@ impl OpenCADStudio {
             let mut command = crate::modules::annotate::table_cmd::TableCellEditCommand::new(
                 handle, table, row, column,
             );
-            let Some(crate::command::CmdResult::ReplaceMany(mut replacements, _)) =
+            let Some(crate::command::CmdResult::Edit(DocumentEdit::ReplaceMany(mut replacements, _))) =
                 command.on_text_input(value)
             else {
                 continue;
@@ -383,7 +434,7 @@ impl OpenCADStudio {
                 self.push_undo_snapshot(i, "TABLE CELL");
                 changed = true;
             }
-            let document = &mut self.tabs[i].scene.document;
+            let document = &mut self.tabs[i].scene.session.document;
             if let Some(target) = document.get_entity_mut(handle) {
                 *target = entity;
             }
@@ -393,7 +444,7 @@ impl OpenCADStudio {
         if !changed {
             return;
         }
-        if let Some(EntityType::Table(table)) = self.tabs[i].scene.document.get_entity_mut(handle)
+        if let Some(EntityType::Table(table)) = self.tabs[i].scene.session.document.get_entity_mut(handle)
         {
             table.block_record_handle = None;
         }
@@ -411,16 +462,16 @@ impl OpenCADStudio {
         dc: isize,
         tab: bool,
     ) -> Task<Message> {
-        let Some(cell) = self.table_cell_editor.as_ref() else {
+        let Some(cell) = self.table_edit_ui.table_cell_editor.as_ref() else {
             return Task::none();
         };
         let (handle, row, column) = (cell.handle, cell.row, cell.column);
-        self.table_cell_editor.as_mut().unwrap().pending_move = Some((dr, dc, tab));
+        self.table_edit_ui.table_cell_editor.as_mut().unwrap().pending_move = Some((dr, dc, tab));
         if !self.commit_table_cell_editor() {
             return Task::none();
         }
         let i = self.active_tab;
-        let Some(EntityType::Table(table)) = self.tabs[i].scene.document.get_entity(handle) else {
+        let Some(EntityType::Table(table)) = self.tabs[i].scene.session.document.get_entity(handle) else {
             return Task::none();
         };
         let columns = table.column_count();
@@ -490,7 +541,7 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn table_cell_canvas(&self) -> Option<CellCanvas> {
-        let cell = self.table_cell_editor.as_ref()?;
+        let cell = self.table_edit_ui.table_cell_editor.as_ref()?;
         let ed = self.mtext_editor.as_ref()?;
         let tab = &self.tabs[self.active_tab];
         if tab.id != cell.tab_id || tab.active_cmd.is_some() {
@@ -499,7 +550,7 @@ impl OpenCADStudio {
         let size = tab.scene.selection.borrow().view.vp_size;
         let (camera, bounds) = tab.scene.viewport_edit_frame(size).unwrap_or_else(|| {
             (
-                tab.scene.camera.borrow().clone(),
+                tab.scene.view_state.camera.borrow().clone(),
                 tab.scene.active_model_tile_bounds(size.0, size.1),
             )
         });
@@ -533,7 +584,7 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn table_editor_click(&mut self, point: iced::Point) -> Task<Message> {
-        let Some(cell) = self.table_cell_editor.as_ref() else {
+        let Some(cell) = self.table_edit_ui.table_cell_editor.as_ref() else {
             return Task::none();
         };
         let handle = cell.handle;
@@ -542,18 +593,18 @@ impl OpenCADStudio {
         let size = scene.selection.borrow().view.vp_size;
         let (camera, bounds) = scene.viewport_edit_frame(size).unwrap_or_else(|| {
             (
-                scene.camera.borrow().clone(),
+                scene.view_state.camera.borrow().clone(),
                 scene.active_model_tile_bounds(size.0, size.1),
             )
         });
         let world = camera.pick_on_target_plane(point, bounds);
-        let next = match scene.document.get_entity(handle) {
+        let next = match scene.session.document.get_entity(handle) {
             Some(EntityType::Table(table)) => {
                 let style =
                     table
                         .table_style_handle
-                        .and_then(|h| match scene.document.objects.get(&h) {
-                            Some(document::objects::ObjectType::TableStyle(s)) => Some(s),
+                        .and_then(|h| match scene.session.document.objects.get(&h) {
+                            Some(document::objects::ObjectType::TableStyle(s)) => Some(&**s),
                             _ => None,
                         });
                 crate::modules::annotate::table_cmd::table_cell_at(table, style, world)

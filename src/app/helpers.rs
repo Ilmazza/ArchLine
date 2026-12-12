@@ -136,6 +136,41 @@ pub(super) fn polar_constrain(
     ))
 }
 
+/// The dotted polar tracking guide through `base`, shown while `point` sits
+/// on one of its rays: worked in f64 in the active UCS plane, so the guide
+/// runs through the base point at the snapped angle on large-coordinate
+/// drawings too (f32 rounded both, #3963).
+pub(super) fn polar_guide(
+    base: glam::DVec3,
+    point: glam::DVec3,
+    step_deg: f32,
+    xf: &UcsXform,
+) -> Option<crate::scene::WireModel> {
+    let delta = xf.to_ucs(point) - xf.to_ucs(base);
+    let step = (step_deg as f64).to_radians();
+    if step <= 1e-6 || delta.truncate().length() <= 1e-9 {
+        return None;
+    }
+    let angle = delta.y.atan2(delta.x);
+    let snapped = (angle / step).round() * step;
+    if (snapped - angle).abs() >= 1e-6 {
+        return None;
+    }
+    let dir = xf.vec_to_wcs(glam::DVec3::new(snapped.cos(), snapped.sin(), 0.0)) * 1e5;
+    let (from, to) = (base - dir, base + dir);
+    let mut guide = crate::scene::WireModel::solid_f64(
+        "__polar_guide__".into(),
+        vec![from.to_array(), to.to_array()],
+        [0.2, 0.7, 0.9, 0.6],
+        false,
+    );
+    guide.pattern_length = 0.8;
+    guide.pattern = [0.5, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    guide.aabb = crate::scene::WireModel::UNBOUNDED_AABB;
+    guide.plinegen = true;
+    Some(guide)
+}
+
 /// Return the polar-constrained point while its ray is engaged.
 pub(super) fn polar_constrain_if_near(
     pt: glam::DVec3,
@@ -221,7 +256,7 @@ pub(crate) use crate::scene::bounds::{
 
 /// Generate the next available auto group name ("*A1", "*A2", …).
 pub(super) fn next_group_auto_name(scene: &crate::scene::Scene) -> String {
-    let existing: rustc_hash::FxHashSet<String> = scene.groups().map(|g| g.name.clone()).collect();
+    let existing: rustc_hash::FxHashSet<String> = scene.session.groups().map(|g| g.name.clone()).collect();
     for n in 1..=9999 {
         let name = format!("*A{n}");
         if !existing.contains(&name) {
@@ -305,35 +340,15 @@ pub(super) fn title_case_word(value: &str) -> String {
 
 // ── Window icon ────────────────────────────────────────────────────────────
 
-/// The window icon, rasterised from the same file every other build target
-/// draws its icon from.
-///
-/// This used to redraw the mark stroke by stroke in code, with the background
-/// colour written out as a literal. The taskbar therefore kept showing whatever
-/// the logo used to be, however many times the logo itself was redrawn — the
-/// one icon in the application that did not come from `assets/logo.svg`.
-///
-/// Returns 32×32 RGBA. A logo that cannot be rendered leaves the window with
-/// the platform default rather than something invented here, which would put
-/// this back where it started.
+/// The window icon, scaled from the same picture every build target draws
+/// its app icon from (`assets/app-icon.png`). Returns 32×32 RGBA; a picture
+/// that cannot be read leaves the window with the platform default.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn build_window_icon() -> Option<Vec<u8>> {
     const W: u32 = 32;
-    static LOGO: &[u8] = include_bytes!("../../assets/logo.svg");
-
-    let tree = resvg::usvg::Tree::from_data(LOGO, &resvg::usvg::Options::default()).ok()?;
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(W, W)?;
-    let size = tree.size();
-    // Fit the artwork to the square without distorting it, whatever aspect the
-    // logo happens to have.
-    let scale = (W as f32 / size.width()).min(W as f32 / size.height());
-    let transform = resvg::tiny_skia::Transform::from_translate(
-        (W as f32 - size.width() * scale) / 2.0,
-        (W as f32 - size.height() * scale) / 2.0,
-    )
-    .pre_scale(scale, scale);
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-    Some(pixmap.take())
+    static ICON: &[u8] = include_bytes!("../../assets/app-icon.png");
+    let icon = image::load_from_memory(ICON).ok()?;
+    Some(icon.resize_exact(W, W, image::imageops::FilterType::Lanczos3).to_rgba8().into_raw())
 }
 
 #[cfg(test)]

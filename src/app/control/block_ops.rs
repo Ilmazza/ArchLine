@@ -823,7 +823,7 @@ impl OpenCADStudio {
 
         let tab = &self.tabs[i];
         let scene = &tab.scene;
-        let doc = &scene.document;
+        let doc = &scene.session.document;
 
         // Publish dictionary owners once to avoid O(N*M) scans on large drawings.
         let _dict_owners = DictionaryOwners::publish(doc);
@@ -860,6 +860,10 @@ impl OpenCADStudio {
             .unwrap_or(true);
         let include_anonymous = req
             .get("include_anonymous")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let include_definitions = req
+            .get("include_definitions")
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
@@ -1110,15 +1114,95 @@ impl OpenCADStudio {
         let blocks: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
         let returned = blocks.len();
 
-        Ok(json!({
+        let mut response = json!({
             "ok": true,
             "document_id": tab.id,
-            "geometry_revision": scene.geometry_epoch,
+            "geometry_revision": scene.epochs.geometry_epoch,
             "count": count,
             "returned": returned,
             "next_offset": (offset + returned < count).then_some(offset + returned),
             "blocks": blocks,
-        }))
+        });
+
+        if include_definitions {
+            let mut definitions: Vec<Value> = Vec::new();
+            for br in doc.block_records.iter() {
+                let name = br.name.as_str();
+                if name.eq_ignore_ascii_case("*Model_Space")
+                    || name.to_ascii_lowercase().starts_with("*paper_space")
+                {
+                    continue;
+                }
+                if name.starts_with('*') && !include_anonymous && !explicit_anonymous_pattern {
+                    continue;
+                }
+                if !patterns
+                    .iter()
+                    .any(|pat| crate::io::xref_model::wildcard_match(name, pat))
+                {
+                    continue;
+                }
+                let members = block_members.get(&br.handle).map(Vec::as_slice).unwrap_or(&[]);
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                let mut any_bounds = false;
+                for &mh in members {
+                    let Some(entity) = doc.get_entity(mh) else {
+                        continue;
+                    };
+                    if entity.common().invisible
+                        || crate::scene::block_construction::is_construction(entity.common())
+                    {
+                        continue;
+                    }
+                    let (emin, emax) = crate::scene::convert::tess::entity_bounds_in(doc, entity);
+                    if emin[0].is_finite()
+                        && emin[1].is_finite()
+                        && emax[0].is_finite()
+                        && emax[1].is_finite()
+                    {
+                        min_x = min_x.min(emin[0]);
+                        min_y = min_y.min(emin[1]);
+                        max_x = max_x.max(emax[0]);
+                        max_y = max_y.max(emax[1]);
+                        any_bounds = true;
+                    }
+                }
+                let (local_bounds, width, height) = if any_bounds {
+                    (
+                        json!([
+                            clean_float(min_x),
+                            clean_float(min_y),
+                            clean_float(max_x),
+                            clean_float(max_y)
+                        ]),
+                        json!(clean_float((max_x - min_x).max(0.0))),
+                        json!(clean_float((max_y - min_y).max(0.0))),
+                    )
+                } else {
+                    (Value::Null, Value::Null, Value::Null)
+                };
+                definitions.push(json!({
+                    "name": name,
+                    "handle": format!("{:X}", br.handle.value()),
+                    "entity_count": members.len(),
+                    "local_bounds": local_bounds,
+                    "width": width,
+                    "height": height,
+                }));
+            }
+            definitions.sort_by(|a, b| {
+                a["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["name"].as_str().unwrap_or(""))
+            });
+            response["definitions"] = Value::Array(definitions);
+        }
+
+        Ok(response)
     }
 
     pub(crate) fn automation_blocks(&self, req: &Value) -> Value {
@@ -1188,7 +1272,7 @@ mod tests {
                 0.0, 0.0, 0.0, 10.0, 10.0, 0.0,
             ))],
         );
-        if let Some(rec) = app.tabs[i].scene.document.block_records.get_mut("*U99") {
+        if let Some(rec) = app.tabs[i].scene.session.document.block_records.get_mut("*U99") {
             rec.flags.anonymous = true;
         }
         app.tabs[i]
@@ -1209,19 +1293,19 @@ mod tests {
         );
         let door_def = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("DOOR_DYN")
             .unwrap()
             .handle;
         let vis_param = crate::scene::block_visibility::create(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             door_def,
             Vector3::ZERO,
         )
         .unwrap();
         let open_idx = crate::scene::block_visibility::add_state(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             vis_param,
             "Open_90",
             0,
@@ -1229,20 +1313,20 @@ mod tests {
         .unwrap();
         let door_members = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("DOOR_DYN")
             .unwrap()
             .entity_handles
             .clone();
         crate::scene::block_visibility::set_visible(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             vis_param,
             open_idx,
             &[door_members[1]],
             false,
         );
-        crate::scene::block_visibility::finish_editing(&mut app.tabs[i].scene.document, door_def);
+        crate::scene::block_visibility::finish_editing(&mut app.tabs[i].scene.session.document, door_def);
 
         let door_insert_h = app.tabs[i].scene.add_entity(EntityType::Insert(Insert::new(
             "DOOR_DYN",

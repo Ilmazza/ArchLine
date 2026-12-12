@@ -144,7 +144,7 @@ impl OpenCADStudio {
             return;
         }
         let result = {
-            let doc = &self.tabs[i].scene.document;
+            let doc = &self.tabs[i].scene.session.document;
             let Some(def) = doc.dynamic_definition_for_insert(insert) else {
                 return;
             };
@@ -187,7 +187,7 @@ impl OpenCADStudio {
     pub(super) fn open_table_popup(&mut self) {
         if let Some(grip) = &self.tabs[self.active_tab].table_grip {
             let tab = &self.tabs[self.active_tab];
-            let doc = &tab.scene.document;
+            let doc = &tab.scene.session.document;
             let Some(def) = doc.dynamic_definition_for_insert(grip.insert_handle) else {
                 return;
             };
@@ -196,7 +196,7 @@ impl OpenCADStudio {
             };
             let header = Self::table_header(doc, def, &view);
             let rows = view.rows.iter().map(|r| Self::table_row_label(r)).collect();
-            self.table_popup = Some(TablePopup {
+            self.table_edit_ui.table_popup = Some(TablePopup {
                 insert_handle: grip.insert_handle,
                 header,
                 rows,
@@ -217,14 +217,14 @@ impl OpenCADStudio {
     ) -> Option<iced::Point> {
         let grip = self.tabs[tab].table_grip.as_ref()?;
         let scene = &self.tabs[tab].scene;
-        let edit_frame = if scene.current_layout == "Model" {
+        let edit_frame = if scene.session.current_layout == "Model" {
             None
         } else {
             scene.viewport_edit_frame((bounds.width, bounds.height))
         };
         let (camera, bounds) = match edit_frame {
             Some((camera, rect)) => (camera, rect),
-            None => (scene.camera.borrow().clone(), bounds),
+            None => (scene.view_state.camera.borrow().clone(), bounds),
         };
         let point = camera.project(grip.world, bounds)?;
         let point = iced::Point::new(bounds.x + point.x, bounds.y + point.y);
@@ -281,7 +281,7 @@ impl OpenCADStudio {
     pub(super) fn test_block_widgets(&self, tab: usize) -> Option<TestBlockWidgets> {
         let test = self.tabs.get(tab)?.block_test.as_ref()?;
         let insert = test.insert;
-        let doc = &self.tabs[tab].scene.document;
+        let doc = &self.tabs[tab].scene.session.document;
         let Some(EntityType::Insert(ins)) = doc.get_entity(insert) else {
             return None;
         };
@@ -334,21 +334,21 @@ impl OpenCADStudio {
         // nothing to hang from the moment that reference is not the selection.
         let owner = self.tabs[i].selected_handle;
         let stale = self
-            .table_popup
+            .table_edit_ui.table_popup
             .as_ref()
             .is_some_and(|popup| Some(popup.insert_handle) != owner);
         if stale {
-            self.table_popup = None;
+            self.table_edit_ui.table_popup = None;
         }
         let Some(handle) = owner else {
             return;
         };
         if self.tabs[i].active_block_edit_session().is_some()
-            || self.tabs[i].scene.selected.len() != 1
+            || self.tabs[i].scene.session.selection_set.selected.len() != 1
         {
             return;
         }
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let Some(def) = doc.dynamic_definition_for_insert(handle) else {
             return;
         };
@@ -403,7 +403,7 @@ impl OpenCADStudio {
         // A list already open on this reference prints the grip's state, so the
         // refresh reprints it rather than leaving the rows chosen before.
         if self
-            .table_popup
+            .table_edit_ui.table_popup
             .as_ref()
             .is_some_and(|popup| popup.insert_handle == handle)
         {
@@ -545,9 +545,9 @@ impl OpenCADStudio {
             return Ok(None);
         }
         let mut scene = crate::scene::Scene::new();
-        scene.document = doc.clone();
+        scene.session.document = doc.clone();
         scene.visibility_representation(key.insert);
-        let doc = &mut scene.document;
+        let doc = &mut scene.session.document;
         let EntityType::Insert(reference) = doc.get_entity(key.insert).ok_or(INVALID)? else {
             return Err(INVALID);
         };
@@ -568,7 +568,7 @@ impl OpenCADStudio {
                 .common_mut()
                 .invisible = hidden;
         }
-        Ok(Some(scene.document))
+        Ok(Some(scene.session.document))
     }
 
     /// The visibility parameter of a dynamic-block reference as a Properties
@@ -718,9 +718,9 @@ impl OpenCADStudio {
         }
         let state = parameter.states.get(state).ok_or(INVALID)?;
         let mut scene = crate::scene::Scene::new();
-        scene.document = doc.clone();
+        scene.session.document = doc.clone();
         match scene.set_bricscad_visibility(key.insert, &parameter.name, state)? {
-            true => Ok(Some(scene.document)),
+            true => Ok(Some(scene.session.document)),
             false => Ok(None),
         }
     }
@@ -736,7 +736,7 @@ impl OpenCADStudio {
         let Some(handle) = self.tabs[i].selected_handle else {
             return;
         };
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let Some(EntityType::Insert(ins)) = doc.get_entity(handle) else {
             return;
         };
@@ -782,7 +782,7 @@ impl OpenCADStudio {
     pub(super) fn open_visibility_popup(&mut self, anchor: iced::Point) {
         let i = self.active_tab;
         if let Some(vg) = &self.tabs[i].visibility_grip {
-            self.visibility_popup = Some(VisibilityPopup {
+            self.block_dialogs.visibility_popup = Some(VisibilityPopup {
                 insert_handle: vg.insert_handle,
                 anchor,
                 items: vg.state_names.clone(),
@@ -796,7 +796,7 @@ impl OpenCADStudio {
     pub(super) fn apply_visibility_state(&mut self, insert_handle: Handle, state_idx: usize) {
         let i = self.active_tab;
         if self.reject_locked_edit(i, insert_handle) {
-            self.visibility_popup = None;
+            self.block_dialogs.visibility_popup = None;
             return;
         }
 
@@ -804,66 +804,102 @@ impl OpenCADStudio {
         // references share, gets its own evaluated copy first, so the state
         // picked for it leaves the definition and the others alone.
         self.push_undo_snapshot(i, "Visibility State");
-        self.tabs[i].scene.visibility_representation(insert_handle);
+        let applied = Self::set_visibility_state(&mut self.tabs[i].scene, insert_handle, state_idx);
+        // Nothing applied must not leave the list the operator picked from
+        // hanging over the drawing either.
+        self.block_dialogs.visibility_popup = None;
+        if applied {
+            self.tabs[i].dirty = true;
+            self.refresh_selected_grips();
+        }
+    }
+
+    /// Give the reference its own evaluated copy and show the state in it.
+    /// The caller has taken the undo snapshot. False: the state does not
+    /// apply to the reference.
+    pub(super) fn set_visibility_state(
+        scene: &mut crate::scene::Scene,
+        insert_handle: Handle,
+        state_idx: usize,
+    ) -> bool {
+        scene.visibility_representation(insert_handle);
 
         // Resolve everything against an immutable borrow first.
-        let mut resolved_anon_name = None;
-        let mapping = {
-            let doc = &self.tabs[i].scene.document;
+        let resolved = {
+            let doc = &scene.session.document;
             (|| {
                 let Some(EntityType::Insert(ins)) = doc.get_entity(insert_handle) else {
                     return None;
                 };
                 let anon_name = ins.block_name.clone();
-                resolved_anon_name = Some(anon_name.clone());
                 let (def_block, param) = doc.dynamic_visibility_for_insert(insert_handle)?;
-                Self::state_mapping(doc, def_block, &anon_name, state_idx, param)
+                let mapping = Self::state_mapping(doc, def_block, &anon_name, state_idx, param)?;
+                let state = param.states.get(state_idx)?.name.clone();
+                Some((
+                    anon_name,
+                    mapping,
+                    param.eval_node_id,
+                    param.def_point,
+                    state,
+                ))
             })()
         };
-        let Some(mapping) = mapping else {
-            // Nothing was applied, so do not leave the list the operator
-            // picked from hanging over the drawing.
-            self.visibility_popup = None;
-            return;
+        let Some((anon_name, mapping, id, point, state)) = resolved else {
+            return false;
         };
 
         // Apply the state's rule to the members it governs. The copy keeps the
         // flag the definition gave anything outside the set.
-        {
-            let doc = &mut self.tabs[i].scene.document;
-            let state = doc
-                .dynamic_visibility_for_insert(insert_handle)
-                .and_then(|(_, param)| {
-                    let name = param.states.get(state_idx)?.name.clone();
-                    Some((param.eval_node_id, name))
-                });
-            if let Some((id, name)) = state {
-                crate::scene::block_actions::instance::save_visibility_name(
-                    doc,
-                    insert_handle,
-                    id,
-                    &name,
-                );
+        let doc = &mut scene.session.document;
+        crate::scene::block_actions::instance::save_visibility_name(
+            doc,
+            insert_handle,
+            id,
+            point,
+            &state,
+        );
+        for (idx, h) in mapping.anon_handles.iter().enumerate() {
+            if !mapping.governed_idx.contains(&idx) {
+                continue;
             }
-            for (idx, h) in mapping.anon_handles.iter().enumerate() {
-                if !mapping.governed_idx.contains(&idx) {
-                    continue;
-                }
-                let visible = mapping.visible_idx.contains(&idx);
-                if let Some(e) = doc.get_entity_mut(*h) {
-                    e.common_mut().invisible =
-                        !visible || crate::scene::block_construction::is_construction(e.common());
-                }
+            let visible = mapping.visible_idx.contains(&idx);
+            if let Some(e) = doc.get_entity_mut(*h) {
+                e.common_mut().invisible =
+                    !visible || crate::scene::block_construction::is_construction(e.common());
             }
         }
+        scene.bump_block_visibility(insert_handle, &anon_name);
+        true
+    }
 
-        self.visibility_popup = None;
-        if let Some(anon_name) = resolved_anon_name {
-            self.tabs[i]
-                .scene
-                .bump_block_visibility(insert_handle, &anon_name);
-        }
-        self.tabs[i].dirty = true;
-        self.refresh_selected_grips();
+    /// The index of the state called `name`, or `None` when the reference
+    /// shows it already and its saved value says so.
+    pub(super) fn visibility_state_index(
+        doc: &document::Document,
+        insert: Handle,
+        name: &str,
+    ) -> Result<Option<usize>, String> {
+        let Some(EntityType::Insert(reference)) = doc.get_entity(insert) else {
+            return Err(format!("entity {insert:?} is not a block reference"));
+        };
+        let (definition, parameter) = doc
+            .dynamic_visibility_for_insert(insert)
+            .ok_or_else(|| format!("block reference {insert:?} has no visibility states"))?;
+        let index = parameter
+            .states
+            .iter()
+            .position(|state| state.name == name)
+            .ok_or_else(|| format!("no visibility state \"{name}\""))?;
+        let shown = Self::state_mapping(doc, definition, &reference.block_name, index, parameter)
+            .and_then(|mapping| mapping.changes(doc))
+            .ok_or_else(|| format!("visibility state \"{name}\" does not fit {insert:?}"))?
+            .is_empty();
+        let saved = crate::scene::block_actions::instance::saved_visibility_name(
+            doc,
+            insert,
+            parameter.eval_node_id,
+        );
+        let same = shown && saved.map_or(index == 0, |saved| saved == name);
+        Ok((!same).then_some(index))
     }
 }

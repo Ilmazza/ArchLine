@@ -1,12 +1,11 @@
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod docx_import;
 use super::{Message, OpenCADStudio};
 use crate::command::CadCommand;
 use iced::Task;
 use std::path::PathBuf;
 
 mod anno_scaling;
-pub(crate) use anno_scaling::{
-    anno_monitor, selection_anno_display, set_anno_monitor, set_selection_anno_display,
-};
 mod attdef;
 mod attout;
 mod attman;
@@ -20,8 +19,10 @@ mod bim_strati;
 mod bim_taglio;
 mod block_cmdline;
 mod blocks;
-mod blockvars;
-mod center_vars;
+pub(crate) mod blockvars;
+#[cfg(test)]
+mod celweight_tests;
+pub(crate) mod center_vars;
 pub(crate) mod purge;
 #[cfg(test)]
 mod linetype_cmd_tests;
@@ -37,7 +38,7 @@ pub(crate) fn linetype_library_lock() -> std::sync::MutexGuard<'static, ()> {
 mod revcloud_vars;
 pub(crate) use layer_variable::command_layer_variable;
 pub(crate) use purge::purge_pass;
-mod block_editor_vars;
+pub(crate) mod block_editor_vars;
 mod bricscad_visibility;
 mod bvisibility;
 mod count;
@@ -51,12 +52,23 @@ mod geometry_cleanup_tests;
 mod ifc_plan;
 #[cfg(test)]
 mod layer_variable_tests;
+#[cfg(test)]
+mod named_selection_reveal_tests;
+#[cfg(test)]
+mod named_selection_unhide_tests;
 mod named_selections;
+mod named_selections_palette;
+#[cfg(test)]
+mod named_selections_palette_tests;
 #[cfg(test)]
 mod named_selections_tests;
+#[cfg(test)]
+mod repeat_internal_tests;
 pub(in crate::app) use dgn_import::read_reference_drawings;
 pub(in crate::app) use geometry_cleanup::SCAN_TASK as GEOMETRY_CLEANUP_SCAN_TASK;
-pub(in crate::app) use named_selections::NamedSelectionSaveError;
+pub(in crate::app) use named_selections::{
+    set_target_caption, NamedSelectionSaveError, SetTargetRow,
+};
 mod dim;
 mod dim_cmd;
 mod dim_inspect;
@@ -76,29 +88,26 @@ pub(in crate::app) use modemacro::diesel;
 mod layer_variable;
 mod log_file;
 mod mleader_layer;
-pub(crate) use log_file::write_line as write_log_line;
 pub(crate) use log_file::{
-    log_file_folder_setting, log_file_mode, set_log_file_folder, set_log_file_mode,
+    set_log_file_folder, set_log_file_mode,
 };
 mod anno_scale_prompt;
 mod surface_list;
+mod import_points;
 pub(super) mod point_tools;
+pub(super) mod surfaces;
+mod dem_files;
 mod hyperlink;
-pub(crate) use group_display::{group_display_mode, set_group_display_mode};
-pub(crate) use anno_scale_prompt::{annotation_scale_prompt, set_annotation_scale_prompt};
-pub(crate) use hyperlink::{hyperlink_options, set_hyperlink_options};
 mod inquiry;
 pub(crate) mod layer_file_reads;
 mod layerprops;
-mod layers;
+pub(in crate::app) mod layers;
 mod model_import;
 #[doc(hidden)]
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub use model_import::ModelImportBenchHarness;
 mod ole;
 mod mtext_toolbar;
-pub(crate) use mtext_toolbar::{mtext_toolbar, set_mtext_toolbar};
-pub(crate) use ole::{ole_quality, set_ole_quality};
 mod pc_colormap;
 mod pc_extract;
 mod pdf_dialogs;
@@ -107,9 +116,8 @@ mod pdf_password;
 mod pdf_shx_text;
 mod pdf_underlay;
 mod autocad_names;
-pub(crate) mod blockedit_target;
 pub(in crate::app) mod hatchvars;
-mod plotvars;
+pub(crate) mod plotvars;
 mod point_cloud;
 mod refedit;
 pub(crate) mod sheet_set;
@@ -123,8 +131,13 @@ pub(in crate::app) mod table_cells;
 mod table_style_var;
 mod text_edit;
 mod text_layer;
-mod ucsfollow;
 mod table_export;
+mod traverse;
+pub(crate) mod ucsfollow;
+mod cui_transfer;
+mod user_command_edit;
+mod user_commands;
+pub(in crate::app) use user_commands::UserRun;
 mod view;
 mod view_presets;
 mod xclip;
@@ -134,6 +147,61 @@ mod xref_attach;
 // path (`commands::DrawOrderRefCommand`) from `update.rs`, so re-export it at
 // the module root to keep that path valid.
 pub(crate) use view::DrawOrderCommand;
+use crate::ui::messages::FileOpenMsg;
+
+/// An application command started by its name whose start needs the
+/// application: its panels, dialogs, undo or the active drawing. Registered
+/// next to its handler (`inventory::submit!`); `dispatch_families` starts any
+/// registered one after the command modules' own `CommandStart`s. `start`
+/// gets the application, the command text and the active tab, and ends by
+/// recording the command (`finish_dispatch`) unless it returns early.
+pub(crate) struct AppCommandStart {
+    pub names: &'static [&'static str],
+    pub start: fn(&mut OpenCADStudio, &str, usize) -> Option<Task<Message>>,
+}
+
+inventory::collect!(AppCommandStart);
+
+/// An application command written with its arguments on the line, such as
+/// `VSCURRENT FLAT` or `DRAWORDER FRONT`: registered by the text it starts
+/// with, and started like an [`AppCommandStart`] with the whole line.
+pub(crate) struct AppCommandPrefix {
+    pub prefix: &'static str,
+    pub start: fn(&mut OpenCADStudio, &str, usize) -> Option<Task<Message>>,
+}
+
+inventory::collect!(AppCommandPrefix);
+
+/// An application command recognised by a test of its own rather than a
+/// name or a prefix (a family of generated names, such as the civil point
+/// commands' `Kind::of`): tried after the names and prefixes.
+pub(crate) struct AppCommandMatch {
+    pub matches: fn(&str) -> bool,
+    pub start: fn(&mut OpenCADStudio, &str, usize) -> Option<Task<Message>>,
+}
+
+inventory::collect!(AppCommandMatch);
+
+/// A dispatch family: a handler that reads the command text itself and
+/// answers `None` for a line that is not its own. The families are tried
+/// after the registered names, prefixes and matchers, lowest `order` first;
+/// the order is what decides between two families that would both answer.
+pub(crate) struct AppCommandFamily {
+    pub order: u16,
+    pub dispatch: fn(&mut OpenCADStudio, &str, usize) -> Option<Task<Message>>,
+}
+
+inventory::collect!(AppCommandFamily);
+
+/// The registered families in their order.
+fn families() -> &'static [&'static AppCommandFamily] {
+    static SORTED: std::sync::OnceLock<Vec<&'static AppCommandFamily>> = std::sync::OnceLock::new();
+    SORTED.get_or_init(|| {
+        let mut all: Vec<_> = inventory::iter::<AppCommandFamily>.into_iter().collect();
+        all.sort_by_key(|family| family.order);
+        all
+    })
+}
 
 /// A point modifier a toolbar button sends (`_ENDP`, `_FROM`, ...): only
 /// these macro words, so a button running INSERT or INTERSECT stays a command.
@@ -155,7 +223,7 @@ impl OpenCADStudio {
             let name = format!("{prefix}{n}");
             if self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .block_records
                 .get(&name)
                 .is_none()
@@ -176,7 +244,7 @@ impl OpenCADStudio {
         self.tabs[i].suspended_cmd = None;
         self.tabs[i].transparent_resume = false;
         // So does a 'FILTER / 'QSELECT waiting to hand objects back to it.
-        self.transparent_select = None;
+        self.selection_ui.transparent_select = None;
         // Starting any command leaves interactive navigation modes (their own
         // command arms below re-enable the selected one).
         self.tabs[i].pan_mode = false;
@@ -184,8 +252,8 @@ impl OpenCADStudio {
         self.tabs[i].zoom_dynamic_mode = false;
         // Reset the last committed point so the first click of the new command
         // is not constrained by ortho/polar relative to a previous command's endpoint.
-        if let Some(point) = self.last_point.take() {
-            self.last_entered_point = Some(point);
+        if let Some(point) = self.point_input.last_point.take() {
+            self.point_input.last_entered_point = Some(point);
         }
         // A new command collects its own points, so the previous command's
         // accepted snaps must not leak into it.
@@ -206,17 +274,39 @@ impl OpenCADStudio {
         // can commit that stale coordinate instead of accepting the command's
         // default (LIMITS then compares an unintended lower-left point with
         // the displayed default upper-right).
-        self.dyn_user_reshaped = false;
-        self.dyn_coord_absolute = self.dyn_pointer_absolute;
-        self.dyn_coord_wcs = false;
+        self.dyn_ui.dyn_user_reshaped = false;
+        self.dyn_ui.dyn_coord_absolute = self.prefs.dyn_pointer_absolute;
+        self.dyn_ui.dyn_coord_wcs = false;
         self.tabs[i].dyn_fields.clear();
         self.tabs[i].dyn_active = 0;
+    }
+
+    /// Run a line the application built for itself, as `dispatch_command`
+    /// does, but keep it out of the right-click Repeat menu and the up-arrow
+    /// recall: it is not a command the user ran (#2170). Only those two
+    /// lists are put back: the command Enter repeats is not, and a line a
+    /// plugin defers runs later and is recorded then.
+    pub(in crate::app) fn dispatch_unrecorded(&mut self, cmd: &str) -> Task<Message> {
+        let recent = self.command_line.recent_commands.clone();
+        let recall = self.command_line.cmd_recall.clone();
+        let task = self.dispatch_command(cmd);
+        self.command_line.recent_commands = recent;
+        self.command_line.cmd_recall = recall;
+        task
     }
 
     pub(super) fn dispatch_command(&mut self, cmd: &str) -> Task<Message> {
         // A Text Editor tool works on the open editor, which stays open.
         if let Some(task) = self.dispatch_text_editor_tool(cmd) {
             return task;
+        }
+        // Another command ends the in-place text editor, keeping what was
+        // typed (#4160); a transparent command leaves it open.
+        if self.text_inline.is_some() && !cmd.trim_start().starts_with('\'') {
+            let i = self.active_tab;
+            self.text_inline_commit();
+            self.tabs[i].suspended_cmd = None;
+            self.pending.pending_command_editor_text = None;
         }
         self.remember_selection_before_command(cmd);
         let task = self.dispatch_command_inner(cmd, false);
@@ -258,7 +348,7 @@ impl OpenCADStudio {
         // `$M=` macro: the DIESEL string's value is the macro that runs.
         if let Some(expr) = cmd.trim_start().strip_prefix("$M=") {
             let i = self.active_tab;
-            let expanded = diesel(&self.tabs[i].scene.document, expr);
+            let expanded = diesel(&self.tabs[i].scene.session.document, expr);
             return self.dispatch_ribbon_command(&expanded);
         }
         if !cmd.contains(';') {
@@ -322,6 +412,9 @@ impl OpenCADStudio {
             .unwrap_or_else(|| {
                 self.command_line
                     .push_error(crate::tf!("Unknown command: {cmd}").as_ref());
+                // The rows after it were meant as that command's answers;
+                // typed as commands of their own they would do something else.
+                self.stop_user_commands();
                 self.finish_dispatch(cmd)
             })
     }
@@ -361,7 +454,7 @@ impl OpenCADStudio {
                 // applies (`panels_for_visible`): a pick that raced a plugin
                 // teardown delivers nothing but the honest error.
                 let visible =
-                    crate::plugin::grip_points::visibility(&self.disabled_plugins)(&plugin_id);
+                    crate::plugin::grip_points::visibility(&self.plugin_ui.disabled_plugins)(&plugin_id);
                 if !visible {
                     return unknown(self);
                 }
@@ -372,7 +465,7 @@ impl OpenCADStudio {
                     .filter_map(|handle| {
                         self.tabs[i]
                             .scene
-                            .document
+                            .session.document
                             .get_entity(*handle)
                             .map(|entity| {
                                 crate::entities::traits::entity_type_name(entity).to_string()
@@ -418,8 +511,8 @@ impl OpenCADStudio {
         if self.plugin_run_refuses(cmd) {
             return Some(Task::none());
         }
-        if self.table_cell_editor.is_some()
-            && self.field_dialog.is_none()
+        if self.table_edit_ui.table_cell_editor.is_some()
+            && self.field_dialogs.field_dialog.is_none()
             && !self.commit_table_cell_editor()
         {
             return Some(Task::none());
@@ -435,6 +528,11 @@ impl OpenCADStudio {
             Some(rest) => (rest.trim(), true),
             None => (cmd, false),
         };
+        // A dispatched command starts a new undo step; a transparent one
+        // belongs to the command it runs inside.
+        if !quoted {
+            self.tabs[i].history.begin_command_run();
+        }
         let resolved = self.resolve_alias(cmd);
         let cmd = resolved.as_deref().unwrap_or(cmd);
         // AutoCAD names ArchLine has under another one (commands/autocad_names.rs).
@@ -463,7 +561,7 @@ impl OpenCADStudio {
             .next()
             .unwrap_or(cmd)
             .trim_start_matches(['_', '.']);
-        if self.block_editor_preferences.locked
+        if self.prefs.block_editor.locked
             && matches!(verb, "BEDIT" | "BEDIT_BEGIN" | "BEDIT_OPEN" | "BEDIT_NEW")
         {
             self.command_line
@@ -488,7 +586,7 @@ impl OpenCADStudio {
                 return Some(Task::none());
             }
         }
-        if self.block_editor_preferences.action_bars
+        if self.prefs.block_editor.action_bars
             && self.tabs[i].active_block_edit_session().is_some()
             && matches!(verb, "BACTIONSET" | "BASSOCIATE" | "BLOOKUPTABLE")
         {
@@ -659,7 +757,7 @@ impl OpenCADStudio {
             self.abandon_layer_walk_on(i);
         }
         // A new command abandons any grip edit and its numeric input.
-        let had_pending_grip_input = self.grip_pending.take().is_some();
+        let had_pending_grip_input = self.grip_edit.grip_pending.take().is_some();
         let had_active_grip = self.cancel_active_grip_edit();
         if had_pending_grip_input || had_active_grip {
             self.command_line.input.clear();
@@ -670,8 +768,8 @@ impl OpenCADStudio {
         // Selection keywords last only for the round that asked for them: a
         // Remove or a fixed Window sense must not quietly still be in force
         // when the next command asks for objects. (#596)
-        self.select_remove_mode = false;
-        self.selection_named_set_pending = false;
+        self.selection_ui.select_remove_mode = false;
+        self.selection_ui.selection_named_set_pending = false;
         crate::modules::draw::select::set_remove_mode(false);
         {
             let mut selection = self.tabs[i].scene.selection.borrow_mut();
@@ -698,10 +796,14 @@ impl OpenCADStudio {
         }
         self.reset_command_start_state(i);
 
+        if let Some(rows) = self.user_command_rows(cmd) {
+            return Some(self.run_user_command(cmd, rows));
+        }
+
         if let Some(path_str) = cmd.strip_prefix("OPEN_RECENT:") {
             let path = PathBuf::from(path_str);
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            return Some(Task::done(Message::OpenPathPicked(Some((path, size)))));
+            return Some(Task::done(Message::FileOpen(FileOpenMsg::OpenPathPicked(Some((path, size))))));
         }
 
         // The Start (welcome) tab has no drawing to act on, so a drawing
@@ -729,8 +831,8 @@ impl OpenCADStudio {
 
         // A plugin command draws one frame first, naming it, then runs beside
         // the window where it can (#3650).
-        let frame_drawn = self.plugin_frame_drawn;
-        if !self.suppress_plugin_dispatch {
+        let frame_drawn = self.plugins.plugin_frame_drawn;
+        if !self.plugin_ui.suppress_plugin_dispatch {
             if let Some(task) = self.defer_plugin_line(cmd, || {
                 super::plugin_frame::Resume::Command(cmd.to_string())
             }) {
@@ -742,7 +844,7 @@ impl OpenCADStudio {
                 return Some(task);
             }
         }
-        if !self.suppress_plugin_dispatch && crate::plugin::try_dispatch(self, i, cmd) {
+        if !self.plugin_ui.suppress_plugin_dispatch && crate::plugin::try_dispatch(self, i, cmd) {
             // try_dispatch returns true for both finished commands and interactive
             // commands that it just installed. If no command is now active, the
             // tool was a one-shot and we must turn the ribbon highlight off here —
@@ -850,168 +952,52 @@ impl OpenCADStudio {
     /// `Some(task)` for an arm it owns (early-returning or falling through to
     /// `finish_dispatch`), or `None` to defer to the next — equivalent to one
     /// sequential `match` over all arms.
-    fn dispatch_families(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
-        if let Some(t) = self.dispatch_text_layer(cmd, i) {
-            return Some(t);
+    pub(in crate::app) fn dispatch_families(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
+        // A new command's first point has no name asked yet.
+        self.point_ui.point_name = Default::default();
+        // Commands started by their name alone (crate::command::CommandStart).
+        if let Some(start) = crate::command::command_start(cmd) {
+            let command = (start.start)();
+            self.command_line.push_info(&command.prompt());
+            self.tabs[i].active_cmd = Some(command);
+            return Some(self.finish_dispatch(cmd));
         }
-        if let Some(t) = self.dispatch_dxeval(cmd, i) {
-            return Some(t);
+        // Application commands registered by name (`AppCommandStart`). A
+        // start that answers `None` leaves the command to the families.
+        if let Some(start) = inventory::iter::<AppCommandStart>
+            .into_iter()
+            .find(|start| start.names.contains(&cmd))
+        {
+            if let Some(task) = (start.start)(self, cmd, i) {
+                return Some(task);
+            }
         }
-        if let Some(t) = self.dispatch_dim_layer(cmd, i) {
-            return Some(t);
+        // Application commands that take their arguments on the line
+        // (`AppCommandPrefix`); the longest registered prefix wins.
+        if let Some(start) = inventory::iter::<AppCommandPrefix>
+            .into_iter()
+            .filter(|start| cmd.starts_with(start.prefix))
+            .max_by_key(|start| start.prefix.len())
+        {
+            if let Some(task) = (start.start)(self, cmd, i) {
+                return Some(task);
+            }
         }
-        if let Some(t) = self.dispatch_table_style_var(cmd, i) {
-            return Some(t);
+        // Application commands recognised by a test of their own.
+        for start in inventory::iter::<AppCommandMatch> {
+            if (start.matches)(cmd) {
+                if let Some(task) = (start.start)(self, cmd, i) {
+                    return Some(task);
+                }
+            }
         }
-        if let Some(t) = self.dispatch_hatch_var(cmd) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_modemacro_var(cmd) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_layer_variable(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_dim_cmd(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_dim_inspect(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_mleader_layer(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_dash(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_ucsfollow(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_fileops(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_named_selections(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_layers(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_xref_attach(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_import(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_model_import(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_bricscad_visibility(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_files_palette(cmd) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_bvisibility(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_block_cmdline(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_blocks(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_table_cells(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_pdf_underlay(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_pc_colormap(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_pc_extract(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_attdef(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_ole(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_mesh(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_surface(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_mtext_toolbar(cmd) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_sheet_set(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_field(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_hatch_dialog(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_hyperlink(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_text_edit(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_spell(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_count(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_geometry_cleanup(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_attout(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_draw(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_dim(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_refedit(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_inquiry(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_view(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_layerprops(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_plotvars(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_blockvars(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_hatchvars(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_table_export(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_bim(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_styleprops(cmd, i) {
-            return Some(t);
-        }
-        if let Some(t) = self.dispatch_display(cmd, i) {
-            return Some(t);
+        // The families, in their registered order: handlers that read the
+        // command text themselves (a verb and its words, a variable of their
+        // own), the system variables last.
+        for family in families() {
+            if let Some(task) = (family.dispatch)(self, cmd, i) {
+                return Some(task);
+            }
         }
         None
     }
@@ -1071,6 +1057,7 @@ pub fn is_transparent(cmd: &str) -> bool {
                 | "POLAR"
                 | "OSNAP"
                 | "DSETTINGS"
+                | "DRAFTINGSETTINGS"
                 | "BAUTHORPALETTE"
                 | "BAUTHORPALETTECLOSE"
                 | "BPARAMETERS"
@@ -1113,7 +1100,7 @@ pub fn start_allowed(cmd: &str) -> bool {
                 .trim_end()
                 .trim_end_matches('"')
                 .to_ascii_lowercase()
-                .ends_with(".dsd");
+                .ends_with(".style_dialogs.dsd");
     is_spacemouse_command(cmd)
         || sheet_list
         || matches!(verb, "OPEN" | "SCRIPT" | "SCR" | "FILEDIA" | "SDI" | "EXIT")
@@ -1191,6 +1178,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "TOOLBARRESET",
         "CUI",
         "DSETTINGS",
+        "DRAFTINGSETTINGS",
         "PARAMETERS",
         "PARAMETERSCLOSE",
         "TOOLPALETTES",
@@ -1220,6 +1208,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "EXPORTDWF",
         "PRINTALL",
         "PUBLISH",
+        "MULTIPLOT",
         "DDIM",
         // Inquiry: list the whole drawing database.
         "DBLIST",
@@ -1245,6 +1234,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "PICKAUTO",
         "PICKDRAG",
         "PICKFIRST",
+        "SCALEPICKMODE",
         "PLAN",
         // Current object colour (CECOLOR).
         "COLOR",
@@ -1320,6 +1310,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "CAL",
         // Text tools: case, mask, width fit, sequential numbering, arc layout.
         "TCASE",
+        "TCIRCLE",
         "TEXTMASK",
         "TEXTFIT",
         "TEXTFILL",
@@ -1343,6 +1334,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "QC",
         "ASSISTANT",
         "COMMANDHISTORY",
+        "TEXTSCR",
         "HYPERLINK",
         "XOPEN",
         "REGION",
@@ -1394,6 +1386,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "QUADWIDTH",
         "QUADCOMMANDLAUNCH",
         "CURSORSIZE",
+        "LINESMOOTHING",
         "PICKBOX",
         "APERTURE",
         "CURSORTYPE",
@@ -1923,7 +1916,7 @@ mod marquee_cancel_tests {
         let handle = Handle::new(42);
         app.tabs[i].active_grip =
             Some(GripEdit::radius(handle, 1, glam::DVec3::new(2.0, 0.0, 0.0)));
-        app.grip_pending = Some(GripPendingValue {
+        app.grip_edit.grip_pending = Some(GripPendingValue {
             handle,
             grip_id: 1,
             action: GripMenuAction::Radius,
@@ -1934,7 +1927,7 @@ mod marquee_cancel_tests {
         let _ = app.dispatch_command("LINE");
 
         assert!(app.tabs[i].active_grip.is_none());
-        assert!(app.grip_pending.is_none());
+        assert!(app.grip_edit.grip_pending.is_none());
         assert!(app.command_line.input.is_empty());
         assert_eq!(
             app.tabs[i].active_cmd.as_deref().map(|cmd| cmd.name()),
@@ -1953,12 +1946,12 @@ mod marquee_cancel_tests {
         assert_eq!(app.tabs[i].last_cmd.as_deref(), Some("LINE"));
 
         // Cancel LINE with Escape
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         assert!(app.tabs[i].active_cmd.is_none());
         assert_eq!(app.tabs[i].last_cmd.as_deref(), Some("LINE"));
 
         // Press Enter (CommandFinalize) on empty command line repeats LINE
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert_eq!(
             app.tabs[i].active_cmd.as_deref().map(|cmd| cmd.name()),
             Some("LINE")
@@ -2027,10 +2020,10 @@ mod marquee_cancel_tests {
             assert!(matches!(resp, DialogResponse::Cancelled));
         }
 
-        assert!(app.plugin_dialog_state.is_some());
+        assert!(app.plugins.plugin_dialog_state.is_some());
         assert_eq!(app.active_modal, Some(crate::app::ModalKind::PluginDialog));
         assert_eq!(
-            app.plugin_dialog_state.as_ref().unwrap().title(),
+            app.plugins.plugin_dialog_state.as_ref().unwrap().title(),
             "Test Modal"
         );
     }
@@ -2074,7 +2067,7 @@ mod marquee_cancel_tests {
 
         // The model feed: namespaced id, the title as tab label, and the
         // `quadplugin:` command on the item.
-        let feed = crate::app::plugin_host::plugin_quad_panels(&app.disabled_plugins);
+        let feed = crate::app::plugin_host::plugin_quad_panels(&app.plugin_ui.disabled_plugins);
         let registered = feed
             .iter()
             .find(|panel| panel.id == "plugin:quadtest.plugin:align")
@@ -2108,7 +2101,7 @@ mod marquee_cancel_tests {
             app.tabs[i].active_cmd.as_deref().map(|cmd| cmd.name()),
             Some("LINE")
         );
-        let _ = app.update(crate::app::Message::CommandEscape);
+        let _ = app.update(crate::app::Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         assert!(app.tabs[i].active_cmd.is_none());
 
         // The scheme is the pick path's own: the generic dispatcher treats
@@ -2174,7 +2167,7 @@ mod marquee_cancel_tests {
                 vec![true, false]
             );
         }
-        let feed = crate::app::plugin_host::plugin_quad_panels(&app.disabled_plugins);
+        let feed = crate::app::plugin_host::plugin_quad_panels(&app.plugin_ui.disabled_plugins);
         assert!(feed
             .iter()
             .all(|panel| panel.id != "plugin:quadtest.plugin:align"));
@@ -2250,7 +2243,7 @@ mod stretch_preselection_tests {
             Vector3::new(0.0, 0.0, 0.0),
             Vector3::new(10.0, 0.0, 0.0),
         ));
-        let handle = app.tabs[i].scene.document.add_entity(line).unwrap();
+        let handle = app.tabs[i].scene.session.document.add_entity(line).unwrap();
         app.tabs[i].scene.select_entities(&[handle]);
         app.tabs[i].last_crossing_window = Some(([5.0, -2.0], [15.0, 2.0]));
 
@@ -2277,7 +2270,7 @@ mod stretch_preselection_tests {
         let _ = app.apply_cmd_result(res);
 
         // Check line: start (0,0,0) didn't move; end (10,0,0) moved to (15,0,0)
-        let ent = app.tabs[i].scene.document.get_entity(handle).unwrap();
+        let ent = app.tabs[i].scene.session.document.get_entity(handle).unwrap();
         let document::EntityType::Line(l) = ent else {
             panic!("expected line");
         };
@@ -2294,7 +2287,7 @@ mod stretch_preselection_tests {
             4.0,
             2.0,
         ));
-        let handle = app.tabs[i].scene.document.add_entity(wipeout).unwrap();
+        let handle = app.tabs[i].scene.session.document.add_entity(wipeout).unwrap();
         app.tabs[i].scene.select_entities(&[handle]);
         app.tabs[i].last_crossing_window = Some(([3.0, -1.0], [5.0, 3.0]));
 
@@ -2304,7 +2297,7 @@ mod stretch_preselection_tests {
             let _ = app.apply_cmd_result(res);
         }
 
-        let ent = app.tabs[i].scene.document.get_entity(handle).unwrap();
+        let ent = app.tabs[i].scene.session.document.get_entity(handle).unwrap();
         let document::EntityType::Wipeout(w) = ent else {
             panic!("expected wipeout");
         };
@@ -2335,7 +2328,7 @@ mod stretch_preselection_tests {
             app.tabs[i]
                 .active_cmd
                 .as_ref()
-                .and_then(|cmd| cmd.window_first_corner()),
+                .and_then(|cmd| cmd.drag_selection().and_then(|c| c.window_first_corner())),
             Some(first),
             "STRETCH waits for the second corner"
         );
@@ -2348,7 +2341,7 @@ mod stretch_preselection_tests {
         let on_screen = |app: &OpenCADStudio| {
             let p = app.tabs[i]
                 .scene
-                .camera
+                .view_state.camera
                 .borrow()
                 .project(first, bounds)
                 .unwrap();
@@ -2422,7 +2415,7 @@ mod stretch_preselection_tests {
             Vector3::new(0.0, 0.0, 0.0),
             Vector3::new(10.0, 0.0, 0.0),
         ));
-        let handle = app.tabs[i].scene.document.add_entity(line).unwrap();
+        let handle = app.tabs[i].scene.session.document.add_entity(line).unwrap();
         app.tabs[i].scene.select_entities(&[handle]);
         app.tabs[i].last_crossing_window = None;
 
@@ -2449,7 +2442,7 @@ mod stretch_preselection_tests {
         let _ = app.apply_cmd_result(res);
 
         // Check line: start moved to (5,3,0); end moved to (15,3,0)
-        let ent = app.tabs[i].scene.document.get_entity(handle).unwrap();
+        let ent = app.tabs[i].scene.session.document.get_entity(handle).unwrap();
         let document::EntityType::Line(l) = ent else {
             panic!("expected line");
         };
@@ -2461,7 +2454,7 @@ mod stretch_preselection_tests {
     fn stretch_without_preselection_starts_in_crossing_window_step() {
         let mut app = fresh();
         let i = app.active_tab;
-        app.tabs[i].scene.deselect_all();
+        app.tabs[i].scene.session.deselect_all();
         let _ = app.dispatch_command("STRETCH");
         assert!(app.tabs[i].active_cmd.is_some());
         let cmd_prompt = app.tabs[i].active_cmd.as_ref().unwrap().prompt();
@@ -2471,3 +2464,27 @@ mod stretch_preselection_tests {
         );
     }
 }
+
+// ── ArchLine command families ───────────────────────────────────────────────
+// The Hatch and Gradient window's internal steps (`HATCH_…`), HPGAPTOL,
+// TABLEEXPORT and the BIM commands (`AL_*`), in the places they had in the
+// dispatch chain before upstream made it a registry.
+inventory::submit!(AppCommandFamily {
+    order: 315,
+    dispatch: |app, cmd, i| app.dispatch_hatch_dialog(cmd, i),
+});
+
+inventory::submit!(AppCommandFamily {
+    order: 412,
+    dispatch: |app, cmd, i| app.dispatch_hatchvars(cmd, i),
+});
+
+inventory::submit!(AppCommandFamily {
+    order: 414,
+    dispatch: |app, cmd, i| app.dispatch_table_export(cmd, i),
+});
+
+inventory::submit!(AppCommandFamily {
+    order: 416,
+    dispatch: |app, cmd, i| app.dispatch_bim(cmd, i),
+});

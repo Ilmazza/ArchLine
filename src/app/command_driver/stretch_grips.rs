@@ -38,7 +38,7 @@ fn vertex_grips(entity: &EntityType) -> Vec<GripDef> {
 /// anything moved.
 pub(super) fn stretch_by_grips(
     entity: &mut EntityType,
-    in_win: &dyn Fn(f64, f64) -> bool,
+    moves_point: &dyn Fn(DVec3) -> bool,
     delta: DVec3,
 ) -> bool {
     // Taken before anything moves, and applied as absolute positions: a grip
@@ -46,7 +46,7 @@ pub(super) fn stretch_by_grips(
     // where its own displacement puts it.
     let moves: Vec<(usize, DVec3)> = vertex_grips(entity)
         .into_iter()
-        .filter(|grip| in_win(grip.world.x, grip.world.y))
+        .filter(|grip| moves_point(grip.world))
         .map(|grip| (grip.id, grip.world + delta))
         .collect();
     for (id, target) in &moves {
@@ -74,11 +74,17 @@ mod tests {
     /// Stretch `handle` with a crossing window around the origin only.
     fn stretch_at_origin(app: &mut OpenCADStudio, handle: Handle) {
         let window = (DVec3::new(-1.0, -1.0, -1.0), DVec3::new(1.0, 1.0, 1.0));
-        let _ = app.handle_stretch_entities(vec![handle], vec![window], Vec::new(), DVec3::new(5.0, 3.0, 0.0));
+        let _ = app.handle_stretch_entities(
+            vec![handle],
+            Vec::new(),
+            vec![crate::command::StretchArea::box_world(window.0, window.1)],
+            Vec::new(),
+            DVec3::new(5.0, 3.0, 0.0),
+        );
     }
 
     fn entity(app: &OpenCADStudio, handle: Handle) -> EntityType {
-        app.tabs[0].scene.document.get_entity(handle).cloned().expect("entity")
+        app.tabs[0].scene.session.document.get_entity(handle).cloned().expect("entity")
     }
 
     fn near(p: &Vector3, x: f64, y: f64) -> bool {
@@ -95,7 +101,8 @@ mod tests {
         let window = (DVec3::new(-1.0, -1.0, -1.0), DVec3::new(1.0, 1.0, 1.0));
         let _ = app.handle_stretch_entities(
             vec![inside, outside],
-            vec![window],
+            Vec::new(),
+            vec![crate::command::StretchArea::box_world(window.0, window.1)],
             Vec::new(),
             DVec3::new(5.0, 3.0, 0.0),
         );

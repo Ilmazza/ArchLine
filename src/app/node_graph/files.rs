@@ -14,58 +14,9 @@ use iced::Task;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
-
-/// What a node reads from a file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FileKind {
-    /// The file's text ("Read CSV").
-    Text,
-    /// The image's size in pixels ("Raster Image").
-    ImageSize,
-    /// The image, prepared for embedding ("Embedded Image").
-    Image,
-}
-
-/// What a read gave: `None` when the file cannot be read (or, for an
-/// image, is no image).
-#[derive(Clone, Debug)]
-pub enum FileContent {
-    Text(Option<Arc<String>>),
-    ImageSize(Option<(u32, u32)>),
-    Image(Option<Arc<crate::io::ole_embed::EmbeddedImage>>),
-}
-
-/// Which version of a file a read is for: its modification time and size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stamp {
-    modified: Option<SystemTime>,
-    len: u64,
-}
-
-impl Stamp {
-    /// The stamp of the file at `path` now; `None` when it does not exist.
-    fn of(path: &std::path::Path) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
-        Some(Self {
-            modified: metadata.modified().ok(),
-            len: metadata.len(),
-        })
-    }
-}
-
-/// The end of a read: the drawing it is for, the file, its stamp when the
-/// read started, and what the read gave.
-#[derive(Clone, Debug)]
-pub struct FileRead {
-    pub(super) tab_id: u64,
-    pub(super) generation: u64,
-    pub(super) kind: FileKind,
-    pub(super) path: PathBuf,
-    pub(super) stamp: Stamp,
-    /// What the read gave, or the panic of the reader.
-    pub(super) content: Result<FileContent, String>,
-}
+pub use crate::ui::messages::{FileContent, FileKind, FileRead};
+pub use crate::ui::messages::Stamp;
+use crate::ui::messages::BackgroundMsg;
 
 #[derive(Clone, Debug)]
 enum Entry {
@@ -204,14 +155,14 @@ impl OpenCADStudio {
                 }
             },
             move |content| {
-                Message::GraphFileRead(Box::new(FileRead {
+                Message::Background(BackgroundMsg::GraphFileRead(Box::new(FileRead {
                     tab_id,
                     generation,
                     kind,
                     path,
                     stamp,
                     content,
-                }))
+                })))
             },
         ));
         None

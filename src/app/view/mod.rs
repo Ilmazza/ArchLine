@@ -25,6 +25,17 @@ mod table_inplace_widget_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod view_guard_tests;
 
+/// True when the measured viewport size is too small to be the real one for
+/// this window. The size is written during layout; for one frame after a
+/// dialog or window closes the tree is rebuilt from a stale or transient
+/// probe value, and the corner formula of the UCS icon (margin from the
+/// bottom edge, clamped at the top) then puts the icon at the top-left.
+/// A viewport under 100 px high or wide inside a window of 400 px or more
+/// is never real, so overlays that anchor to a corner skip that frame.
+pub(crate) fn implausible_vp_size(vp: (f32, f32), win: (f32, f32)) -> bool {
+    win.0 >= 400.0 && win.1 >= 400.0 && (vp.0 < 100.0 || vp.1 < 100.0)
+}
+
 /// Invisible event surface for accurate point picking. MouseArea emits a
 /// positionless press message; capturing the cursor in the actual button
 /// event avoids using the previous hover location when clicking quickly.
@@ -105,14 +116,14 @@ fn test_block_widgets_panel<'a>(
         col = col.push(test_block_widget_picker(
             widget,
             "test-block-visibility",
-            Message::TestVisibilityPick,
+            |v0| Message::BlockStatePick(BlockStatePickMsg::TestVisibilityPick(v0)),
         ));
     }
     if let Some(widget) = &widgets.lookup {
         col = col.push(test_block_widget_picker(
             widget,
             "test-block-lookup",
-            Message::TestLookupPick,
+            |v0| Message::BlockStatePick(BlockStatePickMsg::TestLookupPick(v0)),
         ));
     }
     container(col)
@@ -183,7 +194,7 @@ impl iced::widget::canvas::Program<Message> for ViewportPickSurface {
         use iced::mouse::{Button, Event as Mouse};
         use iced::widget::canvas::Action;
         if let Some(local) = touch_cursor_move(event, bounds) {
-            return Some(Action::publish(Message::ViewportMove(local)));
+            return Some(Action::publish(Message::Viewport(ViewportMsg::Move(local))));
         }
         let iced::Event::Mouse(event) = event else {
             return None;
@@ -192,7 +203,7 @@ impl iced::widget::canvas::Program<Message> for ViewportPickSurface {
         match event {
             Mouse::ButtonPressed(Button::Left) => cursor.position_in(bounds).map(|position| {
                 state.left_drag = true;
-                Action::publish(Message::ViewportLeftPressAt(position)).and_capture()
+                Action::publish(Message::Viewport(ViewportMsg::LeftPressAt(position))).and_capture()
             }),
             Mouse::ButtonPressed(Button::Middle) => {
                 state.middle_drag = cursor.is_over(bounds);
@@ -205,18 +216,18 @@ impl iced::widget::canvas::Program<Message> for ViewportPickSurface {
             Mouse::CursorMoved { position }
                 if cursor.is_over(bounds) || state.middle_drag || state.left_drag || self.0 =>
             {
-                Some(Action::publish(Message::ViewportMove(iced::Point::new(
+                Some(Action::publish(Message::Viewport(ViewportMsg::Move(iced::Point::new(
                     position.x - bounds.x,
                     position.y - bounds.y,
-                ))))
+                )))))
             }
             Mouse::ButtonReleased(Button::Middle) if state.middle_drag => {
                 state.middle_drag = false;
-                (!cursor.is_over(bounds)).then(|| Action::publish(Message::ViewportMiddleRelease))
+                (!cursor.is_over(bounds)).then(|| Action::publish(Message::Viewport(ViewportMsg::MiddleRelease)))
             }
             Mouse::ButtonReleased(Button::Left) if state.left_drag => {
                 state.left_drag = false;
-                (!cursor.is_over(bounds)).then(|| Action::publish(Message::ViewportLeftRelease))
+                (!cursor.is_over(bounds)).then(|| Action::publish(Message::Viewport(ViewportMsg::LeftRelease)))
             }
             _ => None,
         }
@@ -251,7 +262,7 @@ impl iced::widget::canvas::Program<Message> for PaneDragSurface {
         use iced::mouse::{Button, Event as Mouse};
         use iced::widget::canvas::Action;
         if let Some(local) = touch_cursor_move(event, bounds) {
-            return Some(Action::publish(Message::PaneMove(self.0, local)));
+            return Some(Action::publish(Message::Pane(PaneMsg::Move(self.0, local))));
         }
         let iced::Event::Mouse(event) = event else {
             return None;
@@ -260,7 +271,7 @@ impl iced::widget::canvas::Program<Message> for PaneDragSurface {
         match event {
             Mouse::ButtonPressed(Button::Left) => cursor.position_in(bounds).map(|position| {
                 state.left_drag = true;
-                Action::publish(Message::PanePressAt(self.0, position)).and_capture()
+                Action::publish(Message::Pane(PaneMsg::PressAt(self.0, position))).and_capture()
             }),
             Mouse::ButtonPressed(Button::Middle) => {
                 state.middle_drag = cursor.is_over(bounds);
@@ -270,16 +281,16 @@ impl iced::widget::canvas::Program<Message> for PaneDragSurface {
                 if cursor.is_over(bounds) || state.middle_drag || state.left_drag =>
             {
                 let local = iced::Point::new(position.x - bounds.x, position.y - bounds.y);
-                Some(Action::publish(Message::PaneMove(self.0, local)))
+                Some(Action::publish(Message::Pane(PaneMsg::Move(self.0, local))))
             }
             Mouse::ButtonReleased(Button::Middle) if state.middle_drag => {
                 state.middle_drag = false;
                 (!cursor.is_over(bounds))
-                    .then(|| Action::publish(Message::PaneMiddleRelease(self.0)))
+                    .then(|| Action::publish(Message::Pane(PaneMsg::MiddleRelease(self.0))))
             }
             Mouse::ButtonReleased(Button::Left) if state.left_drag => {
                 state.left_drag = false;
-                (!cursor.is_over(bounds)).then(|| Action::publish(Message::PaneRelease(self.0)))
+                (!cursor.is_over(bounds)).then(|| Action::publish(Message::Pane(PaneMsg::Release(self.0))))
             }
             _ => None,
         }
@@ -308,9 +319,47 @@ mod viewcube;
 use controls::{dyn_component_value, viewport_controls, VP_INSET};
 use overlay::{
     mtext_editor_overlay, position_canvas_overlay, position_canvas_overlay_near_cursor,
-    qselect_overlay, text_inline_overlay, viewport_context_menu_overlay, viewport_quad_overlay,
+    qselect_tool_content, qselect_tool_title, text_inline_overlay, viewport_context_menu_overlay,
+    viewport_quad_overlay,
 };
 use viewcube::{viewcube_nav_controls, viewcube_ucs_picker, UCS_PICKER_W};
+use crate::ui::window::shortcuts::ShortcutMsg;
+use crate::ui::window::options::OptionsMsg;
+use crate::ui::ribbon::RibbonMsg;
+use crate::ui::properties::PropMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::command_line::CommandHistoryMsg;
+use crate::ui::messages::MTextMsg;
+use crate::ui::messages::ViewportMsg;
+use crate::ui::messages::PaneMsg;
+use crate::ui::messages::SpaceMouseMsg;
+use crate::ui::messages::LayoutMsg;
+use crate::ui::messages::DocTabMsg;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ui::messages::SaveMsg;
+use crate::ui::messages::ControlMsg;
+use crate::ui::messages::GripMsg;
+use crate::ui::messages::PluginMsg;
+use crate::ui::messages::SnapMsg;
+use crate::ui::messages::TableMsg;
+use crate::ui::messages::OsWindowMsg;
+#[cfg(target_arch = "wasm32")]
+use crate::ui::messages::WebMsg;
+use crate::ui::messages::RecentMsg;
+use crate::ui::messages::TabMsg;
+use crate::ui::messages::FileOpenMsg;
+use crate::ui::messages::ThumbnailCaptureMsg;
+use crate::ui::messages::StartPageMsg;
+use crate::ui::messages::PerfMsg;
+use crate::ui::messages::FramePulseMsg;
+use crate::ui::messages::ColorWindowMsg;
+use crate::ui::messages::BackgroundMsg;
+use crate::ui::messages::PlatformMsg;
+use crate::ui::messages::WindowMsg;
+use crate::ui::messages::BlockStatePickMsg;
+use crate::ui::messages::GestureMsg;
+use crate::ui::messages::DocumentFileMsg;
+use crate::ui::messages::ChromeMsg;
 
 // Re-export the text-input element ids so sibling modules can address them at
 // the `view::` path as before the split.
@@ -320,6 +369,55 @@ pub(in crate::app) const VIEWPORT_CAPTURE_BOUNDS_ID: &str = "viewport-capture-bo
 
 const VIEWCUBE_HIT_SIZE: f32 = VIEWCUBE_REGION_PX;
 
+/// `iced::time::every`, except on the web, where each period rides its own
+/// `setInterval`: iced's wasm `every` shares wasmtimer's one driver, which
+/// stops for good once enough of its armed timeouts were replaced, and with
+/// it the control poll that carries the embed bridge, web automation and
+/// drop-open — a few seconds after load (#1775, #3882).
+#[cfg(not(target_arch = "wasm32"))]
+fn every(period: std::time::Duration) -> Subscription<iced::time::Instant> {
+    iced::time::every(period)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn every(period: std::time::Duration) -> Subscription<()> {
+    Subscription::run_with(period, |period| {
+        use iced::futures::StreamExt;
+        use wasm_bindgen::{closure::Closure, JsCast};
+
+        struct Interval {
+            id: Option<i32>,
+            _tick: Closure<dyn FnMut()>,
+        }
+        impl Drop for Interval {
+            fn drop(&mut self) {
+                if let (Some(id), Some(window)) = (self.id, web_sys::window()) {
+                    window.clear_interval_with_handle(id);
+                }
+            }
+        }
+
+        let (sender, ticks) = iced::futures::channel::mpsc::unbounded();
+        let tick = Closure::<dyn FnMut()>::new(move || {
+            let _ = sender.unbounded_send(());
+        });
+        let millis = i32::try_from(period.as_millis()).unwrap_or(i32::MAX);
+        let id = web_sys::window().and_then(|window| {
+            window
+                .set_interval_with_callback_and_timeout_and_arguments_0(
+                    tick.as_ref().unchecked_ref(),
+                    millis,
+                )
+                .ok()
+        });
+        // The interval lives as long as the stream iced holds.
+        let interval = Interval { id, _tick: tick };
+        ticks.map(move |()| {
+            let _ = &interval;
+        })
+    })
+}
+
 /// Desktop UI-font changes while running. Linux listens for the Settings
 /// portal's `SettingChanged` (no portal: restart to apply). Windows exposes no
 /// change notification through iced, but the metrics read is a cheap system
@@ -328,10 +426,10 @@ const VIEWCUBE_HIT_SIZE: f32 = VIEWCUBE_REGION_PX;
 fn ui_font_changes() -> Subscription<Message> {
     #[cfg(target_os = "linux")]
     return Subscription::run(crate::sys::ui_font::change_signals)
-        .map(|()| Message::UiFontSettingsChanged);
+        .map(|()| Message::Platform(PlatformMsg::UiFontSettingsChanged));
     #[cfg(target_os = "windows")]
-    return iced::time::every(std::time::Duration::from_secs(2))
-        .map(|_| Message::UiFontSettingsChanged);
+    return every(std::time::Duration::from_secs(2))
+        .map(|_| Message::Platform(PlatformMsg::UiFontSettingsChanged));
     #[allow(unreachable_code)]
     Subscription::none()
 }
@@ -348,9 +446,9 @@ fn terminate_requests() -> Subscription<Message> {
 /// block editor draws on the model background too (#2216).
 fn crosshair_background(tab: &DocumentTab, is_paper: bool) -> [f32; 4] {
     if !is_paper {
-        return tab.scene.bg_color;
+        return tab.scene.view_state.bg_color;
     }
-    tab.scene.paper_bg_color
+    tab.scene.view_state.paper_bg_color
 }
 
 /// Which navigation tool the viewport cursor should advertise. The three flags
@@ -419,16 +517,46 @@ pub(crate) fn window_event_with_context(
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] is_main: bool,
 ) -> Option<Message> {
     use iced::event::Status;
+    // A pallet's window dragged by its title bar: its raw pointer, which the
+    // system keeps sending while the button is held, even outside it.
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::app::tool_windows::pointer_feed() == Some(win_id) {
+        use crate::ui::dock::DockMsg;
+        match ev {
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                return Some(Message::Dock(DockMsg::WindowPointer(win_id, position)));
+            }
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                crate::ui::ribbon::keytip_pointer_pressed();
+                return Some(Message::Dock(DockMsg::WindowRelease(win_id)));
+            }
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) => return Some(Message::Dock(DockMsg::DragCancel)),
+            _ => {}
+        }
+    }
     match ev {
+        // The pointer over a window of its own: an auto-hiding pallet's
+        // window folds while it is away.
+        #[cfg(not(target_arch = "wasm32"))]
+        iced::Event::Mouse(iced::mouse::Event::CursorEntered) if !is_main => Some(Message::Dock(
+            crate::ui::dock::DockMsg::WindowHover(win_id, true),
+        )),
+        #[cfg(not(target_arch = "wasm32"))]
+        iced::Event::Mouse(iced::mouse::Event::CursorLeft) if !is_main => Some(Message::Dock(
+            crate::ui::dock::DockMsg::WindowHover(win_id, false),
+        )),
         iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_))
             if crate::ui::ribbon::keytips_active() =>
         {
             crate::ui::ribbon::keytip_pointer_pressed();
-            Some(Message::KeyTip(crate::ui::ribbon::KeyTipInput::Hide))
+            Some(Message::Ribbon(RibbonMsg::KeyTip(crate::ui::ribbon::KeyTipInput::Hide)))
         }
         iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
             crate::ui::ribbon::keytip_pointer_pressed();
-            Some(Message::PropPointerPressed)
+            Some(Message::Prop(PropMsg::PointerPressed))
         }
         // A popup (a tab's right-click menu) that the press closed still
         // takes the release of that press, so the viewport never hears it.
@@ -436,7 +564,7 @@ pub(crate) fn window_event_with_context(
             if status == Status::Captured && is_main =>
         {
             crate::ui::ribbon::keytip_pointer_pressed();
-            Some(Message::ViewportLeftReleaseCaptured)
+            Some(Message::Viewport(ViewportMsg::LeftReleaseCaptured))
         }
         iced::Event::Mouse(
             iced::mouse::Event::ButtonPressed(_)
@@ -447,18 +575,18 @@ pub(crate) fn window_event_with_context(
             None
         }
         iced::Event::Window(window::Event::CloseRequested) => {
-            Some(Message::WindowCloseRequested(win_id))
+            Some(Message::Window(WindowMsg::CloseRequested(win_id)))
         }
-        iced::Event::Window(window::Event::Closed) => Some(Message::OsWindowClosed(win_id)),
+        iced::Event::Window(window::Event::Closed) => Some(Message::OsWindow(OsWindowMsg::Closed(win_id))),
         #[cfg(not(target_arch = "wasm32"))]
         iced::Event::Window(window::Event::Resized(sz)) if !is_main => {
-            Some(Message::OsWindowResized(win_id, sz.width, sz.height))
+            Some(Message::OsWindow(OsWindowMsg::Resized(win_id, sz.width, sz.height)))
         }
         // The main window's moves too: dialogs open over it (`os_window_moved`).
         #[cfg(not(target_arch = "wasm32"))]
-        iced::Event::Window(window::Event::Moved(at)) => Some(Message::OsWindowMoved(win_id, at)),
+        iced::Event::Window(window::Event::Moved(at)) => Some(Message::OsWindow(OsWindowMsg::Moved(win_id, at))),
         // Keys typed in a window of its own stay with its widgets; only Esc,
-        // an unclaimed Enter and the list's Up and Down reach its dialog.
+        // an unclaimed Enter and a list's arrow keys reach its dialog.
         #[cfg(not(target_arch = "wasm32"))]
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key,
@@ -481,21 +609,43 @@ pub(crate) fn window_event_with_context(
                             .iter()
                             .any(|s| value.eq_ignore_ascii_case(s)) =>
                 {
-                    return Some(Message::OsWindowKey(win_id, value.to_ascii_uppercase()));
+                    return Some(Message::OsWindow(OsWindowMsg::Key(win_id, value.to_ascii_uppercase())));
                 }
+                // Ctrl+A and F2 of a pallet's list (the Layer manager selects
+                // every row, renames the current one); a text field keeps them.
+                keyboard::Key::Character(ref value)
+                    if status == Status::Ignored
+                        && modifiers.command()
+                        && value.eq_ignore_ascii_case("a") =>
+                {
+                    "CTRL+A"
+                }
+                keyboard::Key::Named(keyboard::key::Named::F2) if status == Status::Ignored => "F2",
                 keyboard::Key::Named(keyboard::key::Named::Escape) => "ESCAPE",
                 keyboard::Key::Named(keyboard::key::Named::Enter) if status == Status::Ignored => {
                     "ENTER"
                 }
-                keyboard::Key::Named(keyboard::key::Named::ArrowUp)
-                    if status == Status::Ignored =>
-                {
-                    "ARROWUP"
-                }
-                keyboard::Key::Named(keyboard::key::Named::ArrowDown)
-                    if status == Status::Ignored =>
-                {
-                    "ARROWDOWN"
+                // A list's or a grid's arrow keys, with Shift for a list that
+                // extends its selection; a focused text field keeps them.
+                keyboard::Key::Named(
+                    named @ (keyboard::key::Named::ArrowUp
+                    | keyboard::key::Named::ArrowDown
+                    | keyboard::key::Named::ArrowLeft
+                    | keyboard::key::Named::ArrowRight),
+                ) if status == Status::Ignored => {
+                    let arrow = match named {
+                        keyboard::key::Named::ArrowUp => "ARROWUP",
+                        keyboard::key::Named::ArrowDown => "ARROWDOWN",
+                        keyboard::key::Named::ArrowLeft => "ARROWLEFT",
+                        _ => "ARROWRIGHT",
+                    };
+                    if modifiers.shift() {
+                        return Some(Message::OsWindow(OsWindowMsg::Key(
+                            win_id,
+                            format!("SHIFT+{arrow}"),
+                        )));
+                    }
+                    arrow
                 }
                 // A pallet's list in a window of its own (the External
                 // References list detaches on Delete); a text field keeps it.
@@ -504,36 +654,36 @@ pub(crate) fn window_event_with_context(
                 }
                 _ => return None,
             };
-            Some(Message::OsWindowKey(win_id, name.to_string()))
+            Some(Message::OsWindow(OsWindowMsg::Key(win_id, name.to_string())))
         }
         #[cfg(not(target_arch = "wasm32"))]
         iced::Event::Keyboard(keyboard::Event::KeyReleased { .. }) if !is_main => None,
         iced::Event::Window(window::Event::Resized(sz)) => {
-            Some(Message::WindowResized(sz.width, sz.height))
+            Some(Message::Window(WindowMsg::Resized(sz.width, sz.height)))
         }
         #[cfg(not(target_arch = "wasm32"))]
         iced::Event::Window(window::Event::Opened { scale_factor, .. }) if !is_main => {
-            Some(Message::OsWindowScale(win_id, scale_factor))
+            Some(Message::OsWindow(OsWindowMsg::Scale(win_id, scale_factor)))
         }
         #[cfg(not(target_arch = "wasm32"))]
         iced::Event::Window(window::Event::Rescaled(scale_factor)) if !is_main => {
-            Some(Message::OsWindowScale(win_id, scale_factor))
+            Some(Message::OsWindow(OsWindowMsg::Scale(win_id, scale_factor)))
         }
         // The ribbon's arrows sit on whole physical pixels.
         iced::Event::Window(window::Event::Opened {
             scale_factor, size, ..
         }) => {
             crate::ui::icons::set_scale_factor(scale_factor);
-            Some(Message::WindowOpened(win_id, size.width, size.height))
+            Some(Message::Window(WindowMsg::Opened(win_id, size.width, size.height)))
         }
         iced::Event::Window(window::Event::Rescaled(scale_factor)) => {
             crate::ui::icons::set_scale_factor(scale_factor);
             None
         }
-        iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+        iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::DocumentFile(DocumentFileMsg::FileDropped(path))),
         iced::Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => {
             crate::ui::ribbon::keytip_key_released(&key).or_else(|| {
-                matches!(key, keyboard::Key::Character(_)).then_some(Message::HeldOverrideRelease)
+                matches!(key, keyboard::Key::Character(_)).then_some(Message::CommandLine(CommandLineMsg::HeldOverrideRelease))
             })
         }
         iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
@@ -602,12 +752,12 @@ pub(crate) fn window_event_with_context(
                     )
                 )
             {
-                return Some(Message::CommandAppendChar(".".to_string()));
+                return Some(Message::CommandLine(CommandLineMsg::AppendChar(".".to_string())));
             }
             if !shortcut_modifier && status == Status::Ignored {
                 if let Some(t) = text.as_deref() {
                     if !t.is_empty() && t.chars().all(|c| !c.is_control() && !c.is_whitespace()) {
-                        return Some(Message::CommandAppendChar(t.to_string()));
+                        return Some(Message::CommandLine(CommandLineMsg::AppendChar(t.to_string())));
                     }
                 }
             }
@@ -638,10 +788,10 @@ pub(crate) fn window_event_with_context(
                 && matches!(arrow, Some(ArrowKey::Up | ArrowKey::Down))
                 && !crate::ui::dropdown_list::take_dropdown_arrow_captured()
             {
-                return Some(Message::CommandLineArrowProbe {
+                return Some(Message::CommandLine(CommandLineMsg::ArrowProbe {
                     direction: arrow?,
                     extend_selection: modifiers.shift(),
-                });
+                }));
             }
             // A focused web text field needs the browser clipboard;
             // drawing shortcuts only run for ignored C/V events.
@@ -649,10 +799,10 @@ pub(crate) fn window_event_with_context(
             if accel && status == Status::Captured {
                 if let keyboard::Key::Character(value) = &key {
                     if value.eq_ignore_ascii_case("v") {
-                        return Some(Message::WebFieldPaste);
+                        return Some(Message::Web(WebMsg::FieldPaste));
                     }
                     if value.eq_ignore_ascii_case("c") {
-                        return Some(Message::WebFieldCopy);
+                        return Some(Message::Web(WebMsg::FieldCopy));
                     }
                 }
             }
@@ -675,7 +825,7 @@ pub(crate) fn window_event_with_context(
                 return None;
             }
             if status == Status::Ignored || crate::app::shortcuts::is_global_key(&shortcut) {
-                return Some(Message::ShortcutPressed(shortcut));
+                return Some(Message::Shortcut(ShortcutMsg::Pressed(shortcut)));
             }
             // A text field captured the key. SPACE rebound away from
             // COMMANDSPACE still fires from the command line, but
@@ -685,7 +835,7 @@ pub(crate) fn window_event_with_context(
             (shortcut == "SPACE"
                 && crate::app::shortcuts::SPACE_REBOUND_OFF_COMMANDSPACE
                     .load(std::sync::atomic::Ordering::Relaxed))
-            .then_some(Message::CommandLineSpaceProbe)
+            .then_some(Message::CommandLine(CommandLineMsg::SpaceProbe))
         }
         _ => None,
     }
@@ -704,16 +854,16 @@ fn hatch_pattern_key_event(
     };
     match key {
         keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => {
-            Some(Message::PropHatchPatternNavigate(-1))
+            Some(Message::Prop(PropMsg::HatchPatternNavigate(-1)))
         }
         keyboard::Key::Named(keyboard::key::Named::ArrowRight) => {
-            Some(Message::PropHatchPatternNavigate(1))
+            Some(Message::Prop(PropMsg::HatchPatternNavigate(1)))
         }
         keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
-            Some(Message::PropHatchPatternNavigate(-2))
+            Some(Message::Prop(PropMsg::HatchPatternNavigate(-2)))
         }
         keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
-            Some(Message::PropHatchPatternNavigate(2))
+            Some(Message::Prop(PropMsg::HatchPatternNavigate(2)))
         }
         _ => None,
     }
@@ -744,9 +894,9 @@ fn shortcut_capture_key_event(
     // Esc backs out of capture (and abandons an unfinished draft row) —
     // binding the ESCAPE key itself is still possible via SHORTCUTS SET.
     if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
-        return Some(Message::ShortcutCaptureCancel);
+        return Some(Message::Shortcut(ShortcutMsg::CaptureCancel));
     }
-    shortcut_key_name(&key, modifiers).map(Message::ShortcutCaptureKey)
+    shortcut_key_name(&key, modifiers).map(|v0| Message::Shortcut(ShortcutMsg::CaptureKey(v0)))
 }
 
 fn shortcut_key_name(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<String> {
@@ -804,7 +954,7 @@ fn named_visual_style(
     scene: &crate::scene::Scene,
     mode: document::entities::ViewportRenderMode,
 ) -> Option<String> {
-    match scene.document.objects.get(&scene.active_visual_style()) {
+    match scene.session.document.objects.get(&scene.active_visual_style()) {
         Some(document::objects::ObjectType::VisualStyle(style)) => {
             match crate::modules::view::visual_style::mode_for_style_name(&style.description) {
                 Some((named_mode, true)) if named_mode == mode => {
@@ -828,9 +978,9 @@ thread_local! {
 #[cfg(not(target_arch = "wasm32"))]
 fn failed_window_view(window_id: window::Id) -> Element<'static, Message> {
     let actions = row![
-        button(text(t!("Save As"))).on_press(Message::SaveAs),
-        button(text(t!("Save All"))).on_press(Message::DocTabSaveAll),
-        button(text(t!("Try again"))).on_press(Message::RetryWindowView(window_id)),
+        button(text(t!("Save As"))).on_press(Message::Save(SaveMsg::As)),
+        button(text(t!("Save All"))).on_press(Message::DocTab(DocTabMsg::SaveAll)),
+        button(text(t!("Try again"))).on_press(Message::Window(WindowMsg::RetryWindowView(window_id))),
     ]
     .spacing(8);
     let message = text(t!(
@@ -855,7 +1005,7 @@ impl OpenCADStudio {
                 Ok(element) => return element,
                 Err(payload) => {
                     crate::scene::view::draw_guard::note_panic(payload.as_ref());
-                    self.failed_views
+                    self.lifecycle.failed_views
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push(window_id);
@@ -867,7 +1017,7 @@ impl OpenCADStudio {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn window_view_failed(&self, window_id: window::Id) -> bool {
-        self.failed_views
+        self.lifecycle.failed_views
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&window_id)
@@ -883,7 +1033,7 @@ impl OpenCADStudio {
         // ── Windows of their own ──────────────────────────────────────────
         // A tool dialog or dock pallet moved out of the main window draws
         // its content there; every other window is the main one.
-        if Some(window_id) != self.main_window {
+        if Some(window_id) != self.windows.main_window {
             if let Some(element) = self.os_window_view(window_id) {
                 return element;
             }
@@ -929,19 +1079,19 @@ impl OpenCADStudio {
         // so seed its shared formatter here rather than relying on either of
         // those later views to have done it for this drawing/thread.
         crate::entities::common::set_unit_context(
-            crate::entities::common::UnitContext::from_header(&tab.scene.document.header),
+            crate::entities::common::UnitContext::from_header(&tab.scene.session.document.header),
         );
         crate::ui::properties::set_light_canvas(crate::ui::style::common::canvas_is_light(
             tab.scene.current_bg(),
         ));
         crate::ui::color_select::set_recent_colors(&tab.recent_colors);
         let thumbnail_capture_clean = self.thumbnail_capture_clean;
-        let theme_text = self.active_theme.palette().background.base.text;
+        let theme_text = self.theme.active_theme.palette().background.base.text;
         let viewcube_text_color = [theme_text.r, theme_text.g, theme_text.b, theme_text.a];
-        let is_paper = tab.scene.current_layout != "Model";
+        let is_paper = tab.scene.session.current_layout != "Model";
         let committed_render_mode = if is_paper {
             tab.scene
-                .active_viewport_render_mode()
+                .session.active_viewport_render_mode()
                 .unwrap_or(tab.render_mode)
         } else {
             tab.render_mode
@@ -949,8 +1099,8 @@ impl OpenCADStudio {
         // Gallery hover is a non-destructive live preview: only the shader's
         // input changes. Dismissal restores the committed mode, while clicking
         // a row follows the normal SetRenderMode path and persists it.
-        let viewport_render_mode = if self.render_mode_menu_open {
-            self.render_mode_preview.unwrap_or(committed_render_mode)
+        let viewport_render_mode = if self.render_menu.render_mode_menu_open {
+            self.render_menu.render_mode_preview.unwrap_or(committed_render_mode)
         } else {
             committed_render_mode
         };
@@ -962,10 +1112,10 @@ impl OpenCADStudio {
         // they never overlap. The bar itself hides independently (its own
         // DensitySwap) only when it no longer fits at all.
         let render_bar_w =
-            f32::from_bits(self.render_bar_w.load(std::sync::atomic::Ordering::Relaxed));
+            f32::from_bits(self.render_menu.render_bar_w.load(std::sync::atomic::Ordering::Relaxed));
         let active_vp_w = if is_paper {
             tab.scene
-                .active_viewport
+                .session.active_viewport
                 .and_then(|h| {
                     let (cw, ch) = tab.scene.selection.borrow().view.vp_size;
                     tab.scene.viewport_screen_rect(h, (cw, ch))
@@ -976,7 +1126,7 @@ impl OpenCADStudio {
             let (vw, vh) = tab.scene.selection.borrow().view.vp_size;
             tab.scene.active_model_tile_bounds(vw, vh).width
         };
-        let viewcube_visible = self.show_viewcube
+        let viewcube_visible = self.prefs.show_viewcube
             && !thumbnail_capture_clean
             && !tab.is_start
             // The bar sits `VP_INSET` in from the viewport's left edge.
@@ -990,7 +1140,7 @@ impl OpenCADStudio {
         // viewport draws the layout's own geometry (white sheet + entities +
         // borders) and the floating content viewports blit on top.
         mark("viewport_3d");
-        let viewport_3d: Element<'_, Message> = if self.layout_settling && !tab.is_start {
+        let viewport_3d: Element<'_, Message> = if self.layout_ui.layout_settling && !tab.is_start {
             // Omit the shader and drafting overlays for the notice frame.
             let bg = crosshair_background(tab, is_paper);
             let lum = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2];
@@ -1015,22 +1165,22 @@ impl OpenCADStudio {
             .into()
         } else if tab.is_start {
             let page = start_page_view(
-                &self.patrons,
-                &self.videos,
-                self.videos_loading,
-                &self.video_thumbs,
-                &self.discussions,
-                self.discussions_loading,
-                &self.recent_files,
-                self.recent_pinned,
+                &self.start_feeds.patrons,
+                &self.start_feeds.videos,
+                self.start_feeds.videos_loading,
+                &self.start_feeds.video_thumbs,
+                &self.start_feeds.discussions,
+                self.start_feeds.discussions_loading,
+                &self.recent.recent_files,
+                self.recent.recent_pinned,
                 &self.recent_thumbs,
-                self.recent_limit,
-                &self.recent_limit_input,
-                self.recent_view,
-                self.start_action_w.clone(),
-                self.start_section,
+                self.recent.recent_limit,
+                &self.recent.recent_limit_input,
+                self.recent.recent_view,
+                self.start_page.start_action_w.clone(),
+                self.start_page.start_section,
                 &self.start_ui,
-                self.start_templates.as_deref(),
+                self.start_page.start_templates.as_deref(),
             );
             if crate::scene::pipeline::viewport_pipeline_initialized() {
                 stack![
@@ -1078,7 +1228,7 @@ impl OpenCADStudio {
             })
             .into();
             let shaders =
-                pane_grid::PaneGrid::new(&scene.model_panes, move |_pane, &idx, _maximized| {
+                pane_grid::PaneGrid::new(&scene.view_state.model_panes, move |_pane, &idx, _maximized| {
                     pane_grid::Content::new(
                         shader(ViewportPane::for_pane(
                             scene,
@@ -1105,25 +1255,25 @@ impl OpenCADStudio {
         // it owns the divider resize. Only built for the Model layout.
         mark("model_input");
         let model_input_layer: Option<Element<'_, Message>> =
-            if is_paper || tab.is_start || self.layout_settling {
+            if is_paper || tab.is_start || self.layout_ui.layout_settling {
                 None
             } else {
                 let scene = &tab.scene;
                 Some(
-                    pane_grid::PaneGrid::new(&scene.model_panes, |_pane, &idx, _maximized| {
+                    pane_grid::PaneGrid::new(&scene.view_state.model_panes, |_pane, &idx, _maximized| {
                         pane_grid::Content::new(pane_mouse_area(idx))
                     })
                     .width(Fill)
                     .height(Fill)
                     .min_size(scene.model_pane_min_px())
                     .spacing(crate::scene::TILE_DIVIDER_PX)
-                    .on_resize(crate::scene::TILE_RESIZE_LEEWAY_PX, Message::PaneResized)
+                    .on_resize(crate::scene::TILE_RESIZE_LEEWAY_PX, |v0| Message::Pane(PaneMsg::Resized(v0)))
                     .into(),
                 )
             };
 
         mark("grid");
-        let grid_overlay = if self.layout_settling || tab.is_start {
+        let grid_overlay = if self.layout_ui.layout_settling || tab.is_start {
             Space::new().into()
         } else {
             let (vw, vh) = tab.scene.selection.borrow().view.vp_size;
@@ -1133,9 +1283,9 @@ impl OpenCADStudio {
                     ux,
                     uy,
                     uz,
-                    self.isometric_drafting,
-                    self.iso_plane,
-                    self.snap_angle_deg,
+                    self.prefs.isometric_drafting,
+                    self.prefs.iso_plane,
+                    self.prefs.snap_angle_deg,
                 );
                 (o, (ux.as_vec3(), uy.as_vec3(), uz.as_vec3()))
             };
@@ -1169,9 +1319,9 @@ impl OpenCADStudio {
                             axes.0.as_dvec3(),
                             axes.1.as_dvec3(),
                             axes.2.as_dvec3(),
-                            self.isometric_drafting,
-                            self.iso_plane,
-                            self.snap_angle_deg,
+                            self.prefs.isometric_drafting,
+                            self.prefs.iso_plane,
+                            self.prefs.snap_angle_deg,
                         );
                         axes = (ux.as_vec3(), uy.as_vec3(), uz.as_vec3());
                     }
@@ -1179,14 +1329,14 @@ impl OpenCADStudio {
                     // (hardcoded 1.0 base). It now resizes from the DSettings
                     // grid spacing, and honors "Display grid beyond Limits".
                     let (step_x, step_y) = crate::ui::overlay::compute_grid_steps(
-                        self.grid_spacing_x,
-                        self.grid_spacing_y,
+                        self.prefs.grid_spacing_x,
+                        self.prefs.grid_spacing_y,
                         cam.distance,
                         cam.fov_y,
                         bounds,
-                        self.grid_adaptive,
+                        self.prefs.grid_adaptive,
                     );
-                    let limits = if self.grid_beyond_limits {
+                    let limits = if self.prefs.grid_beyond_limits {
                         None
                     } else {
                         tab.scene.grid_limits_for_viewport(handle)
@@ -1197,7 +1347,7 @@ impl OpenCADStudio {
                         bounds,
                         step_x,
                         step_y,
-                        major_every: self.grid_major_every,
+                        major_every: self.prefs.grid_major_every,
                         origin,
                         axes,
                         limits,
@@ -1220,7 +1370,7 @@ bg={bg_ms:.1}ms n={view_count}"
                 opacity: if in_block_editor {
                     38
                 } else {
-                    self.model_space.grid_opacity
+                    self.theme.model_space.grid_opacity
                 },
                 bg_luminance: bg_lum,
                 color: if in_block_editor {
@@ -1228,7 +1378,7 @@ bg={bg_ms:.1}ms n={view_count}"
                 } else {
                     [0.80, 0.80, 0.80]
                 },
-                axes: self.grid_axes,
+                axes: self.prefs.grid_axes,
             };
             // Wipeouts hide the model-space grid (the grid is an
             // overlay above the GPU scene, so it is cut around them instead).
@@ -1237,7 +1387,7 @@ bg={bg_ms:.1}ms n={view_count}"
         };
 
         mark("selection_overlay");
-        let selection_overlay = if self.layout_settling || tab.is_start {
+        let selection_overlay = if self.layout_ui.layout_settling || tab.is_start {
             Space::new().into()
         } else {
             // Hold a single `Ref<'_, SelectionState>` for the whole overlay
@@ -1287,7 +1437,7 @@ bg={bg_ms:.1}ms n={view_count}"
                         .then_some(sel_h)
                         .flatten()
                         .and_then(|h| {
-                            let indexed = match tab.scene.document.get_entity(h) {
+                            let indexed = match tab.scene.session.document.get_entity(h) {
                                 Some(document::EntityType::LwPolyline(_))
                                 | Some(document::EntityType::Polyline2D(_))
                                 | Some(document::EntityType::Polyline3D(_))
@@ -1306,7 +1456,7 @@ bg={bg_ms:.1}ms n={view_count}"
                         if let Some((cam, _)) = &edit_frame {
                             grips_to_screen_rte(list, cam.view_proj_rte(bounds), cam.eye(), bounds)
                         } else if is_paper {
-                            let cam = tab.scene.camera.borrow();
+                            let cam = tab.scene.view_state.camera.borrow();
                             let aspect = if vh > 0.0 { vw / vh } else { 1.0 };
                             let half_h = cam.ortho_size();
                             let half_w = half_h * aspect;
@@ -1315,7 +1465,7 @@ bg={bg_ms:.1}ms n={view_count}"
                             drop(cam);
                             grips_to_screen_paper(list, tx, ty, half_w, half_h, bounds)
                         } else {
-                            let cam = tab.scene.camera.borrow();
+                            let cam = tab.scene.view_state.camera.borrow();
                             grips_to_screen(list, &cam, bounds)
                         }
                     };
@@ -1337,7 +1487,7 @@ bg={bg_ms:.1}ms n={view_count}"
                                 _ => tab.selected_grips.clone(),
                             };
                             // A circle's quadrant stretches from its centre.
-                            let base = match tab.scene.document.get_entity(edit.handle) {
+                            let base = match tab.scene.session.document.get_entity(edit.handle) {
                                 Some(document::EntityType::Circle(circle)) => {
                                     let centre = circle.center_wcs();
                                     glam::DVec3::new(centre.x, centre.y, centre.z)
@@ -1387,20 +1537,20 @@ bg={bg_ms:.1}ms n={view_count}"
                     if let Some(handle) = tab.selected_grip_handles.first().copied().filter(|h| {
                         tab.selected_grip_handles.iter().all(|owner| owner == h)
                     }) {
-                        if let Some(document::EntityType::MText(mt)) = tab.scene.document.get_entity(handle) {
+                        if let Some(document::EntityType::MText(mt)) = tab.scene.session.document.get_entity(handle) {
                             // Layout is independent of the camera. Reuse it while the
                             // document revision and selected entity stay unchanged.
                             thread_local! {
                                 static MTEXT_FRAME_BOUNDS: std::cell::RefCell<Option<(u64, u64, document::Handle, [f32; 4])>> = const { std::cell::RefCell::new(None) };
                             }
                             let b = MTEXT_FRAME_BOUNDS.with(|cache| {
-                                let key = (tab.id, tab.scene.geometry_epoch, handle);
+                                let key = (tab.id, tab.scene.epochs.geometry_epoch, handle);
                                 if let Some((id, revision, h, bounds)) = *cache.borrow() {
                                     if (id, revision, h) == key {
                                         return bounds;
                                     }
                                 }
-                                let bounds = crate::entities::mtext::layout_of(mt, &tab.scene.document, false).local_bounds;
+                                let bounds = crate::entities::mtext::layout_of(mt, &tab.scene.session.document, false).local_bounds;
                                 *cache.borrow_mut() = Some((key.0, key.1, key.2, bounds));
                                 bounds
                             });
@@ -1439,11 +1589,25 @@ bg={bg_ms:.1}ms n={view_count}"
                             }
                         }
                     }
-                    let markers = screen_grips
+                    // Zoomed out, a short segment's midpoint grip would cover
+                    // its end grips: it is left out, as the pick leaves it.
+                    let crowded = crate::scene::pick::grip::crowded_segment_mids(
+                        &screen_grips
+                            .iter()
+                            .map(|(_, screen, mid, shape, _)| {
+                                (
+                                    (screen.x.is_finite() && screen.y.is_finite()).then_some(*screen),
+                                    crate::scene::pick::grip::is_segment_mid(*shape, *mid),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                    let mut markers: Vec<crate::ui::overlay::GripMarker> = screen_grips
                         .into_iter()
                         .enumerate()
-                        .filter(|(_, (_, screen, _, _, _))| {
-                            screen.x.is_finite()
+                        .filter(|(index, (_, screen, _, _, _))| {
+                            !crowded[*index]
+                                && screen.x.is_finite()
                                 && screen.y.is_finite()
                                 && screen.x >= -bounds.width
                                 && screen.x <= bounds.width * 2.0
@@ -1463,7 +1627,7 @@ bg={bg_ms:.1}ms n={view_count}"
                                         && Some(grip_id) == current_vertex_grip)
                             });
                             let is_hovered = owner.is_some_and(|handle| {
-                                self.grip_hover.as_ref().is_some_and(|hover| {
+                                self.grip_edit.grip_hover.as_ref().is_some_and(|hover| {
                                     hover.handle == handle && hover.grip_id == grip_id
                                 })
                             });
@@ -1483,6 +1647,8 @@ bg={bg_ms:.1}ms n={view_count}"
                             }
                         })
                         .collect();
+                    // End and vertex grips draw over midpoint grips.
+                    markers.sort_by_key(|m| m.shape != crate::scene::model::object::GripShape::Rectangle);
                     (markers, boxes)
                 } else {
                     (vec![], vec![])
@@ -1504,7 +1670,7 @@ bg={bg_ms:.1}ms n={view_count}"
                                 active.plugin == candidate.plugin
                                     && active.grip_id == candidate.grip_id
                             }),
-                            is_hovered: self.plugin_grip_hover.as_ref().is_some_and(|hover| {
+                            is_hovered: self.plugins.plugin_grip_hover.as_ref().is_some_and(|hover| {
                                 hover.plugin == candidate.plugin
                                     && hover.grip_id == candidate.grip_id
                             }),
@@ -1529,7 +1695,7 @@ bg={bg_ms:.1}ms n={view_count}"
             let control_polygons: Vec<(Vec<iced::Point>, bool, bool)> = framed
                 .into_iter()
                 .filter_map(|handle| {
-                    let (closed, dotted, grip_shape) = match tab.scene.document.get_entity(handle) {
+                    let (closed, dotted, grip_shape) = match tab.scene.session.document.get_entity(handle) {
                         Some(document::EntityType::Spline(spline))
                             if crate::entities::spline::shows_control_vertices(spline) =>
                         {
@@ -1593,12 +1759,15 @@ bg={bg_ms:.1}ms n={view_count}"
             // DIRECTIONS only, so the full view_proj's huge UTM translation would
             // cancel catastrophically in f32 and make the tripod jitter.
             let ucs_icons: Vec<crate::ui::overlay::UcsIconParams> =
-                if !self.show_ucs_icon || tab.active_block_edit_session().is_some() {
+                if !self.prefs.show_ucs_icon
+                    || tab.active_block_edit_session().is_some()
+                    || implausible_vp_size((vw, vh), self.win_size)
+                {
                     vec![]
                 } else if let Some((vp_cam, full)) = tab.scene.viewport_edit_frame((vw, vh)) {
                     let (_, ux, uy, uz) = tab.ucs_xform().axes();
                     let origin_screen = self
-                        .ucs_icon_at_origin
+                        .prefs.ucs_icon_at_origin
                         .then(|| {
                             vp_cam
                                 .project(tab.ucs_origin_world(), full)
@@ -1611,8 +1780,8 @@ bg={bg_ms:.1}ms n={view_count}"
                         canvas: (vw, vh),
                         axes: (ux.as_vec3(), uy.as_vec3(), uz.as_vec3()),
                         origin_screen,
-                        hover: self.ucs_icon_hover,
-                        selected: self.ucs_icon_selected,
+                        hover: self.ucs_icon_ui.ucs_icon_hover,
+                        selected: self.ucs_icon_ui.ucs_icon_selected,
                     }]
                 } else if !is_paper {
                     // One icon per Model pane — each at its own UCS origin, projected
@@ -1620,10 +1789,10 @@ bg={bg_ms:.1}ms n={view_count}"
                     // pane carries the interactive hover / selected grips.
                     let (_, ux, uy, uz) = tab.ucs_xform().axes();
                     let origin_w = tab.ucs_origin_world();
-                    let active = tab.scene.active_model_tile.get();
-                    let live = tab.scene.camera.borrow().clone();
+                    let active = tab.scene.view_state.active_model_tile.get();
+                    let live = tab.scene.view_state.camera.borrow().clone();
                     tab.scene
-                        .model_tiles
+                        .view_state.model_tiles
                         .borrow()
                         .iter()
                         .enumerate()
@@ -1640,7 +1809,7 @@ bg={bg_ms:.1}ms n={view_count}"
                                 t.camera.clone()
                             };
                             let origin_screen = self
-                                .ucs_icon_at_origin
+                                .prefs.ucs_icon_at_origin
                                 .then(|| {
                                     cam.project(origin_w, b)
                                         .map(|p| iced::Point::new(b.x + p.x, b.y + p.y))
@@ -1652,8 +1821,8 @@ bg={bg_ms:.1}ms n={view_count}"
                                 canvas: (vw, vh),
                                 axes: (ux.as_vec3(), uy.as_vec3(), uz.as_vec3()),
                                 origin_screen,
-                                hover: i == active && self.ucs_icon_hover,
-                                selected: i == active && self.ucs_icon_selected,
+                                hover: i == active && self.ucs_icon_ui.ucs_icon_hover,
+                                selected: i == active && self.ucs_icon_ui.ucs_icon_selected,
                             }
                         })
                         .collect()
@@ -1671,7 +1840,7 @@ bg={bg_ms:.1}ms n={view_count}"
             // Shared OTRACK projection basis: the active pane's camera + rect
             // (canvas offset included), matching the grips / UCS icon above.
             let drafting_alignment_active = self.snapper.alignment_active()
-                || (tab.active_grip.is_some() && (self.polar_mode || self.ortho_mode));
+                || (tab.active_grip.is_some() && (self.prefs.polar || self.effective_ortho_mode()));
 
             let otrack_proj: Option<(glam::Mat4, glam::DVec3, iced::Rectangle)> =
                 if drafting_alignment_active {
@@ -1679,7 +1848,7 @@ bg={bg_ms:.1}ms n={view_count}"
                         if let Some((vp_cam, full)) = tab.scene.viewport_edit_frame((vw, vh)) {
                             (vp_cam.view_proj_rte(full), vp_cam.eye(), full)
                         } else {
-                            let cam = tab.scene.camera.borrow();
+                            let cam = tab.scene.view_state.camera.borrow();
                             (cam.view_proj_rte(vp_bounds), cam.eye(), vp_bounds)
                         },
                     )
@@ -1795,9 +1964,9 @@ bg={bg_ms:.1}ms n={view_count}"
             // both are drawn — one guide alone hides what the point is (#1313).
             let otrack_lines: Vec<(iced::Point, iced::Point)> = match otrack_proj {
                 Some((view_rot, eye, ob)) => {
-                    self.otrack_active
+                    self.otrack.otrack_active
                         .into_iter()
-                        .chain(self.otrack_cross)
+                        .chain(self.otrack.otrack_cross)
                         .filter_map(|(base, dir)| {
                             // Draw the acquired geometrical ray, not the line
                             // from its origin to the moving cursor. The latter
@@ -1830,11 +1999,11 @@ bg={bg_ms:.1}ms n={view_count}"
 
             // Pane move (drag-to-swap) visuals: source pane rect + the drop
             // target pane under the cursor.
-            let (pane_move_rect, pane_drop_rect) = match self.pane_move_from {
+            let (pane_move_rect, pane_drop_rect) = match self.layout_ui.pane_move_from {
                 Some(from) if !is_paper => {
                     let (vw, vh) = sel_ref.view.vp_size;
                     let cursor = sel_ref.input.last_move_pos;
-                    let tiles = tab.scene.model_tiles.borrow();
+                    let tiles = tab.scene.view_state.model_tiles.borrow();
                     let px = |t: &crate::scene::ModelTile| iced::Rectangle {
                         x: t.rect.x * vw,
                         y: t.rect.y * vh,
@@ -1865,7 +2034,7 @@ bg={bg_ms:.1}ms n={view_count}"
             };
             let hover_locked = tab
                 .scene
-                .hover_highlight
+                .highlights.hover_highlight
                 .map(|h| tab.scene.is_layer_locked(h))
                 .unwrap_or(false);
             // Keep the hollow pickbox at rest. Use the standard LINE/RECTANG
@@ -1877,11 +2046,11 @@ bg={bg_ms:.1}ms n={view_count}"
                 || tab
                     .active_cmd
                     .as_ref()
-                    .is_some_and(|cmd| !cmd.needs_entity_pick() && !cmd.is_selection_gathering());
+                    .is_some_and(|cmd| !cmd.needs_entity_pick() && !cmd.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()));
             let constraint_cursor_badge = if is_paper {
                 None
             } else {
-                tab.scene.hover_highlight.and_then(|handle| {
+                tab.scene.highlights.hover_highlight.and_then(|handle| {
                     tab.scene
                         .parametric_constraint_set(tab.current_parametric_scope())
                         .and_then(|set| {
@@ -1904,24 +2073,24 @@ bg={bg_ms:.1}ms n={view_count}"
                 tab.scene.cached_glyph_placements(
                     scope,
                     sel_ref.view.vp_size,
-                    self.show_constraint_values,
-                    self.constraint_bar_display,
-                    self.constraint_bar_mode,
+                    self.prefs.show_constraint_values,
+                    self.prefs.constraint_bar_display,
+                    self.prefs.constraint_bar_mode,
                 )
             };
             // Selection stays OUTSIDE the cache (applied post-hoc): a selection
             // change must not invalidate the placement memo.
             let constraint_glyph_selected: std::sync::Arc<[bool]> = constraint_glyphs
                 .iter()
-                .map(|entry| tab.scene.selected_constraint == Some(entry.id))
+                .map(|entry| tab.scene.session.selection_set.selected_constraint == Some(entry.id))
                 .collect();
             let authoring_visibility = tab.active_block_edit_session().and_then(|session| {
                 let parameter = crate::scene::block_visibility::parameter(
-                    &tab.scene.document,
+                    &tab.scene.session.document,
                     session.br_handle,
                 )?;
                 let native_point = crate::scene::block_grips::config::locations(
-                    &tab.scene.document,
+                    &tab.scene.session.document,
                     session.br_handle,
                     parameter.handle,
                 )
@@ -1930,7 +2099,7 @@ bg={bg_ms:.1}ms n={view_count}"
                 .map(|grip| grip.point)
                 .unwrap_or(parameter.def_point);
                 let location = glam::DVec3::new(native_point.x, native_point.y, native_point.z);
-                let point = tab.scene.camera.borrow().project(location, vp_bounds)?;
+                let point = tab.scene.view_state.camera.borrow().project(location, vp_bounds)?;
                 let point = iced::Point::new(vp_bounds.x + point.x, vp_bounds.y + point.y);
                 (point.x.is_finite() && point.y.is_finite()).then(|| {
                     (
@@ -1945,13 +2114,13 @@ bg={bg_ms:.1}ms n={view_count}"
                 tab.active_block_edit_session()
                     .map(|session| {
                         crate::scene::block_point_parameter::parameters(
-                            &tab.scene.document,
+                            &tab.scene.session.document,
                             session.br_handle,
                         )
                         .into_iter()
                         .filter_map(|(handle, parameter)| {
                             let project = |point: document::types::Vector3| {
-                                let point = tab.scene.camera.borrow().project(
+                                let point = tab.scene.view_state.camera.borrow().project(
                                     glam::DVec3::new(point.x, point.y, point.z),
                                     vp_bounds,
                                 )?;
@@ -1966,7 +2135,7 @@ bg={bg_ms:.1}ms n={view_count}"
                                 vp_bounds,
                                 tab.selected_authoring == Some(handle)
                                     || tab.active_cmd.as_ref().is_some_and(|command| {
-                                        command.selection_marker_selected(handle)
+                                        command.selection_markers().is_some_and(|c| c.selection_marker_selected(handle))
                                     }),
                             ))
                         })
@@ -1978,14 +2147,14 @@ bg={bg_ms:.1}ms n={view_count}"
                 .map(|session| {
                     let action_handles: std::collections::HashSet<_> =
                         crate::scene::block_actions::actions(
-                            &tab.scene.document,
+                            &tab.scene.session.document,
                             session.br_handle,
                         )
                         .into_iter()
                         .map(|(handle, _, _, _)| handle)
                         .collect();
                     crate::scene::block_distance_parameter::parameters(
-                        &tab.scene.document,
+                        &tab.scene.session.document,
                         session.br_handle,
                     )
                     .iter()
@@ -1996,12 +2165,12 @@ bg={bg_ms:.1}ms n={view_count}"
                             p.native.definition_base_point,
                         )
                     })
-                    .chain(crate::scene::block_point_parameter::parameters(&tab.scene.document, session.br_handle).into_iter().map(|(handle, p)| {
+                    .chain(crate::scene::block_point_parameter::parameters(&tab.scene.session.document, session.br_handle).into_iter().map(|(handle, p)| {
                         (handle, crate::scene::block_distance_parameter::Graphic::default(), p.parameter.definition_point)
                     }))
                     .chain(
                         crate::scene::block_orientation_parameter::parameters(
-                            &tab.scene.document,
+                            &tab.scene.session.document,
                             session.br_handle,
                         )
                         .iter()
@@ -2015,14 +2184,14 @@ bg={bg_ms:.1}ms n={view_count}"
                     )
                     .chain(
                         crate::scene::block_basepoint::parameter(
-                            &tab.scene.document,
+                            &tab.scene.session.document,
                             session.br_handle,
                         )
                         .map(|(handle, p)| (handle, p.parameter.definition_point))
                         .or_else(|| {
                             let name = tab
                                 .scene
-                                .document
+                                .session.document
                                 .block_records
                                 .iter()
                                 .find(|record| record.handle == session.br_handle)?
@@ -2031,7 +2200,7 @@ bg={bg_ms:.1}ms n={view_count}"
                             Some((
                                 session.br_handle,
                                 crate::scene::render_graph::block_base_point(
-                                    &tab.scene.document,
+                                    &tab.scene.session.document,
                                     name,
                                 ),
                             ))
@@ -2040,7 +2209,7 @@ bg={bg_ms:.1}ms n={view_count}"
                             (
                                 handle,
                                 crate::scene::block_basepoint::marker_graphic(
-                                    &tab.scene.document,
+                                    &tab.scene.session.document,
                                     session.br_handle,
                                     point,
                                 ),
@@ -2050,7 +2219,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     )
                     .chain(
                         crate::scene::block_lookup::parameters(
-                            &tab.scene.document,
+                            &tab.scene.session.document,
                             session.br_handle,
                         )
                         .into_iter()
@@ -2062,22 +2231,22 @@ bg={bg_ms:.1}ms n={view_count}"
                             (handle, g, p.parameter.definition_point)
                         }),
                     )
-                    .chain(crate::scene::block_authoring::edit::items(&tab.scene.document, session.br_handle).into_iter().filter_map(|item| {
-                        let native = tab.scene.document.objects.get(&item.handle)?;
+                    .chain(crate::scene::block_authoring::edit::items(&tab.scene.session.document, session.br_handle).into_iter().filter_map(|item| {
+                        let native = tab.scene.session.document.objects.get(&item.handle)?;
                         if matches!(native, document::objects::ObjectType::DynamicBlock(object) if matches!(object.data, document::objects::DynamicBlockData::PropertiesTable(_))) {
                             Some((item.handle, item.graphic, item.grips.first()?.1))
                         } else { None }
                     }))
                     .chain(
                         crate::scene::block_actions::actions(
-                            &tab.scene.document,
+                            &tab.scene.session.document,
                             session.br_handle,
                         )
                         .into_iter()
                         .map(|(handle, action, _, _)| {
                             let mut g = crate::scene::block_distance_parameter::Graphic::default();
                             let frame = crate::scene::block_actions::frame_outline(
-                                &tab.scene.document,
+                                &tab.scene.session.document,
                                 handle,
                             );
                             g.lines.extend(
@@ -2087,7 +2256,7 @@ bg={bg_ms:.1}ms n={view_count}"
                                     .take(frame.len())
                                     .map(|(a, b)| [*a, *b]),
                             );
-                            if !self.block_editor_preferences.action_bars {
+                            if !self.prefs.block_editor.action_bars {
                                 g.grips.push((action.display_location, false));
                                 g.labels.push((action.display_location, action.element.name.clone()));
                             } else if tab.selected_authoring!=Some(handle) {
@@ -2097,11 +2266,11 @@ bg={bg_ms:.1}ms n={view_count}"
                         }),
                     )
                     .filter_map(|(handle, mut graphic, marker_tail)| {
-                        let native_grips = crate::scene::block_grips::config::apply_graphic(&tab.scene.document, session.br_handle, handle, &mut graphic);
+                        let native_grips = crate::scene::block_grips::config::apply_graphic(&tab.scene.session.document, session.br_handle, handle, &mut graphic);
                         let project = |p: document::types::Vector3| {
                             let p = tab
                                 .scene
-                                .camera
+                                .view_state.camera
                                 .borrow()
                                 .project(glam::DVec3::new(p.x, p.y, p.z), vp_bounds)?;
                             (p.x.is_finite() && p.y.is_finite())
@@ -2135,7 +2304,7 @@ bg={bg_ms:.1}ms n={view_count}"
                             .collect::<Option<Vec<_>>>()?;
                         Some(crate::ui::overlay::AuthoringDimension {
                             selected: tab.selected_authoring == Some(handle)
-                                || tab.active_cmd.as_ref().is_some_and(|command| command.selection_marker_selected(handle)),
+                                || tab.active_cmd.as_ref().is_some_and(|command| command.selection_markers().is_some_and(|c| c.selection_marker_selected(handle))),
                             is_action: action_handles.contains(&handle),
                             lines,
                             base_grips: graphic
@@ -2185,8 +2354,8 @@ bg={bg_ms:.1}ms n={view_count}"
                     .into_iter()
                     .map(|(index, pos)| crate::ui::overlay::CleanupMarker {
                         pos,
-                        active: self.geometry_cleanup.menu == Some(index)
-                            || self.geometry_cleanup.picked == Some(index),
+                        active: self.palettes.geometry_cleanup.menu == Some(index)
+                            || self.palettes.geometry_cleanup.picked == Some(index),
                     })
                     .collect(),
                 // ViewCube hover region matches the drawn cube — gone when hidden.
@@ -2201,14 +2370,26 @@ bg={bg_ms:.1}ms n={view_count}"
                 hover_locked,
                 crosshair_background(tab, is_paper),
                 crate::ui::overlay::CrosshairOptions {
-                    size_percent: self.cursor_size,
-                    pick_box: self.pick_box,
-                    cursor_type: self.cursor_type,
+                    size_percent: self.prefs.cursor_size,
+                    pick_box: self.prefs.pick_box,
+                    cursor_type: self.prefs.cursor_type,
                     point_mode: point_cursor,
-                    color: self.crosshair_color,
-                    isometric: self.isometric_drafting,
-                    iso_plane: self.iso_plane,
-                    snap_angle_deg: self.snap_angle_deg,
+                    color: self.prefs.crosshair_color,
+                    isometric: self.prefs.isometric_drafting,
+                    iso_plane: self.prefs.iso_plane,
+                    snap_angle_deg: self.prefs.snap_angle_deg,
+                    ucs_angles: {
+                        let (_, ux, uy, uz) = tab.ucs_xform().axes();
+                        let axes = (ux.as_vec3(), uy.as_vec3(), uz.as_vec3());
+                        if let Some((vp_cam, full)) = tab.scene.viewport_edit_frame((vw, vh)) {
+                            crate::ui::overlay::ucs_crosshair_angles(vp_cam.view_proj_rte(full), full, axes)
+                        } else if !is_paper {
+                            let cam = tab.scene.view_state.camera.borrow();
+                            crate::ui::overlay::ucs_crosshair_angles(cam.view_proj_rte(vp_bounds), vp_bounds, axes)
+                        } else {
+                            None
+                        }
+                    },
                     pick_pending: self.pending_pick_label().is_some(),
                     matchprop_source_pick: tab
                         .active_cmd
@@ -2223,7 +2404,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     hide_arms: tab
                         .active_cmd
                         .as_ref()
-                        .is_some_and(|c| c.needs_entity_pick() || c.is_selection_gathering()),
+                        .is_some_and(|c| c.needs_entity_pick() || c.selection_gathering().is_some_and(|cap| cap.is_selection_gathering())),
                     // An infinite-line preview runs along the arms; keep them
                     // short so the preview stays visible past them (#1437)
                     // without hiding the cursor itself.
@@ -2231,9 +2412,9 @@ bg={bg_ms:.1}ms n={view_count}"
                         .active_cmd
                         .as_ref()
                         .is_some_and(|c| matches!(c.name(), "XLINE" | "RAY")),
-                    snap_color: self.snap_marker_color,
-                    snap_size: self.model_space.snap_marker_size as f32,
-                    magnet: self.autosnap_magnet,
+                    snap_color: self.prefs.snap_marker_color,
+                    snap_size: self.theme.model_space.snap_marker_size as f32,
+                    magnet: self.prefs.autosnap_magnet,
                 },
                 // MATCHPROP paints properties onto destinations; it gets the
                 // paintbrush cursor instead of the crosshair.
@@ -2241,28 +2422,28 @@ bg={bg_ms:.1}ms n={view_count}"
                     .as_ref()
                     .is_some_and(|c| c.name() == "MATCHPROP"),
                 crate::ui::overlay::SelectionVisualOptions {
-                    area: self.model_space.selection_area,
-                    opacity: self.model_space.selection_opacity,
-                    window_color: self.model_space.selection_window_color,
-                    crossing_color: self.model_space.selection_crossing_color,
-                    highlight_color: self.model_space.selection_highlight_color,
-                    grip_size: self.model_space.grip_size as f32,
-                    grip_color: self.model_space.grip_color,
-                    grip_hot: self.model_space.grip_hot,
-                    grip_hover: self.model_space.grip_hover,
-                    grip_dynamic: self.block_editor_preferences.dynamic_grip_color,
+                    area: self.theme.model_space.selection_area,
+                    opacity: self.theme.model_space.selection_opacity,
+                    window_color: self.theme.model_space.selection_window_color,
+                    crossing_color: self.theme.model_space.selection_crossing_color,
+                    highlight_color: self.theme.model_space.selection_highlight_color,
+                    grip_size: self.theme.model_space.grip_size as f32,
+                    grip_color: self.theme.model_space.grip_color,
+                    grip_hot: self.theme.model_space.grip_hot,
+                    grip_hover: self.theme.model_space.grip_hover,
+                    grip_dynamic: self.prefs.block_editor.dynamic_grip_color,
                 },
                 constraint_glyphs,
                 constraint_glyph_selected,
-                self.constraint_glyph_tooltip
+                self.constraint_ui.constraint_glyph_tooltip
                     .map(|kind| crate::t!(kind.label()).into_owned()),
                 constraint_cursor_badge,
                 authoring_visibility,
                 authoring_points,
                 authoring_dimensions,
                 crate::ui::overlay::authoring::AuthoringVisualOptions::new(
-                    &self.block_editor_preferences,
-                    &tab.scene.document,
+                    &self.prefs.block_editor,
+                    &tab.scene.session.document,
                     crosshair_background(tab, is_paper),
                 ),
                 self.block_feedback(vp_bounds),
@@ -2283,16 +2464,16 @@ bg={bg_ms:.1}ms n={view_count}"
         // event-time position. MouseArea::on_press has no coordinate, so
         // queued cursor moves could otherwise make quick clicks use a stale
         // snap position. Touch presses still use this fallback.
-        .on_press(Message::ViewportLeftPress)
-        .on_release(Message::ViewportLeftRelease)
-        .on_right_press(Message::ViewportRightPress)
-        .on_right_release(Message::ViewportRightRelease)
-        .on_middle_press(Message::ViewportMiddlePress)
-        .on_middle_release(Message::ViewportMiddleRelease)
-        .on_scroll(Message::ViewportScroll)
-        .on_exit(Message::ViewportExit);
+        .on_press(Message::Viewport(ViewportMsg::LeftPress))
+        .on_release(Message::Viewport(ViewportMsg::LeftRelease))
+        .on_right_press(Message::Viewport(ViewportMsg::RightPress))
+        .on_right_release(Message::Viewport(ViewportMsg::RightRelease))
+        .on_middle_press(Message::Viewport(ViewportMsg::MiddlePress))
+        .on_middle_release(Message::Viewport(ViewportMsg::MiddleRelease))
+        .on_scroll(|v0| Message::Viewport(ViewportMsg::Scroll(v0)))
+        .on_exit(Message::Viewport(ViewportMsg::Exit));
 
-        let desk_bg = self.model_space.resolve_desk_bg();
+        let desk_bg = self.theme.model_space.resolve_desk_bg();
         let desk_color = Color {
             r: desk_bg[0],
             g: desk_bg[1],
@@ -2309,7 +2490,7 @@ bg={bg_ms:.1}ms n={view_count}"
         } else if is_paper {
             desk_color
         } else {
-            let c = tab.scene.bg_color;
+            let c = tab.scene.view_state.bg_color;
             Color {
                 r: c[0],
                 g: c[1],
@@ -2329,20 +2510,20 @@ bg={bg_ms:.1}ms n={view_count}"
         let dyn_picks_object = tab
             .active_cmd
             .as_ref()
-            .map(|c| c.needs_entity_pick() || c.needs_structure_point_pick())
+            .map(|c| c.needs_entity_pick() || c.object_point_pick().is_some_and(|c| c.needs_structure_point_pick()))
             .unwrap_or(false);
         #[cfg(not(target_arch = "wasm32"))]
         let plugin_grip_active = tab.active_plugin_grip.is_some();
         #[cfg(target_arch = "wasm32")]
         let plugin_grip_active = false;
-        let dyn_input_overlay: Option<Element<'_, Message>> = if self.dyn_input
+        let dyn_input_overlay: Option<Element<'_, Message>> = if self.prefs.dyn_input
             && tab.scene.drawing_feedback_shown()
             && (tab.active_cmd.is_some() || tab.active_grip.is_some() || plugin_grip_active)
             && (!tab.dyn_fields.is_empty() || dyn_picks_object)
             && !self.dyn_pointer_tooltip_hidden(i)
         {
             let w = tab.last_cursor_world;
-            let base = tab.dyn_anchor.or(self.last_point);
+            let base = tab.dyn_anchor.or(self.point_input.last_point);
             // A single distance field on an acquired tracking ray is measured
             // from the acquired OSNAP/OTRACK point, not from the command's
             // previous point (or from WCS zero before the first pick).
@@ -2361,13 +2542,13 @@ bg={bg_ms:.1}ms n={view_count}"
             let label_screen = tab
                 .active_cmd
                 .as_ref()
-                .and_then(|command| command.dyn_label_point(w))
+                .and_then(|command| command.dynamic_input().and_then(|c| c.dyn_label_point(w)))
                 .and_then(|world| {
                     let (vw, vh) = tab.scene.selection.borrow().view.vp_size;
                     let (camera, bounds) =
                         tab.scene.viewport_edit_frame((vw, vh)).unwrap_or_else(|| {
                             (
-                                tab.scene.camera.borrow().clone(),
+                                tab.scene.view_state.camera.borrow().clone(),
                                 tab.scene.active_model_tile_bounds(vw, vh),
                             )
                         });
@@ -2382,7 +2563,7 @@ bg={bg_ms:.1}ms n={view_count}"
             let live = tab
                 .active_cmd
                 .as_ref()
-                .and_then(|c| c.dyn_live_value(w))
+                .and_then(|c| c.dynamic_input().and_then(|c| c.dyn_live_value(w)))
                 .or_else(|| {
                     let grip = tab.active_grip.as_ref()?;
                     let action = match grip.mode {
@@ -2407,7 +2588,7 @@ bg={bg_ms:.1}ms n={view_count}"
                         _ => return None,
                     };
                     let original = self
-                        .grip_originals
+                        .grip_edit.grip_originals
                         .iter()
                         .find(|(handle, _)| *handle == grip.handle)
                         .map(|(_, entity)| entity)?;
@@ -2439,7 +2620,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     let (camera, bounds) =
                         tab.scene.viewport_edit_frame((vw, vh)).unwrap_or_else(|| {
                             (
-                                tab.scene.camera.borrow().clone(),
+                                tab.scene.view_state.camera.borrow().clone(),
                                 tab.scene.active_model_tile_bounds(vw, vh),
                             )
                         });
@@ -2519,8 +2700,8 @@ bg={bg_ms:.1}ms n={view_count}"
                             w,
                             base,
                             &tab.ucs_xform(),
-                            self.dyn_user_reshaped,
-                            self.dyn_coord_absolute,
+                            self.dyn_ui.dyn_user_reshaped,
+                            self.dyn_ui.dyn_coord_absolute,
                         ),
                     };
                     crate::ui::overlay::DynBox {
@@ -2540,18 +2721,21 @@ bg={bg_ms:.1}ms n={view_count}"
             let mut prompt = tab
                 .active_cmd
                 .as_ref()
-                .map(|c| c.prompt())
+                .map(|c| match (&self.point_ui.point_name, c.point_field()) {
+                    (crate::app::civil::PointName::Asking, Some(_)) => crate::t!("Enter a point name:").into_owned(),
+                    _ => c.prompt(),
+                })
                 .unwrap_or_default();
             // Dynamic input shows only the current prompt, not preceding
             // informational lines that also belong in command-line history.
             prompt = prompt.lines().rev().find(|line| !line.trim().is_empty())
                 .unwrap_or("").trim().to_owned();
             // The command line is hidden: what is typed shows here.
-            if self.command_line_hidden && !self.command_line.input.is_empty() {
+            if self.prefs.command_line_hidden && !self.command_line.input.is_empty() {
                 prompt = format!("{prompt} {}", self.command_line.input);
             }
 
-            let tracking_hint = match self.otrack_kind {
+            let tracking_hint = match self.otrack.otrack_kind {
                 Some(crate::snap::TrackingKind::Perpendicular) => {
                     Some(crate::tr!("common", "perpendicular"))
                 }
@@ -2573,12 +2757,41 @@ bg={bg_ms:.1}ms n={view_count}"
                 prompt,
                 tracking_hint,
             ))
+        } else if self.prefs.dyn_input
+            && self.prefs.command_line_hidden
+            && tab.scene.drawing_feedback_shown()
+            && (tab.active_cmd.is_some() || !self.command_line.input.is_empty())
+        {
+            // The command line is hidden (Ctrl+9): Dynamic Input stands in for
+            // it. A step without value boxes (a keyword, a selection, a name)
+            // shows its prompt at the cursor, and what is typed, a command
+            // name included, shows there too.
+            let prompt = tab.active_cmd.as_ref().map(|c| c.prompt()).unwrap_or_default();
+            let prompt = prompt
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            let prompt = format!("{prompt} {}", self.command_line.input).trim().to_owned();
+            (!prompt.is_empty()).then(|| {
+                crate::ui::overlay::dynamic_input_overlay(
+                    tab.last_cursor_screen,
+                    None,
+                    None,
+                    None,
+                    tab.dyn_guide,
+                    Vec::new(),
+                    prompt,
+                    None,
+                )
+            })
         } else {
             None
         };
 
         mark("viewport_stack");
-        let mut viewport_stack = if tab.is_start || self.layout_settling {
+        let mut viewport_stack = if tab.is_start || self.layout_ui.layout_settling {
             // Start tab: only the welcome widget over a flat background.
             // Skip every drawing-only overlay (selection markers, snap info,
             // mouse-area capturing draw clicks, viewcube, nav toolbar, …).
@@ -2639,7 +2852,7 @@ bg={bg_ms:.1}ms n={view_count}"
             .height(Fill)
         };
 
-        if !thumbnail_capture_clean && !self.layout_settling {
+        if !thumbnail_capture_clean && !self.layout_ui.layout_settling {
             if let Some(pivot) = self.spacemouse_pivot_overlay() {
                 viewport_stack = viewport_stack.push(pivot);
             }
@@ -2656,7 +2869,7 @@ bg={bg_ms:.1}ms n={view_count}"
             // further. Outside the chip the Fill container is transparent so
             // viewport drawing / selection is unaffected. In a paper layout
             // the active viewport gets its own picker (below) instead.
-            if !is_paper && !tab.is_start && self.show_viewport_controls {
+            if !is_paper && !tab.is_start && self.prefs.show_viewport_controls {
                 let (vw, vh) = tab.scene.selection.borrow().view.vp_size;
                 let rect = tab.scene.active_model_tile_bounds(vw, vh);
                 // Unified control chip: split buttons + render-mode picker +
@@ -2664,16 +2877,16 @@ bg={bg_ms:.1}ms n={view_count}"
                 let style_name = named_visual_style(&tab.scene, tab.render_mode);
                 let bar = viewport_controls(
                     tab.render_mode,
-                    self.show_grid,
+                    self.panels_shown.show_grid,
                     self.snapper.grid_snap(),
                     true,
-                    tab.scene.model_tiles.borrow().len(),
-                    self.render_mode_menu_open,
-                    self.render_mode_preview,
+                    tab.scene.view_state.model_tiles.borrow().len(),
+                    self.render_menu.render_mode_menu_open,
+                    self.render_menu.render_mode_preview,
                     style_name,
                     (
-                        self.model_space.viewport_hover_highlight,
-                        self.model_space.viewport_hover_opacity,
+                        self.theme.model_space.viewport_hover_highlight,
+                        self.theme.model_space.viewport_hover_opacity,
                     ),
                 );
                 // Adaptive: DensitySwap measures the bar's real width every frame
@@ -2688,7 +2901,7 @@ bg={bg_ms:.1}ms n={view_count}"
                         .height(iced::Length::Fixed(0.0))
                         .into(),
                 ])
-                .report_width0(self.render_bar_w.clone())
+                .report_width0(self.render_menu.render_bar_w.clone())
                 .report_width0(tab.scene.model_pane_min_reporter())
                 .into();
                 // Pin the bar to the active model tile's top-left corner so it
@@ -2714,7 +2927,7 @@ bg={bg_ms:.1}ms n={view_count}"
             mark("active_vp_rect");
             let active_vp_rect: Option<(document::Handle, iced::Rectangle)> =
                 if is_paper && !tab.is_start {
-                    tab.scene.active_viewport.and_then(|h| {
+                    tab.scene.session.active_viewport.and_then(|h| {
                         let (cw, ch) = tab.scene.selection.borrow().view.vp_size;
                         tab.scene
                             .viewport_screen_rect(h, (cw, ch))
@@ -2758,22 +2971,22 @@ bg={bg_ms:.1}ms n={view_count}"
                 let border_layer = iced::widget::pin(border_frame).position(iced::Point::new(x, y));
                 viewport_stack = viewport_stack.push(border_layer);
 
-                if self.show_viewport_controls {
+                if self.prefs.show_viewport_controls {
                     let vp_mode = tab
                         .scene
-                        .active_viewport_render_mode()
+                        .session.active_viewport_render_mode()
                         .unwrap_or(document::entities::ViewportRenderMode::Wireframe2D);
                     // Adaptive (same as model): the picker measures its real width into
                     // `render_bar_w` and swaps to an empty spacer only when the viewport
                     // can't hold it; the ViewCube reads that width to decide overlap.
                     let bar = viewport_controls(
                         vp_mode,
-                        self.show_grid,
+                        self.panels_shown.show_grid,
                         self.snapper.grid_snap(),
                         false,
                         0,
-                        self.render_mode_menu_open,
-                        self.render_mode_preview,
+                        self.render_menu.render_mode_menu_open,
+                        self.render_menu.render_mode_preview,
                         named_visual_style(&tab.scene, vp_mode),
                         (false, 0),
                     );
@@ -2784,7 +2997,7 @@ bg={bg_ms:.1}ms n={view_count}"
                             .height(iced::Length::Fixed(0.0))
                             .into(),
                     ])
-                    .report_width0(self.render_bar_w.clone())
+                    .report_width0(self.render_menu.render_bar_w.clone())
                     .into();
                     let picker_layer = iced::widget::pin(
                         container(adaptive)
@@ -2880,15 +3093,15 @@ bg={bg_ms:.1}ms n={view_count}"
 
             // HATCH's settings float at the drawing's top left (HPDLGMODE,
             // or seTtings).
-            if self.model_space.hatch_dialog_mode != 0 || self.hatch_panel_shown {
+            if self.theme.model_space.hatch_dialog_mode != 0 || self.hatch_ui.hatch_panel_shown {
                 if let Some(settings) = tab
                     .active_cmd
                     .as_ref()
-                    .and_then(|command| command.hatch_settings())
+                    .and_then(|command| command.hatch_panel().and_then(|c| c.hatch_settings()))
                 {
                     let mut layers: Vec<String> = tab
                         .scene
-                        .document
+                        .session.document
                         .layers
                         .iter()
                         .map(|layer| layer.name.clone())
@@ -2896,15 +3109,15 @@ bg={bg_ms:.1}ms n={view_count}"
                     layers.sort_by_key(|name| name.to_lowercase());
                     viewport_stack = viewport_stack.push(position_canvas_overlay(
                         iced::Point::new(12.0, 40.0),
-                        crate::ui::window::hatch_panel::view(settings, &self.hatch_drafts, layers),
+                        crate::ui::window::hatch_panel::view(settings, &self.hatch_ui.hatch_drafts, layers),
                     ));
                 }
             }
             let (vw, vh) = tab.scene.selection.borrow().view.vp_size;
             let bar_bounds = tab.scene.active_model_tile_bounds(vw, vh);
             let bar_color = crate::ui::overlay::authoring::AuthoringVisualOptions::new(
-                &self.block_editor_preferences,
-                &tab.scene.document,
+                &self.prefs.block_editor,
+                &tab.scene.session.document,
                 crosshair_background(tab, is_paper),
             )
             .action;
@@ -2941,7 +3154,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     }
                 }
             }
-            if let Some(popup) = self.grip_popup.as_ref() {
+            if let Some(popup) = self.grip_edit.grip_popup.as_ref() {
                 if !tab.is_start {
                     let labels: Vec<String> = popup
                         .items
@@ -2964,7 +3177,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     for (idx, label) in labels.into_iter().enumerate() {
                         let is_sel = idx == popup.selected;
                         let btn = button(text(label).size(12))
-                            .on_press(Message::GripMenuPick(idx))
+                            .on_press(Message::Grip(GripMsg::MenuPick(idx)))
                             .padding([3, 10])
                             .width(Fill)
                             .style(move |theme: &Theme, status| {
@@ -3013,7 +3226,7 @@ bg={bg_ms:.1}ms n={view_count}"
             }
 
             // Dynamic-block visibility-state dropdown.
-            if let Some(popup) = self.visibility_popup.as_ref() {
+            if let Some(popup) = self.block_dialogs.visibility_popup.as_ref() {
                 if !tab.is_start {
                     let max_len = popup
                         .items
@@ -3036,7 +3249,7 @@ bg={bg_ms:.1}ms n={view_count}"
                                 .spacing(2)
                                 .align_y(iced::Center),
                         )
-                        .on_press(Message::VisibilityPick(idx))
+                        .on_press(Message::BlockStatePick(BlockStatePickMsg::VisibilityPick(idx)))
                         .padding([3, 10])
                         .width(Fill)
                         .style(move |theme: &Theme, status| {
@@ -3078,7 +3291,7 @@ bg={bg_ms:.1}ms n={view_count}"
                         viewport_stack.push(position_canvas_overlay(anchor, panel.into()));
                 }
             }
-            if let Some(popup) = self.table_popup.as_ref() {
+            if let Some(popup) = self.table_edit_ui.table_popup.as_ref() {
                 if !tab.is_start {
                     let panel = value_list_panel(popup);
                     let (cw, ch) = tab.scene.selection.borrow().view.vp_size;
@@ -3100,7 +3313,7 @@ bg={bg_ms:.1}ms n={view_count}"
             // are ever needed together.
             let selection_tools = if tab.is_start {
                 None
-            } else if tab.scene.table_cells_handle().is_some() {
+            } else if tab.scene.session.table_cells_handle().is_some() {
                 {
                     let tools = crate::ui::ribbon::table_cell_tools();
                     let align = crate::ui::ribbon::table_cell_alignments();
@@ -3157,11 +3370,6 @@ bg={bg_ms:.1}ms n={view_count}"
                 }
             }
 
-            // The civil Create Points menu, over the right-edge toolbars.
-            if self.points_menu.open && !tab.is_start {
-                viewport_stack = viewport_stack.push(crate::ui::points_menu::view(&self.points_menu, command_line_inset(self)));
-            }
-
             // In-place block edit (REFEDIT): right-edge toolbar with Save / Discard
             // so the edit can be finished by clicking. (#136)
             if let (Some(session), false) = (tab.refedit_session.as_ref(), tab.is_start) {
@@ -3191,9 +3399,9 @@ bg={bg_ms:.1}ms n={view_count}"
             }
 
             // Geometry Cleanup review mode: its toolbar over the drawing.
-            if self.geometry_cleanup.review_shown && !tab.is_start {
+            if self.palettes.geometry_cleanup.review_shown && !tab.is_start {
                 viewport_stack = viewport_stack.push(
-                    crate::ui::window::geometry_cleanup::review_toolbar(&self.geometry_cleanup),
+                    crate::ui::window::geometry_cleanup::review_toolbar(&self.palettes.geometry_cleanup),
                 );
             }
 
@@ -3202,7 +3410,7 @@ bg={bg_ms:.1}ms n={view_count}"
                 viewport_stack = viewport_stack.push(crate::ui::window::count_palette::border());
                 viewport_stack = viewport_stack.push(crate::ui::window::count_palette::toolbar(
                     mode,
-                    &tab.scene.document,
+                    &tab.scene.session.document,
                 ));
             }
 
@@ -3237,13 +3445,13 @@ bg={bg_ms:.1}ms n={view_count}"
             // it as needed to remain inside the visible drawing area.
             // Floating (QPLOCATION 1): where it was last dragged.
             // It steps aside once a command runs or something is typed (#2458).
-            if self.quick_properties
+            if self.prefs.quick_properties
                 && !tab.is_start
                 && tab.active_cmd.is_none()
                 && self.command_line.input.is_empty()
             {
                 if let Some(panel) = tab.properties.quick_view() {
-                    viewport_stack = viewport_stack.push(if self.quick_properties_float {
+                    viewport_stack = viewport_stack.push(if self.prefs.quick_properties_float {
                         overlay::position_canvas_overlay_clamped(
                             self.quick_properties_pos,
                             command_line_inset,
@@ -3262,7 +3470,7 @@ bg={bg_ms:.1}ms n={view_count}"
 
             // Shared performance panel: terminal PERF lines plus the current
             // tessellation summary. Copy / Clear mirror the command-history panel.
-            if self.perf_hud {
+            if self.status_ui.perf_hud {
                 let s = &tab.scene;
                 let perf_w = if render_bar_w.is_finite() && render_bar_w > 1.0 {
                     render_bar_w
@@ -3271,9 +3479,9 @@ bg={bg_ms:.1}ms n={view_count}"
                 };
                 let summary = format!(
                     "tess {:.1} ms · {} wires · epoch {}",
-                    s.last_tess_ms.get(),
-                    s.last_tess_wires.get(),
-                    s.geometry_epoch,
+                    s.tessellation.last_tess_ms.get(),
+                    s.tessellation.last_tess_wires.get(),
+                    s.epochs.geometry_epoch,
                 );
                 let trace = crate::perf::snapshot_tail_text(80);
                 let trace = if trace.is_empty() {
@@ -3307,7 +3515,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     .spacing(4)
                     .align_y(iced::Center),
                 )
-                .on_press(Message::PerfCopy)
+                .on_press(Message::Perf(PerfMsg::Copy))
                 .style(perf_button_style)
                 .padding([2, 6]);
                 let clear_btn = button(
@@ -3318,7 +3526,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     .spacing(4)
                     .align_y(iced::Center),
                 )
-                .on_press(Message::PerfClear)
+                .on_press(Message::Perf(PerfMsg::Clear))
                 .style(perf_button_style)
                 .padding([2, 6]);
                 let header = row![
@@ -3361,8 +3569,8 @@ bg={bg_ms:.1}ms n={view_count}"
                 ));
             }
 
-            if self.selection_cycling > 0 && self.cycle_candidates.is_none() {
-                if let Some((_, point)) = self.cycle_badge.filter(|&(id, point)| {
+            if self.selection_ui.selection_cycling > 0 && self.selection_ui.cycle_candidates.is_none() {
+                if let Some((_, point)) = self.status_ui.cycle_badge.filter(|&(id, point)| {
                     id == tab.id
                         && tab.scene.selection.borrow().input.last_move_pos == Some(point)
                         && !tab.scene.selection.borrow().input.pointer_away
@@ -3379,15 +3587,15 @@ bg={bg_ms:.1}ms n={view_count}"
                 }
             }
             // Selection-cycling list box: pick among overlapping objects.
-            if let Some(cycle) = &self.cycle_candidates {
+            if let Some(cycle) = &self.selection_ui.cycle_candidates {
                 if !tab.is_start && cycle.tab_id == tab.id {
                     let items: Vec<crate::ui::popup::cycle_popup::CycleCandidate> = cycle
                         .handles
                         .iter()
                         .filter_map(|&h| {
-                            tab.scene.document.get_entity(h).map(|e| {
+                            tab.scene.session.document.get_entity(h).map(|e| {
                                 let style = crate::scene::view::render::render_style_for_viewport(
-                                    &tab.scene.document,
+                                    &tab.scene.session.document,
                                     e,
                                     None,
                                 );
@@ -3422,13 +3630,13 @@ bg={bg_ms:.1}ms n={view_count}"
                     )
                 };
                 if let Some(p) = ctx_pos {
-                    if let Some(draft) = &self.context_menu_editing {
+                    if let Some(draft) = &self.menus.context_menu_editing {
                         let raw = self.uncustomized_context_menu();
                         viewport_stack = viewport_stack.push(overlay::context_menu_editor_overlay(
                             p,
                             command_line_inset,
                             &raw.rows,
-                            &self.context_menu_custom,
+                            &self.menus.context_menu_custom,
                             draft,
                         ));
                     } else {
@@ -3453,14 +3661,14 @@ bg={bg_ms:.1}ms n={view_count}"
                 let quad = tab.scene.selection.borrow().menu.quad.clone();
                 if let Some(quad) = quad {
                     if self
-                        .quad_panels
+                        .quad_menu.quad_panels
                         .first()
                         .is_some_and(|panel| !panel.items.is_empty())
                     {
                         viewport_stack = viewport_stack.push(viewport_quad_overlay(
                             &quad,
-                            &self.quad_panels,
-                            self.quad_width as usize,
+                            &self.quad_menu.quad_panels,
+                            self.prefs.quad_width as usize,
                             command_line_inset,
                         ));
                     }
@@ -3477,16 +3685,21 @@ bg={bg_ms:.1}ms n={view_count}"
                     (self.mtext_editor.as_ref(), self.table_cell_canvas())
                 {
                     viewport_stack =
-                        viewport_stack.push(overlay::table_cell_editor_overlay(ed, cell, canvas));
+                        viewport_stack.push(overlay::table_cell_editor_overlay(
+                            ed,
+                            cell,
+                            canvas,
+                            self.display_options.field_display,
+                        ));
                 }
                 if let Some(ed) = self
                     .mtext_editor
                     .as_ref()
-                    .filter(|_| tab.active_cmd.is_none() && self.table_cell_editor.is_none())
+                    .filter(|_| tab.active_cmd.is_none() && self.table_edit_ui.table_cell_editor.is_none())
                 {
                     let styles: Vec<String> = tab
                         .scene
-                        .document
+                        .session.document
                         .text_styles
                         .iter()
                         .map(|s| s.name.clone())
@@ -3494,7 +3707,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     let (camera, bounds) =
                         tab.scene.viewport_edit_frame(canvas).unwrap_or_else(|| {
                             (
-                                tab.scene.camera.borrow().clone(),
+                                tab.scene.view_state.camera.borrow().clone(),
                                 tab.scene.active_model_tile_bounds(canvas.0, canvas.1),
                             )
                         });
@@ -3516,8 +3729,8 @@ bg={bg_ms:.1}ms n={view_count}"
                             let shown = x.x.hypot(x.y) * ed.height_value() as f32;
                             if shown < overlay::MTEXT_READABLE_BELOW_PX {
                                 let k = overlay::MTEXT_READABLE_PX / shown.max(1e-9);
-                                x = x * k;
-                                y = y * k;
+                                x *= k;
+                                y *= k;
                             }
                         }
                         let angle = overlay::editor_angle(ed);
@@ -3570,15 +3783,18 @@ bg={bg_ms:.1}ms n={view_count}"
                                 frame,
                                 canvas,
                                 self.mtext_toolbar_shown(),
+                                self.prefs.mtext_toolbar == 1,
+                                self.display_options.field_display,
                                 command_line_inset,
                             ));
                     } else {
                         viewport_stack = viewport_stack.push(mtext_editor_overlay(
                             ed,
                             styles,
-                            self.modal_offset,
-                            self.modal_resize,
-                            self.modal_content_size,
+                            self.modal_frame.modal_offset,
+                            self.modal_frame.modal_resize,
+                            self.modal_frame.modal_content_size,
+                            self.display_options.field_display,
                         ));
                     }
                 }
@@ -3588,9 +3804,9 @@ bg={bg_ms:.1}ms n={view_count}"
             }
         }
 
-        if self.show_node_graph && !tab.is_start {
+        if self.panels_shown.show_node_graph && !tab.is_start {
             let sections = self.graph_all_sections(self.active_tab);
-            viewport_stack = viewport_stack.push(tab.graph.view(sections, self.node_graph_links));
+            viewport_stack = viewport_stack.push(tab.graph.view(sections, self.prefs.node_graph_links));
         }
 
         // Docked pallets: each edge's icon strip and shown group (see
@@ -3616,7 +3832,7 @@ bg={bg_ms:.1}ms n={view_count}"
         // Ribbon panels docked as toolbars sit between the pallets and the
         // drawing, which gives them their room.
         let docked_toolbar = |edge| {
-            (!self.clean_screen && !tab.is_start)
+            (!self.clean_screen_saved.clean_screen && !tab.is_start)
                 .then(|| self.ribbon.docked_toolbars(edge))
                 .flatten()
         };
@@ -3632,9 +3848,9 @@ bg={bg_ms:.1}ms n={view_count}"
                 doc_tab_bar(
                     &self.tabs,
                     self.active_tab,
-                    self.hovered_doc_tab,
-                    self.doc_tab_menu,
-                    self.file_tabs_above_docks,
+                    self.doc_tabs_ui.hovered_doc_tab,
+                    self.doc_tabs_ui.doc_tab_menu,
+                    self.doc_tabs_ui.file_tabs_above_docks,
                 ),
                 viewport
             ]
@@ -3644,15 +3860,20 @@ bg={bg_ms:.1}ms n={view_count}"
         } else {
             viewport
         };
+        // Under a pallet docked along the bottom the command bar has a band
+        // of its own below the drawing (`command_line_band`); one prompt
+        // line floats over the drawing's bottom.
+        let band = if !thumbnail_capture_clean && tab.dock_inset.is_some_and(|d| d.2 > 0.0) { self.command_line_band() } else { 0.0 };
         let command_line = self.command_line.view(
+            (band > 0.0).then_some(1),
             allow_autocomplete,
             dyn_capturing,
-            &self.history_content,
+            &self.command_line_ui.history_content,
             self.win_size.1,
             self.control.enabled,
             self.control_busy(),
             self.pending_pick_label().is_some(),
-            self.show_node_graph,
+            self.panels_shown.show_node_graph,
         );
         let center: Element<'_, Message> = if thumbnail_capture_clean {
             center
@@ -3660,13 +3881,18 @@ bg={bg_ms:.1}ms n={view_count}"
             // ArchLine: the classic Start page has no command line.
             center
         } else {
+            let center: Element<'_, Message> = if band > 0.0 {
+                column![center, iced::widget::Space::new().width(Fill).height(band)].width(Fill).height(Fill).into()
+            } else {
+                center
+            };
             // The command line floats over the bottom of the drawing area
             // between the docks (not over a docked pallet, #3367), on the
             // Start page as over a drawing, so no band runs under it.
             // Hidden (COMMANDLINEHIDE / Ctrl+9), the field stays in the tree,
             // collapsed, so it keeps the keyboard; Dynamic Input shows the
             // prompt and the typing at the cursor.
-            let command_line_overlay = if self.command_line_hidden {
+            let command_line_overlay = if self.prefs.command_line_hidden {
                 iced::widget::container(command_line)
                     .width(Fill)
                     .height(iced::Length::Fixed(0.0))
@@ -3683,7 +3909,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     .padding(iced::Padding {
                         top: 0.0,
                         right: (-2.0 * off.x).max(0.0),
-                        bottom: (2.0 - off.y).max(0.0),
+                        bottom: if band > 0.0 { 2.0 } else { (2.0 - off.y).max(0.0) },
                         left: (2.0 * off.x).max(0.0),
                     })
             };
@@ -3700,6 +3926,14 @@ bg={bg_ms:.1}ms n={view_count}"
             parts.push(e);
         }
         let center_stack: Element<'_, Message> = row(parts).width(Fill).height(Fill).into();
+        // A pallet docked along the bottom (the Traverse Editor) takes its
+        // height from the drawing: the drawing ends above it.
+        let bottom = tab.dock_inset.map_or(0.0, |d| d.2) - band;
+        let center_stack: Element<'_, Message> = if bottom > 0.0 {
+            iced::widget::column![center_stack, iced::widget::Space::new().width(Fill).height(bottom)].width(Fill).height(Fill).into()
+        } else {
+            center_stack
+        };
         // Floating pallets draw over the command line, so the bottom rows of
         // a tall one (Layer Manager with many layers) are not hidden by it.
         let center_stack = self.dock_overlay(center_stack, tab);
@@ -3708,15 +3942,15 @@ bg={bg_ms:.1}ms n={view_count}"
         // the first press rebuilt the grip's state and lost its double click
         // (#3491).
         let mut center_area = mouse_area(center_stack);
-        if self.command_line_moving {
+        if self.command_line_ui.command_line_moving {
             center_area = center_area
-                .on_move(Message::CommandLineMoveMove)
-                .on_release(Message::CommandLineMoveRelease)
+                .on_move(|v0| Message::CommandLine(CommandLineMsg::MoveMove(v0)))
+                .on_release(Message::CommandLine(CommandLineMsg::MoveRelease))
                 .interaction(iced::mouse::Interaction::Grabbing);
-        } else if self.command_history_resizing {
+        } else if self.command_line_ui.command_history_resizing {
             center_area = center_area
-                .on_move(Message::CommandHistoryResizeMove)
-                .on_release(Message::CommandHistoryResizeRelease)
+                .on_move(|v0| Message::CommandHistory(CommandHistoryMsg::ResizeMove(v0)))
+                .on_release(Message::CommandHistory(CommandHistoryMsg::ResizeRelease))
                 .interaction(iced::mouse::Interaction::ResizingVertically);
         }
         let center_stack: Element<'_, Message> = center_area.into();
@@ -3729,10 +3963,10 @@ bg={bg_ms:.1}ms n={view_count}"
             // The pull-down menus go in the title bar when the user put them
             // there and they fit; otherwise they keep a row of their own.
             let menus_in_title = !crate::workspace::is_classic()
-                && self.show_menu_bar
-                && self.menu_bar_position == crate::app::settings::MenuBarPosition::TitleBar
+                && self.prefs.show_menu_bar
+                && self.prefs.menu_bar_position == crate::app::settings::MenuBarPosition::TitleBar
                 && self.ribbon.menus_fit_title_bar(
-                    self.ribbon_closed || self.clean_screen,
+                    self.prefs.ribbon_closed || self.clean_screen_saved.clean_screen,
                     self.tabs[self.active_tab].is_start,
                 );
             // The app's own title bar heads the window, also on a clean
@@ -3741,7 +3975,7 @@ bg={bg_ms:.1}ms n={view_count}"
                 let tab = &self.tabs[self.active_tab];
                 col = col.push(crate::ui::title_bar::view(
                     self.ribbon.title_bar_start(
-                        self.ribbon_closed || self.clean_screen,
+                        self.prefs.ribbon_closed || self.clean_screen_saved.clean_screen,
                         tab.is_start,
                         tab.history.undo_stack.len(),
                         tab.history.redo_stack.len(),
@@ -3753,18 +3987,18 @@ bg={bg_ms:.1}ms n={view_count}"
                     self.ribbon.title_bar_search(),
                     self.ribbon.interface_settings_button(),
                     self.ribbon.title_bar_room(),
-                    self.main_maximized,
-                    self.title_bar_pressed,
+                    self.windows.main_maximized,
+                    self.windows.title_bar_pressed,
                 ));
             }
-            if self.clean_screen && !crate::workspace::is_classic() {
+            if self.clean_screen_saved.clean_screen && !crate::workspace::is_classic() {
                 // Clean screen keeps the menu row, led by the compact logo;
                 // under the app's title bar, which holds both, it is alone.
                 if menus_in_title {
                     // They went in the title bar.
-                } else if self.show_menu_bar && self.draws_title_bar() {
+                } else if self.prefs.show_menu_bar && self.draws_title_bar() {
                     col = col.push(crate::ui::menu_bar::view(self.menu_context()));
-                } else if self.show_menu_bar {
+                } else if self.prefs.show_menu_bar {
                     col = col.push(
                         row![
                             container(self.ribbon.logo_button(false)).padding([0, 6]),
@@ -3774,22 +4008,22 @@ bg={bg_ms:.1}ms n={view_count}"
                         .align_y(iced::Center),
                     );
                 }
-            } else if crate::workspace::ribbon_shown(tab.is_start, self.clean_screen) {
+            } else if crate::workspace::ribbon_shown(tab.is_start, self.clean_screen_saved.clean_screen) {
                 col = col.push(
                     self.ribbon.view(
-                        (self.show_menu_bar && !menus_in_title)
+                        (self.prefs.show_menu_bar && !menus_in_title)
                             .then(|| crate::ui::menu_bar::view(self.menu_context())),
-                        self.ribbon_closed,
+                        self.prefs.ribbon_closed,
                         is_paper,
                         self.tabs[self.active_tab].is_start,
                         self.tabs[self.active_tab].history.undo_stack.len(),
                         self.tabs[self.active_tab].history.redo_stack.len(),
-                        self.show_block_palette,
+                        self.panels_shown.show_block_palette,
                         self.block_visibility_context(),
                     ),
                 );
             }
-            if crate::workspace::menu_bar_shown(self.clean_screen) {
+            if crate::workspace::menu_bar_shown(self.clean_screen_saved.clean_screen) {
                 col = col.push(self.classic_menu_bar());
             }
             // Split the `chrome` bucket so live `view-detail` traces show
@@ -3797,16 +4031,16 @@ bg={bg_ms:.1}ms n={view_count}"
             // PERF; zero cost otherwise).
             mark("ribbon");
             // The ribbon's own 1 px bottom line runs across the docks too.
-            if self.show_file_tabs && self.file_tabs_above_docks {
+            if self.panels_shown.show_file_tabs && self.doc_tabs_ui.file_tabs_above_docks {
                 col = col.push(doc_tab_bar(
                     &self.tabs,
                     self.active_tab,
-                    self.hovered_doc_tab,
-                    self.doc_tab_menu,
-                    self.file_tabs_above_docks,
+                    self.doc_tabs_ui.hovered_doc_tab,
+                    self.doc_tabs_ui.doc_tab_menu,
+                    self.doc_tabs_ui.file_tabs_above_docks,
                 ));
             }
-            let classic = crate::workspace::classic_active(tab.is_start, self.clean_screen);
+            let classic = crate::workspace::classic_active(tab.is_start, self.clean_screen_saved.clean_screen);
             let center_stack = crate::ui::toolbar_dock::frame(
                 classic,
                 &self.toolbars,
@@ -3817,14 +4051,14 @@ bg={bg_ms:.1}ms n={view_count}"
             );
             let col = col.push(center_stack);
             // STATUSBAR 0 hides the status bar.
-            let col = if self.status_bar_hidden || !crate::workspace::bottom_chrome_shown(tab.is_start) {
+            let col = if self.prefs.status_bar_hidden || !crate::workspace::bottom_chrome_shown(tab.is_start) {
                 col
             } else {
                 col.push({
-                    let is_model = tab.scene.current_layout == "Model";
+                    let is_model = tab.scene.session.current_layout == "Model";
                     let scale_pill_enabled = is_model
-                        || tab.scene.active_viewport.is_some()
-                        || tab.scene.has_selected_viewport();
+                        || tab.scene.session.active_viewport.is_some()
+                        || tab.scene.session.has_selected_viewport();
                     // The cursor is tracked in local render space; re-add the
                     // model-space world offset so the readout shows true
                     // drawing coordinates (paper space carries no offset), then
@@ -3842,8 +4076,8 @@ bg={bg_ms:.1}ms n={view_count}"
                     let cursor_coord = to_readout(tab.last_cursor_world);
                     // The last picked point (same UCS as the cursor) drives the
                     // static ($COORDS 0) and polar ($COORDS 2) readouts.
-                    let last_coord = self.last_point.map(to_readout);
-                    let coords_mode = tab.scene.document.header.coords_mode;
+                    let last_coord = self.point_input.last_point.map(to_readout);
+                    let coords_mode = tab.scene.session.document.header.coords_mode;
                     let picking = tab.active_cmd.is_some();
                     // Cached Arcs are moved (refcount bump only), never deep-cloned:
                     // `StatusBar::view` / `StatusMenuData` take ownership of the
@@ -3870,19 +4104,19 @@ bg={bg_ms:.1}ms n={view_count}"
                     // and cannot rely on that having happened.
                     crate::entities::common::set_unit_context(
                         crate::entities::common::UnitContext::from_header(
-                            &tab.scene.document.header,
+                            &tab.scene.session.document.header,
                         ),
                     );
                     let status_menu_data = crate::ui::statusbar::StatusMenuData {
                         layout_names: Arc::clone(&layout_names),
-                        polar_custom_input: &self.polar_custom_input,
+                        polar_custom_input: &self.status_ui.polar_custom_input,
                         scale_is_model: is_model,
                         current_scale_name,
                         scale_list,
-                        has_selection: !tab.scene.selected.is_empty(),
+                        has_selection: !tab.scene.session.selection_set.selected.is_empty(),
                         selection_types,
-                        selection_filter: &tab.scene.selection_filter,
-                        tooltip_hidden: self.status_menu_tooltip_hidden,
+                        selection_filter: &tab.scene.session.selection_set.selection_filter,
+                        tooltip_hidden: self.status_ui.status_menu_tooltip_hidden,
                         workspace: crate::ui::statusbar::workspace_menu::WorkspaceMenu::from_set(
                             &self.workspaces,
                         ),
@@ -3893,61 +4127,62 @@ bg={bg_ms:.1}ms n={view_count}"
                         crate::ui::statusbar::StatusBarLayoutState {
                             layouts: layout_names,
                             block_tabs,
-                            current_layout: &tab.scene.current_layout,
+                            current_layout: &tab.scene.session.current_layout,
                             active_block,
                             is_start: tab.is_start,
-                            rename_state: self.layout_rename_state.as_ref(),
+                            rename_state: self.layout_ui.layout_rename_state.as_ref(),
                             viewport_scale: tab.scene.first_viewport_scale(),
                             viewport_count: tab.scene.viewport_count(),
-                            in_mspace: tab.scene.active_viewport.is_some(),
-                            show_layout_tabs: self.show_layout_tabs,
-                            annotation_scale: tab.scene.annotation_scale,
+                            in_mspace: tab.scene.session.active_viewport.is_some(),
+                            show_layout_tabs: self.panels_shown.show_layout_tabs,
+                            annotation_scale: tab.scene.display_settings.annotation_scale,
                             scale_pill_enabled,
                             annotation_all_visible: tab.scene.annotation_all_visible(),
-                            annotation_auto_add: self.annotation_auto_scale > 0,
+                            annotation_auto_add: self.anno_scale.annotation_auto_scale > 0,
                             viewport_scale_synced: tab.scene.viewport_annotation_scale_synced(),
                             viewport_locked: tab.scene.viewports_display_locked(),
-                            lineweight_display: tab.scene.document.header.lineweight_display,
+                            lineweight_display: tab.scene.session.document.header.lineweight_display,
                             constraint_status: tab
                                 .active_block_edit_session()
-                                .map(|_| tab.scene.block_constraint_status_mode),
+                                .map(|_| tab.scene.block_edit.block_constraint_status_mode),
                             geo_system: tab
                                 .scene
                                 .geo_data()
                                 .map(crate::entities::object_data::geo_system_label),
                             plugin_busy: self.plugin_busy(),
+                            plugin_status: self.plugins.plugin_status.values().map(String::as_str).collect(),
                         },
                         crate::ui::statusbar::StatusBarModes {
-                            grid_display: self.show_grid,
+                            grid_display: self.panels_shown.show_grid,
                             grid_snap: self.snapper.grid_snap(),
-                            ortho_mode: self.ortho_mode,
-                            polar_mode: self.polar_mode,
-                            polar_increment_deg: self.polar_increment_deg,
-                            dyn_input: self.dyn_input,
+                            ortho_mode: self.effective_ortho_mode(),
+                            polar_mode: self.prefs.polar,
+                            polar_increment_deg: self.prefs.polar_increment_deg,
+                            dyn_input: self.prefs.dyn_input,
                             otrack: self.snapper.otrack_enabled,
-                            dynamic_ucs: self.dynamic_ucs,
-                            isometric_drafting: self.isometric_drafting,
-                            iso_plane: self.iso_plane,
-                            clean_screen: self.clean_screen,
-                            linear_format: tab.scene.document.header.linear_unit_format,
+                            dynamic_ucs: self.prefs.dynamic_ucs,
+                            isometric_drafting: self.prefs.isometric_drafting,
+                            iso_plane: self.prefs.iso_plane,
+                            clean_screen: self.clean_screen_saved.clean_screen,
+                            linear_format: tab.scene.session.document.header.linear_unit_format,
                             isolation_active: tab.scene.has_hidden_objects(),
-                            transparency_display: tab.scene.transparency_display,
-                            quick_properties: self.quick_properties,
-                            selection_filter_active: tab.scene.selection_filter_active(),
-                            selection_cycling: self.selection_cycling > 0,
+                            transparency_display: tab.scene.display_settings.transparency_display,
+                            quick_properties: self.prefs.quick_properties,
+                            selection_filter_active: tab.scene.session.selection_filter_active(),
+                            selection_cycling: self.selection_ui.selection_cycling > 0,
                         },
                         crate::ui::statusbar::StatusBarReadout {
                             cursor_world: cursor_coord,
                             coords_mode,
                             last_point: last_coord,
                             picking,
-                            modemacro: if self.modemacro.is_empty() {
+                            modemacro: if self.status_ui.modemacro.is_empty() {
                                 String::new()
                             } else {
-                                crate::app::commands::diesel(&tab.scene.document, &self.modemacro)
+                                crate::app::commands::diesel(&tab.scene.session.document, &self.status_ui.modemacro)
                             },
                         },
-                        &self.statusbar_config,
+                        &self.status_ui.statusbar_config,
                         status_menu_data,
                         tab.scene
                             .parametric_constraint_set(tab.current_parametric_scope())
@@ -3956,15 +4191,15 @@ bg={bg_ms:.1}ms n={view_count}"
                             .parametric_constraint_set(tab.current_parametric_scope())
                             .map(|s| s.conflicts.len())
                             .unwrap_or(0),
-                        &self.gpu_status,
-                        (self.spacemouse.visible()
-                            || self.spacemouse_preferences.mode
+                        &self.gpu.gpu_status,
+                        (self.space_mouse.spacemouse.visible()
+                            || self.prefs.spacemouse.mode
                                 != crate::input::spacemouse::NavigationMode::Auto)
                             .then(|| {
                                 crate::ui::statusbar::spacemouse::view(
-                                    self.spacemouse_preferences,
-                                    self.spacemouse.status(),
-                                    self.spacemouse_paused,
+                                    self.prefs.spacemouse,
+                                    self.space_mouse.spacemouse.status(),
+                                    self.space_mouse.spacemouse_paused,
                                     self.spacemouse_label(),
                                     self.spacemouse_sheet(),
                                 )
@@ -3988,20 +4223,22 @@ bg={bg_ms:.1}ms n={view_count}"
         let open_dropdown = self.ribbon.open_dropdown.as_deref();
         let undo_labels: Vec<String> = if open_dropdown == Some(crate::ui::ribbon::UNDO_HISTORY_ID)
         {
-            history_dropdown_labels(&self.tabs[self.active_tab].history.undo_stack)
+            let i = self.active_tab;
+            history_dropdown_labels(&self.tabs[i].history.undo_stack, self.open_command_run(i))
         } else {
             Vec::new()
         };
         let redo_labels: Vec<String> = if open_dropdown == Some(crate::ui::ribbon::REDO_HISTORY_ID)
         {
-            history_dropdown_labels(&self.tabs[self.active_tab].history.redo_stack)
+            let i = self.active_tab;
+            history_dropdown_labels(&self.tabs[i].history.redo_stack, self.open_command_run(i))
         } else {
             Vec::new()
         };
         let dropdown_layer: Element<'_, Message> = if self.block_gallery_open() {
             self.ribbon.place_dropdown(
                 crate::modules::insert::insert_block::GALLERY_ID,
-                crate::ui::window::block_palette::gallery(&self.block_palette),
+                crate::ui::window::block_palette::gallery(&self.block_dialogs.block_palette),
                 crate::ui::window::block_palette::GALLERY_W,
                 self.win_size.0,
             )
@@ -4022,7 +4259,8 @@ bg={bg_ms:.1}ms n={view_count}"
                     self.win_size,
                     self.tabs[self.active_tab].is_start,
                     &self.tabs[self.active_tab].recent_colors,
-                    &self.recent_files,
+                    &self.recent.recent_files,
+                    self.recent.recent_pinned,
                     &self.open_drawing_names(),
                 )
                 .or_else(|| {
@@ -4039,44 +4277,22 @@ bg={bg_ms:.1}ms n={view_count}"
                     }
                     self.ribbon.qat_customize_overlay(
                         self.win_size,
-                        self.show_menu_bar,
-                        self.ribbon_closed,
+                        self.prefs.show_menu_bar,
+                        self.prefs.ribbon_closed,
                     )
                 })
                 .unwrap_or_else(|| iced::widget::Space::new().width(0).height(0).into())
         };
 
-        let snap_override_layer: Element<'_, Message> = if let Some(pos) = self.snap_override_popup
+        let snap_override_layer: Element<'_, Message> = if let Some(pos) = self.snap_ui.snap_override_popup
         {
             overlay::snap_override_overlay(pos)
         } else {
             iced::widget::Space::new().width(0).height(0).into()
         };
 
-        let filter_layer: Element<'_, Message> = match &self.filter_dialog {
-            Some(state) => self.filter_overlay(state),
-            None => iced::widget::Space::new().width(0).height(0).into(),
-        };
-        let layer_import_layer: Element<'_, Message> = match &self.layer_import {
-            Some(state) => self.layer_import_overlay(state),
-            None => iced::widget::Space::new().width(0).height(0).into(),
-        };
-        let qselect_layer: Element<'_, Message> = if let Some(state) = &self.qselect {
-            qselect_overlay(
-                state,
-                self.transparent_select.as_deref(),
-                &state.available_types,
-                &state.available_properties,
-                state.candidate_count,
-                self.modal_offset,
-                self.modal_resize,
-            )
-        } else {
-            iced::widget::Space::new().width(0).height(0).into()
-        };
-
         let open_progress_layer: Element<'_, Message> = if let Some(p) = self
-            .opening
+            .file_jobs.opening
             .as_ref()
             .filter(|progress| progress.recovery_error.is_none())
         {
@@ -4093,18 +4309,18 @@ bg={bg_ms:.1}ms n={view_count}"
             self.win_size,
             crate::workspace::classic_active(
                 self.tabs[self.active_tab].is_start,
-                self.clean_screen,
+                self.clean_screen_saved.clean_screen,
             ),
         );
 
         // A minimized ribbon's popup lies over the drawing, under dropdowns.
-        let ribbon_popup_layer: Element<'_, Message> = if self.clean_screen || self.ribbon_closed || crate::workspace::is_classic() {
+        let ribbon_popup_layer: Element<'_, Message> = if self.clean_screen_saved.clean_screen || self.prefs.ribbon_closed || crate::workspace::is_classic() {
             None
         } else {
             self.ribbon.minimized_popup(
                 is_paper,
                 self.tabs[self.active_tab].is_start,
-                self.show_block_palette,
+                self.panels_shown.show_block_palette,
                 self.block_visibility_context(),
                 self.win_size,
             )
@@ -4115,15 +4331,15 @@ bg={bg_ms:.1}ms n={view_count}"
         // the ribbon's popups and menus. With the ribbon closed they stay:
         // they are the classic toolbars then.
         let floating_layer: Element<'_, Message> =
-            if self.clean_screen || self.tabs[self.active_tab].is_start {
+            if self.clean_screen_saved.clean_screen || self.tabs[self.active_tab].is_start {
                 None
             } else {
-                self.ribbon.floating_layer(self.show_block_palette)
+                self.ribbon.floating_layer(self.panels_shown.show_block_palette)
             }
             .unwrap_or_else(|| iced::widget::Space::new().width(0).height(0).into());
 
         // Pinned slide-outs hang under their panels, over the drawing.
-        let pinned_layer: Element<'_, Message> = if self.clean_screen || self.ribbon_closed || crate::workspace::is_classic() {
+        let pinned_layer: Element<'_, Message> = if self.clean_screen_saved.clean_screen || self.prefs.ribbon_closed || crate::workspace::is_classic() {
             None
         } else {
             self.ribbon
@@ -4139,7 +4355,7 @@ bg={bg_ms:.1}ms n={view_count}"
         let ribbon_menu_layer: Element<'_, Message> = (self.draws_title_bar() || !crate::workspace::is_classic())
             .then(|| {
                 self.ribbon
-                    .menu_overlay(self.win_size, self.show_menu_bar, self.ribbon_closed)
+                    .menu_overlay(self.win_size, self.prefs.show_menu_bar, self.prefs.ribbon_closed)
             })
             .flatten()
             .unwrap_or_else(|| iced::widget::Space::new().width(0).height(0).into());
@@ -4166,9 +4382,6 @@ bg={bg_ms:.1}ms n={view_count}"
             dropdown_layer,
             search_layer,
             ribbon_menu_layer,
-            qselect_layer,
-            filter_layer,
-            layer_import_layer,
             snap_override_layer,
             open_progress_layer,
             keytip_layer,
@@ -4179,7 +4392,7 @@ bg={bg_ms:.1}ms n={view_count}"
         let modal_underlay: Element<'_, Message> = if self.active_modal
             == Some(super::ModalKind::Plotstyle)
         {
-            if let Some((plot_offset, plot_resize)) = self.plotstyle_parent_plot_geometry.as_ref() {
+            if let Some((plot_offset, plot_resize)) = self.plot_style_panel.plotstyle_parent_plot_geometry.as_ref() {
                 let plot_content = self.plot_modal_content(*plot_resize);
 
                 crate::ui::modal::modal(
@@ -4207,7 +4420,7 @@ bg={bg_ms:.1}ms n={view_count}"
         // A dialog in a window of its own is drawn there, also while it is
         // the active modal (the colour picker it opened holds it).
         let in_own_window = self.active_modal.is_some_and(|kind| {
-            self.tool_windows
+            self.tool_ui.tool_windows
                 .iter()
                 .any(|tool| tool.kind == kind && !tool.in_canvas())
         });
@@ -4228,7 +4441,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     self.modal_title(),
                     content,
                     Message::CloseModal,
-                    self.modal_offset,
+                    self.modal_frame.modal_offset,
                     modal_options,
                 )
             }
@@ -4262,7 +4475,7 @@ bg={bg_ms:.1}ms n={view_count}"
             }
         }
 
-        let top: Element<'_, Message> = if let Some(picker) = self.color_picker.as_ref() {
+        let top: Element<'_, Message> = if let Some(picker) = self.colors.color_picker.as_ref() {
             // While the eyedropper is picking, the panel steps aside so the
             // whole window can be sampled.
             if let Some(eyedropper) = picker.eyedropper_view() {
@@ -4276,8 +4489,8 @@ bg={bg_ms:.1}ms n={view_count}"
                     base,
                     t!("Select Color"),
                     picker.view(),
-                    Message::CloseColorPicker,
-                    self.modal_offset,
+                    Message::ColorWindow(ColorWindowMsg::CloseColorPicker),
+                    self.modal_frame.modal_offset,
                     crate::ui::modal::ModalOptions::NOTICE,
                 )
             }
@@ -4301,7 +4514,7 @@ bg={bg_ms:.1}ms n={view_count}"
             return top;
         }
         let controls: Element<'a, Message> = if covered {
-            crate::ui::title_bar::controls(self.main_maximized, self.title_bar_pressed)
+            crate::ui::title_bar::controls(self.windows.main_maximized, self.windows.title_bar_pressed)
         } else {
             iced::widget::Space::new().width(0).height(0).into()
         };
@@ -4311,29 +4524,19 @@ bg={bg_ms:.1}ms n={view_count}"
         crate::ui::title_bar::windows::set_maximize_free(
             !covered && !self.title_buttons_overlaid(),
         );
-        // A window without a system frame that is not maximized gets a 1 px
-        // border in the ribbon's dark hairline colour, so it stands apart
-        // from what lies behind it. Maximized it has none, but the same
-        // container, so no widget below loses its state.
-        let bordered = crate::ui::title_bar::frameless() && !self.main_maximized;
-        let line = if bordered {
-            crate::ui::icons::hairline()
-        } else {
-            0.0
-        };
-        let framed = container(iced::widget::stack![top, controls])
-            .padding(line)
-            .style(move |theme: &Theme| container::Style {
-                border: iced::Border {
-                    color: crate::ui::style::chrome::edge(theme),
-                    width: line,
-                    radius: 0.0.into(),
-                },
-                ..Default::default()
-            });
+        // Without a system frame and not maximized, the window's outline.
+        let outlined = crate::ui::title_bar::frameless() && !self.windows.main_maximized;
+        let framed = crate::ui::title_bar::window_outline(
+            iced::widget::stack![top, controls],
+            if outlined {
+                crate::ui::style::kit_metrics::line()
+            } else {
+                0.0
+            },
+        );
         crate::ui::title_bar::with_resize_edges(
-            framed.into(),
-            crate::ui::title_bar::app_draws_edges() && !self.main_maximized,
+            framed,
+            crate::ui::title_bar::app_draws_edges() && !self.windows.main_maximized,
         )
     }
 
@@ -4347,7 +4550,7 @@ bg={bg_ms:.1}ms n={view_count}"
         self.ribbon.open_dropdown.is_some()
             || self.ribbon.menu_open()
             || self
-                .dock
+                .dock_ui.dock
                 .floating
                 .iter()
                 .any(|f| f.x < right && f.x + f.w > left && f.y < bottom)
@@ -4356,7 +4559,7 @@ bg={bg_ms:.1}ms n={view_count}"
     /// Measured outer pixel bounds for whichever shared modal is visible, used
     /// to keep its frame on-screen while dragging.
     pub(crate) fn modal_outer_size(&self) -> Option<(f32, f32)> {
-        let size = self.modal_content_size?;
+        let size = self.modal_frame.modal_content_size?;
         // Frame padding is 10 px per side; title + body spacing is 30 px.
         Some((size.width + 20.0, size.height + 50.0))
     }
@@ -4385,7 +4588,7 @@ impl OpenCADStudio {
         // app burned 2-3% CPU continuously redrawing an unchanged view.
         // See #18.
         let needs_frames = self
-            .opening
+            .file_jobs.opening
             .as_ref()
             .is_some_and(|progress| progress.recovery_error.is_none());
         let frames = if needs_frames {
@@ -4408,64 +4611,70 @@ impl OpenCADStudio {
         // fire again. Auto-stops once the hover clears or the popup is
         // already open.
         // Resume scene construction after the notice redraw.
-        let layout_settle = if self.layout_settling {
-            crate::app::tool_windows::main_window_frames().map(|_| Message::LayoutSettled)
+        let layout_settle = if self.layout_ui.layout_settling {
+            crate::app::tool_windows::main_window_frames().map(|_| Message::Layout(LayoutMsg::Settled))
         } else {
             Subscription::none()
         };
-        let grip_dwell = if self.grip_hover.is_some() && self.grip_popup.is_none() {
-            crate::app::tool_windows::main_window_frames().map(|_| Message::GripDwellTick)
+        let grip_dwell = if self.grip_edit.grip_hover.is_some() && self.grip_edit.grip_popup.is_none() {
+            crate::app::tool_windows::main_window_frames().map(|_| Message::Grip(GripMsg::DwellTick))
         } else {
             Subscription::none()
         };
         // While a rollover pick is queued, drive ticks so it fires the
         // moment the cursor has been still for the dwell window — without
         // this `ViewportMove` alone never re-fires once the user stops.
-        let hover_dwell = if self.hover_dwell.is_some() {
-            crate::app::tool_windows::main_window_frames().map(|_| Message::HoverDwellTick)
+        let hover_dwell = if self.pointer_pulses.hover_dwell.is_some() {
+            crate::app::tool_windows::main_window_frames().map(|_| Message::FramePulse(FramePulseMsg::HoverDwellTick))
         } else {
             Subscription::none()
         };
         // A withheld move may be the last one: the pointer can stop, and then
         // no further move arrives to answer it. Drive frames until it is.
-        let move_coalesce = if self.move_owed.is_some() {
-            crate::app::tool_windows::main_window_frames().map(|_| Message::MoveCoalesceTick)
+        let move_coalesce = if self.pointer_pulses.move_owed.is_some() {
+            crate::app::tool_windows::main_window_frames().map(|_| Message::FramePulse(FramePulseMsg::MoveCoalesceTick))
         } else {
             Subscription::none()
         };
-        let box_preview = if self.box_preview_pending.is_some() {
-            crate::app::tool_windows::main_window_frames().map(|_| Message::BoxPreviewTick)
+        let box_preview = if self.pointer_pulses.box_preview_pending.is_some() {
+            crate::app::tool_windows::main_window_frames().map(|_| Message::FramePulse(FramePulseMsg::BoxPreviewTick))
         } else {
             Subscription::none()
         };
         // A plugin command waits for one frame that names it (#3650); a
         // window that draws none must not hold it.
-        let plugin_frame = if self.plugin_frame.is_some() {
+        let plugin_frame = if self.plugins.plugin_frame.is_some() {
             Subscription::batch([
-                crate::app::tool_windows::main_window_frames().map(|_| Message::PluginFrameDrawn),
-                iced::time::every(crate::app::plugin_frame::FRAME_TIMEOUT)
-                    .map(|_| Message::PluginFrameDrawn),
+                crate::app::tool_windows::main_window_frames().map(|_| Message::Plugin(PluginMsg::FrameDrawn)),
+                every(crate::app::plugin_frame::FRAME_TIMEOUT)
+                    .map(|_| Message::Plugin(PluginMsg::FrameDrawn)),
             ])
         } else if self.plugin_running() {
             // A command beside the window wakes it whenever its plugin sends
             // something; the interval checks its deadline when it is silent.
-            iced::time::every(crate::app::plugin_run::CHECK_EVERY).map(|_| Message::PluginRunWake)
+            every(crate::app::plugin_run::CHECK_EVERY).map(|_| Message::Plugin(PluginMsg::RunWake))
         } else {
             Subscription::none()
         };
         // A deferred Properties rebuild (huge selection commit) runs on the
         // next frame instead of blocking the click that committed it.
-        let properties_refresh = if self.properties_refresh_pending.is_some() {
-            crate::app::tool_windows::main_window_frames().map(|_| Message::PropertiesRefreshTick)
+        let properties_refresh = if self.pointer_pulses.properties_refresh_pending.is_some() {
+            crate::app::tool_windows::main_window_frames().map(|_| Message::FramePulse(FramePulseMsg::PropertiesRefreshTick))
+        } else {
+            Subscription::none()
+        };
+        let qselect_input = if self.dialogs.qselect_input_pending {
+            crate::app::tool_windows::main_window_frames()
+                .map(|_| Message::FramePulse(FramePulseMsg::QSelectInputTick))
         } else {
             Subscription::none()
         };
         let snap_dwell = if self
-            .snap_dwell
+            .snap_ui.snap_dwell
             .as_ref()
             .is_some_and(|dwell| !dwell.snap_resolved || dwell.preview_dirty)
         {
-            crate::app::tool_windows::main_window_frames().map(|_| Message::SnapDwellTick)
+            crate::app::tool_windows::main_window_frames().map(|_| Message::Snap(SnapMsg::DwellTick))
         } else {
             Subscription::none()
         };
@@ -4477,7 +4686,7 @@ impl OpenCADStudio {
         // Underlay rasters follow the zoom once it settles; tick until then.
         let nav_settle = if self.tabs[self.active_tab].scene.underlay_resolution_stale() {
             // A still view requests no frames; a timer lets the rasters catch up.
-            iced::time::every(std::time::Duration::from_millis(50))
+            every(std::time::Duration::from_millis(50))
                 .map(|_| Message::Tick(iced::time::Instant::now()))
         } else if self.tabs[self.active_tab].scene.is_settling() {
             crate::app::tool_windows::main_window_frames().map(Message::Tick)
@@ -4489,7 +4698,7 @@ impl OpenCADStudio {
         // as a message. Tick until the verdict is in — one frame on a
         // working GPU, three on none — then stop. The Start page draws no
         // viewport, so there is nothing to learn there.
-        let gpu_probe = if matches!(self.gpu_status, crate::scene::pipeline::GpuStatus::Unknown)
+        let gpu_probe = if matches!(self.gpu.gpu_status, crate::scene::pipeline::GpuStatus::Unknown)
             && !self.tabs[self.active_tab].is_start
         {
             crate::app::tool_windows::main_window_frames().map(Message::Tick)
@@ -4501,9 +4710,9 @@ impl OpenCADStudio {
         let thumbnail_capture = if self.thumbnail_capture_clean {
             Subscription::batch([
                 crate::app::tool_windows::main_window_frames()
-                    .map(|_| Message::ThumbnailCaptureFrame),
-                iced::time::every(std::time::Duration::from_millis(300))
-                    .map(|_| Message::ThumbnailCaptureFrame),
+                    .map(|_| Message::ThumbnailCapture(ThumbnailCaptureMsg::Frame)),
+                every(std::time::Duration::from_millis(300))
+                    .map(|_| Message::ThumbnailCapture(ThumbnailCaptureMsg::Frame)),
             ])
         } else {
             Subscription::none()
@@ -4514,9 +4723,9 @@ impl OpenCADStudio {
         let capture_frame = if self.control.capture_frame_pending {
             Subscription::batch([
                 crate::app::tool_windows::main_window_frames()
-                    .map(|_| Message::ControlCaptureFrame { redrew: true }),
-                iced::time::every(std::time::Duration::from_millis(50))
-                    .map(|_| Message::ControlCaptureFrame { redrew: false }),
+                    .map(|_| Message::Control(ControlMsg::CaptureFrame { redrew: true })),
+                every(std::time::Duration::from_millis(50))
+                    .map(|_| Message::Control(ControlMsg::CaptureFrame { redrew: false })),
             ])
         } else {
             Subscription::none()
@@ -4524,27 +4733,38 @@ impl OpenCADStudio {
         // Expire the QuickCalc status message ("Copied 870").
         // Open or close a ribbon popup or slide-out after its delay.
         let ribbon_minimize = if self.ribbon.wants_tick() {
-            iced::time::every(std::time::Duration::from_millis(50)).map(|_| Message::RibbonTick)
+            every(std::time::Duration::from_millis(50)).map(|_| Message::Ribbon(RibbonMsg::Tick))
         } else {
             Subscription::none()
         };
         // Turns the Plugin Manager's spinners while a download or a release
         // check runs.
-        let plugin_spinner = if self.plugin_installing.is_empty()
-            && self.plugin_releases_loading.is_empty()
+        let plugin_spinner = if self.plugins.plugin_installing.is_empty()
+            && self.plugins.plugin_releases_loading.is_empty()
         {
             Subscription::none()
         } else {
-            iced::time::every(std::time::Duration::from_millis(50)).map(|_| Message::Noop)
+            every(std::time::Duration::from_millis(50)).map(|_| Message::Noop)
+        };
+        // Attached references changed on disk are reported (XREFNOTIFY).
+        let xref_notify = if self.prefs.xref_notify > 0
+            && self.tabs.iter().any(|tab| !tab.xref_stat_cache.0.is_empty())
+        {
+            every(std::time::Duration::from_secs(
+                u64::from(self.prefs.xref_notify_minutes.max(1)) * 60,
+            ))
+            .map(|_| Message::Background(BackgroundMsg::XrefNotifyPoll))
+        } else {
+            Subscription::none()
         };
         // Embedded documents open in their own program are looked at for a save.
         let ole_edits = if self.ole_edits.is_empty() {
             Subscription::none()
         } else {
-            iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::OleEditPoll)
+            every(std::time::Duration::from_secs(1)).map(|_| Message::Background(BackgroundMsg::OleEditPoll))
         };
-        let quick_calc_flash = if self.quick_calc.flash.is_some() {
-            iced::time::every(crate::ui::window::quick_calc::QuickCalcPalette::flash_interval())
+        let quick_calc_flash = if self.palettes.quick_calc.flash.is_some() {
+            every(crate::ui::window::quick_calc::QuickCalcPalette::flash_interval())
                 .map(|_| {
                     Message::QuickCalc(crate::ui::window::quick_calc::QuickCalcMsg::FlashExpired)
                 })
@@ -4552,16 +4772,16 @@ impl OpenCADStudio {
             Subscription::none()
         };
         // Drain the Assistant's connection while it is open or working.
-        let assistant_poll = match self.assistant.poll_interval() {
-            Some(every) => iced::time::every(every).map(|_| {
+        let assistant_poll = match self.palettes.assistant.poll_interval() {
+            Some(period) => every(period).map(|_| {
                 Message::Assistant(crate::ui::window::assistant::AssistantMsg::Poll)
             }),
             None => Subscription::none(),
         };
         // Blink the MText preview caret while the editor is open.
         let caret_blink = if self.mtext_editor.is_some() {
-            iced::time::every(std::time::Duration::from_millis(530))
-                .map(|_| Message::MTextCaretBlink)
+            every(std::time::Duration::from_millis(530))
+                .map(|_| Message::MText(MTextMsg::CaretBlink))
         } else {
             Subscription::none()
         };
@@ -4578,7 +4798,7 @@ impl OpenCADStudio {
         // pending. Native has system fonts, so no polling. (#141)
         #[cfg(target_arch = "wasm32")]
         let web_fonts =
-            iced::time::every(std::time::Duration::from_millis(300)).map(|_| Message::PollWebFonts);
+            every(std::time::Duration::from_millis(300)).map(|_| Message::Platform(PlatformMsg::PollWebFonts));
         #[cfg(not(target_arch = "wasm32"))]
         let web_fonts = Subscription::none();
         // Periodic autosave (SAVETIME): a `.sv$` recovery copy beside the file
@@ -4586,9 +4806,9 @@ impl OpenCADStudio {
         // minutes; 0 disables it. The web build checks the deadline from the
         // `PollWebFonts` tick instead: a long `time::every` there stalls every
         // other timer for its whole period (#1775).
-        let autosave = if self.savetime_min > 0 && cfg!(not(target_arch = "wasm32")) {
-            iced::time::every(std::time::Duration::from_secs(
-                self.savetime_min as u64 * 60,
+        let autosave = if self.prefs.savetime_min > 0 && cfg!(not(target_arch = "wasm32")) {
+            every(std::time::Duration::from_secs(
+                self.prefs.savetime_min as u64 * 60,
             ))
             .map(|_| Message::AutoSave)
         } else {
@@ -4597,21 +4817,32 @@ impl OpenCADStudio {
         // Drawings handed over by a second launch (single instance). Inert in a
         // process that lost the port election, so it costs nothing there.
         #[cfg(not(target_arch = "wasm32"))]
-        let single_instance = crate::io::single_instance::subscribe().map(Message::OpenExternal);
+        let single_instance = crate::io::single_instance::subscribe().map(|v0| Message::FileOpen(FileOpenMsg::OpenExternal(v0)));
         #[cfg(target_arch = "wasm32")]
         let single_instance = Subscription::none();
-        // Drain plugin-to-host requests on a timer when any plugin is loaded.
-        // This lets long-lived plugin sessions (e.g. the Python REPL) mutate the
-        // host document without requiring a user-generated message.
+        // Bound the rate of plugin work on the main thread. An iced message
+        // redraws the window even if the queue was empty, so idle V4 runners
+        // only send a drain message when their reader or output pump signals.
         #[cfg(not(target_arch = "wasm32"))]
         let plugin_drain = if crate::plugin::external::with_manager(|mgr| !mgr.ids().is_empty()) {
-            let interval = if self.plugin_dialog_state.is_some() {
+            let interval = if self.plugins.plugin_dialog_state.is_some() {
                 std::time::Duration::from_millis(25)
             } else {
                 std::time::Duration::from_millis(100)
             };
-            iced::time::every(interval)
-                .map(|_| Message::DrainPluginRequests)
+            let ticks = every(interval);
+            if self.plugins.plugin_restart_pending
+                || crate::plugin::external::with_manager(|mgr| mgr.has_legacy_runners())
+            {
+                // Wait for dialogs/commands to finish before a language
+                // restart, and keep checking liveness for legacy runners.
+                ticks.map(|_| Message::Platform(PlatformMsg::DrainPluginRequests))
+            } else {
+                ticks.filter_map(|_| {
+                    ocs_plugin_api::process::take_background_work()
+                        .then_some(Message::Platform(PlatformMsg::DrainPluginRequests))
+                })
+            }
         } else {
             Subscription::none()
         };
@@ -4620,10 +4851,10 @@ impl OpenCADStudio {
         // While a sheet set is open: it reloads when its .dst changes on disk,
         // and its sheets' .dwl lock files follow the open tabs.
         #[cfg(not(target_arch = "wasm32"))]
-        let sheet_set_poll = if self.sheet_set.sets.is_empty() {
+        let sheet_set_poll = if self.sheet_sets.sheet_set.sets.is_empty() {
             Subscription::none()
         } else {
-            iced::time::every(std::time::Duration::from_secs(1))
+            every(std::time::Duration::from_secs(1))
                 .map(|_| Message::SheetSet(crate::ui::window::sheet_set::SheetSetMsg::Poll))
         };
         #[cfg(target_arch = "wasm32")]
@@ -4631,7 +4862,7 @@ impl OpenCADStudio {
         let hatch_pattern_keys = if self.tabs[self.active_tab]
             .properties
             .hatch_pattern_picker_open
-            || self.graphic_attributes.hatch_editor.is_some()
+            || self.palettes.graphic_attributes.hatch_editor.is_some()
         {
             event::listen_with(hatch_pattern_key_event)
         } else {
@@ -4640,7 +4871,7 @@ impl OpenCADStudio {
         // While a shortcut-editor Key cell is armed for capture, a dedicated
         // listener records the pressed combination and swallows every other
         // key so captured shortcuts do not run in the drawing.
-        let keyboard_events = if self.shortcut_capture_row.is_some() {
+        let keyboard_events = if self.shortcut_editor.shortcut_capture_row.is_some() {
             event::listen_with(shortcut_capture_key_event)
         } else {
             event::listen_with(window_event)
@@ -4650,7 +4881,7 @@ impl OpenCADStudio {
         // past the edge of a pallet's window of its own left the column
         // following the pointer until the next click.
         let column_drag_release = if matches!(
-            self.dock_drag,
+            self.dock_ui.dock_drag,
             Some(
                 crate::ui::dock::DockDrag::LayerColumn(_)
                     | crate::ui::dock::DockDrag::WalkColumn(_)
@@ -4670,37 +4901,37 @@ impl OpenCADStudio {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let control = iced::Subscription::batch([
-            super::control::subscribe().map(Message::ControlRequest),
+            super::control::subscribe().map(|v0| Message::Control(ControlMsg::Request(v0))),
             // Loopback REST channel when launched with files + --http.
-            super::control::http_bridge::subscribe().map(Message::ControlRequest),
+            super::control::http_bridge::subscribe().map(|v0| Message::Control(ControlMsg::Request(v0))),
         ]);
         #[cfg(target_arch = "wasm32")]
-        let control = iced::time::every(std::time::Duration::from_millis(50))
-            .map(|_| Message::PollWebControl);
+        let control = every(std::time::Duration::from_millis(50))
+            .map(|_| Message::Platform(PlatformMsg::PollWebControl));
         // The ends of the point cloud reads that the drawing starts (the
         // web build reads in place).
         #[cfg(not(target_arch = "wasm32"))]
         let point_cloud_reads = Subscription::run(crate::scene::model::point_cloud::read_results)
-            .map(Message::PointCloudRead);
+            .map(|v0| Message::Background(BackgroundMsg::PointCloudRead(v0)));
         #[cfg(target_arch = "wasm32")]
         let point_cloud_reads = Subscription::none();
         iced::Subscription::batch([
-            if self.spacemouse.moving() && self.spacemouse_focused && !self.spacemouse_paused {
-                crate::app::tool_windows::main_window_frames().map(Message::SpaceMouseFrame)
+            if self.space_mouse.spacemouse.moving() && self.space_mouse.spacemouse_focused && !self.space_mouse.spacemouse_paused {
+                crate::app::tool_windows::main_window_frames().map(|v0| Message::SpaceMouse(SpaceMouseMsg::Frame(v0)))
             } else {
                 Subscription::none()
             },
-            self.spacemouse
+            self.space_mouse.spacemouse
                 .subscription()
-                .map(|_| Message::SpaceMouseWake),
-            crate::input::trackpad::subscription().map(Message::TrackpadPinch),
+                .map(|_| Message::SpaceMouse(SpaceMouseMsg::Wake)),
+            crate::input::trackpad::subscription().map(|v0| Message::Gesture(GestureMsg::TrackpadPinch(v0))),
             event::listen_with(|event, _, id| match event {
-                iced::Event::Touch(touch) => Some(Message::Touch(touch)),
+                iced::Event::Touch(touch) => Some(Message::Gesture(GestureMsg::Touch(touch))),
                 iced::Event::Window(window::Event::Focused) => {
-                    Some(Message::SpaceMouseFocus(id, true))
+                    Some(Message::SpaceMouse(SpaceMouseMsg::Focus(id, true)))
                 }
                 iced::Event::Window(window::Event::Unfocused) => {
-                    Some(Message::SpaceMouseFocus(id, false))
+                    Some(Message::SpaceMouse(SpaceMouseMsg::Focus(id, false)))
                 }
                 _ => None,
             }),
@@ -4717,6 +4948,7 @@ impl OpenCADStudio {
             box_preview,
             plugin_frame,
             properties_refresh,
+            qselect_input,
             nav_settle,
             gpu_probe,
             thumbnail_capture,
@@ -4728,6 +4960,7 @@ impl OpenCADStudio {
             ribbon_minimize,
             plugin_spinner,
             ole_edits,
+            xref_notify,
             web_fonts,
             autosave,
             plugin_drain,
@@ -4745,13 +4978,13 @@ impl OpenCADStudio {
     /// WPolygon / CPolygon), not as the start of a command name.
     pub(in crate::app) fn autocomplete_allowed(&self) -> bool {
         let tab = &self.tabs[self.active_tab];
-        self.grip_pending.is_none()
+        self.grip_edit.grip_pending.is_none()
             && !self.box_corner_prompt_pending()
             && (tab.active_cmd.is_none() || self.command_line.has_contextual_suggestions())
     }
 
     pub(super) fn focus_cmd_input(&self) -> Task<Message> {
-        if self.table_cell_editor.is_some() {
+        if self.table_edit_ui.table_cell_editor.is_some() {
             return self.unfocus_widgets();
         }
         iced::widget::operation::focus(iced::widget::Id::new(crate::ui::command_line::CMD_INPUT_ID))
@@ -4773,11 +5006,11 @@ fn doc_tab_context_menu(
 ) -> Element<'static, Message> {
     use crate::ui::kit::menu::Item;
     let mut items = vec![
-        Item::new(t!("Save All"), Message::DocTabSaveAll),
-        Item::new(t!("Close All"), Message::DocTabCloseAll),
+        Item::new(t!("Save All"), Message::DocTab(DocTabMsg::SaveAll)),
+        Item::new(t!("Close All"), Message::DocTab(DocTabMsg::CloseAll)),
         Item::new(
             t!("Close All Other Drawings"),
-            Message::DocTabCloseOthers(tab_idx),
+            Message::DocTab(DocTabMsg::CloseOthers(tab_idx)),
         )
         .enabled(has_other_drawings),
     ];
@@ -4786,14 +5019,14 @@ fn doc_tab_context_menu(
         items.push(
             Item::new(
                 t!("Copy Full File Path"),
-                Message::DocTabCopyFullPath(tab_idx),
+                Message::DocTab(DocTabMsg::CopyFullPath(tab_idx)),
             )
             .enabled(has_current_path),
         );
         items.push(
             Item::new(
                 t!("Open File Location"),
-                Message::DocTabOpenFileLocation(tab_idx),
+                Message::DocTab(DocTabMsg::OpenFileLocation(tab_idx)),
             )
             .enabled(has_current_path),
         );
@@ -4835,7 +5068,7 @@ fn doc_tab_menu_items(
     let mut items = Vec::new();
     if let Some(start) = tabs.iter().position(|tab| tab.is_start) {
         items.push(
-            Item::new(t!("Start"), Message::DocTabMenu(false, Some(start)))
+            Item::new(t!("Start"), Message::DocTab(DocTabMsg::Menu(false, Some(start))))
                 .mark(Mark::Check(start == active_tab)),
         );
     }
@@ -4851,22 +5084,22 @@ fn doc_tab_menu_items(
         items.push(
             Item::new(
                 tab.tab_display_name(),
-                Message::DocTabMenu(false, Some(idx)),
+                Message::DocTab(DocTabMsg::Menu(false, Some(idx))),
             )
             .mark(Mark::Check(idx == active_tab))
             .dirty(tab.dirty),
         );
     }
     items.push(Item::Separator);
-    items.push(Item::new(t!("New"), Message::TabNew));
-    items.push(Item::new(t!("Open"), Message::OpenFile));
-    items.push(Item::new(t!("Save All"), Message::DocTabSaveAll));
-    items.push(Item::new(t!("Close All"), Message::DocTabCloseAll));
+    items.push(Item::new(t!("New"), Message::Tab(TabMsg::New)));
+    items.push(Item::new(t!("Open"), Message::FileOpen(FileOpenMsg::OpenFile)));
+    items.push(Item::new(t!("Save All"), Message::DocTab(DocTabMsg::SaveAll)));
+    items.push(Item::new(t!("Close All"), Message::DocTab(DocTabMsg::CloseAll)));
     items.push(Item::Separator);
     items.push(
         Item::new(
             crate::tr!("doc-tabs", "above-palettes"),
-            Message::DocTabsAboveDocks(!above_docks),
+            Message::Chrome(ChromeMsg::DocTabsAboveDocks(!above_docks)),
         )
         .mark(Mark::Check(above_docks)),
     );
@@ -4882,9 +5115,9 @@ impl OpenCADStudio {
     /// anywhere else closes it and still reaches what is under it.
     fn doc_tab_menu_layer(&self) -> Element<'_, Message> {
         use crate::ui::style::kit_metrics as km;
-        let layer = self.doc_tab_menu.then_some(()).and_then(|()| {
+        let layer = self.doc_tabs_ui.doc_tab_menu.then_some(()).and_then(|()| {
             let bounds = crate::ui::wrap_bar::dropdown_bounds(DOC_TAB_MENU_ID)?;
-            let items = doc_tab_menu_items(&self.tabs, self.active_tab, self.file_tabs_above_docks);
+            let items = doc_tab_menu_items(&self.tabs, self.active_tab, self.doc_tabs_ui.file_tabs_above_docks);
             let width = crate::ui::kit::menu::width(&items);
             let x = (bounds.x + bounds.width - width)
                 .min(self.win_size.0 - width)
@@ -4897,7 +5130,7 @@ impl OpenCADStudio {
             let close = crate::ui::kit::press_first(
                 Space::new().width(Fill).height(Fill),
                 iced::mouse::Button::Left,
-                Message::DocTabMenu(false, None),
+                Message::DocTab(DocTabMsg::Menu(false, None)),
             );
             Some(stack![close, menu].into())
         });
@@ -4910,7 +5143,7 @@ impl OpenCADStudio {
     /// press on another tab switches to it at once.
     fn doc_tab_layouts_layer(&self) -> Element<'_, Message> {
         use crate::ui::style::kit_metrics as km;
-        let layer = self.doc_tab_layouts.and_then(|idx| {
+        let layer = self.doc_tabs_ui.doc_tab_layouts.and_then(|idx| {
             let tab = self.tabs.get(idx)?;
             let bounds = crate::ui::wrap_bar::dropdown_bounds(&format!("DOC_TAB:{idx}"))?;
             let items = doc_tab_layout_items(tab, idx, idx == self.active_tab);
@@ -4924,7 +5157,7 @@ impl OpenCADStudio {
             let close = crate::ui::kit::press_first(
                 Space::new().width(Fill).height(Fill),
                 iced::mouse::Button::Left,
-                Message::DocTabLayoutsClose,
+                Message::DocTab(DocTabMsg::LayoutsClose),
             );
             Some(stack![close, menu].into())
         });
@@ -4951,8 +5184,8 @@ fn doc_tab_layout_items(
             } else {
                 name.clone()
             };
-            Item::new(label, Message::DocTabLayout(idx, name.clone()))
-                .mark(Mark::Check(active && *name == tab.scene.current_layout))
+            Item::new(label, Message::DocTab(DocTabMsg::Layout(idx, name.clone())))
+                .mark(Mark::Check(active && *name == tab.scene.session.current_layout))
         })
         .collect()
 }
@@ -5014,7 +5247,7 @@ pub(super) fn doc_tab_bar<'a>(
             ))
             .center(Fill),
         )
-        .on_press(Message::TabSwitch(start))
+        .on_press(Message::Tab(TabMsg::Switch(start)))
         .width(iced::Length::Fixed(km::TAB_BUTTON_W))
         .height(iced::Length::Fixed(km::TAB_H))
         .padding(0)
@@ -5053,7 +5286,7 @@ pub(super) fn doc_tab_bar<'a>(
         );
         // The row fills the tab's height so the name sits centred in it.
         let title_btn = button(title.height(Fill))
-            .on_press(Message::TabSwitch(idx))
+            .on_press(Message::Tab(TabMsg::Switch(idx)))
             .height(Fill)
             .padding(iced::Padding::ZERO.left(km::TAB_PAD_X))
             .style(move |theme: &Theme, _status| button::Style {
@@ -5070,7 +5303,7 @@ pub(super) fn doc_tab_bar<'a>(
         // The same close button as a palette's title bar.
         let close_btn = crate::ui::dock::title_button(
             crate::ui::icons::tinted(crate::ui::icons::CLOSE, km::TITLE_ICON, close),
-            Message::TabClose(tab.id),
+            Message::Tab(TabMsg::Close(tab.id)),
         );
         let tab_container = container(
             row![
@@ -5108,8 +5341,8 @@ pub(super) fn doc_tab_bar<'a>(
         .into();
         items.push(
             mouse_area(tab_element)
-                .on_enter(Message::DocTabHover(Some(idx)))
-                .on_exit(Message::DocTabHover(None))
+                .on_enter(Message::DocTab(DocTabMsg::Hover(Some(idx))))
+                .on_exit(Message::DocTab(DocTabMsg::Hover(None)))
                 .into(),
         );
     }
@@ -5122,7 +5355,7 @@ pub(super) fn doc_tab_bar<'a>(
         ))
         .center(Fill),
     )
-    .on_press(Message::TabNew)
+    .on_press(Message::Tab(TabMsg::New))
     .width(iced::Length::Fixed(km::TAB_BUTTON_W))
     .height(iced::Length::Fixed(km::TAB_H))
     .padding(0)
@@ -5137,7 +5370,7 @@ pub(super) fn doc_tab_bar<'a>(
         ))
         .center(Fill),
     )
-    .on_press(Message::DocTabMenu(!menu_open, None))
+    .on_press(Message::DocTab(DocTabMsg::Menu(!menu_open, None)))
     .width(iced::Length::Fixed(km::TAB_BUTTON_W))
     .height(iced::Length::Fixed(km::TAB_H))
     .padding(0)
@@ -5240,14 +5473,14 @@ fn pane_mouse_area<'a>(idx: usize) -> Element<'a, Message> {
             .width(Fill)
             .height(Fill),
     ))
-    .on_press(Message::PanePress(idx))
-    .on_release(Message::PaneRelease(idx))
-    .on_right_press(Message::PaneRightPress(idx))
-    .on_right_release(Message::PaneRightRelease(idx))
-    .on_middle_press(Message::PaneMiddlePress(idx))
-    .on_middle_release(Message::PaneMiddleRelease(idx))
-    .on_scroll(move |d| Message::PaneScroll(idx, d))
-    .on_exit(Message::ViewportExit)
+    .on_press(Message::Pane(PaneMsg::Press(idx)))
+    .on_release(Message::Pane(PaneMsg::Release(idx)))
+    .on_right_press(Message::Pane(PaneMsg::RightPress(idx)))
+    .on_right_release(Message::Pane(PaneMsg::RightRelease(idx)))
+    .on_middle_press(Message::Pane(PaneMsg::MiddlePress(idx)))
+    .on_middle_release(Message::Pane(PaneMsg::MiddleRelease(idx)))
+    .on_scroll(move |d| Message::Pane(PaneMsg::Scroll(idx, d)))
+    .on_exit(Message::Viewport(ViewportMsg::Exit))
     .into()
 }
 
@@ -5345,6 +5578,11 @@ fn classic_start_page<'a>(
             discussions_loading,
             patrons,
             ui,
+            links: crate::ui::classic_start::StartLinks {
+                video: crate::videos::watch_url,
+                playlist: crate::videos::PLAYLIST_URL,
+                discussions: crate::discussions::DISCUSSIONS_URL,
+            },
         },
         0.0,
     )
@@ -5410,23 +5648,23 @@ fn start_page_content<'a>(
             .spacing(5)
             .align_y(iced::Center),
         )
-        .on_press(Message::RibbonToolClick {
+        .on_press(Message::Ribbon(RibbonMsg::ToolClick {
             tool_id: "DONATE".to_string(),
             event: crate::modules::ModuleEvent::Command("DONATE".to_string()),
-        })
+        }))
         .padding(crate::ui::style::start_metrics::ACTION_PAD)
         .style(|theme: &Theme, status| start_action_shape(button::danger(theme, status)))
     };
 
     let promo = crate::privacy::show_promo();
     let mut primary_items: Vec<Element<'a, Message>> = vec![
-        outline_btn(crate::tr!("start", "new-drawing"), Message::TabNew).into(),
+        outline_btn(crate::tr!("start", "new-drawing"), Message::Tab(TabMsg::New)).into(),
         // The templates beside the default one, then Browse (NEW asks for a
         // .dwt, .dwg or .dxf); straight to NEW when there is no such folder.
         {
             let head = outline_btn(
                 crate::tr!("start", "new-from-template"),
-                Message::StartTemplates(templates.is_none()),
+                Message::StartPage(StartPageMsg::StartTemplates(templates.is_none())),
             );
             match templates {
                 Some(templates) => {
@@ -5438,7 +5676,7 @@ fn start_page_content<'a>(
                             .unwrap_or_default();
                         list = list.push(
                             button(text(name).size(crate::ui::style::text::UI_TITLE))
-                                .on_press(Message::NewFromTemplate(Some(path.clone())))
+                                .on_press(Message::DocumentFile(DocumentFileMsg::NewFromTemplate(Some(path.clone()))))
                                 .style(crate::ui::kit::dropdown_row_style)
                                 .padding(crate::ui::style::start_metrics::ROW_PAD)
                                 .width(Fill),
@@ -5446,10 +5684,10 @@ fn start_page_content<'a>(
                     }
                     list = list.push(
                         button(text(crate::t!("Browse...")).size(crate::ui::style::text::UI_TITLE))
-                            .on_press(Message::RibbonToolClick {
+                            .on_press(Message::Ribbon(RibbonMsg::ToolClick {
                                 tool_id: "NEW".to_string(),
                                 event: crate::modules::ModuleEvent::Command("NEW".to_string()),
-                            })
+                            }))
                             .style(crate::ui::kit::dropdown_row_style)
                             .padding(crate::ui::style::start_metrics::ROW_PAD)
                             .width(Fill),
@@ -5467,13 +5705,13 @@ fn start_page_content<'a>(
                             ))
                             .alignment(iced_aw::drop_down::Alignment::Bottom)
                             .offset(2.0)
-                            .on_dismiss(Message::StartTemplates(false)),
+                            .on_dismiss(Message::StartPage(StartPageMsg::StartTemplates(false))),
                     )
                 }
                 None => head.into(),
             }
         },
-        outline_btn(crate::tr!("start", "open-file"), Message::OpenFile).into(),
+        outline_btn(crate::tr!("start", "open-file"), Message::FileOpen(FileOpenMsg::OpenFile)).into(),
     ];
     if promo {
         primary_items.push(donate_btn.into());
@@ -5491,17 +5729,17 @@ fn start_page_content<'a>(
         secondary_items.push(
             outline_btn(
                 crate::tr!("start", "send-feedback"),
-                Message::RibbonToolClick {
+                Message::Ribbon(RibbonMsg::ToolClick {
                     tool_id: "REPORT".to_string(),
                     event: crate::modules::ModuleEvent::Command("REPORT".to_string()),
-                },
+                }),
             )
             .into(),
         );
     }
-    secondary_items.push(outline_btn(crate::tr!("action", "options"), Message::OptionsOpen).into());
+    secondary_items.push(outline_btn(crate::tr!("action", "options"), Message::Options(OptionsMsg::Open)).into());
     secondary_items
-        .push(outline_btn(crate::tr!("action", "plugins"), Message::PluginManagerOpen).into());
+        .push(outline_btn(crate::tr!("action", "plugins"), Message::Plugin(PluginMsg::ManagerOpen)).into());
     // The web build is already in the browser, so only the desktop offers a
     // link to the web version.
     #[cfg(not(target_arch = "wasm32"))]
@@ -5509,10 +5747,10 @@ fn start_page_content<'a>(
         // Filled with the active theme's primary colour.
         secondary_items.push(
             button(text(crate::t!("OCS Web")).size(crate::ui::style::start_metrics::ACTION_TEXT))
-                .on_press(Message::RibbonToolClick {
+                .on_press(Message::Ribbon(RibbonMsg::ToolClick {
                     tool_id: "WEBVERSION".to_string(),
                     event: crate::modules::ModuleEvent::Command("WEBVERSION".to_string()),
-                })
+                }))
                 .padding(crate::ui::style::start_metrics::ACTION_PAD)
                 .style(|theme: &Theme, status| start_action_shape(button::primary(theme, status)))
                 .into(),
@@ -5521,9 +5759,9 @@ fn start_page_content<'a>(
     #[cfg(target_arch = "wasm32")]
     secondary_items.push(
         button(text(crate::t!("OCS Desktop")).size(crate::ui::style::start_metrics::ACTION_TEXT))
-            .on_press(Message::OpenUrl(
+            .on_press(Message::FileOpen(FileOpenMsg::OpenUrl(
                 "https://github.com/HakanSeven12/OpenCADStudio/releases/latest".to_string(),
-            ))
+            )))
             .padding(crate::ui::style::start_metrics::ACTION_PAD)
             .style(|theme: &Theme, status| start_action_shape(button::primary(theme, status)))
             .into(),
@@ -5545,9 +5783,9 @@ fn start_page_content<'a>(
         .spacing(7)
         .align_y(iced::Center),
     )
-    .on_press(Message::OpenUrl(
+    .on_press(Message::FileOpen(FileOpenMsg::OpenUrl(
         "https://www.reddit.com/r/OpenCADStudio/".to_string(),
-    ))
+    )))
     .padding(crate::ui::style::start_metrics::ACTION_PAD)
     .style(|theme: &Theme, status| {
         let pair = match status {
@@ -5588,7 +5826,7 @@ fn start_page_content<'a>(
             .width(Fill.max(300.0)),
         )
         .interaction(iced::mouse::Interaction::Pointer)
-        .on_press(Message::OpenUrl("https://open-aec.com/".to_string())),
+        .on_press(Message::FileOpen(FileOpenMsg::OpenUrl("https://open-aec.com/".to_string()))),
     ]
     .spacing(crate::ui::style::start_metrics::GAP_L)
     .align_x(iced::alignment::Horizontal::Center)
@@ -5731,7 +5969,7 @@ fn start_page_content<'a>(
             list = list.push(
                 mouse_area(card)
                     .interaction(iced::mouse::Interaction::Pointer)
-                    .on_press(Message::OpenUrl(crate::videos::watch_url(&v.id))),
+                    .on_press(Message::FileOpen(FileOpenMsg::OpenUrl(crate::videos::watch_url(&v.id)))),
             );
         }
         if videos.is_empty() {
@@ -5768,7 +6006,7 @@ fn start_page_content<'a>(
             }),
         )
         .interaction(iced::mouse::Interaction::Pointer)
-        .on_press(Message::OpenUrl(crate::videos::PLAYLIST_URL.to_string()));
+        .on_press(Message::FileOpen(FileOpenMsg::OpenUrl(crate::videos::PLAYLIST_URL.to_string())));
         container(column![
             iced::widget::scrollable(list).height(Fill),
             Space::new().height(iced::Length::Fixed(
@@ -5848,7 +6086,7 @@ fn start_page_content<'a>(
             list = list.push(
                 mouse_area(card)
                     .interaction(iced::mouse::Interaction::Pointer)
-                    .on_press(Message::OpenUrl(discussion.url.clone())),
+                    .on_press(Message::FileOpen(FileOpenMsg::OpenUrl(discussion.url.clone()))),
             );
         }
         if discussions.is_empty() {
@@ -5889,9 +6127,9 @@ fn start_page_content<'a>(
             }),
         )
         .interaction(iced::mouse::Interaction::Pointer)
-        .on_press(Message::OpenUrl(
+        .on_press(Message::FileOpen(FileOpenMsg::OpenUrl(
             crate::discussions::DISCUSSIONS_URL.to_string(),
-        ));
+        )));
         container(column![
             iced::widget::scrollable(list).height(Fill),
             Space::new().height(iced::Length::Fixed(
@@ -5981,9 +6219,9 @@ fn start_page_content<'a>(
             }),
         )
         .interaction(iced::mouse::Interaction::Pointer)
-        .on_press(Message::OpenUrl(
+        .on_press(Message::FileOpen(FileOpenMsg::OpenUrl(
             "https://patreon.com/HakanSeven12".to_string(),
-        ));
+        )));
         container(column![
             iced::widget::scrollable(list).height(Fill),
             Space::new().height(iced::Length::Fixed(
@@ -6042,7 +6280,7 @@ fn start_page_content<'a>(
             let tab_btn = |label: String, section: super::StartSection| {
                 let is_active = active == section;
                 button(text(label).size(crate::ui::style::start_metrics::ACTION_TEXT))
-                    .on_press(Message::StartSectionSelect(section))
+                    .on_press(Message::StartPage(StartPageMsg::StartSectionSelect(section)))
                     .padding([8, 18])
                     .style(move |theme: &Theme, status| {
                         let pair = match (is_active, status) {
@@ -6179,7 +6417,7 @@ fn recent_pin_button<'a>(path: &std::path::Path, pinned: bool) -> Element<'a, Me
     };
     iced::widget::tooltip(
         button(crate::ui::icons::themed_secondary(icon, 12.0))
-            .on_press(Message::RecentTogglePin(path.to_path_buf()))
+            .on_press(Message::Recent(RecentMsg::TogglePin(path.to_path_buf())))
             .padding([4, 6])
             .style(|theme: &Theme, status| button::Style {
                 background: matches!(status, button::Status::Hovered)
@@ -6271,7 +6509,7 @@ fn recent_tiles<'a>(
             ]
             .spacing(crate::ui::style::start_metrics::GAP_S),
         )
-        .on_press(Message::OpenRecent(path.clone()))
+        .on_press(Message::FileOpen(FileOpenMsg::OpenRecent(path.clone())))
         .padding(6)
         .width(if large { Fill } else { iced::Length::Shrink })
         .style(|theme: &Theme, status| button::Style {
@@ -6313,7 +6551,7 @@ pub(super) fn recent_files_panel<'a>(
         let active = view == mode;
         iced::widget::tooltip(
             button(crate::ui::icons::themed(icon, 13.0))
-                .on_press(Message::SetRecentView(mode))
+                .on_press(Message::StartPage(StartPageMsg::View(mode)))
                 .padding([3, 5])
                 .style(move |theme: &Theme, status| {
                     let background = if active {
@@ -6356,6 +6594,27 @@ pub(super) fn recent_files_panel<'a>(
             crate::ui::icons::PREVIEW,
             RecentView::Preview,
             crate::tr!("start", "view-preview"),
+        ),
+        iced::widget::tooltip(
+            button(crate::ui::icons::themed(crate::ui::icons::CLOSE, 13.0))
+                .on_press_maybe(
+                    (recents.len() > pinned).then_some(Message::Recent(RecentMsg::ClearUnpinned)),
+                )
+                .padding([3, 5])
+                .style(|theme: &Theme, status| button::Style {
+                    background: matches!(status, button::Status::Hovered)
+                        .then_some(Background::Color(crate::ui::style::chrome::hover(theme))),
+                    text_color: crate::ui::style::chrome::text(theme),
+                    border: Border {
+                        radius: 3.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            container(text(crate::tr!("start", "clear-unpinned")).size(crate::ui::style::text::UI))
+                .padding(crate::ui::style::start_metrics::CHIP_PAD)
+                .style(container::rounded_box),
+            iced::widget::tooltip::Position::Bottom,
         ),
     ]
     .spacing(crate::ui::style::start_metrics::GAP_XS)
@@ -6406,41 +6665,24 @@ pub(super) fn recent_files_panel<'a>(
                 dir
             };
 
-            // Leading DWG preview thumbnail (fixed box keeps rows aligned even
-            // when a file has no readable preview).
-            let thumb: Element<'a, Message> = match thumbs.get(path).and_then(|o| o.as_ref()) {
-                Some(h) => container(
-                    iced::widget::image(h.clone())
-                        .content_fit(iced::ContentFit::Contain)
-                        .width(Fill)
-                        .height(Fill),
-                )
-                .width(crate::ui::style::start_metrics::THUMB_W)
-                .height(crate::ui::style::start_metrics::THUMB_H)
-                .into(),
-                None => iced::widget::Space::new()
-                    .width(crate::ui::style::start_metrics::THUMB_W)
-                    .height(crate::ui::style::start_metrics::THUMB_H)
-                    .into(),
-            };
-
+            // Text only, from the left edge: the Preview view shows the
+            // thumbnails. Name and folder stay on one line, cut in the middle
+            // to the row's width, so they never run under the pin and remove
+            // buttons.
             let path_for_open = path.clone();
             let open_btn = button(
-                row![
-                    thumb,
-                    column![
-                        text(crate::ui::text_util::elide(&name, 28))
-                            .size(crate::ui::style::text::UI_LARGE),
-                        text(crate::ui::text_util::elide(&dir, 38))
-                            .size(crate::ui::style::text::UI_SMALL)
-                            .style(start_muted_style),
-                    ]
-                    .spacing(crate::ui::style::start_metrics::GAP_XS),
+                column![
+                    crate::ui::kit::one_line_middle(text(name))
+                        .size(crate::ui::style::text::UI_LARGE)
+                        .width(Fill),
+                    crate::ui::kit::one_line_middle(text(dir))
+                        .size(crate::ui::style::text::UI_SMALL)
+                        .style(start_muted_style)
+                        .width(Fill),
                 ]
-                .spacing(crate::ui::style::start_metrics::GAP_M)
-                .align_y(iced::Center),
+                .spacing(crate::ui::style::start_metrics::GAP_XS),
             )
-            .on_press(Message::OpenRecent(path_for_open))
+            .on_press(Message::FileOpen(FileOpenMsg::OpenRecent(path_for_open)))
             .padding([6, 12])
             .width(Fill)
             .style(move |theme: &Theme, status| button::Style {
@@ -6460,7 +6702,7 @@ pub(super) fn recent_files_panel<'a>(
                 crate::ui::icons::CLOSE,
                 11.0,
             ))
-            .on_press(Message::RecentRemove(path_for_remove))
+            .on_press(Message::Recent(RecentMsg::Remove(path_for_remove)))
             .padding([4, 8])
             .style(|theme: &Theme, status| {
                 let palette = theme.palette();
@@ -6505,8 +6747,8 @@ pub(super) fn recent_files_panel<'a>(
     // +/- step from whatever is currently shown in the box (mid-edit included).
     let shown = limit_input.parse::<usize>().unwrap_or(limit);
     let count_box = iced::widget::text_input("", limit_input)
-        .on_input(Message::RecentLimitInput)
-        .on_submit(Message::SetRecentLimit(shown))
+        .on_input(|v0| Message::Recent(RecentMsg::LimitInput(v0)))
+        .on_submit(Message::StartPage(StartPageMsg::Limit(shown)))
         .size(crate::ui::style::text::UI_TITLE)
         .padding(crate::ui::style::start_metrics::CHIP_PAD)
         .width(iced::Length::Fixed(
@@ -6518,12 +6760,12 @@ pub(super) fn recent_files_panel<'a>(
             .style(start_muted_style)
             .width(Fill),
         button(crate::ui::icons::themed(crate::ui::icons::MINUS, 11.0))
-            .on_press(Message::SetRecentLimit(shown.saturating_sub(STEP)))
+            .on_press(Message::StartPage(StartPageMsg::Limit(shown.saturating_sub(STEP))))
             .padding(crate::ui::style::start_metrics::BADGE_PAD)
             .style(step_style),
         count_box,
         button(crate::ui::icons::themed(crate::ui::icons::PLUS, 11.0))
-            .on_press(Message::SetRecentLimit(shown.saturating_add(STEP)))
+            .on_press(Message::StartPage(StartPageMsg::Limit(shown.saturating_add(STEP))))
             .padding(crate::ui::style::start_metrics::BADGE_PAD)
             .style(step_style),
         text(format!("/ {}", super::recent::RECENT_MAX))
@@ -6586,7 +6828,7 @@ fn value_list_panel(popup: &crate::app::visibility::TablePopup) -> Element<'_, M
                 .spacing(2)
                 .align_y(iced::Center),
             )
-            .on_press(Message::TableRowPick(idx))
+            .on_press(Message::Table(TableMsg::RowPick(idx)))
             .padding([3, 10])
             .width(Fill),
         );
@@ -6619,6 +6861,18 @@ fn table_popup_width(header: &str, rows: &[String]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One frame after a dialog closes the measured viewport can be a stale
+    /// sliver; the corner-anchored UCS icon would then sit at the top-left.
+    #[test]
+    fn a_sliver_viewport_in_a_large_window_is_implausible_for_the_ucs_icon() {
+        let win = (1600.0, 900.0);
+        assert!(implausible_vp_size((1600.0, 40.0), win));
+        assert!(implausible_vp_size((30.0, 860.0), win));
+        assert!(!implausible_vp_size((1600.0, 860.0), win));
+        // A genuinely small window keeps its icon.
+        assert!(!implausible_vp_size((200.0, 80.0), (300.0, 300.0)));
+    }
 
     /// A two-value list is a few characters wide, however large the canvas it
     /// is painted over, and a longer line is what widens it — not the viewport.
@@ -6717,7 +6971,7 @@ mod tests {
 
         let mut app = crate::app::OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
-        app.visibility_popup = Some(crate::app::visibility::VisibilityPopup {
+        app.block_dialogs.visibility_popup = Some(crate::app::visibility::VisibilityPopup {
             insert_handle: document::Handle::new(1),
             anchor: iced::Point::new(400.0, 300.0),
             items: vec!["VisibilityState0".into(), "WindowHidden".into()],
@@ -6777,24 +7031,24 @@ mod tests {
                 .update(&mut viewport, &event, bounds, final_cursor)
                 .unwrap()
                 .into_inner();
-            assert!(matches!(motion, Some(Message::ViewportMove(p)) if p == expected));
+            assert!(matches!(motion, Some(Message::Viewport(ViewportMsg::Move(p))) if p == expected));
             let (motion, _, _) = PaneDragSurface(2)
                 .update(&mut pane, &event, bounds, final_cursor)
                 .unwrap()
                 .into_inner();
-            assert!(matches!(motion, Some(Message::PaneMove(2, p)) if p == expected));
+            assert!(matches!(motion, Some(Message::Pane(PaneMsg::Move(2, p))) if p == expected));
             let press = iced::Event::Mouse(Mouse::ButtonPressed(Button::Left));
             let (pick, _, status) = ViewportPickSurface(false)
                 .update(&mut viewport, &press, bounds, final_cursor)
                 .unwrap()
                 .into_inner();
-            assert!(matches!(pick, Some(Message::ViewportLeftPressAt(p)) if p == expected));
+            assert!(matches!(pick, Some(Message::Viewport(ViewportMsg::LeftPressAt(p))) if p == expected));
             assert_eq!(status, iced::event::Status::Captured);
             let (pick, _, status) = PaneDragSurface(2)
                 .update(&mut pane, &press, bounds, final_cursor)
                 .unwrap()
                 .into_inner();
-            assert!(matches!(pick, Some(Message::PanePressAt(2, p)) if p == expected));
+            assert!(matches!(pick, Some(Message::Pane(PaneMsg::PressAt(2, p))) if p == expected));
             assert_eq!(status, iced::event::Status::Captured);
         }
         // Menus above the viewport must still suppress underlying picks.
@@ -6816,7 +7070,7 @@ mod tests {
     fn crosshair_background_paper_space() {
         let tab = crate::app::tab_document::DocumentTab::new_drawing(1);
         let bg = crosshair_background(&tab, true);
-        assert_eq!(bg, tab.scene.paper_bg_color);
+        assert_eq!(bg, tab.scene.view_state.paper_bg_color);
         assert!(crate::ui::style::common::canvas_is_light(bg));
     }
 
@@ -6860,7 +7114,7 @@ fn refedit_working_set_count(
 ) -> usize {
     let space = scene.current_layout_block_handle_pub();
     scene
-        .document
+        .session.document
         .entities()
         .filter(|entity| {
             entity.common().owner_handle == space && session.in_working_set(entity.common().handle)
@@ -6888,7 +7142,7 @@ impl OpenCADStudio {
                     | crate::scene::pick::grip::GripEditMode::MoveParallel
             )
         });
-        (self.dyn_input
+        (self.prefs.dyn_input
             && (tab.active_cmd.is_some() || tab.active_grip.is_some())
             && !tab.dyn_fields.is_empty()
             && !interactive_value_grip)
@@ -6906,7 +7160,7 @@ impl OpenCADStudio {
         &self,
         tab: &DocumentTab,
     ) -> Option<(iced::Rectangle, f32)> {
-        if !self.model_space.viewport_hover_highlight {
+        if !self.theme.model_space.viewport_hover_highlight {
             return None;
         }
         let selection = tab.scene.selection.borrow();
@@ -6915,7 +7169,7 @@ impl OpenCADStudio {
         let cursor = (!input.pointer_away)
             .then_some(input.last_move_pos)
             .flatten();
-        let rect = if self.outline_switch_hover && tab.scene.model_tiles.borrow().len() > 1 {
+        let rect = if self.outline_switch_hover && tab.scene.view_state.model_tiles.borrow().len() > 1 {
             Some(tab.scene.active_model_tile_bounds(vw, vh))
         } else {
             tab.scene.hovered_model_pane_px(vw, vh, cursor)
@@ -6923,7 +7177,7 @@ impl OpenCADStudio {
         rect.map(|r| {
             (
                 r,
-                f32::from(self.model_space.viewport_hover_opacity.min(100)) / 100.0,
+                f32::from(self.theme.model_space.viewport_hover_opacity.min(100)) / 100.0,
             )
         })
     }
@@ -6940,4 +7194,19 @@ pub fn keypad_decimal_point() -> bool {
 
 pub fn set_keypad_decimal_point(on: bool) {
     KEYPAD_DECIMAL_POINT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+impl OpenCADStudio {
+    /// The Quick Select dialog's content, when it is open (tests render it
+    /// headless; the app shows it in its tool window).
+    #[cfg(test)]
+    pub(in crate::app) fn qselect_dialog(&self) -> Option<Element<'_, Message>> {
+        let state = self.dialogs.qselect.as_ref()?;
+        Some(qselect_tool_content(
+            state,
+            self.selection_ui.transparent_select.as_deref(),
+            self.set_target_row(state.target, state.result, &state.set_name),
+            self.modal_frame.modal_resize,
+        ))
+    }
 }

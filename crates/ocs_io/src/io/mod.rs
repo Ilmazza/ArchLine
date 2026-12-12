@@ -27,6 +27,7 @@ pub mod line_read;
 pub use crate::catalog::linetypes;
 pub mod model_import;
 pub mod obj;
+pub mod office;
 pub mod ole_embed;
 pub use crate::catalog::paper_catalog;
 pub use crate::catalog::patterns;
@@ -62,6 +63,8 @@ pub mod web_drop;
 pub mod host_bridge;
 #[cfg(target_arch = "wasm32")]
 pub mod web_worker;
+#[cfg(target_arch = "wasm32")]
+pub use web_worker::cancel_active_parse_workers;
 // Same split as web_autosave: the ?file= deep-link parser (and its tests) are
 // pure and compile everywhere; the fetch/open half is wasm-only.
 pub mod web_link;
@@ -82,7 +85,7 @@ use document::entities::EntityType;
 use document::DwgReader;
 use document::{Document, DwgWriter, DxfWriter};
 #[cfg(not(target_arch = "wasm32"))]
-use document::{DwgReadOptions, DxfReader, DxfReaderConfiguration};
+use document::{DxfReader, DxfReaderConfiguration};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -427,11 +430,12 @@ pub async fn pick_and_register_xref_web() -> Result<PathBuf, String> {
     let Some(handle) = crate::sys::file_dialog()
         .set_title(crate::t!("Select External Reference File").as_ref())
         .add_filter(
-            crate::t!("CAD Files").as_ref(),
-            &["dwg", "dxf", "bak", "DWG", "DXF", "BAK"],
+            crate::tr!("ifc2plan", "reference-files"),
+            &["dwg", "dxf", "bak", "ifc", "DWG", "DXF", "BAK", "IFC"],
         )
         .add_filter(crate::t!("DWG Files").as_ref(), &["dwg", "DWG"])
         .add_filter(crate::t!("DXF Files").as_ref(), &["dxf", "DXF"])
+        .add_filter("IFC (*.ifc)", &["ifc", "IFC"])
         .add_filter(crate::t!("Backup Files").as_ref(), &["bak", "BAK"])
         .pick_file()
         .await
@@ -439,10 +443,13 @@ pub async fn pick_and_register_xref_web() -> Result<PathBuf, String> {
         return Err("Cancelled".to_string());
     };
     let name = handle.file_name();
-    let bytes = handle.read().await;
-    crate::io::xref::register_source(&name, Arc::new(bytes.clone()));
-    if let Ok((outcome, _)) = web_worker::parse_document(&name, &bytes, false, "").await {
-        crate::io::xref::register_parsed(&name, outcome);
+    let bytes = Arc::new(handle.read().await);
+    crate::io::xref::register_source(&name, Arc::clone(&bytes));
+    // An IFC is decoded by the IFC plan dialog, not the CAD reader.
+    if !xref::ifc_slice::is_ifc(Path::new(&name)) {
+        if let Ok((outcome, _)) = web_worker::parse_document(&name, &bytes, false, "").await {
+            crate::io::xref::register_parsed(&name, outcome);
+        }
     }
     Ok(PathBuf::from(name))
 }
@@ -465,9 +472,11 @@ pub fn load_bytes(name: &str, bytes: Vec<u8>) -> Result<Document, String> {
     match format {
         // Templates (.dwt) and standards (.dws) are drawings in the DWG format.
         "dwg" | "dwt" | "dws" => {
-            let mut doc = DwgReader::from_stream(Cursor::new(bytes))
+            let file_len = bytes.len() as u64;
+            let options = ocs_save::dwg_read_options(false, file_len);
+            let mut doc = DwgReader::from_stream_with_options(Cursor::new(bytes), options)
                 .read()
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ocs_save::dwg_read_error_message(&e, file_len))?;
             fix_viewport_status_flags(&mut doc);
             fix_double_placed_dimension_pictures(&mut doc);
             fix_current_style_names(&mut doc);
@@ -505,6 +514,8 @@ pub fn load_bytes_finalized(path: &Path, bytes: Vec<u8>) -> Result<Document, Str
     crate::text::sysfont::load_drawing_fonts(path.parent(), &doc);
     // Opening is a field evaluation event (FIELDEVAL bit 1).
     crate::entities::field::update_fields(&mut doc, 1, None);
+    // ArchLine: the application's own upgrades (old BIM records).
+    ocs_model::archline_hooks::document_loaded(&mut doc);
     Ok(doc)
 }
 
@@ -686,6 +697,17 @@ impl ReaderFailure {
         }
     }
 
+    /// A DWG reader error. A read stopped by the decompression budget is
+    /// terminal: a failsafe retry has the same budget and would only stop
+    /// again or open a drawing with sections missing.
+    fn from_dwg_reader(error: document::DxfError, file_len: u64) -> Self {
+        if ocs_save::is_dwg_decompression_budget_error(&error) {
+            Self::terminal(ocs_save::dwg_decompression_budget_message(file_len))
+        } else {
+            Self::from_reader(error)
+        }
+    }
+
     fn terminal(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -792,9 +814,12 @@ pub fn finalize_loaded_outcome(
     crate::entities::field::local_header_dates(doc);
     resolve_raster_image_paths(doc, path.parent());
     doc.source_path = Some(path.to_string_lossy().into_owned());
+    crate::entities::civil::load_file_grids(doc, path);
     crate::text::sysfont::load_drawing_fonts(path.parent(), doc);
     // Opening is a field evaluation event (FIELDEVAL bit 1).
     crate::entities::field::update_fields(doc, 1, None);
+    // ArchLine: the application's own upgrades (old BIM records).
+    ocs_model::archline_hooks::document_loaded(doc);
     Ok(outcome)
 }
 
@@ -805,11 +830,11 @@ fn read_dwg_path(
     failsafe: bool,
     low_memory_viewing: bool,
 ) -> Result<document::ReadOutcome, ReaderFailure> {
-    let options = if failsafe {
-        DwgReadOptions::failsafe()
-    } else {
-        DwgReadOptions::default()
-    };
+    // The decompression budget scales with the file. A file that changes
+    // size mid-read keeps the budget taken here; an unreadable length falls
+    // back to the budget's floor.
+    let file_len = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let options = ocs_save::dwg_read_options(failsafe, file_len);
     let options = if low_memory_viewing {
         options.without_roundtrip_data()
     } else {
@@ -837,7 +862,7 @@ fn read_dwg_path(
                         // retry from a snapshot instead of reporting a bare
                         // I/O error.
                         Err(document::DxfError::Io(_)) => {}
-                        Err(error) => return Err(ReaderFailure::from_reader(error)),
+                        Err(error) => return Err(ReaderFailure::from_dwg_reader(error, file_len)),
                     }
                 }
                 // Locked or unmappable: the snapshot read surfaces the real
@@ -845,16 +870,18 @@ fn read_dwg_path(
                 Err(_) => {}
             }
         }
-        let bytes = read_drawing_snapshot(path).map_err(|error| {
+        let snapshot = read_drawing_snapshot(path).map_err(|error| {
             ReaderFailure::terminal(format!(
                 "failed to open drawing (is it in use by another program?): {error}"
             ))
         })?;
-        let mut reader = DwgReader::from_stream_with_options(std::io::Cursor::new(bytes), options);
+        let mut reader = DwgReader::from_stream_with_options(snapshot, options);
         if let Some(progress) = progress {
             reader.set_progress_callback(progress);
         }
-        reader.read_with_stats().map_err(ReaderFailure::from_reader)
+        reader
+            .read_with_stats()
+            .map_err(|error| ReaderFailure::from_dwg_reader(error, file_len))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -896,45 +923,97 @@ fn cloud_placeholder(_path: &Path) -> bool {
     false
 }
 
-/// Read the whole drawing through the most permissive share mode the platform
-/// offers. On Windows `std::fs::read` opens without `FILE_SHARE_DELETE`, so a
-/// concurrent atomic-save replace makes the read fail even though every byte
-/// was readable. A snapshot can never fault: a writer shrinking the file
-/// mid-read just ends the read early.
 #[cfg(not(target_arch = "wasm32"))]
-fn read_drawing_snapshot(path: &Path) -> std::io::Result<Vec<u8>> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::io::Read;
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
+enum DwgSnapshot {
+    Memory(std::io::Cursor<Vec<u8>>),
+    File(std::io::BufReader<std::fs::File>),
+}
 
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::fs::read(path)
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Read for DwgSnapshot {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Memory(buffer) => buffer.read(output),
+            Self::File(file) => file.read(output),
+        }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl std::io::Seek for DwgSnapshot {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Memory(buffer) => buffer.seek(pos),
+            Self::File(file) => file.seek(pos),
+        }
+    }
+}
+
+/// Copy the drawing using a share mode that permits an atomic-save replacement
+/// by another editor. A private disk snapshot keeps large fallback reads off
+/// the heap and stays valid if the original file is replaced during decode.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_drawing_snapshot(path: &Path) -> std::io::Result<DwgSnapshot> {
+    use std::io::{Read, Seek};
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+
+    let mut source = options.open(path)?;
+    const MAX_HEAP_SNAPSHOT_BYTES: u64 = 32 << 20;
+    if source
+        .metadata()
+        .is_ok_and(|metadata| metadata.len() > MAX_HEAP_SNAPSHOT_BYTES)
+    {
+        // A temporary-volume failure should still allow the ordinary read.
+        let snapshot = (|| -> std::io::Result<_> {
+            let mut file = tempfile::tempfile()?;
+            std::io::copy(&mut source, &mut file)?;
+            file.rewind()?;
+            Ok(file)
+        })();
+        match snapshot {
+            Ok(file) => return Ok(DwgSnapshot::File(std::io::BufReader::new(file))),
+            Err(_) => source.rewind()?,
+        }
+    }
+
+    let mut bytes = Vec::new();
+    source.read_to_end(&mut bytes)?;
+    Ok(DwgSnapshot::Memory(std::io::Cursor::new(bytes)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn read_dxf_path(path: &Path, failsafe: bool) -> Result<document::ReadOutcome, ReaderFailure> {
-    DxfReader::from_file(path)
-        .map_err(ReaderFailure::from_reader)?
-        .with_configuration(DxfReaderConfiguration {
-            failsafe,
-            ..DxfReaderConfiguration::default()
-        })
-        .read_with_stats()
-        .map_err(ReaderFailure::from_reader)
+    let config = DxfReaderConfiguration {
+        failsafe,
+        ..DxfReaderConfiguration::default()
+    };
+    match DxfReader::from_file(path) {
+        Ok(reader) => reader
+            .with_configuration(config)
+            .read_with_stats()
+            .map_err(ReaderFailure::from_reader),
+        Err(open_err) => {
+            // Fall back to a shared-read snapshot when another editor holds
+            // the DXF open (e.g. Windows sharing lock).
+            let snapshot = read_drawing_snapshot(path)
+                .map_err(|_| ReaderFailure::from_reader(open_err))?;
+            DxfReader::from_reader(snapshot)
+                .map_err(ReaderFailure::from_reader)?
+                .with_configuration(config)
+                .read_with_stats()
+                .map_err(ReaderFailure::from_reader)
+        }
+    }
 }
 
 /// Canonicalise legacy block-table origins to the post-R10 representation:
@@ -951,7 +1030,10 @@ pub fn normalize_block_origins(doc: &mut Document) {
     // Evaluated dynamic origins share coordinates with reference parameter
     // caches and authoring frames. Translating only their bodies would move
     // grips on reopen and change the next evaluation's coordinate basis.
-    let dynamic_origins: std::collections::BTreeSet<_> = doc
+    // Published owners: an unowned definition otherwise scans every object
+    // per INSERT (minutes on a large drawing).
+    let owners = crate::entities::dictionary_owners::DictionaryOwners::publish(doc);
+    let mut dynamic_origins: std::collections::BTreeSet<_> = doc
         .entities()
         .filter_map(|entity| match entity {
             EntityType::Insert(reference) => doc
@@ -963,6 +1045,12 @@ pub fn normalize_block_origins(doc: &mut Document) {
             _ => None,
         })
         .collect();
+    for record in doc.block_records.iter() {
+        if crate::entities::insert::block_base_point_parameter(doc, record.handle).is_some() {
+            dynamic_origins.insert(record.name.to_ascii_lowercase());
+        }
+    }
+    drop(owners);
 
     let blocks: Vec<_> = doc
         .block_records
@@ -1430,7 +1518,9 @@ impl MTextTargetLoss {
     pub fn carried_by(self, t: &document::entities::MText) -> bool {
         let default = document::entities::MText::default();
         match self {
-            Self::Columns => t.column_data != document::entities::MTextColumnData::new(),
+            // Width, gutter and flow outlive a switch back to no columns;
+            // the writers store none of them without a column type either.
+            Self::Columns => t.column_data.column_type != 0,
             Self::BoxHeight => t.rectangle_height.is_some(),
             Self::Background => {
                 t.background_fill_flags != default.background_fill_flags
@@ -1528,11 +1618,9 @@ impl From<String> for OpenAttemptFailure {
 
 #[cfg(test)]
 mod mtext_save_loss_tests;
-#[cfg(test)]
-mod open_phase_tests;
 
 mod backup;
-pub use backup::write_backup;
+pub use backup::{backup_folder, set_backup_folder, write_backup};
 pub use crate::entities::drawing_vars::{drawing_variable, set_drawing_variable};
 pub use crate::entities::drawing_vars::{saved_active_layout, set_saved_active_layout};
 
@@ -2307,7 +2395,7 @@ where
     validate_save_extension(path)?;
     let perf = crate::perf::enabled();
     let total_started = iced_core::time::Instant::now();
-    doc.version = version;
+    doc.version = writable_version(version);
     list_layout_viewports(&mut doc);
     let styles_started = iced_core::time::Instant::now();
     sync_current_styles_on_save(&mut doc);
@@ -2315,6 +2403,7 @@ where
     let dimensions_started = iced_core::time::Instant::now();
     crate::entities::dimension::bake_dimension_blocks(&mut doc);
     let dimensions_ms = dimensions_started.elapsed().as_secs_f64() * 1000.0;
+    fill_justified_insertions(&mut doc);
     let temp_path = save_temp_path(path);
     let ext = temp_path
         .extension()
@@ -2370,6 +2459,9 @@ where
         return Err(SaveFailure::replacing(path, error));
     }
     remove_stale_save_temps(path);
+    if ext == "dwg" {
+        crate::entities::civil::write_file_grids(&doc, path);
+    }
     if perf {
         crate::perf_record!(
             "[perf] save total={:.1}ms clone={:.1} styles={:.1} dimensions={:.1} write={:.1} entities={} objects={} path={}",
@@ -2598,6 +2690,19 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     commit_atomic_temp(&temp_path, path)
 }
 
+/// The version a save actually writes. A drawing read from a release the
+/// reader does not name (an AC1002..AC1006 DXF, as TQS and other old
+/// exporters still write) carries `DxfVersion::Unknown`; written as is, the
+/// header says `$ACADVER UNKNOWN` and AutoCAD rejects the DXF ("Invalid or
+/// incomplete DXF input"). Such a drawing is saved in the current release,
+/// as AutoCAD saves an old drawing.
+pub fn writable_version(version: document::DxfVersion) -> document::DxfVersion {
+    match version {
+        document::DxfVersion::Unknown => document::DxfVersion::AC1032,
+        known => known,
+    }
+}
+
 /// Save using the document's existing version.
 pub fn save(doc: &Document, path: &Path) -> Result<(), String> {
     save_as_version(doc, path, doc.version)
@@ -2673,7 +2778,7 @@ pub fn save_to_bytes(
 /// save, so there is one implementation of the preparation for every target.
 pub fn prepare_document_for_save(mut doc: Document, version: document::DxfVersion) -> Document {
     let perf = crate::perf::enabled();
-    doc.version = version;
+    doc.version = writable_version(version);
     for object in doc.objects.values_mut() {
         if let document::objects::ObjectType::Layout(layout) = object {
             if !layout.name.eq_ignore_ascii_case("Model")
@@ -2756,7 +2861,7 @@ pub fn prepare_document_for_save(mut doc: Document, version: document::DxfVersio
         }
     }
     let attributes_ms = crate::perf::elapsed_ms(attributes_started);
-    sync_justified_text_insertion(&mut doc);
+    fill_justified_insertions(&mut doc);
     if perf {
         crate::perf_record!(
             "[perf] save-prepare styles={:.1} dimensions={:.1} attributes={:.1} entities={} objects={}",
@@ -2808,6 +2913,17 @@ fn list_layout_viewports(doc: &mut Document) {
     }
 }
 
+/// The insertion point of every justified TEXT, ATTDEF and ATTRIB that still
+/// holds its alignment point is filled in before the file is written. Both
+/// save routes run it: the desktop save (`save_owned_as_version_inner`) and
+/// the prepared copy of the web save (`prepare_document_for_save`) — the
+/// desktop route had gone without it, so a centred text made here opened
+/// left-aligned from its centre in other programs (#3845).
+fn fill_justified_insertions(doc: &mut Document) {
+    sync_justified_text_insertion(doc);
+    sync_justified_attribute_insertion(doc);
+}
+
 /// A justified TEXT is drawn from its alignment point, but readers that do not
 /// lay text out (viewers, DWG consumers) draw it from the insertion point,
 /// which must be the left end of the baseline. Text placed here kept the
@@ -2831,16 +2947,119 @@ fn sync_justified_text_insertion(doc: &mut Document) {
             }
             let a = t.alignment_point?;
             let same = (a.x - t.insertion_point.x).hypot(a.y - t.insertion_point.y) <= 1e-9;
+            // Only a stale text is laid out: a drawing from another program
+            // carries computed insertion points, and every save passes here.
+            if !same {
+                return None;
+            }
             let origin = crate::entities::text::text_run_placement_at_scale(t, doc, 1.0).origin;
             let moved = (origin[0] - a.x).hypot(origin[1] - a.y) > 1e-9;
-            (same && moved && origin.iter().all(|v| v.is_finite()))
-                .then(|| (t.common.handle, origin))
+            (moved && origin.iter().all(|v| v.is_finite())).then_some((t.common.handle, origin))
         })
         .collect();
     for (handle, [x, y]) in stale {
         if let Some(document::EntityType::Text(t)) = doc.get_entity_mut(handle) {
             t.insertion_point.x = x;
             t.insertion_point.y = y;
+        }
+    }
+}
+
+/// [`sync_justified_text_insertion`] for attributes: a justified ATTDEF or
+/// ATTRIB made here (by a command or a plugin) can keep the alignment point
+/// as its insertion point too. A DWG reader draws it from that point, so a
+/// centred attribute shows shifted right of its place. Only that stale case
+/// is filled in; a computed insertion point is kept.
+///
+/// The text is measured with the font its style resolves to in `doc`: the
+/// desktop save runs on a worker thread, which never saw the style fonts the
+/// editor seeds for its own thread, and would measure every style with the
+/// fallback font.
+fn sync_justified_attribute_insertion(doc: &mut Document) {
+    use crate::entities::attribute::{
+        attribute_text_start_in_font, definition_text_start_in_font, insertion_is_derived,
+    };
+    use document::types::Vector3;
+    let fonts: rustc_hash::FxHashMap<String, String> = doc
+        .text_styles
+        .iter()
+        .map(|style| {
+            (
+                style.name.to_ascii_lowercase(),
+                crate::entities::text_support::resolve_text_style(&style.name, doc).font_name,
+            )
+        })
+        .collect();
+    let font = |style: &str| -> &str {
+        let key = match style.trim() {
+            "" => "standard".to_string(),
+            name => name.to_ascii_lowercase(),
+        };
+        fonts.get(&key).map_or("", String::as_str)
+    };
+    let same = |a: Vector3, b: Vector3| (a - b).length() <= 1e-9 * (1.0 + b.length());
+    // The text is laid out only when the insertion point is still the
+    // alignment point; a drawing from another program skips it.
+    let fill = |insertion: Vector3, alignment: Vector3, start: &dyn Fn() -> Vector3| {
+        if !same(insertion, alignment) {
+            return None;
+        }
+        let start = start();
+        (!same(start, alignment) && start.x.is_finite() && start.y.is_finite()).then_some(start)
+    };
+    let attribute_start = |a: &document::entities::AttributeEntity| {
+        insertion_is_derived(a.horizontal_alignment, a.vertical_alignment, a.is_multiline)
+            .then(|| {
+                fill(a.insertion_point, a.alignment_point, &|| {
+                    attribute_text_start_in_font(a, font(&a.text_style))
+                })
+            })
+            .flatten()
+    };
+    let definition_start = |a: &document::entities::AttributeDefinition| {
+        insertion_is_derived(a.horizontal_alignment, a.vertical_alignment, a.is_multiline)
+            .then(|| {
+                fill(a.insertion_point, a.alignment_point, &|| {
+                    definition_text_start_in_font(a, font(&a.text_style))
+                })
+            })
+            .flatten()
+    };
+    // Worked out on the shared document first; only what changes is then
+    // taken mutably. An ATTRIB of an INSERT is found by its place in the list.
+    let mut starts: Vec<(document::Handle, Option<usize>, Vector3)> = Vec::new();
+    for entity in doc.entities() {
+        match entity {
+            EntityType::AttributeDefinition(a) => {
+                if let Some(start) = definition_start(a) {
+                    starts.push((a.common.handle, None, start));
+                }
+            }
+            EntityType::AttributeEntity(a) => {
+                if let Some(start) = attribute_start(a) {
+                    starts.push((a.common.handle, None, start));
+                }
+            }
+            EntityType::Insert(insert) => {
+                for (index, a) in insert.attributes.iter().enumerate() {
+                    if let Some(start) = attribute_start(a) {
+                        starts.push((insert.common.handle, Some(index), start));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (handle, index, start) in starts {
+        match (doc.get_entity_mut(handle), index) {
+            (Some(EntityType::AttributeDefinition(a)), None) => a.insertion_point = start,
+            (Some(EntityType::AttributeEntity(a)), None) => a.insertion_point = start,
+            (Some(EntityType::Insert(insert)), Some(index)) => {
+                if let Some(a) = insert.attributes.get_mut(index) {
+                    a.insertion_point = start;
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -3864,6 +4083,24 @@ mod prepare_save_tests {
             );
         }
     }
+
+    #[test]
+    fn a_drawing_of_an_unknown_release_is_saved_in_the_current_one() {
+        // An R2.x DXF, as TQS still exports its drawings.
+        let source = [
+            "0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1002", "0", "ENDSEC",
+            "0", "SECTION", "2", "ENTITIES", "0", "LINE", "8", "0", "10", "0.0", "20", "0.0",
+            "11", "10.0", "21", "0.0", "0", "ENDSEC", "0", "EOF",
+        ]
+        .join("\n");
+        let doc = load_bytes("old.dxf", source.as_bytes().to_vec()).expect("load");
+        assert_eq!(doc.version, document::DxfVersion::Unknown);
+        let dxf = save_to_bytes(&doc, "dxf", doc.version).expect("dxf");
+        let text = String::from_utf8_lossy(&dxf);
+        assert!(text.contains("AC1032"), "header version not written");
+        assert!(!text.contains("UNKNOWN"), "unknown version written");
+        save_to_bytes(&doc, "dwg", doc.version).expect("dwg");
+    }
 }
 
 #[cfg(test)]
@@ -3977,5 +4214,199 @@ mod atomic_write_tests {
             .collect();
         assert_eq!(entries, vec!["data.bin".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod justified_attribute_save_tests {
+    use super::*;
+    use document::entities::{
+        AttributeDefinition, AttributeEntity, Insert,
+        HorizontalAlignment as HA, VerticalAlignment as VA,
+    };
+    use document::types::Vector3;
+
+    fn centred(a: &mut AttributeEntity, at: Vector3) {
+        a.horizontal_alignment = HA::Center;
+        a.vertical_alignment = VA::Middle;
+        a.height = 2.5;
+        a.insertion_point = at;
+        a.alignment_point = at;
+    }
+
+    /// Finding 162: a middle-centre attribute made with its insertion point
+    /// at the alignment point is saved with a baseline start left of and
+    /// below the alignment point; the alignment point stays.
+    #[test]
+    fn save_fills_the_insertion_point_of_a_centred_attribute_left_at_its_alignment() {
+        let mut doc = Document::new();
+        let at = Vector3::new(10.0, 20.0, 0.0);
+        let mut insert = Insert::new("PANEL", Vector3::new(0.0, 0.0, 0.0));
+        let mut stale = AttributeEntity::new("IDX".into(), "12".into());
+        centred(&mut stale, at);
+        let mut kept = AttributeEntity::new("POWER".into(), "600".into());
+        centred(&mut kept, at);
+        kept.insertion_point = Vector3::new(7.0, 19.0, 0.0);
+        insert.attributes.push(stale);
+        insert.attributes.push(kept);
+        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        let mut def = AttributeDefinition::new("IDX".into(), "Index".into(), "0".into());
+        def.horizontal_alignment = HA::Center;
+        def.vertical_alignment = VA::Middle;
+        def.height = 2.5;
+        def.insertion_point = at;
+        def.alignment_point = at;
+        doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+
+        let saved = prepare_document_for_save(doc, document::DxfVersion::AC1032);
+        let insert = saved
+            .entities()
+            .find_map(|e| match e {
+                EntityType::Insert(i) => Some(i.clone()),
+                _ => None,
+            })
+            .expect("insert");
+        let idx = &insert.attributes[0];
+        assert_eq!(idx.alignment_point, at, "the alignment point stays");
+        assert!(
+            idx.insertion_point.x < at.x - 0.5 && idx.insertion_point.y < at.y - 0.5,
+            "the baseline start is left of and below the centre, got {:?}",
+            idx.insertion_point
+        );
+        assert_eq!(
+            insert.attributes[1].insertion_point,
+            Vector3::new(7.0, 19.0, 0.0),
+            "a computed insertion point is kept"
+        );
+        let def = saved
+            .entities()
+            .find_map(|e| match e {
+                EntityType::AttributeDefinition(d) => Some(d.clone()),
+                _ => None,
+            })
+            .expect("attdef");
+        assert!(def.insertion_point.x < at.x - 0.5, "ATTDEF too: {:?}", def.insertion_point);
+    }
+
+    /// #3845: the desktop save (`save_as_version`, on a thread of its own as
+    /// the editor's save worker) writes the baseline start of a centred ATTRIB,
+    /// ATTDEF and TEXT made with the alignment point in both, measured with
+    /// the font of the attribute's own style; the alignment point stays.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_save_writes_the_baseline_start_of_centred_text_and_attributes() {
+        use document::entities::{
+            Block, Text, TextHorizontalAlignment as THA, TextVerticalAlignment as TVA,
+        };
+        let mut doc = Document::new();
+        let mut style = document::tables::TextStyle::new("Labels");
+        style.font_file = "arial.ttf".to_owned();
+        style.handle = doc.allocate_handle();
+        doc.text_styles.add(style).unwrap();
+        let font = crate::entities::text_support::resolve_text_style("Labels", &doc).font_name;
+
+        let mut record = document::tables::BlockRecord::new("CABINET");
+        record.handle = doc.allocate_handle();
+        doc.block_records.add(record).unwrap();
+        let owner = doc.block_records.get("CABINET").unwrap().handle;
+        let mut marker = Block::new("CABINET", Vector3::ZERO);
+        marker.common.handle = doc.allocate_handle();
+        marker.common.owner_handle = owner;
+        doc.add_entity(EntityType::Block(marker)).unwrap();
+        let centre = Vector3::new(0.0, 200.0, 0.0);
+        let mut def = AttributeDefinition::new("CAB".into(), "Cabinet".into(), String::new());
+        def.horizontal_alignment = HA::Center;
+        def.vertical_alignment = VA::Middle;
+        def.height = 60.0;
+        def.text_style = "Labels".into();
+        def.insertion_point = centre;
+        def.alignment_point = centre;
+        def.common.handle = doc.allocate_handle();
+        def.common.owner_handle = owner;
+        let expected_def = crate::entities::attribute::definition_text_start_in_font(&def, &font);
+        doc.add_entity(EntityType::AttributeDefinition(def))
+            .unwrap();
+
+        let at = Vector3::new(30000.0, 29710.0, 0.0);
+        let mut insert = Insert::new("CABINET", Vector3::new(30000.0, 29510.0, 0.0));
+        let mut value = AttributeEntity::new("CAB".into(), "CAB 3.1".into());
+        centred(&mut value, at);
+        value.height = 60.0;
+        value.text_style = "Labels".into();
+        let expected_value =
+            crate::entities::attribute::attribute_text_start_in_font(&value, &font);
+        insert.attributes.push(value);
+        doc.add_entity(EntityType::Insert(insert)).unwrap();
+
+        let mut text = Text::with_value("Symbol", at).with_height(60.0);
+        text.style = "Labels".into();
+        text.horizontal_alignment = THA::Center;
+        text.vertical_alignment = TVA::Middle;
+        text.alignment_point = Some(at);
+        doc.add_entity(EntityType::Text(text)).unwrap();
+
+        assert!(
+            expected_value.x < at.x - 50.0,
+            "a 7-letter value is wide: {expected_value:?}"
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("cabinet.dwg");
+        let to_save = doc.clone();
+        let saving = path.clone();
+        std::thread::spawn(move || {
+            save_as_version(&to_save, &saving, document::DxfVersion::AC1032).unwrap()
+        })
+        .join()
+        .unwrap();
+
+        let saved = load_file(&path).unwrap();
+        let near = |a: Vector3, b: Vector3| (a - b).length() < 1e-6;
+        let insert = saved
+            .entities()
+            .find_map(|e| match e {
+                EntityType::Insert(i) => Some(i.clone()),
+                _ => None,
+            })
+            .expect("insert");
+        let value = &insert.attributes[0];
+        assert!(
+            near(value.alignment_point, at),
+            "the alignment point stays: {value:?}"
+        );
+        assert!(
+            near(value.insertion_point, expected_value),
+            "ATTRIB starts at {:?}, measured in its style's font {:?}",
+            value.insertion_point,
+            expected_value
+        );
+        let def = saved
+            .entities()
+            .find_map(|e| match e {
+                EntityType::AttributeDefinition(d) => Some(d.clone()),
+                _ => None,
+            })
+            .expect("attdef");
+        assert!(
+            near(def.insertion_point, expected_def),
+            "ATTDEF starts at {:?}, expected {:?}",
+            def.insertion_point,
+            expected_def
+        );
+        let text = saved
+            .entities()
+            .find_map(|e| match e {
+                EntityType::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .expect("text");
+        assert!(
+            text.insertion_point.x < at.x - 50.0 && text.insertion_point.y < at.y - 10.0,
+            "TEXT starts left of and below its centre: {:?}",
+            text.insertion_point
+        );
+        assert!(
+            near(text.alignment_point.unwrap(), at),
+            "the TEXT alignment point stays"
+        );
     }
 }

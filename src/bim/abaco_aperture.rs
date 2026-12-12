@@ -352,18 +352,18 @@ mod tests {
     /// 2,70 e il tramezzo demolito.
     fn scene(height: Option<f64>) -> Scene {
         let mut scene = scene_with(case_a_with_door(Form::Continua, M), M.insunits());
-        ensure_layers(&mut scene.document);
-        ensure_layer(&mut scene.document);
+        ensure_layers(&mut scene.session.document);
+        ensure_layer(&mut scene.session.document);
         scene.add_entity(aperture_polyline(&door(height)).unwrap());
         let rec = crate::bim::record::ProjectRecord {
             default_height: Some(2.7),
-            ..crate::bim::record::read(&scene.document)
+            ..crate::bim::record::read(&scene.session.document)
         };
-        crate::bim::record::write(&mut scene.document, &rec);
+        crate::bim::record::write(&mut scene.session.document, &rec);
         for (name, seed) in [("A", [2.0, 1.5]), ("B", [6.0, 1.5])] {
-            let walls = wall_set_without_rooms(&scene.document, TOL);
+            let walls = wall_set_without_rooms(&scene.session.document, TOL);
             let mut sources = walls.sources.clone();
-            crate::bim::aperture::add_fatto_thresholds(&scene.document, &mut sources, TOL);
+            crate::bim::aperture::add_fatto_thresholds(&scene.session.document, &mut sources, TOL);
             let faces = wall_faces(&sources, TOL);
             let found = measure_at(&faces, None, &sources, seed, M, TOL).expect("locale");
             let computed = Computed {
@@ -380,7 +380,7 @@ mod tests {
                 scene.add_entity(entity);
             }
         }
-        let walls = wall_set_without_rooms(&scene.document, TOL);
+        let walls = wall_set_without_rooms(&scene.session.document, TOL);
         let rect = rect_from_axis(
             &walls.sources,
             [4.05, 0.0],
@@ -420,7 +420,7 @@ mod tests {
     /// pareti di A 35,91 m².
     #[test]
     fn tables_show_the_hand_numbers() {
-        let abaco = compute_abaco(&scene(Some(2.1)).document, &OPTS);
+        let abaco = compute_abaco(&scene(Some(2.1)).session.document, &OPTS);
         let tables = render_tables(&abaco);
         let kinds: Vec<TableKind> = tables.iter().map(|t| t.kind).collect();
         assert_eq!(
@@ -466,7 +466,7 @@ mod tests {
     /// ripiego, e fuori dal CSV.
     #[test]
     fn a_door_without_height_is_missing_and_out_of_the_csv() {
-        let abaco = compute_abaco(&scene(None).document, &OPTS);
+        let abaco = compute_abaco(&scene(None).session.document, &OPTS);
         let tables = render_tables(&abaco);
         let t = tables
             .iter()
@@ -528,7 +528,7 @@ mod tests {
             ..door(None)
         };
         scene.add_entity(aperture_polyline(&south).unwrap());
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         let walls = |code: &str| {
             abaco
                 .aperture
@@ -557,7 +557,7 @@ mod tests {
     /// fattori è la quantità.
     #[test]
     fn csv_has_the_aperture_the_deductions_and_the_walls() {
-        let abaco = compute_abaco(&scene(Some(2.1)).document, &OPTS);
+        let abaco = compute_abaco(&scene(Some(2.1)).session.document, &OPTS);
         let csv = to_csv(&abaco);
         let rows: Vec<Vec<&str>> = csv
             .trim_start_matches('\u{FEFF}')
@@ -606,8 +606,8 @@ mod tests {
     #[test]
     fn new_walls_point_to_the_aperture_table() {
         let mut scene = scene_with(Vec::new(), M.insunits());
-        ensure_layers(&mut scene.document);
-        ensure_layer(&mut scene.document);
+        ensure_layers(&mut scene.session.document);
+        ensure_layer(&mut scene.session.document);
         let wall =
             crate::bim::walls::rect_from_axis_thickness([0.0, 0.0], [3.0, 0.0], 0.30).unwrap();
         let zone = Zone {
@@ -619,7 +619,7 @@ mod tests {
             varco: false,
         };
         scene.add_entity(zone_hatch(&zone, &[wall.ring()]));
-        let tables = render_tables(&compute_abaco(&scene.document, &OPTS));
+        let tables = render_tables(&compute_abaco(&scene.session.document, &OPTS));
         let nuove = &tables[0];
         assert!(
             nuove.rows.iter().flatten().any(|c| c.text == "non calcolata"),
@@ -638,7 +638,7 @@ mod tests {
             bearing: None,
         };
         scene.add_entity(aperture_polyline(&window).unwrap());
-        let tables = render_tables(&compute_abaco(&scene.document, &OPTS));
+        let tables = render_tables(&compute_abaco(&scene.session.document, &OPTS));
         let nuove = tables.iter().find(|t| t.kind == TableKind::Nuove).unwrap();
         assert!(!nuove
             .rows

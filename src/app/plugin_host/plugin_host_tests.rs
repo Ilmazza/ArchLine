@@ -7,6 +7,8 @@ use crate::entities::traits::RenderConvertible;
 use document::entities::{Line, Point};
 use document::xdata::XDataValue;
 use ocs_plugin_api::host::DocumentReader;
+use crate::ui::properties::PropMsg;
+use crate::ui::messages::HistoryMsg;
 
 /// Plugins get the service's rules: an attribute counts as a use, and a
 /// rename reaches it, as they do on the command line.
@@ -128,7 +130,7 @@ fn plugin_sets_custom_properties_in_one_undo_step() {
     let props = |app: &OpenCADStudio| {
         app.tabs[0]
             .scene
-            .document
+            .session.document
             .summary_info
             .custom_properties
             .clone()
@@ -141,7 +143,7 @@ fn plugin_sets_custom_properties_in_one_undo_step() {
     let set = |p: &[(&str, &str)]| Op::CustomPropertiesSet {
         properties: pairs(p),
     };
-    let document = &mut app.tabs[0].scene.document;
+    let document = &mut app.tabs[0].scene.session.document;
     document.summary_info.custom_properties = pairs(&[("Cost", "12,5"), ("Keep", "k")]);
     let text = document
         .add_entity(EntityType::MText(Box::new(MText::new())))
@@ -180,7 +182,7 @@ fn plugin_sets_custom_properties_in_one_undo_step() {
         pairs(&[("Cost", "99"), ("Keep", "k"), ("Added", "a")])
     );
     assert!(app.tabs[0].dirty);
-    let Some(EntityType::MText(shown)) = app.tabs[0].scene.document.get_entity(text) else {
+    let Some(EntityType::MText(shown)) = app.tabs[0].scene.session.document.get_entity(text) else {
         panic!("the text stays");
     };
     assert_eq!(shown.value, "99", "the field shows the new value");
@@ -202,6 +204,231 @@ fn plugin_sets_custom_properties_in_one_undo_step() {
 
     app.undo_steps(1);
     assert_eq!(props(&app), before, "undo puts the old properties back");
+}
+
+/// A plugin sets a block's insertion units in one undo step; a code outside
+/// 0-24, a missing block or the same value change nothing.
+#[test]
+fn plugin_sets_block_units_in_one_undo_step() {
+    use document::entities::{EntityType, Line};
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let line = app.tabs[0]
+        .scene
+        .session
+        .document
+        .add_entity(EntityType::Line(Line::default()))
+        .unwrap();
+    let mut host = HostSession::new(&mut app, 0);
+    host.table_operation(Op::BlockCreate {
+        name: "Panel".into(),
+        entities: vec![line],
+        base_point: [0.0; 3],
+        erase_originals: false,
+        description: None,
+    })
+    .unwrap();
+    drop(host);
+    app.finish_pending_history(0);
+    let units = |app: &OpenCADStudio| app.tabs[0].scene.session.document.block_records.get("Panel").unwrap().units;
+    let set = |name: &str, units: i16| Op::BlockUnitsSet { name: name.into(), units };
+    assert_eq!(units(&app), 0);
+    let undo_before = app.tabs[0].history.undo_stack.len();
+
+    let mut host = HostSession::new(&mut app, 0);
+    assert!(host.table_operation(set("Panel", 25)).is_err(), "not a units code");
+    assert!(host.table_operation(set("Missing", 6)).is_err(), "no such block");
+    host.table_operation(set(" panel ", 6)).unwrap();
+    drop(host);
+    app.finish_pending_history(0);
+    assert_eq!(units(&app), 6, "metres");
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 1, "one undo step");
+
+    let mut host = HostSession::new(&mut app, 0);
+    host.table_operation(set("Panel", 6)).unwrap();
+    drop(host);
+    app.finish_pending_history(0);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 1, "no change, no undo step");
+
+    app.undo_steps(1);
+    assert_eq!(units(&app), 0, "undo puts the old units back");
+}
+
+/// A plugin shows a visibility state on one block reference in one undo step.
+/// The value reads back, also after a save, and the definition and the other
+/// references stay as they are.
+#[test]
+fn plugin_sets_a_visibility_state_on_one_reference() {
+    use crate::scene::block_visibility;
+    use document::entities::{EntityType, Insert, Line};
+    use document::types::Vector3;
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let line = |y: f64| {
+        EntityType::Line(Line::from_points(
+            Vector3::new(0.0, y, 0.0),
+            Vector3::new(5.0, y, 0.0),
+        ))
+    };
+    let scene = &mut app.tabs[0].scene;
+    scene.define_block_raw("GATE", Vector3::ZERO, vec![line(0.0), line(1.0)]);
+    scene.define_block_raw("PLAIN", Vector3::ZERO, vec![line(0.0)]);
+    let doc = &mut scene.session.document;
+    let record = doc.block_records.get("GATE").unwrap();
+    let (definition, members) = (record.handle, record.entity_handles.clone());
+    let parameter = block_visibility::create(doc, definition, Vector3::new(1.0, 2.0, 0.0)).unwrap();
+    let shut = block_visibility::add_state(doc, parameter, "Shut", 0).unwrap();
+    block_visibility::set_visible(doc, parameter, shut, &[members[0]], false);
+    let mut insert = |name: &str, layer: &str| {
+        let mut insert = Insert::new(name, Vector3::new(20.0, 0.0, 0.0));
+        insert.common.layer = layer.into();
+        doc.add_entity(EntityType::Insert(insert)).unwrap()
+    };
+    let (first, second) = (insert("GATE", "0"), insert("GATE", "0"));
+    let (plain, locked) = (insert("PLAIN", "0"), insert("GATE", "Locked"));
+    let mut layer = document::tables::Layer::new("Locked");
+    layer.handle = doc.allocate_handle();
+    layer.lock();
+    doc.layers.add(layer).unwrap();
+    let open = doc.dynamic_visibility_for_insert(first).unwrap().1.states[0]
+        .name
+        .clone();
+
+    let value = |doc: &document::Document, insert: Handle| {
+        let all = doc
+            .dynamic_block_properties(definition, Some(insert))
+            .unwrap();
+        let found = all.into_iter().find(|p| p.type_code == 5).unwrap();
+        format!("{:?}", found.value)
+    };
+    let hidden = |doc: &document::Document, insert: Handle| {
+        let Some(EntityType::Insert(i)) = doc.get_entity(insert) else {
+            panic!("no reference");
+        };
+        let record = doc.block_records.get(&i.block_name).unwrap();
+        let members = record.entity_handles.iter();
+        members
+            .filter(|h| doc.get_entity(**h).is_some_and(|e| e.common().invisible))
+            .count()
+    };
+    let set = |app: &mut OpenCADStudio, insert: Handle, state: &str| {
+        let mut host = HostSession::new(app, 0);
+        let result = host.table_operation(Op::BlockVisibilitySet {
+            insert,
+            state: state.into(),
+        });
+        drop(host);
+        app.finish_pending_history(0);
+        result
+    };
+    let depth = |app: &OpenCADStudio| app.tabs[0].history.undo_stack.len();
+    let before = depth(&app);
+
+    assert!(set(&mut app, first, "Ajar").is_err(), "no such state");
+    assert!(set(&mut app, plain, "Shut").is_err(), "no states");
+    assert!(
+        set(&mut app, members[0], "Shut").is_err(),
+        "not a reference"
+    );
+    assert!(set(&mut app, locked, "Shut").is_err(), "locked layer");
+    set(&mut app, first, &open).unwrap();
+    assert_eq!(depth(&app), before, "nothing changed, no undo step");
+
+    assert_eq!(set(&mut app, first, "Shut"), Ok(first));
+    assert_eq!(depth(&app), before + 1, "one undo step");
+    let doc = &app.tabs[0].scene.session.document;
+    assert!(value(doc, first).contains("Shut"), "{}", value(doc, first));
+    assert!(value(doc, second).contains(&open), "{}", value(doc, second));
+    assert_eq!((hidden(doc, first), hidden(doc, second)), (1, 0));
+    assert!(
+        !doc.get_entity(members[0]).unwrap().common().invisible,
+        "definition"
+    );
+    for extension in ["dwg", "dxf"] {
+        let bytes = crate::io::save_to_bytes(doc, extension, doc.version).unwrap();
+        let loaded = crate::io::load_bytes(&format!("gate.{extension}"), bytes).unwrap();
+        assert!(value(&loaded, first).contains("Shut"), "{extension}");
+        assert!(value(&loaded, second).contains(&open), "{extension}");
+        assert_eq!(
+            (hidden(&loaded, first), hidden(&loaded, second)),
+            (1, 0),
+            "{extension}"
+        );
+    }
+    set(&mut app, first, "Shut").unwrap();
+    assert_eq!(depth(&app), before + 1, "shown already, no undo step");
+    set(&mut app, first, &open).unwrap();
+    let doc = &app.tabs[0].scene.session.document;
+    assert!(value(doc, first).contains(&open));
+    assert_eq!(hidden(doc, first), 0);
+
+    app.undo_steps(2);
+    let doc = &app.tabs[0].scene.session.document;
+    assert!(value(doc, first).contains(&open), "undo");
+    assert_eq!(hidden(doc, first), 0, "undo");
+}
+
+/// A plugin sets the standard drawing properties and replaces the custom
+/// list (removing and renaming) in one undo step, as DWGPROPS OK does.
+#[test]
+fn plugin_sets_drawing_properties_in_one_undo_step() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let pairs = |p: &[(&str, &str)]| -> Vec<(String, String)> {
+        p.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect()
+    };
+    let set = |title: Option<&str>, hyperlink: Option<&str>, custom: Option<&[(&str, &str)]>| {
+        Op::DrawingPropertiesSet {
+            title: title.map(str::to_owned),
+            subject: None,
+            author: None,
+            keywords: None,
+            comments: None,
+            revision_number: None,
+            hyperlink_base: hyperlink.map(str::to_owned),
+            custom: custom.map(pairs),
+        }
+    };
+    let document = &mut app.tabs[0].scene.session.document;
+    document.summary_info.author = "A".into();
+    document.summary_info.custom_properties = pairs(&[("Cost", "1"), ("Address", "x")]);
+    document.header.hyperlink_base = "http://h/".into();
+    let before = document.summary_info.clone();
+    app.finish_pending_history(0);
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let info = |app: &OpenCADStudio| app.tabs[0].scene.session.document.summary_info.clone();
+
+    let mut host = HostSession::new(&mut app, 0);
+    assert!(
+        host.table_operation(set(None, None, Some(&[("A", "1"), ("a ", "2")]))).is_err(),
+        "the same name twice"
+    );
+    // The hyperlink base only in the header reads as it is shown: no change.
+    host.table_operation(set(None, Some("http://h/"), None)).unwrap();
+    drop(host);
+    app.finish_pending_history(0);
+    assert_eq!(info(&app), before);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before, "nothing recorded");
+
+    let mut host = HostSession::new(&mut app, 0);
+    host.table_operation(set(Some("Plan"), Some("http://new/"), Some(&[(" Price ", "1")])))
+        .unwrap();
+    drop(host);
+    app.finish_pending_history(0);
+    let after = info(&app);
+    assert_eq!((after.title.as_str(), after.author.as_str()), ("Plan", "A"), "unlisted values stay");
+    assert_eq!(after.custom_properties, pairs(&[("Price", "1")]), "renamed, one removed");
+    assert_eq!(after.hyperlink_base, "http://new/");
+    assert_eq!(app.tabs[0].scene.session.document.header.hyperlink_base, "http://new/");
+    assert!(app.tabs[0].dirty);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 1, "one undo step");
+
+    app.undo_steps(1);
+    assert_eq!(info(&app), before, "undo puts the old properties back");
+    assert_eq!(app.tabs[0].scene.session.document.header.hyperlink_base, "http://h/");
 }
 
 /// A plugin puts the paper-space layout tabs in a new order in one undo
@@ -372,23 +599,23 @@ fn nested_insert_attribute_crud_uses_parent_storage_and_undo() {
     assert_eq!(app.tabs[0].history.undo_stack.len(), 3);
     app.undo_steps(1);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(insert_handle),
+        matches!(app.tabs[0].scene.session.document.get_entity(insert_handle),
             Some(EntityType::Insert(insert)) if insert.attributes.len() == 1
                 && insert.attributes[0].value == "PN-102")
     );
     app.undo_steps(1);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(insert_handle),
+        matches!(app.tabs[0].scene.session.document.get_entity(insert_handle),
             Some(EntityType::Insert(insert)) if insert.attributes[0].value == "PN-101")
     );
     app.undo_steps(1);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(insert_handle),
+        matches!(app.tabs[0].scene.session.document.get_entity(insert_handle),
             Some(EntityType::Insert(insert)) if insert.attributes.is_empty())
     );
     app.redo_steps(3);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(insert_handle),
+        matches!(app.tabs[0].scene.session.document.get_entity(insert_handle),
             Some(EntityType::Insert(insert)) if insert.attributes.is_empty())
     );
 }
@@ -456,17 +683,17 @@ fn entity_transaction_validates_before_mutation_and_undoes_as_one_step() {
     assert_eq!(app.tabs[0].history.undo_stack.len(), 1);
     app.undo_steps(1);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(first), Some(EntityType::Point(p)) if p.location.x == 1.0)
+        matches!(app.tabs[0].scene.session.document.get_entity(first), Some(EntityType::Point(p)) if p.location.x == 1.0)
     );
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(second), Some(EntityType::Point(p)) if p.location.x == 2.0)
+        matches!(app.tabs[0].scene.session.document.get_entity(second), Some(EntityType::Point(p)) if p.location.x == 2.0)
     );
     app.redo_steps(1);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(first), Some(EntityType::Point(p)) if p.location.x == 10.0)
+        matches!(app.tabs[0].scene.session.document.get_entity(first), Some(EntityType::Point(p)) if p.location.x == 10.0)
     );
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(second), Some(EntityType::Point(p)) if p.location.x == 20.0)
+        matches!(app.tabs[0].scene.session.document.get_entity(second), Some(EntityType::Point(p)) if p.location.x == 20.0)
     );
 }
 
@@ -828,20 +1055,20 @@ fn run_mesh_lifecycle(case: &MeshCase) {
     );
     app.undo_steps(1);
     assert_eq!(
-        app.tabs[0].scene.document.get_entity(handle),
+        app.tabs[0].scene.session.document.get_entity(handle),
         Some(&expected)
     );
     app.undo_steps(1);
     assert_eq!(
-        app.tabs[0].scene.document.get_entity(handle),
+        app.tabs[0].scene.session.document.get_entity(handle),
         Some(&created)
     );
     if !update_only {
         app.undo_steps(1);
-        assert!(app.tabs[0].scene.document.get_entity(handle).is_none());
+        assert!(app.tabs[0].scene.session.document.get_entity(handle).is_none());
     }
     app.redo_steps(if update_only { 2 } else { 3 });
-    assert!(app.tabs[0].scene.document.get_entity(handle).is_none());
+    assert!(app.tabs[0].scene.session.document.get_entity(handle).is_none());
 }
 
 #[test]
@@ -2215,10 +2442,10 @@ step('undo_move', lambda: M.move([u], (0, 0, 0), (7, 0, 0)))
     app.finish_pending_history(0);
     app.undo_steps(2);
     assert!(
-        moved(&app.tabs[0].scene.document, 1000.0),
+        moved(&app.tabs[0].scene.session.document, 1000.0),
         "undo put the circle back"
     );
-    assert!(!moved(&app.tabs[0].scene.document, 1007.0));
+    assert!(!moved(&app.tabs[0].scene.session.document, 1007.0));
 }
 
 /// A scripted dict is checked all the way down: a nested record (a polyline
@@ -2317,7 +2544,7 @@ fn script_commands_setting_gates_the_runner() {
     use ocs_plugin_api::host::CommandRequest as R;
     let mut app = OpenCADStudio::new_for_test();
     app.tabs[0].is_start = false;
-    assert!(app.script_commands, "scripts may run commands by default");
+    assert!(app.prefs.script_commands, "scripts may run commands by default");
     let run = |app: &mut OpenCADStudio, line: &str| {
         HostSession::new(app, 0).run_command(R::Run { line: line.into() })
     };
@@ -2326,12 +2553,12 @@ fn script_commands_setting_gates_the_runner() {
     // A script cannot touch the setting, on or off.
     let refused = run(&mut app, "SCRIPTCOMMANDS 0").unwrap_err();
     assert!(refused.contains("cannot be run from a script"), "{refused}");
-    assert!(app.script_commands);
+    assert!(app.prefs.script_commands);
 
     // The user turns it off at the command line.
     let reply = app.automation_op(r#"{"op":"run","cmd":"SCRIPTCOMMANDS 0"}"#);
     assert_eq!(reply["ok"], true, "{reply}");
-    assert!(!app.script_commands);
+    assert!(!app.prefs.script_commands);
     let refused = run(&mut app, "LINE 0,0 20,0").unwrap_err();
     assert!(refused.contains("turned off"), "{refused}");
     let refused = HostSession::new(&mut app, 0)
@@ -2341,7 +2568,7 @@ fn script_commands_setting_gates_the_runner() {
         .unwrap_err();
     assert!(refused.contains("turned off"), "{refused}");
     assert_eq!(
-        app.tabs[0].scene.document.entities().count(),
+        app.tabs[0].scene.session.document.entities().count(),
         1,
         "nothing ran while it was off"
     );
@@ -2352,9 +2579,9 @@ fn script_commands_setting_gates_the_runner() {
 
     // And back on.
     app.automation_op(r#"{"op":"run","cmd":"SCRIPTCOMMANDS 1"}"#);
-    assert!(app.script_commands);
+    assert!(app.prefs.script_commands);
     assert!(run(&mut app, "LINE 0,0 20,0").is_ok());
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 2);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
 }
 
 fn hatch_app() -> OpenCADStudio {
@@ -2596,7 +2823,7 @@ fn audit_python_raster_image_definition_linkage_over_real_ipc() {
     drop(host);
     app.finish_pending_history(0);
     app.undo_steps(1);
-    let (_, entries, defs, images) = structure(&app.tabs[0].scene.document);
+    let (_, entries, defs, images) = structure(&app.tabs[0].scene.session.document);
     assert!(images.len() < 3);
     for (key, handle) in &entries {
         assert!(
@@ -3206,7 +3433,7 @@ fn unmapped_canvas_kind_layer_change_undoes() {
     assert_eq!(
         app.tabs[0]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .unwrap()
             .common()
@@ -3241,7 +3468,7 @@ fn insert_transform_transaction_undoes_without_changing_block_identity() {
     assert_eq!(app.tabs[0].history.undo_stack.len(), 1);
     app.undo_steps(1);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(handle), Some(EntityType::Insert(insert))
+        matches!(app.tabs[0].scene.session.document.get_entity(handle), Some(EntityType::Insert(insert))
             if insert.insert_point.x == 1.0 && insert.x_scale() == 1.0 && insert.block_name == "DOOR")
     );
 }
@@ -3307,6 +3534,31 @@ fn system_variables_change_without_command_reentry() {
 }
 
 #[test]
+fn view_system_variables_follow_the_view() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    {
+        let mut camera = app.tabs[0].scene.view_state.camera.borrow_mut();
+        camera.target = glam::DVec3::new(10.0, 20.0, 0.0);
+    }
+    let height = 2.0 * f64::from(app.tabs[0].scene.view_state.camera.borrow().ortho_size());
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(host.system_variable("VIEWSIZE"), Some(HostSettingValue::Number(height)));
+    assert_eq!(
+        host.system_variable("viewctr"),
+        Some(HostSettingValue::Text("10,20,0".into()))
+    );
+    // Not drawn yet: no size to give.
+    assert_eq!(host.system_variable("SCREENSIZE"), None);
+    app.tabs[0].scene.selection.borrow_mut().view.vp_size = (1000.0, 500.0);
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(
+        host.system_variable("SCREENSIZE"),
+        Some(HostSettingValue::Text("1000,500".into()))
+    );
+}
+
+#[test]
 fn xdata_record_round_trips_and_registers_appid() {
     let mut app = OpenCADStudio::new_for_test();
     let mut host = HostSession::new(&mut app, 0);
@@ -3333,6 +3585,29 @@ fn xdata_record_round_trips_and_registers_appid() {
     assert!(host.remove_record(h, "DEMO_SURVEY"));
     assert!(host.read_record(h, "DEMO_SURVEY").is_none());
     assert!(!host.remove_record(h, "DEMO_SURVEY"));
+}
+
+#[test]
+fn rewriting_a_record_keeps_its_place() {
+    let mut app = OpenCADStudio::new_for_test();
+    let mut host = HostSession::new(&mut app, 0);
+    let h = host.add_entity(EntityType::Point(Point::new()));
+    for app_name in ["APP_A", "APP_B", "APP_A", "APP_C"] {
+        let mut rec = ExtendedDataRecord::new(app_name);
+        rec.add_value(XDataValue::String(app_name.to_lowercase()));
+        assert!(host.write_record(h, rec));
+    }
+    let order: Vec<String> = host
+        .document()
+        .get_entity(h)
+        .unwrap()
+        .common()
+        .extended_data
+        .records()
+        .iter()
+        .map(|r| r.application_name.clone())
+        .collect();
+    assert_eq!(order, ["APP_A", "APP_B", "APP_C"]);
 }
 
 #[test]
@@ -3420,7 +3695,7 @@ fn plugin_interactive_command_drives_host_flow() {
         let r = app.tabs[0].active_cmd.as_mut().unwrap().on_point(pt);
         let _ = app.apply_cmd_result(r);
     }
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 1);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 1);
     assert!(
         app.tabs[0].active_cmd.is_none(),
         "command should have ended"
@@ -3474,7 +3749,7 @@ fn app_collecting_two_points(
         let r = app.tabs[0].active_cmd.as_mut().unwrap().on_point(pt);
         let _ = app.apply_cmd_result(r);
     }
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 1);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 1);
     let points = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     {
         let mut host = HostSession::new(&mut app, 0);
@@ -3499,10 +3774,10 @@ fn app_collecting_two_points(
 #[test]
 fn ctrl_z_steps_a_plugin_command_back_without_undoing_the_drawing() {
     let (mut app, points) = app_collecting_two_points(true);
-    let _ = app.update(crate::app::Message::Undo);
+    let _ = app.update(crate::app::Message::History(HistoryMsg::Undo));
     assert_eq!(*points.lock().unwrap(), vec![[1.0, 0.0, 0.0]]);
     assert_eq!(
-        app.tabs[0].scene.document.entities().count(),
+        app.tabs[0].scene.session.document.entities().count(),
         1,
         "the committed point survives"
     );
@@ -3515,9 +3790,9 @@ fn ctrl_z_steps_a_plugin_command_back_without_undoing_the_drawing() {
 #[test]
 fn ctrl_z_runs_the_document_undo_when_the_plugin_command_declines() {
     let (mut app, points) = app_collecting_two_points(false);
-    let _ = app.update(crate::app::Message::Undo);
+    let _ = app.update(crate::app::Message::History(HistoryMsg::Undo));
     assert_eq!(points.lock().unwrap().len(), 2);
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 0);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 0);
 }
 
 /// A plugin command that previews a rubber-band line to the cursor.
@@ -3714,7 +3989,7 @@ fn plugin_object_pick_routes_to_command() {
         .on_entity_pick(target, glam::DVec3::new(3.0, 4.0, 0.0));
     let _ = app.apply_cmd_result(r);
     // Original point + the mark the command committed.
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 2);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
 }
 
 #[test]
@@ -3829,7 +4104,7 @@ fn entity_creation_with_novel_layer_refreshes_gui() {
     assert!(
         !app.tabs[0]
             .scene
-            .document
+            .session.document
             .layers
             .contains("DYNAMIC_PLUGIN_LINES")
     );
@@ -3853,7 +4128,7 @@ fn entity_creation_with_novel_layer_refreshes_gui() {
     assert!(
         app.tabs[0]
             .scene
-            .document
+            .session.document
             .layers
             .contains("DYNAMIC_PLUGIN_LINES")
     );
@@ -3882,7 +4157,7 @@ fn entity_creation_with_novel_layer_refreshes_gui() {
     assert!(
         app.tabs[0]
             .scene
-            .document
+            .session.document
             .layers
             .contains("SURVEY_TRAVERSE")
     );
@@ -3994,9 +4269,9 @@ fn plugin_execute_command() {
     );
 
     // 12. Drafting aids toggle via drive_headless_task
-    let initial_grid = host.app.show_grid;
+    let initial_grid = host.app.panels_shown.show_grid;
     assert!(host.execute_command("GRID\n"));
-    assert_eq!(host.app.show_grid, !initial_grid);
+    assert_eq!(host.app.panels_shown.show_grid, !initial_grid);
 }
 
 /// The session tests' profile chain: one ramp-declared parabola
@@ -4057,7 +4332,7 @@ fn parametric_staging_is_reference_only_in_one_undo_step() {
         assert!(!handles.is_empty());
         for handle in &handles {
             assert!(
-                host.app.tabs[0].scene.is_reference_only(*handle),
+                host.app.tabs[0].scene.session.is_reference_only(*handle),
                 "staged display data must be reference-only"
             );
             assert!(host.document().get_entity(*handle).is_some());
@@ -4069,19 +4344,19 @@ fn parametric_staging_is_reference_only_in_one_undo_step() {
     app.undo_steps(1);
     for handle in &handles {
         assert!(
-            app.tabs[0].scene.document.get_entity(*handle).is_none(),
+            app.tabs[0].scene.session.document.get_entity(*handle).is_none(),
             "undo removed the staged display set (byte-exact restore)"
         );
         assert!(
-            !app.tabs[0].scene.is_reference_only(*handle),
+            !app.tabs[0].scene.session.is_reference_only(*handle),
             "the designation rolled back with the entities"
         );
     }
     // Redo re-applies the whole step.
     app.redo_steps(1);
     for handle in &handles {
-        assert!(app.tabs[0].scene.document.get_entity(*handle).is_some());
-        assert!(app.tabs[0].scene.is_reference_only(*handle));
+        assert!(app.tabs[0].scene.session.document.get_entity(*handle).is_some());
+        assert!(app.tabs[0].scene.session.is_reference_only(*handle));
     }
 }
 
@@ -4091,7 +4366,7 @@ fn parametric_staging_refusals_change_nothing_and_record_no_steps() {
     app.tabs[0].is_start = false;
     let mut broken = staging_plan_chain();
     let mut host = HostSession::new(&mut app, 0);
-    let epoch_before = host.app.tabs[0].scene.geometry_epoch;
+    let epoch_before = host.app.tabs[0].scene.epochs.geometry_epoch;
     // Broken tolerances refuse before anything changes.
     assert!(host.stage_parametric_chain("bad", &broken, 0.0).is_err());
     assert!(host.stage_parametric_chain("bad", &broken, -1.0).is_err());
@@ -4099,7 +4374,7 @@ fn parametric_staging_refusals_change_nothing_and_record_no_steps() {
     broken.segments[0].def.length = -1.0;
     assert!(host.stage_parametric_chain("bad", &broken, 1e-3).is_err());
     assert_eq!(host.document().entities().count(), 0);
-    assert_eq!(host.app.tabs[0].scene.geometry_epoch, epoch_before);
+    assert_eq!(host.app.tabs[0].scene.epochs.geometry_epoch, epoch_before);
 }
 
 mod quad_panels;
@@ -4156,7 +4431,7 @@ fn parametric_sample_is_a_pure_read() {
     let chain = staging_profile_chain();
     {
         let host = HostSession::new(&mut app, 0);
-        let epoch_before = host.app.tabs[0].scene.geometry_epoch;
+        let epoch_before = host.app.tabs[0].scene.epochs.geometry_epoch;
         // The profile parabola h(s) = 100 + s^2/(2*800): the midpoint value.
         let mid = host.sample_parametric(&chain, 40.0).unwrap().unwrap();
         assert!((mid.point[1] - 101.0).abs() < 1e-9);
@@ -4165,7 +4440,7 @@ fn parametric_sample_is_a_pure_read() {
         assert!((mid.direction[1] / mid.direction[0] - 0.05).abs() < 1e-9);
         assert!(host.sample_parametric(&chain, -1.0).unwrap().is_none());
         assert!(host.sample_parametric(&chain, 141.0).unwrap().is_none());
-        assert_eq!(host.app.tabs[0].scene.geometry_epoch, epoch_before);
+        assert_eq!(host.app.tabs[0].scene.epochs.geometry_epoch, epoch_before);
     }
     assert_eq!(
         app.tabs[0].history.undo_stack.len(),
@@ -4198,11 +4473,11 @@ fn parametric_validation_is_pure_and_rejects_a_hard_corner() {
         });
 
     let host = HostSession::new(&mut app, 0);
-    let epoch_before = host.app.tabs[0].scene.geometry_epoch;
+    let epoch_before = host.app.tabs[0].scene.epochs.geometry_epoch;
     let document_before = host.document().clone();
     let undo_before = host.app.tabs[0].history.undo_stack.len();
     let dirty_before = host.app.tabs[0].dirty;
-    let published_before = host.app.last_plugin_document;
+    let published_before = host.app.plugin_ui.last_plugin_document;
     let had_document_view = host.doc_store.is_some();
 
     HostApi::validate_parametric_chain(&host, &chain, 1e-3)
@@ -4220,11 +4495,11 @@ fn parametric_validation_is_pure_and_rejects_a_hard_corner() {
             .contains("at least one segment")
     );
 
-    assert_eq!(host.app.tabs[0].scene.geometry_epoch, epoch_before);
+    assert_eq!(host.app.tabs[0].scene.epochs.geometry_epoch, epoch_before);
     assert_eq!(host.document(), &document_before);
     assert_eq!(host.app.tabs[0].history.undo_stack.len(), undo_before);
     assert_eq!(host.app.tabs[0].dirty, dirty_before);
-    assert_eq!(host.app.last_plugin_document, published_before);
+    assert_eq!(host.app.plugin_ui.last_plugin_document, published_before);
     assert_eq!(host.doc_store.is_some(), had_document_view);
 }
 
@@ -4473,7 +4748,7 @@ fn grip_edit_restage_updates_the_display_set_in_place() {
             // ... and the designations and the identity stamps are
             // intact (the in-place policy: no re-stamp, no re-designate).
             assert!(
-                host.app.tabs[0].scene.is_reference_only(*handle),
+                host.app.tabs[0].scene.session.is_reference_only(*handle),
                 "the designated display set stays reference-only"
             );
             let stamped = host
@@ -4509,7 +4784,7 @@ fn grip_edit_restage_updates_the_display_set_in_place() {
         );
         for handle in &handles {
             assert!(
-                host.app.tabs[0].scene.is_reference_only(*handle),
+                host.app.tabs[0].scene.session.is_reference_only(*handle),
                 "the designations survive the undo round trip"
             );
             assert!(
@@ -4709,7 +4984,7 @@ fn plugin_class_parameters_panel_binds_and_commits() {
     app.finish_pending_history(0);
 
     // Select the anchor entity; the panel builds the section.
-    app.tabs[0].scene.selected.insert(handle);
+    app.tabs[0].scene.session.selection_set.selected.insert(handle);
     app.refresh_properties();
     {
         let panel = &app.tabs[0].properties;
@@ -4744,13 +5019,13 @@ fn plugin_class_parameters_panel_binds_and_commits() {
     }
 
     // The commit route: typing + Enter === the record row writes.
-    let _ = app.update(crate::app::Message::PropPluginParamInput {
+    let _ = app.update(crate::app::Message::Prop(PropMsg::PluginParamInput {
         name: "peak_gradient".to_string(),
         value: "0.09".to_string(),
-    });
-    let _ = app.update(crate::app::Message::PropPluginParamCommit(
+    }));
+    let _ = app.update(crate::app::Message::Prop(PropMsg::PluginParamCommit(
         "peak_gradient".to_string(),
-    ));
+    )));
     {
         let host = HostSession::new(&mut app, 0);
         let rows = host
@@ -4771,7 +5046,7 @@ fn plugin_class_parameters_panel_binds_and_commits() {
         let unstamped = host.add_entity(EntityType::Point(Point::at(
             document::types::Vector3::new(1.0, 1.0, 0.0),
         )));
-        plain.tabs[0].scene.selected.insert(unstamped);
+        plain.tabs[0].scene.session.selection_set.selected.insert(unstamped);
     }
     plain.refresh_properties();
     assert!(
@@ -4813,7 +5088,7 @@ fn undo_group_keeps_execute_command_and_entity_writes_in_one_step() {
         host.end_undo_group();
     }
 
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 3);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 3);
     assert_eq!(
         app.tabs[0].history.undo_stack.len(),
         undo_before + 1,
@@ -4831,14 +5106,14 @@ fn undo_group_keeps_execute_command_and_entity_writes_in_one_step() {
 
     app.undo_active_tab();
     assert_eq!(
-        app.tabs[0].scene.document.entities().count(),
+        app.tabs[0].scene.session.document.entities().count(),
         0,
         "one undo must remove every entity created in the group"
     );
 
     app.redo_active_tab();
     assert_eq!(
-        app.tabs[0].scene.document.entities().count(),
+        app.tabs[0].scene.session.document.entities().count(),
         3,
         "one redo must restore every entity created in the group"
     );
@@ -4852,7 +5127,7 @@ fn undo_group_keeps_push_undo_snapshot_and_layer_commands_in_one_step() {
     app.tabs[0].is_start = false;
     app.finish_all_pending_history();
     let undo_before = app.tabs[0].history.undo_stack.len();
-    let layer0_color_before = app.tabs[0].scene.document.layers.get("0").unwrap().color;
+    let layer0_color_before = app.tabs[0].scene.session.document.layers.get("0").unwrap().color;
 
     {
         let mut host = HostSession::new(&mut app, 0);
@@ -4874,7 +5149,7 @@ fn undo_group_keeps_push_undo_snapshot_and_layer_commands_in_one_step() {
             let undo = req.app.begin_layer_undo(0, "LAYER COLOR", &["0".to_owned()]);
             req.app.tabs[0]
                 .scene
-                .document
+                .session.document
                 .layers
                 .get_mut("0")
                 .unwrap()
@@ -4888,14 +5163,14 @@ fn undo_group_keeps_push_undo_snapshot_and_layer_commands_in_one_step() {
         host.end_undo_group();
     }
 
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 1);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 1);
     assert_eq!(
-        app.tabs[0].scene.document.header.current_layer_name,
+        app.tabs[0].scene.session.document.header.current_layer_name,
         "WALLS"
     );
-    assert!(app.tabs[0].scene.document.layers.contains("WALLS"));
+    assert!(app.tabs[0].scene.session.document.layers.contains("WALLS"));
     assert_eq!(
-        app.tabs[0].scene.document.layers.get("0").unwrap().color,
+        app.tabs[0].scene.session.document.layers.get("0").unwrap().color,
         document::types::Color::Index(1)
     );
     assert_eq!(
@@ -4905,23 +5180,23 @@ fn undo_group_keeps_push_undo_snapshot_and_layer_commands_in_one_step() {
     );
 
     app.undo_active_tab();
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 0);
-    assert_eq!(app.tabs[0].scene.document.header.current_layer_name, "0");
-    assert!(!app.tabs[0].scene.document.layers.contains("WALLS"));
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 0);
+    assert_eq!(app.tabs[0].scene.session.document.header.current_layer_name, "0");
+    assert!(!app.tabs[0].scene.session.document.layers.contains("WALLS"));
     assert_eq!(
-        app.tabs[0].scene.document.layers.get("0").unwrap().color,
+        app.tabs[0].scene.session.document.layers.get("0").unwrap().color,
         layer0_color_before
     );
 
     app.redo_active_tab();
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 1);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 1);
     assert_eq!(
-        app.tabs[0].scene.document.header.current_layer_name,
+        app.tabs[0].scene.session.document.header.current_layer_name,
         "WALLS"
     );
-    assert!(app.tabs[0].scene.document.layers.contains("WALLS"));
+    assert!(app.tabs[0].scene.session.document.layers.contains("WALLS"));
     assert_eq!(
-        app.tabs[0].scene.document.layers.get("0").unwrap().color,
+        app.tabs[0].scene.session.document.layers.get("0").unwrap().color,
         document::types::Color::Index(1)
     );
 }
@@ -4958,18 +5233,18 @@ fn undo_group_survives_refused_block_table_operation() {
         host.end_undo_group();
     }
 
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 2);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
     assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 1);
 
     app.undo_active_tab();
     assert_eq!(
-        app.tabs[0].scene.document.entities().count(),
+        app.tabs[0].scene.session.document.entities().count(),
         0,
         "refused BlockDelete inside begin_undo_group must not discard the held undo group"
     );
 
     app.redo_active_tab();
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 2);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
 }
 
 #[test]
@@ -5023,7 +5298,7 @@ fn undo_group_keeps_interactive_plugin_command_commit_in_one_step() {
         host.end_undo_group();
     }
 
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 2);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
     assert_eq!(
         app.tabs[0].history.undo_stack.len(),
         undo_before + 1,
@@ -5040,10 +5315,10 @@ fn undo_group_keeps_interactive_plugin_command_commit_in_one_step() {
     );
 
     app.undo_active_tab();
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 0);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 0);
 
     app.redo_active_tab();
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 2);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
 }
 
 #[test]
@@ -5119,7 +5394,7 @@ fn script_command_bypasses_are_blocked() {
         let mut host = HostSession::new(&mut app, 0);
         host.start_interactive(Box::new(DummyInteractive));
     }
-    app.script_commands = false;
+    app.prefs.script_commands = false;
     let before_errors = app.command_line.error_revision;
     let _ = app.handle_script("REGEN".to_owned());
     assert!(
@@ -5165,4 +5440,379 @@ fn embed_picture_rejects_paths_outside_allowed_roots_and_escaping_symlinks() {
     }
 }
 
+#[test]
+fn bundled_lisp_plugin_discovers_spawns_and_evaluates() {
+    let Some(plugin_path) = std::env::var_os("OCS_TEST_LISP_PLUGIN") else {
+        return;
+    };
+    let runner_path = std::env::var_os("OCS_PLUGIN_RUNNER_EXE")
+        .expect("set OCS_PLUGIN_RUNNER_EXE to the built OpenCADStudio executable");
+    assert!(std::path::Path::new(&runner_path).is_file());
+
+    let plugin_path = std::path::Path::new(&plugin_path);
+    assert!(
+        plugin_path.is_file(),
+        "staged LISP plugin library missing: {}",
+        plugin_path.display()
+    );
+
+    if std::env::var_os("OCS_BUNDLED_PLUGINS_DIR").is_some() {
+        let discovered = crate::plugin::external::discover();
+        let entry = discovered
+            .iter()
+            .find(|p| p.id == "opencad.lisp_and_ide")
+            .expect("expected bundled opencad.lisp_and_ide to be discovered");
+        assert!(entry.lib_present, "bundled LISP plugin library should be detected");
+    }
+
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let process = ocs_plugin_api::process::PluginProcess::spawn(
+        plugin_path,
+        &mut host,
+        crate::plugin::v4_support::notification_handler(),
+        None,
+    )
+    .expect("spawn bundled opencad.lisp_and_ide runner");
+
+    assert_eq!(process.manifest().id, "opencad.lisp_and_ide");
+    let handled = process
+        .dispatch(&mut host, "(+ 10 20 30)", &mut |_| {})
+        .expect("LISP expression dispatch");
+    assert!(handled, "bundled LISP plugin should handle S-expression");
+    assert!(
+        host.app
+            .command_line
+            .history
+            .iter()
+            .any(|entry| entry.text.trim() == "60"),
+        "expected '60' in command line history, got: {:?}",
+        host.app
+            .command_line
+            .history
+            .iter()
+            .map(|e| &e.text)
+            .collect::<Vec<_>>()
+    );
+
+    // Issue #17a, #17b, #17c end-to-end over live IPC:
+    // 1. Same-expression visibility after (command "_.LINE" ...) (#17c)
+    host.app.prefs.script_commands = true;
+    host.app.command_line.history.clear();
+    let handled = process
+        .dispatch(
+            &mut host,
+            r#"(progn (entmake '((0 . "LINE") (10 0 0 0) (11 10 0 0))) (command "_.LINE" '(2 0) '(2 10) "") (sslength (ssget "X")))"#,
+            &mut |_| {},
+        )
+        .expect("issue 17c dispatch");
+    assert!(handled);
+    assert!(
+        host.app
+            .command_line
+            .history
+            .iter()
+            .any(|entry| entry.text.trim() == "2"),
+        "expected '2' (same-expression visibility after command), got: {:?}",
+        host.app.command_line.history.iter().map(|e| &e.text).collect::<Vec<_>>()
+    );
+
+    // 2. Selection set at Select objects: + global "_N" keyword (#17a, #17b, #17c)
+    host.app.command_line.history.clear();
+    let handled = process
+        .dispatch(
+            &mut host,
+            r#"(progn (setq ss (ssget "X")) (command "_.MIRROR" ss "" '(0 0) '(0 10) "_N") (sslength (ssget "X")))"#,
+            &mut |_| {},
+        )
+        .expect("issue 17a+b MIRROR dispatch");
+    assert!(handled);
+    assert!(
+        host.app
+            .command_line
+            .history
+            .iter()
+            .any(|entry| entry.text.trim() == "4"),
+        "expected '4' after MIRROR ss _N, got: {:?}",
+        host.app.command_line.history.iter().map(|e| &e.text).collect::<Vec<_>>()
+    );
+
+    // 3. Single ename at ERASE Select objects: (#17a, #17c)
+    host.app.command_line.history.clear();
+    let handled = process
+        .dispatch(
+            &mut host,
+            r#"(progn (setq e (entlast)) (command "_.ERASE" e "") (sslength (ssget "X")))"#,
+            &mut |_| {},
+        )
+        .expect("issue 17a ERASE dispatch");
+    assert!(handled);
+    assert!(
+        host.app
+            .command_line
+            .history
+            .iter()
+            .any(|entry| entry.text.trim() == "3"),
+        "expected '3' after ERASE ename, got: {:?}",
+        host.app.command_line.history.iter().map(|e| &e.text).collect::<Vec<_>>()
+    );
+}
+
 mod plugin_panels;
+
+mod language_restart;
+
+/// A plugin opens a drawing by path into a tab, goes back to it when it is
+/// already open, and makes a layout current on the way (#4106).
+#[test]
+fn plugin_opens_or_switches_to_a_drawing_by_path() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("sheet.dwg");
+    crate::io::save(&app.tabs[0].scene.session.document, &path).expect("write the drawing");
+    let open = |app: &mut OpenCADStudio, layout: Option<&str>| {
+        let active = app.active_tab;
+        let mut host = HostSession::new(app, active);
+        let result = host.table_operation(Op::DrawingOpen {
+            path: path.display().to_string(),
+            layout: layout.map(str::to_owned),
+        });
+        (result, host.tab_index())
+    };
+    let (result, tab) = open(&mut app, None);
+    assert_eq!(result, Ok(Handle::NULL));
+    assert_eq!(app.active_tab, tab);
+    assert_eq!(app.tab_showing(&path), Some(tab));
+    let tabs = app.tabs.len();
+
+    // Already open: the same tab, no second copy.
+    let (result, again) = open(&mut app, Some("Layout1"));
+    assert!(result.as_ref().is_ok_and(|h| *h != Handle::NULL), "{result:?}");
+    assert_eq!((again, app.active_tab, app.tabs.len()), (tab, tab, tabs));
+    assert_eq!(app.tabs[tab].scene.session.current_layout, "Layout1");
+
+    let missing = dir.path().join("missing.dwg").display().to_string();
+    let mut host = HostSession::new(&mut app, tab);
+    assert!(host.table_operation(Op::DrawingOpen { path: missing, layout: None }).is_err());
+}
+
+/// API v40: a cone, a closed profile swept into a solid, `.lin` text with a
+/// text element loaded as a complex linetype, and XDATA a DWG would drop.
+#[test]
+fn api_v40_cone_sweep_linetype_load_and_xdata_limit() {
+    use document::types::Vector3;
+    use ocs_plugin_api::host::{SolidOperation, SolidPrimitive, TableOperation};
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+
+    let cone = |top_radius: f64| SolidOperation::Create {
+        primitive: SolidPrimitive::Cone {
+            center: [0.0; 3],
+            base_radius: 0.3,
+            top_radius,
+            height: 8.0,
+        },
+        layer: None,
+    };
+    for top in [0.0, 0.1] {
+        let handle = host.solid_operation(cone(top)).unwrap();
+        assert!(matches!(host.document().get_entity(handle), Some(EntityType::Solid3D(_))));
+    }
+    assert!(host.solid_operation(cone(-1.0)).is_err());
+
+    let profile = host.add_entity(EntityType::Circle(document::entities::Circle::from_center_radius(
+        Vector3::new(0.0, 0.0, 0.0),
+        0.5,
+    )));
+    let path = host.add_entity(EntityType::Line(Line::from_points(
+        Vector3::new(0.0, 0.0, 0.0),
+        Vector3::new(0.0, 0.0, 10.0),
+    )));
+    let sweep = |delete_profile| SolidOperation::Sweep {
+        profile,
+        path,
+        layer: Some("CABLE".into()),
+        delete_profile,
+    };
+    let onto_itself = SolidOperation::Sweep {
+        profile,
+        path: profile,
+        layer: None,
+        delete_profile: false,
+    };
+    assert!(host.solid_operation(onto_itself).is_err());
+    let swept = host.solid_operation(sweep(true)).unwrap();
+    let Some(EntityType::Solid3D(solid)) = host.document().get_entity(swept) else {
+        panic!("the closed profile sweeps to a solid");
+    };
+    assert_eq!(solid.common.layer, "CABLE");
+    assert!(host.document().get_entity(profile).is_none(), "the profile is erased");
+    assert!(host.document().get_entity(path).is_some(), "the path stays");
+
+    let gas = "*GAS,Gas ----GAS----\nA,0.5,-0.2,[\"GAS\",Standard,S=0.1,X=-0.1,Y=-0.05],-0.25\n";
+    let load = || TableOperation::LinetypeLoad { definition: gas.into() };
+    let handle = host.linetype_operation(load()).unwrap();
+    let stored = host.document().line_types.get("GAS").unwrap();
+    assert_eq!(stored.handle, handle);
+    assert!(stored.is_complex(), "the text element is kept");
+    assert!(host.linetype_operation(load()).is_err(), "the name is taken now");
+    assert!(host
+        .linetype_operation(TableOperation::LinetypeLoad { definition: "; nothing\n".into() })
+        .is_err());
+
+    let target = host.add_entity(EntityType::Point(Point::new()));
+    let record = |chars: usize| {
+        let mut record = ExtendedDataRecord::new("ROUTE");
+        record.add_value(XDataValue::String("x".repeat(chars)));
+        record
+    };
+    assert!(host.write_record(target, record(16_000)));
+    assert!(!host.write_record(target, record(17_000)), "a DWG drops the block");
+    assert_eq!(
+        host.read_record(target, "ROUTE").unwrap().values,
+        record(16_000).values,
+        "the refused record leaves the stored one"
+    );
+}
+
+/// A plugin makes a named group, appends to it (members already in it are
+/// skipped), each in one undo step; a taken name, an unknown group or a
+/// handle that is not an entity is refused with nothing changed.
+#[test]
+fn plugin_makes_and_extends_a_named_group() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let add_line = |app: &mut OpenCADStudio, x: f64| {
+        let mut line = Line::default();
+        line.end.x = x;
+        app.tabs[0].scene.add_entity(EntityType::Line(line))
+    };
+    let (a, b, c) = (add_line(&mut app, 1.0), add_line(&mut app, 2.0), add_line(&mut app, 3.0));
+    app.finish_pending_history(0);
+    let depth = |app: &OpenCADStudio| app.tabs[0].history.undo_stack.len();
+    let members = |app: &OpenCADStudio, name: &str| {
+        app.tabs[0]
+            .scene
+            .session
+            .groups()
+            .find(|g| g.name == name)
+            .map(|g| g.entities.clone())
+    };
+    let run = |app: &mut OpenCADStudio, op: Op| {
+        let mut host = HostSession::new(app, 0);
+        let result = host.table_operation(op);
+        drop(host);
+        app.finish_pending_history(0);
+        result
+    };
+    let before = depth(&app);
+
+    let made = run(&mut app, Op::GroupCreate { name: "Row-1".into(), members: vec![a, b, a] }).unwrap();
+    assert!(!made.is_null());
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, b]), "in order, once each");
+    assert_eq!(depth(&app), before + 1, "one undo step");
+    assert!(run(&mut app, Op::GroupCreate { name: "row-1".into(), members: vec![] }).is_err(), "taken");
+    assert!(run(&mut app, Op::GroupCreate { name: "a*b".into(), members: vec![] }).is_err(), "bad name");
+    assert!(
+        run(&mut app, Op::GroupCreate { name: "Row-2".into(), members: vec![Handle::new(0xFFFF_FF)] }).is_err(),
+        "not an entity"
+    );
+    assert_eq!(members(&app, "Row-2"), None);
+
+    assert_eq!(run(&mut app, Op::GroupAppend { name: "ROW-1".into(), members: vec![b, c] }), Ok(made));
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, b, c]));
+    assert_eq!(depth(&app), before + 2);
+    assert!(run(&mut app, Op::GroupAppend { name: "Row-1".into(), members: vec![Handle::new(0xFFFF_FF)] }).is_err());
+    assert!(run(&mut app, Op::GroupAppend { name: "Nope".into(), members: vec![a] }).is_err());
+    assert_eq!(depth(&app), before + 2, "refusals record nothing");
+
+    app.undo_steps(1);
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, b]), "undo takes the appended one out");
+}
+
+/// A plugin takes entities out of a named group and deletes a group, each in
+/// one undo step; members keep or lose their back-link to the group with them.
+#[test]
+fn plugin_removes_from_and_deletes_a_named_group() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let add_line = |app: &mut OpenCADStudio, x: f64| {
+        let mut line = Line::default();
+        line.end.x = x;
+        app.tabs[0].scene.add_entity(EntityType::Line(line))
+    };
+    let (a, b, c) = (add_line(&mut app, 1.0), add_line(&mut app, 2.0), add_line(&mut app, 3.0));
+    app.finish_pending_history(0);
+    let depth = |app: &OpenCADStudio| app.tabs[0].history.undo_stack.len();
+    let members = |app: &OpenCADStudio, name: &str| {
+        app.tabs[0]
+            .scene
+            .session
+            .groups()
+            .find(|g| g.name == name)
+            .map(|g| g.entities.clone())
+    };
+    let linked = |app: &OpenCADStudio, entity: Handle, group: Handle| {
+        app.tabs[0].scene.session.document.get_entity(entity).unwrap().common().reactors.contains(&group)
+    };
+    let run = |app: &mut OpenCADStudio, op: Op| {
+        let mut host = HostSession::new(app, 0);
+        let result = host.table_operation(op);
+        drop(host);
+        app.finish_pending_history(0);
+        result
+    };
+    let made = run(&mut app, Op::GroupCreate { name: "Row-1".into(), members: vec![a, b, c] }).unwrap();
+    let before = depth(&app);
+
+    assert_eq!(run(&mut app, Op::GroupRemove { name: "row-1".into(), members: vec![b] }), Ok(made));
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, c]));
+    assert!(!linked(&app, b, made) && linked(&app, a, made) && linked(&app, c, made));
+    assert_eq!(depth(&app), before + 1, "one undo step");
+    assert!(run(&mut app, Op::GroupRemove { name: "Row-1".into(), members: vec![a, b] }).is_err(), "b is not in it");
+    assert!(run(&mut app, Op::GroupRemove { name: "Nope".into(), members: vec![a] }).is_err());
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, c]), "a refusal removes nothing");
+
+    assert_eq!(run(&mut app, Op::GroupDelete { name: "ROW-1".into() }), Ok(made));
+    assert_eq!(members(&app, "Row-1"), None);
+    assert!(!linked(&app, a, made) && !linked(&app, c, made));
+    assert!(app.tabs[0].scene.session.document.get_entity(a).is_some(), "the entities stay");
+    assert!(run(&mut app, Op::GroupDelete { name: "Row-1".into() }).is_err());
+    assert_eq!(depth(&app), before + 2, "refusals record nothing");
+
+    app.undo_steps(1);
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, c]), "undo brings the group back");
+    app.undo_steps(1);
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, b, c]));
+}
+
+/// A plugin saves the drawing under a new name; the tab then is that file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn plugin_saves_the_drawing_under_a_new_name() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut line = Line::default();
+    line.end.x = 5.0;
+    app.tabs[0].scene.add_entity(EntityType::Line(line));
+    app.finish_pending_history(0);
+    let dir = std::env::temp_dir().join(format!("ocs-plugin-saveas-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("sheet");
+    let mut host = HostSession::new(&mut app, 0);
+    host.table_operation(Op::DrawingSaveAs { path: target.display().to_string() }).unwrap();
+    assert!(host.table_operation(Op::DrawingSaveAs { path: "  ".into() }).is_err());
+    drop(host);
+    let saved = target.with_extension("dwg");
+    assert!(saved.is_file(), "a name without extension is saved as DWG");
+    assert_eq!(app.tabs[0].current_path.as_deref(), Some(saved.as_path()));
+    assert!(!app.tabs[0].dirty);
+    let _ = std::fs::remove_dir_all(&dir);
+}

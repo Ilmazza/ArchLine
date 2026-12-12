@@ -35,6 +35,9 @@ pub(super) struct LayisoLayerSnapshot {
 pub(super) struct LayisoState {
     pub(super) mode: LayisoMode,
     pub(super) layers: Vec<LayisoLayerSnapshot>,
+    /// The current layer before LAYISO made an isolated layer current;
+    /// LAYUNISO makes it current again.
+    pub(super) previous_current: Option<String>,
 }
 
 // ── Dynamic input ──────────────────────────────────────────────────────────
@@ -146,7 +149,7 @@ pub(super) struct DocumentTab {
     /// Stable identity across tab insert/remove operations. Background work
     /// must never target a tab by its transient vector index.
     pub(super) id: u64,
-    pub(super) scene: Scene,
+    pub(super) scene: Box<Scene>,
     pub(super) table_grip: Option<super::visibility::TableGrip>,
     pub(super) current_path: Option<PathBuf>,
     /// Persistent native edit lease for the drawing currently at
@@ -185,8 +188,8 @@ pub(super) struct DocumentTab {
     /// switching between tabs never announce the same load again.
     pub(super) document_opened_pending: bool,
     pub(super) tab_title: String,
-    pub(super) properties: PropertiesPanel,
-    pub(super) layers: LayerPanel,
+    pub(super) properties: Box<PropertiesPanel>,
+    pub(super) layers: Box<LayerPanel>,
     /// Which Parameters Manager cell the panel has open, what has been typed
     /// into it, and what the row list is filtered and searched to. It belongs to
     /// this tab's session, so another definition's rows are never what a typed
@@ -216,7 +219,7 @@ pub(super) struct DocumentTab {
     /// The definition as it stood when a box or pair Parameter Set began, plus
     /// the dirty flag it carried, so a cancelled set takes back the parameter
     /// it placed and leaves the drawing as unsaved as it found it.
-    pub(super) pending_set_snapshot: Option<(document::Document, bool)>,
+    pub(super) pending_set_snapshot: Option<Box<(document::Document, bool)>>,
     pub(super) measurement: super::measurement::MeasurementDisplay,
     /// Remaining command tokens queued behind a PAUSE (or `\`) awaiting user interaction.
     pub(super) pending_pause_tokens: Option<Vec<String>>,
@@ -324,7 +327,7 @@ pub(super) struct DocumentTab {
     pub(super) history: HistoryState,
     /// Drawing history is suspended while `history` belongs to BEDIT.
     pub(super) block_edit_history: Option<super::block_editor::BlockEditHistory>,
-    pub(super) block_test: Option<super::block_test::BlockTestSession>,
+    pub(super) block_test: Option<Box<super::block_test::BlockTestSession>>,
     pub(super) active_layer: String,
     /// Block references whose properties panel shows per-axis Scale X/Y/Z even
     /// though the three factors are currently equal — the user unchecked the
@@ -350,7 +353,7 @@ pub(super) struct DocumentTab {
     /// Custom paper-space background color.  `None` = default off-white grey.
     pub(super) paper_bg_color: Option<[f32; 4]>,
     /// Active REFEDIT session, if any.
-    pub(super) refedit_session: Option<RefEditSession>,
+    pub(super) refedit_session: Option<Box<RefEditSession>>,
     /// Sessions closed by REFCLOSE, reopened by undoing it.
     pub(super) refedit_closed: Vec<RefEditSession>,
     /// Sessions ended by undoing REFEDIT, reopened by redoing it.
@@ -377,6 +380,10 @@ pub(super) struct DocumentTab {
     /// Load-time mtimes per reference key (Task 8b). Written on every
     /// palette refresh; `Stale` is detectable from the second refresh on.
     pub(super) xref_stat_cache: crate::io::xref_model::RefStatCache,
+    /// References already reported as changed on disk (XREFNOTIFY), until
+    /// they are current again.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) xref_notified: rustc_hash::FxHashSet<u64>,
     /// NotFound count from the last file-open xref resolution (Task 8b).
     /// The palette renders a neutral "open EXTERNALREFERENCES" notice while non-zero;
     /// never auto-opens a modal. Cleared by a clean palette refresh.
@@ -395,7 +402,7 @@ pub(super) struct DocumentTab {
     /// this drawing was last on screen, and the window size then. A dock
     /// change pans the view by the difference so the drawing stays put,
     /// and either change sets the viewport's new size right away.
-    pub(super) dock_inset: Option<(f32, f32, (f32, f32))>,
+    pub(super) dock_inset: Option<(f32, f32, f32, (f32, f32))>,
     /// Interactive PAN mode (the PAN command / tool). While active, a left-
     /// button drag pans the view instead of selecting — the only pan path on a
     /// device with no middle mouse button (a trackpad / web client). Exited
@@ -510,7 +517,7 @@ impl DocumentTab {
         let entities = std::mem::take(&mut self.plugin_dirty_entities);
         let records = std::mem::take(&mut self.plugin_dirty_records);
         let degraded = std::mem::replace(&mut self.plugin_dirty_overflow, false);
-        self.plugin_dirty_epoch = self.scene.geometry_epoch;
+        self.plugin_dirty_epoch = self.scene.epochs.geometry_epoch;
         if degraded {
             (Vec::new(), Vec::new())
         } else {
@@ -617,20 +624,20 @@ impl DocumentTab {
 
     /// True when the active pane has a drawing coordinate plane.
     pub(super) fn editing_model_space(&self) -> bool {
-        self.scene.current_layout == "Model"
-            || self.scene.active_viewport.is_some()
+        self.scene.session.current_layout == "Model"
+            || self.scene.session.active_viewport.is_some()
             || self.active_ucs.is_some()
     }
 
     /// The document's saved model-space UCS (header), as a `Ucs`. `None` when it
     /// is identity (plain WCS).
     pub(super) fn model_ucs_from_header(&self) -> Option<Ucs> {
-        let h = &self.scene.document.header;
+        let h = &self.scene.session.document.header;
         let mut u = if h.model_space_ucs_name.is_empty() {
             Ucs::new("*ACTIVE*")
         } else {
             self.scene
-                .document
+                .session.document
                 .ucss
                 .get(&h.model_space_ucs_name)
                 .cloned()
@@ -650,7 +657,7 @@ impl DocumentTab {
     /// A floating viewport's own per-viewport UCS, if it has one set. `None`
     /// when the viewport uses world coordinates or the handle is not a viewport.
     pub(super) fn ucs_from_viewport(&self, h: Handle) -> Option<Ucs> {
-        let vp = match self.scene.document.get_entity(h) {
+        let vp = match self.scene.session.document.get_entity(h) {
             Some(document::EntityType::Viewport(vp)) => vp,
             _ => return None,
         };
@@ -661,7 +668,7 @@ impl DocumentTab {
             Ucs::new("*VPUCS*")
         } else {
             self.scene
-                .document
+                .session.document
                 .ucss
                 .iter()
                 .find(|ucs| ucs.handle == vp.ucs_handle)
@@ -679,15 +686,15 @@ impl DocumentTab {
     }
 
     pub(super) fn ucs_from_layout(&self) -> Option<Ucs> {
-        let layout = self.scene.document.objects.values().find_map(|object| {
+        let layout = self.scene.session.document.objects.values().find_map(|object| {
             let document::objects::ObjectType::Layout(layout) = object else {
                 return None;
             };
-            (layout.name == self.scene.current_layout).then_some(layout)
+            (layout.name == self.scene.session.current_layout).then_some(layout)
         })?;
         let mut ucs = self
             .scene
-            .document
+            .session.document
             .ucss
             .iter()
             .find(|ucs| ucs.handle == layout.named_ucs)
@@ -728,16 +735,16 @@ impl DocumentTab {
     pub(super) fn refresh_active_ucs(&mut self) {
         self.active_ucs = if let Some(session) = self.active_block_edit_session() {
             session.editor_ucs.clone()
-        } else if let Some(h) = self.scene.active_viewport {
+        } else if let Some(h) = self.scene.session.active_viewport {
             self.ucs_from_viewport(h)
-        } else if self.scene.current_layout == "Model" {
+        } else if self.scene.session.current_layout == "Model" {
             self.model_ucs_from_header()
         } else {
             self.ucs_from_layout()
         };
         if self.active_block_edit.is_none()
-            && self.scene.active_viewport.is_none()
-            && self.scene.current_layout != "Model"
+            && self.scene.session.active_viewport.is_none()
+            && self.scene.session.current_layout != "Model"
         {
             self.sync_paper_ucs_header();
         }
@@ -746,7 +753,7 @@ impl DocumentTab {
 
     fn sync_paper_ucs_header(&mut self) {
         use document::types::Vector3;
-        let header = &mut self.scene.document.header;
+        let header = &mut self.scene.session.document.header;
         match &self.active_ucs {
             Some(ucs) => {
                 header.paper_space_ucs_origin = ucs.origin;
@@ -786,7 +793,7 @@ impl DocumentTab {
             if let Some(session) = self.block_edits.get_mut(index) {
                 session.editor_ucs = active_ucs;
             }
-        } else if let Some(h) = self.scene.active_viewport {
+        } else if let Some(h) = self.scene.session.active_viewport {
             let (o, x, y, handle, per) = match &self.active_ucs {
                 Some(u) => (u.origin, u.x_axis, u.y_axis, u.handle, true),
                 None => (
@@ -797,7 +804,7 @@ impl DocumentTab {
                     false,
                 ),
             };
-            if let Some(document::EntityType::Viewport(vp)) = self.scene.document.get_entity_mut(h)
+            if let Some(document::EntityType::Viewport(vp)) = self.scene.session.document.get_entity_mut(h)
             {
                 vp.ucs_origin = o;
                 vp.ucs_x_axis = x;
@@ -805,8 +812,8 @@ impl DocumentTab {
                 vp.ucs_handle = handle;
                 vp.ucs_per_viewport = per;
             }
-        } else if self.scene.current_layout == "Model" {
-            let h = &mut self.scene.document.header;
+        } else if self.scene.session.current_layout == "Model" {
+            let h = &mut self.scene.session.document.header;
             match &self.active_ucs {
                 Some(u) => {
                     h.model_space_ucs_origin = u.origin;
@@ -821,6 +828,8 @@ impl DocumentTab {
                     h.model_space_ucs_name.clear();
                 }
             }
+            let ucs = self.active_ucs.clone();
+            self.scene.session.set_active_vport_ucs(ucs.as_ref());
         } else {
             let (origin, x_axis, y_axis, elevation, ortho, named, base) = match &self.active_ucs {
                 Some(ucs) => (
@@ -846,11 +855,11 @@ impl DocumentTab {
                     Handle::NULL,
                 ),
             };
-            for object in self.scene.document.objects.values_mut() {
+            for object in self.scene.session.document.objects.values_mut() {
                 let document::objects::ObjectType::Layout(layout) = object else {
                     continue;
                 };
-                if layout.name == self.scene.current_layout {
+                if layout.name == self.scene.session.current_layout {
                     layout.ucs_origin = (origin.x, origin.y, origin.z);
                     layout.ucs_x_axis = (x_axis.x, x_axis.y, x_axis.z);
                     layout.ucs_y_axis = (y_axis.x, y_axis.y, y_axis.z);
@@ -875,7 +884,7 @@ impl DocumentTab {
     /// Push the active UCS rotation into the scene so the ViewCube composes with
     /// it. Call after any change to `active_ucs`.
     pub(super) fn sync_ucs_to_scene(&mut self) {
-        self.scene.viewcube_ucs = self.ucs_xform().rotation_mat();
+        self.scene.view_state.viewcube_ucs = self.ucs_xform().rotation_mat();
     }
 
     /// Grid origin (render/wire space) and UCS→world rotation for grid snap and
@@ -898,7 +907,7 @@ impl DocumentTab {
     }
 
     pub(super) fn new_drawing(n: usize) -> Self {
-        let mut scene = Scene::new();
+        let mut scene = Box::new(Scene::new());
         scene.populate_new_drawing_defaults();
         Self {
             id: NEXT_DOCUMENT_TAB_ID.fetch_add(1, Ordering::Relaxed),
@@ -920,8 +929,8 @@ impl DocumentTab {
             document_opened_pending: true,
             prev_selection: Vec::new(),
             tab_title: format!("Drawing{}", n),
-            properties: PropertiesPanel::empty(),
-            layers: LayerPanel::default(),
+            properties: Box::new(PropertiesPanel::empty()),
+            layers: Box::new(LayerPanel::default()),
             parameters_panel: Default::default(),
             active_cmd: None,
             last_matchprop_src: document::Handle::NULL,
@@ -997,6 +1006,7 @@ impl DocumentTab {
             xref_unloaded: crate::io::xref_model::UnloadSet::default(),
             xref_relative_on_save: rustc_hash::FxHashSet::default(),
             xref_stat_cache: crate::io::xref_model::RefStatCache::default(),
+            xref_notified: rustc_hash::FxHashSet::default(),
             xref_missing: 0,
             xref_report: Vec::new(),
             is_start: false,
@@ -1215,7 +1225,7 @@ impl HistorySnapshot {
                     before.len().saturating_add(after.len())
                 }))
                 .saturating_add(
-                    d.parametric_constraints
+                    d.session.parametric_constraints
                         .iter()
                         .map(|entry| {
                             entry
@@ -1227,10 +1237,10 @@ impl HistorySnapshot {
                         .sum::<usize>()
                         .saturating_mul(96),
                 )
-                .saturating_add(d.named_parameters.as_ref().map_or(0, |(before, after)| {
+                .saturating_add(d.session.named_parameters.as_ref().map_or(0, |(before, after)| {
                     before.len().saturating_add(after.len()).saturating_mul(128)
                 }))
-                .saturating_add(d.visibility_states.as_ref().map_or(0, |(before, after)| {
+                .saturating_add(d.session.visibility.visibility_states.as_ref().map_or(0, |(before, after)| {
                     (before.len() + after.len()).saturating_mul(32)
                 }))
                 .saturating_add(d.reference_designations.len().saturating_mul(16))
@@ -1516,6 +1526,14 @@ pub(super) struct HistoryState {
     pub(super) redo_stack: super::history::memory::HistoryStack,
     pub(super) budget: Option<super::history::memory::HistoryBudget>,
     pub(super) pending: Option<PendingHistorySnapshot>,
+    /// The command run that the entries pushed now belong to: a typed or
+    /// picked command opens one, and it closes once no command runs.
+    pub(super) command_run: Option<u64>,
+    /// The number of command runs opened on this tab; the next run's id.
+    pub(super) runs_started: u64,
+    /// The command that the open run belongs to, from the first entry made
+    /// in the run.
+    pub(super) command_run_name: Option<&'static str>,
 }
 
 pub(super) struct PendingHistorySnapshot {

@@ -101,6 +101,26 @@ pub struct PackagedFile {
     pub bytes: Vec<u8>,
 }
 
+/// Kind of document carried inside an embedded OLE object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbeddedFileKind {
+    /// Generic OLE 1.0 Packager payload (`\x01Ole10Native`).
+    Package,
+    /// Spreadsheet workbook (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`, `.csv`).
+    Spreadsheet,
+    /// Word-processor document (`.docx`, `.doc`, `.odt`).
+    Document,
+    /// Presentation (`.pptx`, `.ppt`, `.odp`).
+    Presentation,
+}
+
+/// An embedded file extracted from an `OLE2FRAME`, along with its kind.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtractedOleFile {
+    pub file: PackagedFile,
+    pub kind: EmbeddedFileKind,
+}
+
 impl EmbeddedImage {
     /// Prepare an image file for embedding. Recognised raster formats are
     /// stored as-is; anything else is decoded and re-encoded as PNG so the
@@ -134,18 +154,36 @@ impl EmbeddedImage {
         })
     }
 
-    /// A document of any kind, embedded whole as an OLE package and shown by
-    /// a picture of its first page. LibreOffice draws that picture, so it
-    /// must be installed.
+    /// Embed the whole document. A DOCX can use a file card when a first-page
+    /// preview is unavailable.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_document(path: &Path) -> Result<Self, String> {
+        Self::from_document_with_preview(path, render_first_page)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_document_with_preview(
+        path: &Path,
+        preview: impl FnOnce(&Path) -> Result<Vec<u8>, String>,
+    ) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("document")
             .to_string();
-        let picture = render_first_page(path)?;
-        let mut embedded = Self::from_bytes(name.clone(), picture)?;
+        let is_docx = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"));
+        let mut embedded =
+            match preview(path).and_then(|picture| Self::from_bytes(name.clone(), picture)) {
+                Ok(image) => image,
+                Err(error) if is_docx => {
+                    log::info!("Using a file card for {name}: {error}");
+                    Self::from_bytes(name.clone(), document_card(&name)?)?
+                }
+                Err(error) => return Err(error),
+            };
         embedded.source = Some(PackagedFile { name, bytes });
         Ok(embedded)
     }
@@ -158,6 +196,51 @@ impl EmbeddedImage {
             self.pixel_width as f64 / self.pixel_height as f64
         }
     }
+}
+
+/// A saved OLE presentation that visibly identifies the file when the page
+/// itself could not be rendered.
+#[cfg(not(target_arch = "wasm32"))]
+fn document_card(name: &str) -> Result<Vec<u8>, String> {
+    let mut label: String = name
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(38)
+        .collect();
+    if name.chars().count() > 38 {
+        label.push('…');
+    }
+    let label = label
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let unavailable = crate::tr!("ole-props", "preview-unavailable")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="520" height="104">
+<rect width="520" height="104" rx="8" fill="#fff"/>
+<rect x="2" y="2" width="516" height="100" rx="7" fill="none" stroke="#8c99aa" stroke-width="2"/>
+<path d="M20 19h36l16 16v50H20z" fill="#2456a6"/>
+<path d="M56 19v16h16M31 47h30M31 57h30M31 67h24" stroke="#fff" stroke-width="2" fill="none"/>
+<text x="90" y="46" font-family="sans-serif" font-size="17" fill="#192534">{label}</text>
+<text x="90" y="73" font-family="sans-serif" font-size="13" fill="#39495d">{unavailable}</text>
+</svg>"##
+    );
+    let options = resvg::usvg::Options {
+        fontdb: ocs_model::text::sysfont::fontdb_snapshot(),
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_str(&svg, &options).map_err(|error| error.to_string())?;
+    let mut pixels =
+        resvg::tiny_skia::Pixmap::new(520, 104).ok_or("Cannot allocate OLE preview")?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::identity(),
+        &mut pixels.as_mut(),
+    );
+    pixels.encode_png().map_err(|error| error.to_string())
 }
 
 fn encode_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -352,6 +435,191 @@ pub fn packaged_file(ole: &Ole2Frame) -> Option<PackagedFile> {
     Some(PackagedFile { name, bytes })
 }
 
+fn classify_extension(name: &str) -> EmbeddedFileKind {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("xlsx" | "xlsm" | "xlsb" | "xls" | "ods" | "csv" | "tsv") => {
+            EmbeddedFileKind::Spreadsheet
+        }
+        Some("docx" | "doc" | "odt") => EmbeddedFileKind::Document,
+        Some("pptx" | "ppt" | "odp") => EmbeddedFileKind::Presentation,
+        _ => EmbeddedFileKind::Package,
+    }
+}
+
+fn find_stream<'a>(storage: &'a CompoundStorage, name: &str) -> Option<&'a CompoundStream> {
+    storage.entries.iter().find_map(|entry| match entry {
+        CompoundEntry::Stream(stream) if stream.name.eq_ignore_ascii_case(name) => Some(stream),
+        _ => None,
+    })
+}
+
+fn ascii_contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn classify_zip_package(bytes: &[u8]) -> Option<(&'static str, EmbeddedFileKind)> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut has_xl = false;
+    let mut has_xl_bin = false;
+    let mut has_vba = false;
+    let mut has_word = false;
+    let mut has_ppt = false;
+    let mut mimetype_text = None;
+
+    for idx in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(idx) else {
+            continue;
+        };
+        let Ok(raw_name) = entry.name() else {
+            continue;
+        };
+        let name = raw_name.to_ascii_lowercase();
+        if name == "xl/workbook.bin" {
+            has_xl_bin = true;
+        } else if name == "xl/vbaproject.bin" {
+            has_vba = true;
+        } else if name == "xl/workbook.xml" || name.starts_with("xl/") {
+            has_xl = true;
+        } else if name == "word/document.xml" || name.starts_with("word/") {
+            has_word = true;
+        } else if name == "ppt/presentation.xml" || name.starts_with("ppt/") {
+            has_ppt = true;
+        } else if name == "mimetype" {
+            use std::io::Read as _;
+            let mut buf = String::new();
+            let _ = (&mut entry).take(256).read_to_string(&mut buf);
+            mimetype_text = Some(buf);
+        }
+    }
+
+    if has_xl_bin {
+        return Some(("ole_workbook.xlsb", EmbeddedFileKind::Spreadsheet));
+    }
+    if has_xl && has_vba {
+        return Some(("ole_workbook.xlsm", EmbeddedFileKind::Spreadsheet));
+    }
+    if has_xl {
+        return Some(("ole_workbook.xlsx", EmbeddedFileKind::Spreadsheet));
+    }
+    if has_word {
+        return Some(("ole_document.docx", EmbeddedFileKind::Document));
+    }
+    if has_ppt {
+        return Some(("ole_presentation.pptx", EmbeddedFileKind::Presentation));
+    }
+    if let Some(mime) = mimetype_text {
+        if mime.contains("oasis.opendocument.spreadsheet") {
+            return Some(("ole_workbook.ods", EmbeddedFileKind::Spreadsheet));
+        }
+        if mime.contains("oasis.opendocument.text") {
+            return Some(("ole_document.odt", EmbeddedFileKind::Document));
+        }
+        if mime.contains("oasis.opendocument.presentation") {
+            return Some(("ole_presentation.odp", EmbeddedFileKind::Presentation));
+        }
+    }
+    None
+}
+
+/// Extract an embedded document, spreadsheet, presentation, or packaged file
+/// from an `OLE2FRAME`.
+///
+/// Supports:
+/// 1. OLE 1.0 Packager payloads (`\x01Ole10Native`).
+/// 2. Modern OOXML / OpenDocument Office files stored in a `Package` stream.
+/// 3. Classic BIFF8 compound documents (`Workbook`/`Book`, `WordDocument`,
+///    `PowerPoint Document`) stored directly as streams inside the compound file.
+pub fn extract_ole_file(ole: &Ole2Frame) -> Option<ExtractedOleFile> {
+    if let Some(file) = packaged_file(ole) {
+        let kind = classify_extension(&file.name);
+        return Some(ExtractedOleFile { file, kind });
+    }
+
+    let compound = ole.storage.compound_file.as_ref()?;
+    if let Some(pkg) = find_stream(&compound.root, "Package") {
+        let bytes = pkg.content.encode();
+        if let Some((name, kind)) = classify_zip_package(&bytes) {
+            return Some(ExtractedOleFile {
+                file: PackagedFile {
+                    name: name.to_string(),
+                    bytes,
+                },
+                kind,
+            });
+        }
+        let comp_obj_bytes = find_stream(&compound.root, COMP_OBJ)
+            .map(|s| s.content.encode())
+            .unwrap_or_default();
+        let src = ole.source_application.as_bytes();
+        let hint = if ascii_contains_ci(src, b"excel")
+            || ascii_contains_ci(&comp_obj_bytes, b"excel")
+        {
+            Some(("ole_workbook.xlsx", EmbeddedFileKind::Spreadsheet))
+        } else if ascii_contains_ci(src, b"word") || ascii_contains_ci(&comp_obj_bytes, b"word") {
+            Some(("ole_document.docx", EmbeddedFileKind::Document))
+        } else if ascii_contains_ci(src, b"powerpoint")
+            || ascii_contains_ci(&comp_obj_bytes, b"powerpoint")
+        {
+            Some(("ole_presentation.pptx", EmbeddedFileKind::Presentation))
+        } else {
+            None
+        };
+        if let Some((name, kind)) = hint {
+            return Some(ExtractedOleFile {
+                file: PackagedFile {
+                    name: name.to_string(),
+                    bytes,
+                },
+                kind,
+            });
+        }
+        return None;
+    }
+
+    if find_stream(&compound.root, "Workbook").is_some()
+        || find_stream(&compound.root, "Book").is_some()
+    {
+        return Some(ExtractedOleFile {
+            file: PackagedFile {
+                name: "ole_workbook.xls".to_string(),
+                bytes: compound.encode(),
+            },
+            kind: EmbeddedFileKind::Spreadsheet,
+        });
+    }
+
+    if find_stream(&compound.root, "WordDocument").is_some() {
+        return Some(ExtractedOleFile {
+            file: PackagedFile {
+                name: "ole_document.doc".to_string(),
+                bytes: compound.encode(),
+            },
+            kind: EmbeddedFileKind::Document,
+        });
+    }
+
+    if find_stream(&compound.root, "PowerPoint Document").is_some() {
+        return Some(ExtractedOleFile {
+            file: PackagedFile {
+                name: "ole_presentation.ppt".to_string(),
+                bytes: compound.encode(),
+            },
+            kind: EmbeddedFileKind::Presentation,
+        });
+    }
+
+    None
+}
+
 /// The `\x02OlePres000` stream (MS-OLEDS 2.3.4): the picture as a CF_DIB,
 /// sized in HIMETRIC at 96 pixels per inch.
 fn presentation_dib(image: &EmbeddedImage) -> Vec<u8> {
@@ -392,78 +660,16 @@ fn presentation_dib(image: &EmbeddedImage) -> Vec<u8> {
     out
 }
 
-/// LibreOffice's program, on the search path or where its installer puts it.
-fn office_program() -> Option<std::path::PathBuf> {
-    let installed = [
-        r"C:\Program Files\LibreOffice\program\soffice.exe",
-        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-    ];
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-        .flat_map(|dir| [dir.join("soffice"), dir.join("soffice.exe")])
-        .chain(installed.into_iter().map(std::path::PathBuf::from))
-        .find(|path| path.is_file())
-}
-
-struct TempRenderDir(std::path::PathBuf);
-
-impl Drop for TempRenderDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn create_render_dir() -> Result<TempRenderDir, String> {
-    let base = std::env::temp_dir();
-    for _ in 0..32 {
-        let mut rand_bytes = [0u8; 8];
-        getrandom::fill(&mut rand_bytes).map_err(|e| e.to_string())?;
-        let hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let dir = base.join(format!("ocs-ole-render-{}-{hex}", std::process::id()));
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&dir) {
-            Ok(()) => return Ok(TempRenderDir(dir)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Err("could not allocate temporary render directory".to_string())
-}
-
 /// A PNG of the document's first page, drawn by LibreOffice. It runs with a
 /// profile of its own, so a LibreOffice the user has open does not take the
 /// job.
+#[cfg(not(target_arch = "wasm32"))]
 fn render_first_page(path: &Path) -> Result<Vec<u8>, String> {
-    let program = office_program().ok_or_else(|| crate::tr!("ole-props", "needs-office"))?;
-    let work = create_render_dir()?;
-    let profile = work.0.join("profile");
-    let profile_url = format!(
-        "file:///{}",
-        profile.to_string_lossy().replace('\\', "/").trim_start_matches('/')
-    );
-    let status = std::process::Command::new(program)
-        .arg(format!("-env:UserInstallation={profile_url}"))
-        .args(["--headless", "--convert-to", "png", "--outdir"])
-        .arg(&work.0)
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| e.to_string())?;
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let png = std::fs::read(work.0.join(format!("{stem}.png")));
-    match png {
-        Ok(png) if status.success() => Ok(png),
-        _ => Err(crate::tr!("ole-props", "render-failed")),
-    }
+    let program =
+        super::office::soffice().ok_or_else(|| crate::tr!("ole-props", "needs-office"))?;
+    let work = super::office::create_render_dir("ocs-ole-render")?;
+    let path = std::path::absolute(path).map_err(|error| error.to_string())?;
+    super::office::convert_to(program, &path, "png", &work)
 }
 
 /// Non-interactive embed used by the control API: add the entity to `doc` and
@@ -490,6 +696,33 @@ mod tests {
         let mut png = std::io::Cursor::new(Vec::new());
         img.write_to(&mut png, image::ImageFormat::Png).unwrap();
         png.into_inner()
+    }
+
+    #[test]
+    fn a_docx_without_a_page_preview_keeps_its_original_bytes_in_dwg() {
+        let dir = tempfile::tempdir().unwrap();
+        let docx = dir.path().join("Antet & Co v2.DOCX");
+        let bytes = b"test DOCX payload";
+        std::fs::write(&docx, bytes).unwrap();
+        let image =
+            EmbeddedImage::from_document_with_preview(&docx, |_| Err("no converter".into()))
+                .unwrap();
+        assert_eq!((image.pixel_width, image.pixel_height), (520, 104));
+
+        let mut doc = document::Document::new();
+        let handle =
+            add_embedded_image(&mut doc, &image, Vector3::new(0.0, 0.0, 0.0), 52.0).unwrap();
+        let path = dir.path().join("embedded.dwg");
+        document::DwgWriter::write_to_file(&path, &doc).unwrap();
+        let reopened = document::DwgReader::from_file(&path)
+            .unwrap()
+            .read()
+            .unwrap();
+        let Some(document::EntityType::Ole2Frame(ole)) = reopened.get_entity(handle) else {
+            panic!("expected the embedded DOCX");
+        };
+        assert_eq!(packaged_file(ole).unwrap().bytes, bytes);
+        assert!(document::entities::extract_presentation(&ole.encoded_payload()).is_some());
     }
 
     #[test]
@@ -601,5 +834,143 @@ mod tests {
         });
         assert!(packaged_file(&ole).is_none());
     }
-}
 
+    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+        cursor.into_inner()
+    }
+
+    fn ole_with_stream(name: &str, data: &[u8]) -> Ole2Frame {
+        let upper_left = Vector3::new(0.0, 10.0, 0.0);
+        let lower_right = Vector3::new(10.0, 0.0, 0.0);
+        let mut ole = Ole2Frame::new();
+        ole.ole_object_type = OleObjectType::Embedded;
+        ole.upper_left_corner = upper_left;
+        ole.lower_right_corner = lower_right;
+        ole.envelope = OleFrameEnvelope::Geometry {
+            marker: GEOMETRY_MARKER,
+            upper_right: Vector3::new(lower_right.x, upper_left.y, upper_left.z),
+            lower_left: Vector3::new(upper_left.x, lower_right.y, lower_right.z),
+            extension_records: BinaryRecord::split(&EMBEDDED_HEADER, 4096),
+        };
+        ole.storage.compound_file = Some(CompoundFile {
+            minor_version: 0x003E,
+            major_version: 3,
+            transaction_signature: 0,
+            root: CompoundStorage {
+                name: "Root Entry".to_string(),
+                class_id: [0; 16],
+                state_bits: 0,
+                creation_time: 0,
+                modified_time: 0,
+                entries: vec![CompoundEntry::Stream(CompoundStream {
+                    name: name.to_string(),
+                    class_id: [0; 16],
+                    state_bits: 0,
+                    creation_time: 0,
+                    modified_time: 0,
+                    content: CompoundStreamContent::Binary(BinaryRecord::split(data, 4096)),
+                })],
+            },
+        });
+        ole
+    }
+
+    #[test]
+    fn extract_ole_file_reads_ooxml_xlsx_and_docx_from_package_stream() {
+        let xlsx = zip_of(&[("xl/workbook.xml", b"<workbook/>")]);
+        let ole_xlsx = ole_with_stream("Package", &xlsx);
+        let got = extract_ole_file(&ole_xlsx).unwrap();
+        assert_eq!(got.kind, EmbeddedFileKind::Spreadsheet);
+        assert_eq!(got.file.name, "ole_workbook.xlsx");
+        assert_eq!(got.file.bytes, xlsx);
+
+        let docx = zip_of(&[("word/document.xml", b"<w:document/>")]);
+        let ole_docx = ole_with_stream("Package", &docx);
+        let got = extract_ole_file(&ole_docx).unwrap();
+        assert_eq!(got.kind, EmbeddedFileKind::Document);
+        assert_eq!(got.file.name, "ole_document.docx");
+        assert_eq!(got.file.bytes, docx);
+    }
+
+    #[test]
+    fn extract_ole_file_reads_biff8_workbook_and_word_document_across_dwg_roundtrip() {
+        let mut doc = document::Document::new();
+        let xls_ole = ole_with_stream("Workbook", b"biff8-workbook-bytes");
+        let h_xls = doc
+            .add_entity(document::EntityType::Ole2Frame(Box::new(xls_ole)))
+            .unwrap();
+        let doc_ole = ole_with_stream("WordDocument", b"classic-word-bytes");
+        let h_doc = doc
+            .add_entity(document::EntityType::Ole2Frame(Box::new(doc_ole)))
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy_ole.dwg");
+        document::DwgWriter::write_to_file(&path, &doc).unwrap();
+        let reopened = document::DwgReader::from_file(&path)
+            .unwrap()
+            .read()
+            .unwrap();
+
+        let Some(document::EntityType::Ole2Frame(re_xls)) = reopened.get_entity(h_xls) else {
+            panic!("expected XLS Ole2Frame");
+        };
+        let got_xls = extract_ole_file(re_xls).unwrap();
+        assert_eq!(got_xls.kind, EmbeddedFileKind::Spreadsheet);
+        assert_eq!(got_xls.file.name, "ole_workbook.xls");
+        assert!(got_xls.file.bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"));
+
+        let Some(document::EntityType::Ole2Frame(re_doc)) = reopened.get_entity(h_doc) else {
+            panic!("expected DOC Ole2Frame");
+        };
+        let got_doc = extract_ole_file(re_doc).unwrap();
+        assert_eq!(got_doc.kind, EmbeddedFileKind::Document);
+        assert_eq!(got_doc.file.name, "ole_document.doc");
+        assert!(got_doc.file.bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"));
+    }
+
+    #[test]
+    fn extract_ole_file_classifies_packaged_files_and_skips_plain_rasters() {
+        let pkg = build_embedded_ole(
+            &EmbeddedImage {
+                bytes: png_bytes(2, 2),
+                pixel_width: 2,
+                pixel_height: 2,
+                name: "sheet.xlsx".into(),
+                source: Some(PackagedFile {
+                    name: "budget.xlsx".into(),
+                    bytes: b"xlsx-bytes".to_vec(),
+                }),
+            },
+            Vector3::new(0.0, 2.0, 0.0),
+            Vector3::new(2.0, 0.0, 0.0),
+        );
+        let got = extract_ole_file(&pkg).unwrap();
+        assert_eq!(got.kind, EmbeddedFileKind::Spreadsheet);
+        assert_eq!(got.file.name, "budget.xlsx");
+        assert_eq!(got.file.bytes, b"xlsx-bytes");
+
+        let raster_only = build_embedded_ole(
+            &EmbeddedImage {
+                bytes: png_bytes(2, 2),
+                pixel_width: 2,
+                pixel_height: 2,
+                name: "pic.png".into(),
+                source: None,
+            },
+            Vector3::new(0.0, 2.0, 0.0),
+            Vector3::new(2.0, 0.0, 0.0),
+        );
+        assert!(extract_ole_file(&raster_only).is_none());
+    }
+}

@@ -49,7 +49,7 @@ impl OpenCADStudio {
             tol: unit.tolerance(),
             room_tol: room_tolerance(unit),
         };
-        let (fatto, progetto) = build_models(&self.tabs[i].scene.document, &opts);
+        let (fatto, progetto) = build_models(&self.tabs[i].scene.session.document, &opts);
         let mut notices = fatto.notices.clone();
         crate::bim::extract::push_unique(&mut notices, progetto.notices.clone());
         for notice in &notices {
@@ -62,7 +62,7 @@ impl OpenCADStudio {
             );
             return Task::none();
         }
-        let old: Vec<Handle> = models_in(&self.tabs[i].scene.document)
+        let old: Vec<Handle> = models_in(&self.tabs[i].scene.session.document)
             .into_iter()
             .map(|(handle, _)| handle)
             .collect();
@@ -74,15 +74,15 @@ impl OpenCADStudio {
             return Task::none();
         }
         let per_metre = unit.per_metre();
-        let anchor = existing_anchor(&self.tabs[i].scene.document)
+        let anchor = existing_anchor(&self.tabs[i].scene.session.document)
             .unwrap_or_else(|| right_of_everything(&self.tabs[i].scene, unit));
         let placed = place(&fatto, &progetto, anchor, per_metre);
         let views = framing(&placed).map(|(lo, hi)| model3d_views::build(lo, hi));
         let faces = placed.len();
 
-        if model3d_place::missing_layers(&self.tabs[i].scene.document) {
+        if model3d_place::missing_layers(&self.tabs[i].scene.session.document) {
             self.push_undo_snapshot(i, "AL_LAYER");
-            model3d_place::ensure_layers(&mut self.tabs[i].scene.document);
+            model3d_place::ensure_layers(&mut self.tabs[i].scene.session.document);
             self.tabs[i].dirty = true;
             self.finish_pending_history(i);
             self.refresh_layer_panel();
@@ -96,7 +96,7 @@ impl OpenCADStudio {
             scene.add_entity(entity);
         }
         let (created, replaced) = match views {
-            Some(views) => model3d_views::install(&mut scene.document, views),
+            Some(views) => model3d_views::install(&mut scene.session.document, views),
             None => (0, 0),
         };
         self.tabs[i].dirty = true;

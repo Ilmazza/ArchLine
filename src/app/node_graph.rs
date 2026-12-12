@@ -9,8 +9,7 @@
 //! group the panel folds ("Start X/Y/Z"), carrying a point. Linking two
 //! headers or two groups copies every value across.
 
-mod data;
-mod expr;
+pub(crate) use crate::modules::node_graph::data;
 pub(crate) mod files;
 pub(crate) mod ops;
 
@@ -178,16 +177,16 @@ impl OpenCADStudio {
     /// The Properties panel's single-object page for `handle`.
     fn graph_panel_sections(&self, i: usize, handle: Handle) -> Vec<PropSection> {
         let tab = &self.tabs[i];
-        let Some(entity) = tab.scene.document.get_entity(handle) else {
+        let Some(entity) = tab.scene.session.document.get_entity(handle) else {
             return Vec::new();
         };
         crate::entities::common::set_unit_context(
-            crate::entities::common::UnitContext::from_header(&tab.scene.document.header),
+            crate::entities::common::UnitContext::from_header(&tab.scene.session.document.header),
         );
-        crate::entities::common::set_fixed_text_heights(&tab.scene.document);
+        crate::entities::common::set_fixed_text_heights(&tab.scene.session.document);
         let text_style_names: Vec<String> = tab
             .scene
-            .document
+            .session.document
             .text_styles
             .iter()
             .map(|style| style.name.trim().to_string())
@@ -208,7 +207,7 @@ impl OpenCADStudio {
     /// and coordinate rows folded under a group row.
     fn graph_entity_sections(&self, i: usize, handle: Handle) -> Vec<NodeSection> {
         use crate::ui::properties::{coord_base, coord_component, coord_group_len};
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let named = |names: Vec<String>| names.into_iter().map(|n| (Value::String(n.clone()), n)).collect();
         // The Properties panel's widget for each kind of row.
         let widget = |json: &Value| match json["kind"].as_str() {
@@ -600,7 +599,7 @@ impl OpenCADStudio {
             .into_iter()
             .rev()
         {
-            tab.scene.document.objects.insert(handle, record);
+            tab.scene.session.document.objects.insert(handle, record);
         }
         if applied.is_empty() && created.is_empty() {
             return;
@@ -608,7 +607,7 @@ impl OpenCADStudio {
         let mut restored = Vec::new();
         for (handle, entity) in applied.into_iter().rev() {
             // An operation that consumed the object erased it: bring it back.
-            if tab.scene.document.get_entity(handle).is_some() {
+            if tab.scene.session.document.get_entity(handle).is_some() {
                 tab.scene.update_entity(entity);
             } else {
                 tab.scene
@@ -620,7 +619,7 @@ impl OpenCADStudio {
         tab.scene.refresh_meshes_for_handles(&restored);
         let live: Vec<Handle> = created
             .into_iter()
-            .filter(|handle| tab.scene.document.get_entity(*handle).is_some())
+            .filter(|handle| tab.scene.session.document.get_entity(*handle).is_some())
             .collect();
         if !live.is_empty() {
             tab.scene.erase_entities(&live);
@@ -685,8 +684,8 @@ impl OpenCADStudio {
         self.tabs[i].graph.update_ui(&message);
         match message {
             GraphMsg::Toggle => {
-                self.show_node_graph = !self.show_node_graph;
-                if self.show_node_graph {
+                self.panels_shown.show_node_graph = !self.panels_shown.show_node_graph;
+                if self.panels_shown.show_node_graph {
                     // The node library docks on the right on first use; after
                     // that it stays wherever the user moved it.
                     let id = crate::ui::dock::PanelId::NodeGraph;
@@ -746,7 +745,7 @@ impl OpenCADStudio {
                         .unwrap_or_default();
                     let live: Vec<Handle> = handles
                         .into_iter()
-                        .filter(|handle| app.tabs[i].scene.document.get_entity(*handle).is_some())
+                        .filter(|handle| app.tabs[i].scene.session.document.get_entity(*handle).is_some())
                         .collect();
                     if !live.is_empty() {
                         app.tabs[i].scene.erase_entities(&live);
@@ -782,7 +781,7 @@ impl OpenCADStudio {
             }
             GraphMsg::RenameCommit => self.graph_rename(i),
             GraphMsg::Links(links) => {
-                self.node_graph_links = links;
+                self.prefs.node_graph_links = links;
                 let graph = &mut self.tabs[i].graph;
                 graph.hovered_label = None;
                 graph.picker = None;
@@ -793,7 +792,7 @@ impl OpenCADStudio {
             // With labels, pressing an unlinked input's port picks its
             // source; a linked one is still dragged off to re-route it.
             GraphMsg::InPress(port)
-                if self.node_graph_links.labels()
+                if self.prefs.node_graph_links.labels()
                     && !matches!(self.tabs[i].graph.drag, Some(Drag::Link(_))) =>
             {
                 return self.on_graph(GraphMsg::Pick(port));
@@ -832,7 +831,7 @@ impl OpenCADStudio {
             // The last evaluation's edits stay in the drawing as they are.
             GraphMsg::New => self.tabs[i].graph = Default::default(),
             GraphMsg::Save => {
-                if self.read_only {
+                if self.lifecycle.read_only {
                     self.command_line.push_error(
                         crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
                     );
@@ -931,7 +930,7 @@ impl OpenCADStudio {
         // against, and only while they are still the node's kind;
         // otherwise evaluation creates fresh ones. The same holds for
         // the last evaluation's edits, which the next one takes back.
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let same_drawing = !drawing.is_empty() && drawing == document.header.fingerprint_guid;
         for node in &graph.engine.nodes {
             let kind = match &node.kind {
@@ -1015,14 +1014,14 @@ impl OpenCADStudio {
     /// its next save.
     pub(super) fn graph_file_bytes(&mut self, i: usize) -> Vec<u8> {
         let tab = &mut self.tabs[i];
-        let header = &mut tab.scene.document.header;
+        let header = &mut tab.scene.session.document.header;
         if header.fingerprint_guid.is_empty() {
             header.fingerprint_guid =
                 format!("{{{}}}", crate::app::control::new_guid_v4().to_uppercase());
             tab.dirty = true;
         }
         tab.graph
-            .to_file(&tab.scene.document.header.fingerprint_guid)
+            .to_file(&tab.scene.session.document.header.fingerprint_guid)
     }
 
     /// Turns the drafts of `ports` into the values of their inputs, then runs
@@ -1109,15 +1108,15 @@ impl graph::Host for AppHost<'_> {
                 .get(&node)
                 .map(|ui| ui.handles.clone())
                 .unwrap_or_default();
-            handles.retain(|handle| app.tabs[i].scene.document.get_entity(*handle).is_some());
+            handles.retain(|handle| app.tabs[i].scene.session.document.get_entity(*handle).is_some());
             // New entities copy the node's first one, so edits made by hand
             // to unlinked rows carry over to every element.
             while handles.len() < instances.len() {
                 let Some(mut entity) = handles
                     .first()
-                    .and_then(|handle| app.tabs[i].scene.document.get_entity(*handle))
+                    .and_then(|handle| app.tabs[i].scene.session.document.get_entity(*handle))
                     .cloned()
-                    .or_else(|| kind.entity(&app.tabs[i].scene.document))
+                    .or_else(|| kind.entity(&app.tabs[i].scene.session.document))
                 else {
                     break;
                 };
@@ -1143,7 +1142,7 @@ impl graph::Host for AppHost<'_> {
                         .iter()
                         .find(|(field, _)| field == "object")
                         .and_then(|(_, value)| ops::handle(value))
-                        .filter(|handle| app.tabs[i].scene.document.get_entity(*handle).is_some())
+                        .filter(|handle| app.tabs[i].scene.session.document.get_entity(*handle).is_some())
                 })
                 .collect()
         };

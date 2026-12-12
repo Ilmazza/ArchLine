@@ -210,6 +210,24 @@ impl HostApi for HostSession<'_> {
     fn remove_geo_location(&mut self) -> Result<bool, String> {
         self.remove_geo_location()
     }
+    fn xrefs(&mut self) -> Result<Vec<ocs_plugin_api::host::XrefInfo>, String> {
+        Ok(self.xrefs())
+    }
+    fn set_ribbon_enabled(&mut self, tool_id: &str, enabled: bool) -> bool {
+        if !self.app.ribbon.has_tool(tool_id) {
+            return false;
+        }
+        crate::ui::ribbon::set_tool_enabled(tool_id, enabled);
+        true
+    }
+    fn set_status_text(&mut self, slot: &str, text: Option<&str>) -> bool {
+        let status = &mut self.app.plugins.plugin_status;
+        match text {
+            Some(text) => status.insert(slot.to_owned(), text.to_owned()),
+            None => status.remove(slot),
+        };
+        true
+    }
     fn set_reference_only(&mut self, handle: Handle, reference_only: bool) -> Result<(), String> {
         self.set_reference_only(handle, reference_only)
     }
@@ -314,28 +332,32 @@ impl HostApi for HostSession<'_> {
     fn register_panel(&mut self, panel: ocs_plugin_api::dialog::PanelDef) -> bool {
         let id = panel.id.clone();
         let cmd_opt = panel.command.clone();
-        let num = if let Some(&existing_num) = self.app.plugin_panel_ids.get(&id) {
+        let num = if let Some(&existing_num) = self.app.plugins.plugin_panel_ids.get(&id) {
             existing_num
         } else {
-            let next_num = (self.app.plugin_panel_ids.len() as u32) + 1;
-            self.app.plugin_panel_ids.insert(id.clone(), next_num);
-            self.app.plugin_panel_by_num.insert(next_num, id.clone());
+            let next_num = (self.app.plugins.plugin_panel_ids.len() as u32) + 1;
+            self.app.plugins.plugin_panel_ids.insert(id.clone(), next_num);
+            self.app.plugins.plugin_panel_by_num.insert(next_num, id.clone());
             next_num
         };
 
         let panel_enum = crate::ui::dock::PanelId::Plugin(num);
-        if self.app.dock.location(panel_enum).is_none() {
+        if self.app.dock_ui.dock.location(panel_enum).is_none() {
             self.app
-                .dock
+                .dock_ui.dock
                 .dock(panel_enum, crate::app::config::DockSide::Right, usize::MAX);
         }
         if let Some(w) = panel.width {
-            let mut panel_settings = self.app.dock.settings(panel_enum);
+            let mut panel_settings = self.app.dock_ui.dock.settings(panel_enum);
             panel_settings.width = w;
-            self.app.dock.panels.insert(panel_enum, panel_settings);
+            self.app.dock_ui.dock.panels.insert(panel_enum, panel_settings);
         }
 
-        let state = crate::ui::window::plugin_panel::PluginPanelState::from_def(panel);
+        // A panel registered again (new labels, a plugin started again in
+        // another language) stays open if it was.
+        let visible = self.app.plugin_panels.get(&id).is_some_and(|p| p.visible);
+        let mut state = crate::ui::window::plugin_panel::PluginPanelState::from_def(panel);
+        state.visible = visible;
         self.app.plugin_panels.insert(id.clone(), state);
         self.app.panel_surfaces.remove(&id);
         // The retained projection must forget the dead scene too: a
@@ -386,7 +408,7 @@ impl HostApi for HostSession<'_> {
             panel.update_values(values);
             return true;
         }
-        if let Some(state) = &mut self.app.plugin_dialog_state {
+        if let Some(state) = &mut self.app.plugins.plugin_dialog_state {
             if panel_id.is_empty()
                 || state.def.title == panel_id
                 || state.def.title.eq_ignore_ascii_case(panel_id)
@@ -401,7 +423,7 @@ impl HostApi for HostSession<'_> {
         let matched_id = resolve_toggle_panel_id(self.app, panel_id);
 
         if let Some(ref id) = matched_id {
-            if let Some(&num) = self.app.plugin_panel_ids.get(id) {
+            if let Some(&num) = self.app.plugins.plugin_panel_ids.get(id) {
                 let panel_enum = crate::ui::dock::PanelId::Plugin(num);
                 let is_currently_open = self
                     .app
@@ -421,8 +443,8 @@ impl HostApi for HostSession<'_> {
                 }
 
                 if new_visible {
-                    if self.app.dock.location(panel_enum).is_none() {
-                        self.app.dock.dock(
+                    if self.app.dock_ui.dock.location(panel_enum).is_none() {
+                        self.app.dock_ui.dock.dock(
                             panel_enum,
                             crate::app::config::DockSide::Right,
                             usize::MAX,
@@ -615,7 +637,7 @@ impl HostApi for HostSession<'_> {
         // A modal dialog the plugin opened is updated in place; it is never
         // routed through `update_panel`, whose side-panel lookup by name
         // could reach another plugin's panel with the same title.
-        if let Some(state) = &mut self.app.plugin_dialog_state {
+        if let Some(state) = &mut self.app.plugins.plugin_dialog_state {
             if state.plugin_id.as_deref() == Some(plugin_id)
                 && (panel_id.is_empty() || state.def.title.eq_ignore_ascii_case(panel_id))
             {
@@ -699,5 +721,11 @@ impl HostApi for HostSession<'_> {
         tolerance: f64,
     ) -> Result<(), String> {
         self.validate_parametric_chain(chain, tolerance)
+    }
+    fn update_entities(&mut self, entities: Vec<EntityType>) -> Vec<bool> {
+        self.update_entities(entities)
+    }
+    fn remove_entities(&mut self, handles: Vec<Handle>) -> Vec<bool> {
+        self.remove_entities(handles)
     }
 }

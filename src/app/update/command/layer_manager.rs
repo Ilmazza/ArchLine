@@ -1,5 +1,7 @@
 use super::*;
 use super::super::util::*;
+use crate::ui::window::xref_manager::XrefMsg;
+use crate::ui::window::layers::LayerMsg;
 
 impl OpenCADStudio {
     pub(in crate::app) fn on_layer_toggle_vp_freeze(
@@ -20,36 +22,17 @@ impl OpenCADStudio {
             .map(|l| l.name.clone());
 
         if let (Some(vp_handle), Some(layer_name)) = (vp_handle, layer_name) {
-            // Get the layer handle from the document
-            if let Some(doc_layer) = self.tabs[i].scene.document.layers.get(&layer_name) {
-                let layer_handle = doc_layer.handle;
-                self.push_undo_snapshot(i, "VPLAYER");
-
-                // Toggle frozen_layers on the viewport entity
-                for e in self.tabs[i].scene.document.entities_mut() {
-                    if let document::EntityType::Viewport(vp) = e {
-                        if vp.common.handle == vp_handle {
-                            if vp.frozen_layers.contains(&layer_handle) {
-                                vp.frozen_layers.retain(|h| h != &layer_handle);
-                            } else {
-                                vp.frozen_layers.push(layer_handle);
-                            }
-                            break;
-                        }
-                    }
+            let document = &self.tabs[i].scene.session.document;
+            if let (Some(layer), Some(document::EntityType::Viewport(viewport))) = (
+                document.layers.get(&layer_name),
+                document.get_entity(vp_handle),
+            ) {
+                let layer = [layer.handle];
+                if viewport.frozen_layers.contains(&layer[0]) {
+                    self.update_viewport_layer_freeze(&[vp_handle], &[], &layer);
+                } else {
+                    self.update_viewport_layer_freeze(&[vp_handle], &layer, &[]);
                 }
-
-                // Re-sync layer panel with updated VP info
-                let vp_info = self.tabs[i].scene.viewport_list();
-                let doc_layers = self.tabs[i].scene.document.layers.clone();
-                self.tabs[i]
-                    .layers
-                    .sync_with_viewports(&doc_layers, vp_info);
-                self.sync_ribbon_layers();
-                // Per-viewport layer visibility changes the resident
-                // assembly, not any entity's tessellated geometry.
-                self.tabs[i].scene.bump_geometry_no_blocks();
-                self.tabs[i].dirty = true;
             }
         }
         Task::none()
@@ -69,12 +52,12 @@ impl OpenCADStudio {
             .layers
             .selected
             .and_then(|row| self.tabs[i].layers.layers.get(row))
-            .and_then(|row| self.tabs[i].scene.document.layers.get(&row.name))
+            .and_then(|row| self.tabs[i].scene.session.document.layers.get(&row.name))
             .cloned();
         let mut n = 1;
         let new_name = loop {
             let candidate = format!("Layer{}", n);
-            if !self.tabs[i].scene.document.layers.contains(&candidate) {
+            if !self.tabs[i].scene.session.document.layers.contains(&candidate) {
                 break candidate;
             }
             n += 1;
@@ -96,13 +79,13 @@ impl OpenCADStudio {
         // `allocate_handle` advances the seed so the layer gets a
         // unique handle; the non-advancing `next_handle` getter hands
         // out the same value twice and the later object overwrites it.
-        dl.handle = self.tabs[i].scene.document.allocate_handle();
+        dl.handle = self.tabs[i].scene.session.document.allocate_handle();
         // Viewports made later freeze it too.
         dl.flags.frozen_in_new_viewport = frozen_in_viewports;
         let layer_handle = dl.handle;
-        let _ = self.tabs[i].scene.document.layers.add(dl);
+        let _ = self.tabs[i].scene.session.document.layers.add(dl);
         if frozen_in_viewports {
-            for entity in self.tabs[i].scene.document.entities_mut() {
+            for entity in self.tabs[i].scene.session.document.entities_mut() {
                 if let document::EntityType::Viewport(vp) = entity {
                     if !vp.frozen_layers.contains(&layer_handle) {
                         vp.frozen_layers.push(layer_handle);
@@ -114,7 +97,7 @@ impl OpenCADStudio {
                 .invalidate_layer_visibility(&[new_name.clone()]);
         }
         self.tabs[i].dirty = true;
-        let doc_layers = self.tabs[i].scene.document.layers.clone();
+        let doc_layers = self.tabs[i].scene.session.document.layers.clone();
         let vp_info = self.tabs[i].scene.viewport_list();
         self.tabs[i]
             .layers
@@ -166,7 +149,7 @@ impl OpenCADStudio {
         // can't be deleted — drop them from the batch and note it.
         let current = self.tabs[i]
             .scene
-            .document
+            .session.document
             .header
             .current_layer_name
             .clone();
@@ -185,22 +168,22 @@ impl OpenCADStudio {
         // non-empty → warn first (deleting also removes those objects).
         let count = self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|e| names.contains(&e.common().layer))
             .count();
         if count == 0 {
             self.push_undo_snapshot(i, "LAYER DELETE");
             for name in &names {
-                self.tabs[i].scene.document.layers.remove(name);
+                self.tabs[i].scene.session.document.layers.remove(name);
             }
             self.tabs[i].dirty = true;
             self.sync_layer_panel(i);
         } else {
-            self.layer_delete_pending = Some((names, count));
+            self.layer_manager.layer_delete_pending = Some((names, count));
             self.active_modal = Some(crate::app::ModalKind::LayerDeleteWarning);
-            self.modal_offset = iced::Vector::ZERO;
-            self.modal_resize = iced::Vector::ZERO;
+            self.modal_frame.modal_offset = iced::Vector::ZERO;
+            self.modal_frame.modal_resize = iced::Vector::ZERO;
         }
         Task::none()
     }
@@ -211,13 +194,13 @@ impl OpenCADStudio {
         let i = self.active_tab;
         self.active_modal = None;
         self.reset_modal_geometry();
-        let Some((names, _)) = self.layer_delete_pending.take() else {
+        let Some((names, _)) = self.layer_manager.layer_delete_pending.take() else {
             return Task::none();
         };
         self.push_undo_snapshot(i, "LAYER DELETE");
         let handles: Vec<document::Handle> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|e| names.contains(&e.common().layer))
             .map(|e| e.common().handle)
@@ -225,7 +208,7 @@ impl OpenCADStudio {
         // Remove the layer records first so the lock guard in `erase_entities`
         // (which looks the layer up by name) can't block the objects.
         for name in &names {
-            self.tabs[i].scene.document.layers.remove(name);
+            self.tabs[i].scene.session.document.layers.remove(name);
         }
         self.tabs[i].scene.erase_entities(&handles);
         self.tabs[i].dirty = true;
@@ -279,7 +262,7 @@ impl OpenCADStudio {
 
     /// Rebuild the Layer-manager panel + ribbon after a layer-table change.
     pub(in crate::app) fn sync_layer_panel(&mut self, i: usize) {
-        let doc_layers = self.tabs[i].scene.document.layers.clone();
+        let doc_layers = self.tabs[i].scene.session.document.layers.clone();
         let vp_info = self.tabs[i].scene.viewport_list();
         self.tabs[i]
             .layers
@@ -308,13 +291,13 @@ impl OpenCADStudio {
                 // layer and the dropdown snaps back to it. See #93.
                 let handle = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .layers
                     .get(&name)
                     .map(|l| l.handle)
                     .unwrap_or(document::types::Handle::NULL);
-                self.tabs[i].scene.document.header.current_layer_name = name.clone();
-                self.tabs[i].scene.document.header.current_layer_handle = handle;
+                self.tabs[i].scene.session.document.header.current_layer_name = name.clone();
+                self.tabs[i].scene.session.document.header.current_layer_handle = handle;
                 self.tabs[i].active_layer = name.clone();
                 self.tabs[i].layers.current_layer = name.clone();
                 self.tabs[i].dirty = true;
@@ -347,7 +330,7 @@ impl OpenCADStudio {
             .any(|l| l.name == old_name);
         if !new_name.is_empty() && new_name != old_name && still_there {
             if let Some(problem) =
-                layer_rename_problem(&self.tabs[i].scene.document, &old_name, &new_name)
+                layer_rename_problem(&self.tabs[i].scene.session.document, &old_name, &new_name)
             {
                 self.command_line.push_error(&problem);
                 if refocus {
@@ -393,7 +376,7 @@ impl OpenCADStudio {
         match action {
             A::SetCurrent => self.on_layer_set_current(),
             A::New => self.on_layer_new(),
-            A::Rename => self.update(Message::LayerRenameStart(name)),
+            A::Rename => self.update(Message::Layer(LayerMsg::RenameStart(name))),
             A::Delete => self.on_layer_delete(),
             A::SelectObjects => {
                 let layers = self.tabs[i].layers.selected_names();
@@ -404,7 +387,7 @@ impl OpenCADStudio {
                 self.refresh_properties();
                 Task::none()
             }
-            A::NewGroup => self.update(Message::LayerGroupNew),
+            A::NewGroup => self.update(Message::Layer(LayerMsg::GroupNew)),
             // A ticked group: the selected layers are all in it, so the
             // item takes them out.
             A::AddToGroup(group) => {
@@ -419,7 +402,7 @@ impl OpenCADStudio {
                 self.set_layer_group(i, &group, &selected, !all_in);
                 Task::none()
             }
-            A::RemoveFromGroup => self.update(Message::LayerGroupRemove),
+            A::RemoveFromGroup => self.update(Message::Layer(LayerMsg::GroupRemove)),
             A::FilterObjects => {
                 let layers = self.tabs[i].layers.selected_names().join(",");
                 self.filter_open_for_layers(layers);
@@ -449,7 +432,7 @@ impl OpenCADStudio {
     /// detaches the selected references (one undo step), Esc gives the keys
     /// back. `None` leaves the key to the rest of the app.
     pub(in crate::app) fn xref_manager_key(&mut self, key: &str) -> Option<Task<Message>> {
-        if !self.xref_manager.keys_active
+        if !self.xref_ui.xref_manager.keys_active
             || !self.dock_panel_visible(crate::ui::dock::PanelId::ExternalReferences)
         {
             return None;
@@ -459,12 +442,12 @@ impl OpenCADStudio {
             return None;
         }
         match key {
-            "DELETE" if self.xref_manager.detach_gate().is_none() => Some(self.update(
-                Message::XrefManagerOp(crate::ui::window::xref_manager::XrefPaletteOp::Detach),
+            "DELETE" if self.xref_ui.xref_manager.detach_gate().is_none() => Some(self.update(
+                Message::Xref(XrefMsg::ManagerOp(crate::ui::window::xref_manager::XrefPaletteOp::Detach)),
             )),
             "DELETE" => Some(Task::none()),
             "ESCAPE" => {
-                self.xref_manager.keys_active = false;
+                self.xref_ui.xref_manager.keys_active = false;
                 Some(Task::none())
             }
             _ => None,
@@ -508,14 +491,14 @@ impl OpenCADStudio {
                     && matches!(panel.view, TreeNode::Group(_) | TreeNode::Filter(_)) =>
             {
                 let node = panel.view.clone();
-                Some(self.update(Message::LayerTreeAction(node, TreeAction::Delete)))
+                Some(self.update(Message::Layer(LayerMsg::TreeAction(node, TreeAction::Delete))))
             }
             "DELETE" => Some(self.on_layer_delete()),
             "F2" if panel.tree_focus
                 && matches!(panel.view, TreeNode::Group(_) | TreeNode::Filter(_)) =>
             {
                 let node = panel.view.clone();
-                Some(self.update(Message::LayerTreeAction(node, TreeAction::Rename)))
+                Some(self.update(Message::Layer(LayerMsg::TreeAction(node, TreeAction::Rename))))
             }
             "F2" => {
                 let name = panel
@@ -523,7 +506,7 @@ impl OpenCADStudio {
                     .and_then(|row| panel.layers.get(row))?
                     .name
                     .clone();
-                Some(self.update(Message::LayerRenameStart(name)))
+                Some(self.update(Message::Layer(LayerMsg::RenameStart(name))))
             }
             "ESCAPE" => {
                 let panel = &mut self.tabs[i].layers;
@@ -594,7 +577,7 @@ impl OpenCADStudio {
         let typed = typed.trim().to_string();
         let unchanged = self.tabs[i]
             .scene
-            .document
+            .session.document
             .layers
             .get(&name)
             .is_none_or(|layer| layer.description == typed);
@@ -602,7 +585,7 @@ impl OpenCADStudio {
             return Task::none();
         }
         let undo = self.begin_layer_undo(i, "LAYER DESCRIPTION", std::slice::from_ref(&name));
-        if let Some(layer) = self.tabs[i].scene.document.layers.get_mut(&name) {
+        if let Some(layer) = self.tabs[i].scene.session.document.layers.get_mut(&name) {
             layer.description = typed.clone();
         }
         if let Some(row) = self.tabs[i]
@@ -641,18 +624,18 @@ impl OpenCADStudio {
         self.refresh_layer_highlight(i);
         let scene = &self.tabs[i].scene;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for layer in scene.document.layers.iter() {
+        for layer in scene.session.document.layers.iter() {
             layer.name.hash(&mut hasher);
         }
-        let key = (scene.geometry_epoch, hasher.finish());
+        let key = (scene.epochs.geometry_epoch, hasher.finish());
         if self.tabs[i].layers.counts_key == Some(key) {
             return;
         }
         let mut counts: std::collections::HashMap<String, (usize, usize)> = Default::default();
-        for record in scene.document.block_records.iter() {
+        for record in scene.session.document.block_records.iter() {
             let in_block = !record.is_layout();
             for handle in &record.entity_handles {
-                if let Some(entity) = scene.document.get_entity(*handle) {
+                if let Some(entity) = scene.session.document.get_entity(*handle) {
                     let entry = counts
                         .entry(entity.common().layer.to_lowercase())
                         .or_default();
@@ -676,7 +659,7 @@ impl OpenCADStudio {
         // starts from the search text (Advanced…).
         let blank = name.as_deref() == Some("");
         let (name, filter) = match name.and_then(|name| {
-            self.layer_filters
+            self.layer_manager.layer_filters
                 .iter()
                 .find(|f| f.name.eq_ignore_ascii_case(&name))
                 .map(|f| (f.name.clone(), f.to_filter()))
@@ -736,11 +719,11 @@ impl OpenCADStudio {
         };
         let mut name = search.clone();
         let mut n = 2;
-        while crate::app::layer_filters::find_filter_mut(&mut self.layer_filters, &name).is_some() {
+        while crate::app::layer_filters::find_filter_mut(&mut self.layer_manager.layer_filters, &name).is_some() {
             name = format!("{search} ({n})");
             n += 1;
         }
-        self.layer_filters
+        self.layer_manager.layer_filters
             .push(crate::app::layer_filters::LayerFilter {
                 name: name.clone(),
                 conditions: Some(Filter {
@@ -788,13 +771,13 @@ impl OpenCADStudio {
             TreeNode::Filter(old) if !new.is_empty() && new != old => {
                 self.load_layer_filters(i);
                 let taken = !new.eq_ignore_ascii_case(&old)
-                    && crate::app::layer_filters::find_filter_mut(&mut self.layer_filters, &new)
+                    && crate::app::layer_filters::find_filter_mut(&mut self.layer_manager.layer_filters, &new)
                         .is_some();
                 if taken {
                     self.command_line
                         .push_error(&crate::tf!("A filter named \"{}\" already exists.", new));
                 } else if let Some(filter) =
-                    crate::app::layer_filters::find_filter_mut(&mut self.layer_filters, &old)
+                    crate::app::layer_filters::find_filter_mut(&mut self.layer_manager.layer_filters, &old)
                 {
                     filter.name = new.clone();
                     self.persist_layer_filters(i, "LAYERFILTER RENAME");
@@ -825,7 +808,7 @@ impl OpenCADStudio {
             }
             (TreeNode::Filter(name), A::Delete) => {
                 self.load_layer_filters(i);
-                crate::app::layer_filters::remove_filter(&mut self.layer_filters, name);
+                crate::app::layer_filters::remove_filter(&mut self.layer_manager.layer_filters, name);
                 self.persist_layer_filters(i, "LAYERFILTER DELETE");
                 if self.tabs[i].layers.view == node {
                     self.tabs[i].layers.view = TreeNode::All;
@@ -857,7 +840,7 @@ impl OpenCADStudio {
             (TreeNode::Unused, A::Purge) => {
                 let unused = self.tabs[i].layers.node_layers(&TreeNode::Unused);
                 self.open_purge_dialog();
-                if let Some(state) = self.purge_dialog.as_mut() {
+                if let Some(state) = self.dialogs.purge_dialog.as_mut() {
                     for (name, ticked) in &mut state.items[0] {
                         *ticked = unused.iter().any(|u| u.eq_ignore_ascii_case(name));
                     }
@@ -870,7 +853,7 @@ impl OpenCADStudio {
         let mut names = self.tabs[i].layers.node_layers(&node);
         let current = self.tabs[i]
             .scene
-            .document
+            .session.document
             .header
             .current_layer_name
             .clone();
@@ -896,15 +879,15 @@ impl OpenCADStudio {
     /// changed.
     pub(in crate::app) fn refresh_layer_highlight(&mut self, i: usize) {
         if self.tabs[i].layers.eye_layers.is_empty()
-            || self.filter_dialog.is_some()
-            || self.qselect.is_some()
+            || self.dialogs.filter_dialog.is_some()
+            || self.dialogs.qselect.is_some()
         {
             // The dialog owns the highlight now; recompute once it closes.
             self.tabs[i].layers.highlight_key = None;
             return;
         }
         let names = self.tabs[i].layers.eye_layers.clone();
-        let key = (self.tabs[i].scene.geometry_epoch, names.clone());
+        let key = (self.tabs[i].scene.epochs.geometry_epoch, names.clone());
         if self.tabs[i].layers.highlight_key.as_ref() == Some(&key) {
             return;
         }
@@ -921,20 +904,20 @@ impl OpenCADStudio {
         // selected objects' layers, the layer table, the filters the drawing
         // keeps and the ribbon setting; folding them into one key keeps an idle
         // message from reloading the filters or walking the layers.
-        let key = layer_tree_key(&self.tabs[i].scene, self.ribbon_layers_follow_filter);
+        let key = layer_tree_key(&self.tabs[i].scene, self.prefs.ribbon_layers_follow_filter);
         if self.tabs[i].layers.tree_key == Some(key) {
             return;
         }
         #[cfg(test)]
         TREE_EXPENSIVE_RUNS.with(|runs| runs.set(runs.get() + 1));
         self.load_layer_filters(i);
-        self.tabs[i].layers.ribbon_follows = self.ribbon_layers_follow_filter;
+        self.tabs[i].layers.ribbon_follows = self.prefs.ribbon_layers_follow_filter;
         self.tabs[i].layers.tree_key = Some(key);
         let scene = &self.tabs[i].scene;
         let mut selected: Vec<String> = scene
-            .selected
+            .session.selection_set.selected
             .iter()
-            .filter_map(|h| scene.document.get_entity(*h))
+            .filter_map(|h| scene.session.document.get_entity(*h))
             .map(|e| e.common().layer.to_lowercase())
             .collect();
         selected.sort();
@@ -970,10 +953,10 @@ impl OpenCADStudio {
         let mut filters: Vec<(String, Vec<String>)> = Vec::new();
         let mut depths = Vec::new();
         walk(
-            &self.layer_filters,
+            &self.layer_manager.layer_filters,
             &mut Vec::new(),
             0,
-            &scene.document,
+            &scene.session.document,
             &mut filters,
             &mut depths,
         );
@@ -1028,7 +1011,7 @@ impl OpenCADStudio {
         }
         let undo = self.begin_layer_undo(i, "LAYER TRANSPARENCY", &targets);
         for target in &targets {
-            if let Some(layer) = self.tabs[i].scene.document.layers.get_mut(target) {
+            if let Some(layer) = self.tabs[i].scene.session.document.layers.get_mut(target) {
                 layer.transparency =
                     document::types::Transparency::from_percent(value as f64 / 100.0);
             }

@@ -581,7 +581,7 @@ impl crate::app::OpenCADStudio {
             return;
         };
         let raw = ed.content.text();
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         let style = ObjectStyle::of(doc, &name);
         let result = if leading_controls(&raw, 'W').is_empty() {
             Ok(raw.clone())
@@ -663,7 +663,7 @@ mod tests {
         app.tabs
             .push(crate::app::tab_document::DocumentTab::new_drawing(1));
         app.active_tab = 1;
-        let doc = &mut app.tabs[1].scene.document;
+        let doc = &mut app.tabs[1].scene.session.document;
         let mut wide = document::tables::TextStyle::new("Wide");
         wide.handle = doc.allocate_handle();
         wide.width_factor = 2.;
@@ -861,7 +861,7 @@ mod tests {
     #[test]
     fn a_whole_text_colour_without_an_object_colour_is_a_leading_control() {
         let mut app = app(r"a{\C1;b}\Pc");
-        app.command_mtext_input = true;
+        app.command_line_ui.command_mtext_input = true;
         app.mtext_apply_color(document::types::Color::Index(3));
         assert_eq!(raw(&app), r"\C3;a{\C1;b}\Pc");
         assert_eq!(ed(&app).color_aci, 3);

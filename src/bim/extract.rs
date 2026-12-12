@@ -91,24 +91,9 @@ const ACI_ROOMS: i16 = 7;
 /// `abaco_table::ensure_layer` per `AL-ABACO`).
 const ACI_ABACO: i16 = 7;
 
-/// Gli elaborati in pianta che si estraggono.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Elaborato {
-    StatoDiFatto,
-    DemolizioniCostruzioni,
-    StatoDiProgetto,
-}
-
-impl Elaborato {
-    /// La parte del nome del file dopo il nome del disegno.
-    pub fn suffix(self) -> &'static str {
-        match self {
-            Self::StatoDiFatto => "stato-di-fatto",
-            Self::DemolizioniCostruzioni => "demolizioni-costruzioni",
-            Self::StatoDiProgetto => "stato-di-progetto",
-        }
-    }
-}
+/// Gli elaborati in pianta che si estraggono: il tipo sta con la finestra
+/// di `AL_ESTRAI` nel crate dell'interfaccia, che non vede questo modulo.
+pub use crate::ui::window::bim_extract::Elaborato;
 
 /// Cosa estrarre e con quali impostazioni.
 pub struct ExtractOptions {

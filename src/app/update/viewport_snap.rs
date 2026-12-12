@@ -10,6 +10,9 @@ use document::types::Handle;
 use crate::app::OpenCADStudio;
 use crate::scene::viewport_ref::{AcceptedSnap, ViewportFrame};
 use crate::snap::{SnapResult, SnapType};
+use crate::ui::window::shortcuts::ShortcutMsg;
+use crate::ui::messages::SnapMsg;
+use crate::ui::command_line::CommandLineMsg;
 
 /// Bound on the retained accepted-snap history. A command's point steps are a
 /// handful at most; the cap only stops a long polyline from growing forever.
@@ -56,7 +59,7 @@ impl OpenCADStudio {
     /// Snaps accepted by the active command's point steps, oldest first, in
     /// step order.
     pub(crate) fn accepted_snaps(&self) -> &[AcceptedSnap] {
-        &self.accepted_snaps
+        &self.point_input.accepted_snaps
     }
 
     /// Infer direct sources only when the measurement uses the active space.
@@ -84,7 +87,7 @@ impl OpenCADStudio {
 
     /// Forget the accepted snaps of a finished / abandoned command.
     pub(crate) fn clear_accepted_snaps(&mut self) {
-        self.accepted_snaps.clear();
+        self.point_input.accepted_snaps.clear();
     }
 
     /// A hot grip is waiting for its placement point. Grip editing is not a
@@ -113,11 +116,11 @@ impl OpenCADStudio {
             (!c.input_kind().wants_text()
                 || c.point_step_accepts_keywords()
                 || matches!(
-                    c.dyn_field(),
+                    c.dynamic_input().map_or(crate::command::DynField::Point, |c| c.dyn_field()),
                     crate::command::DynField::Distance | crate::command::DynField::Angle
                 ))
                 && !c.needs_entity_pick()
-                && !c.is_selection_gathering()
+                && !c.selection_gathering().is_some_and(|cap| cap.is_selection_gathering())
         })
     }
 
@@ -165,7 +168,7 @@ impl OpenCADStudio {
         let Some(mode) = mode else {
             return Some(Ok(None));
         };
-        let from = self.last_point;
+        let from = self.point_input.last_point;
         if let Some(hit) = self.snap_query(i, wcs, from, None) {
             return Some(Ok(Some(hit)));
         }
@@ -181,7 +184,7 @@ impl OpenCADStudio {
         if let Some(owner) = owner {
             let wires: Vec<_> = self.tabs[i]
                 .scene
-                .hit_test_wires()
+                .whole_hit_test_wires()
                 .iter()
                 .filter(|wire| {
                     crate::scene::Scene::handle_from_wire_name(&wire.name) == Some(owner)
@@ -227,9 +230,9 @@ impl OpenCADStudio {
         &mut self,
         s: &str,
     ) -> Option<iced::Task<crate::app::Message>> {
-        if !self.shift_down
-            || self.ctrl_down
-            || self.alt_down
+        if !self.keys.shift_down
+            || self.keys.ctrl_down
+            || self.keys.alt_down
             || !self.command_line.input.is_empty()
         {
             return None;
@@ -240,7 +243,7 @@ impl OpenCADStudio {
             || self.tabs[self.active_tab]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|c| c.wants_text_input())
+                .is_some_and(|c| c.input_kind().wants_text())
         {
             return None;
         }
@@ -252,7 +255,7 @@ impl OpenCADStudio {
             .active_cmd
             .as_ref()
             .is_some_and(|c| {
-                !c.needs_entity_pick() && !c.is_selection_gathering() && !c.wants_text_input()
+                !c.needs_entity_pick() && !c.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()) && !c.input_kind().wants_text()
             });
         if at_point {
             if let Some(key) = override_key(ch) {
@@ -261,13 +264,13 @@ impl OpenCADStudio {
             }
         }
         let shortcut = format!("SHIFT+{}", ch.to_uppercase());
-        self.shortcut_bindings
+        self.shortcut_editor.shortcut_bindings
             .contains_key(&shortcut)
-            .then(|| self.update(crate::app::Message::ShortcutPressed(shortcut)))
+            .then(|| self.update(crate::app::Message::Shortcut(ShortcutMsg::Pressed(shortcut))))
     }
 
     fn hold_override(&mut self, ch: char, key: OverrideKey) {
-        let held = self.held_override.map(|(c, _)| c);
+        let held = self.keys.held_override.map(|(c, _)| c);
         if held.is_some_and(|c| !c.eq_ignore_ascii_case(&ch)) {
             self.release_held_override();
         }
@@ -276,28 +279,28 @@ impl OpenCADStudio {
             // held one lasts until the key goes up.
             OverrideKey::Snap(Some(t)) => self.snapper.set_override(t),
             OverrideKey::Snap(None) => self.snapper.set_override_none(),
-            OverrideKey::Toggle(_) if self.held_override.is_some() => return,
+            OverrideKey::Toggle(_) if self.keys.held_override.is_some() => return,
             OverrideKey::Toggle(kind) => self.flip_held(kind),
         }
         let kind = match key {
             OverrideKey::Snap(_) => HeldOverride::Snap,
             OverrideKey::Toggle(kind) => kind,
         };
-        self.held_override = Some((ch, kind));
+        self.keys.held_override = Some((ch, kind));
     }
 
     fn flip_held(&mut self, kind: HeldOverride) {
         match kind {
             HeldOverride::Snap => self.snapper.clear_override(),
             HeldOverride::Osnap => self.snapper.toggle_global(),
-            HeldOverride::Polar => self.polar_mode = !self.polar_mode,
+            HeldOverride::Polar => self.prefs.polar = !self.prefs.polar,
             HeldOverride::Otrack => self.snapper.otrack_enabled = !self.snapper.otrack_enabled,
         }
     }
 
     /// The held override's key (or Shift) went up: undo what it changed.
     pub(in crate::app) fn release_held_override(&mut self) {
-        if let Some((_, kind)) = self.held_override.take() {
+        if let Some((_, kind)) = self.keys.held_override.take() {
             self.flip_held(kind);
         }
     }
@@ -311,7 +314,7 @@ impl OpenCADStudio {
     ) -> Option<iced::Task<crate::app::Message>> {
         use crate::app::Message;
         let typed = match msg {
-            Message::CommandAppendChar(s) => s.chars().next(),
+            Message::CommandLine(CommandLineMsg::AppendChar(s)) => s.chars().next(),
             // The focused field delivers its whole buffer; take the new char.
             Message::CommandInput(buf) => buf
                 .strip_prefix(self.command_line.input.as_str())
@@ -319,7 +322,7 @@ impl OpenCADStudio {
             _ => None,
         };
         if typed.is_some_and(|ch| ch.eq_ignore_ascii_case(&'F')) {
-            return Some(self.update(Message::SnapOverrideFrom));
+            return Some(self.update(Message::Snap(SnapMsg::OverrideFrom)));
         }
         if let Some(t) = typed.and_then(crate::snap::override_menu_snap) {
             self.apply_snap_override(crate::snap::SnapOverrideKind::Mode(t));
@@ -332,7 +335,7 @@ impl OpenCADStudio {
     pub(crate) fn apply_snap_override(&mut self, kind: crate::snap::SnapOverrideKind) {
         match kind {
             crate::snap::SnapOverrideKind::Mode(t) => {
-                self.snap_override_popup = None;
+                self.snap_ui.snap_override_popup = None;
                 self.snapper.set_override(t);
                 let label = crate::snap::ALL_SNAP_MODES
                     .iter()
@@ -344,7 +347,7 @@ impl OpenCADStudio {
                     .push_info(crate::tf!("Snap override: {label} (next pick only).").as_ref());
             }
             crate::snap::SnapOverrideKind::None => {
-                self.snap_override_popup = None;
+                self.snap_ui.snap_override_popup = None;
                 self.snapper.set_override_none();
                 self.command_line
                     .push_info(crate::t!("Snap override: None (next pick only).").as_ref());
@@ -375,12 +378,12 @@ impl OpenCADStudio {
         if self.tabs[tab]
             .active_cmd
             .as_ref()
-            .is_some_and(|cmd| cmd.measures_through_viewports())
+            .is_some_and(|cmd| cmd.dimension_input().is_some_and(|c| c.measures_through_viewports()))
         {
             if self.tabs[tab]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|cmd| cmd.dimension_placement_pending())
+                .is_some_and(|cmd| cmd.dimension_input().is_some_and(|c| c.dimension_placement_pending()))
             {
                 return true;
             }
@@ -404,7 +407,7 @@ impl OpenCADStudio {
             if !matches!(
                 self.tabs[tab]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(source.source.handle),
                 Some(document::EntityType::Insert(_))
             ) {
@@ -413,7 +416,7 @@ impl OpenCADStudio {
             if source.snap_type == SnapType::Insertion {
                 let Some(document::EntityType::Insert(insert)) = self.tabs[tab]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(source.source.handle)
                 else {
                     return false;
@@ -465,10 +468,10 @@ impl OpenCADStudio {
 
     /// Retain a bounded history for point and object picks.
     pub(crate) fn push_accepted_snap(&mut self, accepted: AcceptedSnap) {
-        if self.accepted_snaps.len() >= MAX_ACCEPTED_SNAPS {
-            self.accepted_snaps.remove(0);
+        if self.point_input.accepted_snaps.len() >= MAX_ACCEPTED_SNAPS {
+            self.point_input.accepted_snaps.remove(0);
         }
-        self.accepted_snaps.push(accepted);
+        self.point_input.accepted_snaps.push(accepted);
     }
 
     /// Tab at a point prompt: show the next object snap under the cursor,
@@ -545,9 +548,9 @@ impl OpenCADStudio {
     }
 
     /// Snap again at `pointer` (canvas pixels) with the full pass: the
-    /// throttled pass leaves out intersections.
+    /// throttled pass can defer some modes and dense intersections.
     fn resnap_at(&mut self, pointer: Point) -> iced::Task<crate::app::Message> {
-        self.snap_dwell = None;
+        self.snap_ui.snap_dwell = None;
         self.on_viewport_move(pointer)
     }
 
@@ -565,7 +568,7 @@ impl OpenCADStudio {
         }
         {
             let scene = &self.tabs[i].scene;
-            if scene.current_layout == "Model" || scene.active_viewport.is_some() {
+            if scene.session.current_layout == "Model" || scene.session.active_viewport.is_some() {
                 return None;
             }
         }
@@ -672,7 +675,7 @@ fn project_hit_to_paper(
         extension_base2: hit.extension_base2.map(to_canvas),
         extension_origin: hit.extension_origin.map(|p| frame.model_to_paper(p)),
         extension_dir: hit.extension_dir.map(|d| {
-            let mapped = frame.model_to_paper_dir(d.truncate());
+            let mapped = frame.model_to_paper_dir(d);
             glam::DVec3::new(mapped.x, mapped.y, d.z)
         }),
         viewport: Some(viewport),

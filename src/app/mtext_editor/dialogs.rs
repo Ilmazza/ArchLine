@@ -9,6 +9,8 @@ use crate::ui::window::mtext_dialogs::{
 };
 use document::entities::mtext_format::{MTextLineSpacing, MTextParagraphAlignment, TabStop};
 use iced::Task;
+use crate::ui::messages::MTextMsg;
+use crate::ui::messages::ColorWindowMsg;
 
 fn number(value: f64) -> String {
     raw_span::number(value)
@@ -33,7 +35,7 @@ impl OpenCADStudio {
             "CHARSET" | "DICTIONARIES" | "SPELLSETTINGS" | "HIGHLIGHT" | "STACKPROPS" | "AUTOSTACK"
         ) {
             if let Some(dialog) = self.mtext_tool_dialog(which) {
-                self.mtext_dialog = Some(dialog);
+                self.mtext_ui.mtext_dialog = Some(dialog);
                 self.active_modal = Some(ModalKind::MTextDialog);
             }
             return;
@@ -136,7 +138,7 @@ impl OpenCADStudio {
             }
             _ => {
                 let [match_case, whole_words, wildcards, diacritics, half_full] = self
-                    .mtext_find_prefs
+                    .mtext_ui.mtext_find_prefs
                     .unwrap_or([false, false, false, true, false]);
                 MTextDialog::Find(FindDraft {
                     find: ed.find_text.clone(),
@@ -150,13 +152,13 @@ impl OpenCADStudio {
                 })
             }
         };
-        self.mtext_dialog = Some(dialog);
+        self.mtext_ui.mtext_dialog = Some(dialog);
         self.active_modal = Some(ModalKind::MTextDialog);
     }
 
     pub(in crate::app) fn on_mtext_dialog(&mut self, message: MTextDialogMsg) -> Task<Message> {
         use MTextDialogMsg as M;
-        let Some(dialog) = self.mtext_dialog.as_mut() else {
+        let Some(dialog) = self.mtext_ui.mtext_dialog.as_mut() else {
             return Task::none();
         };
         match (dialog, message) {
@@ -225,10 +227,10 @@ impl OpenCADStudio {
                 M::MaskColor(color) => d.color = color,
                 M::MaskMoreColor => {
                     let color = d.color;
-                    return self.update(Message::OpenColorWindow(
+                    return self.update(Message::ColorWindow(ColorWindowMsg::OpenColorWindow(
                         crate::app::ColorPickTarget::MTextMask,
                         color,
-                    ));
+                    )));
                 }
                 _ => {}
             },
@@ -260,8 +262,8 @@ impl OpenCADStudio {
             },
             (_, message) => return self.on_mtext_tool_dialog(message),
         }
-        if let Some(MTextDialog::Find(d)) = self.mtext_dialog.as_ref() {
-            self.mtext_find_prefs = Some([
+        if let Some(MTextDialog::Find(d)) = self.mtext_ui.mtext_dialog.as_ref() {
+            self.mtext_ui.mtext_find_prefs = Some([
                 d.match_case,
                 d.whole_words,
                 d.wildcards,
@@ -274,7 +276,7 @@ impl OpenCADStudio {
 
     /// OK: write the window's draft into the text and close the window.
     fn apply_mtext_dialog(&mut self) -> Task<Message> {
-        let Some(dialog) = self.mtext_dialog.take() else {
+        let Some(dialog) = self.mtext_ui.mtext_dialog.take() else {
             return Task::none();
         };
         self.close_active_modal();
@@ -343,12 +345,12 @@ impl OpenCADStudio {
                     ColumnKind::DynamicManual => "Dynamic manual",
                     ColumnKind::None => "No columns",
                 };
-                let _ = self.update(Message::MTextColumnMode(mode.to_string()));
+                let _ = self.update(Message::MText(MTextMsg::ColumnMode(mode.to_string())));
                 if d.kind != ColumnKind::None {
-                    let _ = self.update(Message::MTextColumnCount(d.number));
-                    let _ = self.update(Message::MTextColumnHeight(d.height));
-                    let _ = self.update(Message::MTextColumnWidth(d.width));
-                    let _ = self.update(Message::MTextColumnGutter(d.gutter));
+                    let _ = self.update(Message::MText(MTextMsg::ColumnCount(d.number)));
+                    let _ = self.update(Message::MText(MTextMsg::ColumnHeight(d.height)));
+                    let _ = self.update(Message::MText(MTextMsg::ColumnWidth(d.width)));
+                    let _ = self.update(Message::MText(MTextMsg::ColumnGutter(d.gutter)));
                 }
             }
             MTextDialog::Mask(d) => {
@@ -419,7 +421,7 @@ impl OpenCADStudio {
         let notice = found
             .is_none()
             .then(|| crate::tr!("find", "finished-text"));
-        if let Some(MTextDialog::Find(draft)) = self.mtext_dialog.as_mut() {
+        if let Some(MTextDialog::Find(draft)) = self.mtext_ui.mtext_dialog.as_mut() {
             draft.notice = notice;
         }
     }
@@ -434,7 +436,7 @@ impl OpenCADStudio {
         if count > 0 {
             self.raw_replace_ranges(&matches, &d.replace);
         }
-        if let Some(MTextDialog::Find(draft)) = self.mtext_dialog.as_mut() {
+        if let Some(MTextDialog::Find(draft)) = self.mtext_ui.mtext_dialog.as_mut() {
             draft.notice = Some(match count {
                 0 => crate::tr!("find", "finished-text"),
                 1 => crate::tr!("find", "replaced-one"),

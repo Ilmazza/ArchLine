@@ -5,6 +5,10 @@
 use crate::app::{Message, OpenCADStudio};
 use iced::Task;
 
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["MODEMACRO"]));
+
 const NAME: &str = "MODEMACRO";
 
 /// The value of DIESEL string `expr` in `document`; `$?` where it cannot be
@@ -30,14 +34,14 @@ impl OpenCADStudio {
         }
         let value = value.trim();
         if value.is_empty() {
-            let current = format!("\"{}\"", self.modemacro);
+            let current = format!("\"{}\"", self.status_ui.modemacro);
             self.command_line.push_output(
                 crate::tf!("Enter new value for {name} <{current}>:", name = NAME).as_ref(),
             );
-            self.pending_setvar = Some(NAME.to_string());
+            self.pending.pending_setvar = Some(NAME.to_string());
             return Some(Task::none());
         }
-        self.modemacro = if value == "." {
+        self.status_ui.modemacro = if value == "." {
             String::new()
         } else {
             value.to_string()
@@ -45,3 +49,8 @@ impl OpenCADStudio {
         Some(Task::none())
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 60,
+    dispatch: |app, cmd, _i| app.dispatch_modemacro_var(cmd),
+});

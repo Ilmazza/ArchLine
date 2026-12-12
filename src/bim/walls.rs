@@ -960,7 +960,7 @@ mod tests {
     }
 
     fn area_at(entities: Vec<EntityType>, insunits: i16, p: [f64; 2]) -> f64 {
-        area_in(&scene_with(entities, insunits).document, p)
+        area_in(&scene_with(entities, insunits).session.document, p)
     }
 
     fn on(layer: &str, mut entity: EntityType) -> EntityType {
@@ -1002,26 +1002,27 @@ mod tests {
             let mut e = case_a(form, M);
             e.push(pilastro(M));
             assert_m2(area_at(e.clone(), 6, [2.0, 2.5]), 11.91, form);
-            let (region, _) = measure(&scene_with(e.clone(), 6).document, [2.0, 2.5]);
+            let (region, _) = measure(&scene_with(e.clone(), 6).session.document, [2.0, 2.5]);
             assert_eq!(region.holes.len(), 1, "il pilastro è l'unica isola");
 
             // Stesso disegno con il layer PILASTRI spento: 12,00.
             let mut off = scene_with(e.clone(), 6);
-            off.document
+            off.session.document
                 .layers
                 .get_mut(LAYER_PILASTRI)
                 .unwrap()
                 .turn_off();
-            assert_m2(area_in(&off.document, [2.0, 2.5]), 12.00, form);
+            assert_m2(area_in(&off.session.document, [2.0, 2.5]), 12.00, form);
             // Congelato: lo stesso.
             let mut frozen = scene_with(e, 6);
             frozen
+                .session
                 .document
                 .layers
                 .get_mut(LAYER_PILASTRI)
                 .unwrap()
                 .freeze();
-            assert_m2(area_in(&frozen.document, [2.0, 2.5]), 12.00, form);
+            assert_m2(area_in(&frozen.session.document, [2.0, 2.5]), 12.00, form);
         }
     }
 
@@ -1034,9 +1035,9 @@ mod tests {
             let scene = scene_with(e, 6);
             // Il punto sta anche dentro la polilinea su AL-LOCALI (6,00 m²): se
             // contasse come muro, il locale sarebbe quello.
-            assert_m2(area_in(&scene.document, [2.0, 1.5]), 12.00, form);
-            assert_m2(area_in(&scene.document, [6.0, 1.5]), 11.70, form);
-            let walls = wall_set(&scene.document, M.tolerance());
+            assert_m2(area_in(&scene.session.document, [2.0, 1.5]), 12.00, form);
+            assert_m2(area_in(&scene.session.document, [6.0, 1.5]), 11.70, form);
+            let walls = wall_set(&scene.session.document, M.tolerance());
             assert_eq!(walls.entities.len(), walls_only, "{form:?}");
             assert_eq!(walls.sources.len(), walls_only, "{form:?}");
             assert_eq!(walls.off_plane, 0, "{form:?}");
@@ -1062,23 +1063,23 @@ mod tests {
                 set.entities.iter().map(|(handle, _)| *handle).collect()
             };
             let tol = M.tolerance();
-            let survey = handles(&wall_set(&scene.document, tol));
+            let survey = handles(&wall_set(&scene.session.document, tol));
             assert_eq!(
-                handles(&wall_set_without_rooms(&scene.document, tol)),
+                handles(&wall_set_without_rooms(&scene.session.document, tol)),
                 survey,
                 "{form:?}: su AL-LOCALI"
             );
             for handle in [outline, text] {
-                move_to_layer(&mut scene.document, handle, "LOCALI");
+                move_to_layer(&mut scene.session.document, handle, "LOCALI");
             }
             assert_eq!(
-                room_part_handles(&scene.document),
+                room_part_handles(&scene.session.document),
                 [outline, text].into_iter().collect::<FxHashSet<Handle>>(),
                 "{form:?}"
             );
-            let by_layer = wall_set(&scene.document, tol);
+            let by_layer = wall_set(&scene.session.document, tol);
             assert!(handles(&by_layer).contains(&outline), "{form:?}");
-            let set = wall_set_without_rooms(&scene.document, tol);
+            let set = wall_set_without_rooms(&scene.session.document, tol);
             assert_eq!(handles(&set), survey, "{form:?}: spostati");
             assert_eq!(set.sources.len(), survey.len(), "{form:?}");
             assert!(!set.sources.contains_key(&outline), "{form:?}");
@@ -1187,11 +1188,11 @@ mod tests {
         let mut e = case_a(Form::Continua, M);
         e.push(on(LAYER_MURI, line([0.0, 1.0, 1.0], [4.0, 1.0, 1.0])));
         let scene = scene_with(e.clone(), 6);
-        let walls = wall_set(&scene.document, M.tolerance());
+        let walls = wall_set(&scene.session.document, M.tolerance());
         assert_eq!(walls.off_plane, 1);
         assert_eq!(walls.entities.len(), 13, "resta tra le entità muro");
         assert_eq!(walls.sources.len(), 12, "ma non dà geometria");
-        assert_m2(area_in(&scene.document, [2.0, 1.5]), 12.00, "");
+        assert_m2(area_in(&scene.session.document, [2.0, 1.5]), 12.00, "");
 
         // Una linea inclinata e una polilinea con quota: anche loro contate.
         e.push(on(LAYER_MURI, line([0.0, 2.0, 0.0], [4.0, 2.0, 0.5])));
@@ -1200,8 +1201,8 @@ mod tests {
         raised.elevation = 0.5;
         e.push(on(LAYER_MURI, EntityType::LwPolyline(raised)));
         let scene = scene_with(e, 6);
-        assert_eq!(wall_set(&scene.document, M.tolerance()).off_plane, 3);
-        assert_m2(area_in(&scene.document, [2.0, 1.5]), 12.00, "");
+        assert_eq!(wall_set(&scene.session.document, M.tolerance()).off_plane, 3);
+        assert_m2(area_in(&scene.session.document, [2.0, 1.5]), 12.00, "");
     }
 
     #[test]
@@ -1227,9 +1228,9 @@ mod tests {
     fn locked_wall_layer_still_bounds() {
         for form in [Form::Continua, Form::ChiusaPerMuro] {
             let mut scene = scene_with(case_a(form, M), 6);
-            scene.document.layers.get_mut(LAYER_MURI).unwrap().lock();
-            assert_m2(area_in(&scene.document, [2.0, 1.5]), 12.00, form);
-            assert_m2(area_in(&scene.document, [6.0, 1.5]), 11.70, form);
+            scene.session.document.layers.get_mut(LAYER_MURI).unwrap().lock();
+            assert_m2(area_in(&scene.session.document, [2.0, 1.5]), 12.00, form);
+            assert_m2(area_in(&scene.session.document, [6.0, 1.5]), 11.70, form);
         }
     }
 
@@ -1300,7 +1301,7 @@ mod tests {
         let mut e = case_a(Form::Continua, M);
         e.push(pilastro(M));
         let scene = scene_with(e, 6);
-        let walls = wall_set(&scene.document, tol);
+        let walls = wall_set(&scene.session.document, tol);
         let faces = faces(&walls.sources, tol);
         let regions = face_regions(&faces, tol);
         for p in [[2.0, 2.5], [6.0, 1.5], [1.1, 1.1], [-0.15, 1.5]] {
@@ -1368,7 +1369,7 @@ mod tests {
         ] {
             let scene = scene_with(entities, 6);
             let tol = M.tolerance();
-            let walls = wall_set(&scene.document, tol);
+            let walls = wall_set(&scene.session.document, tol);
             assert_eq!(walls.off_plane, 0, "{name}");
             let faces = faces(&walls.sources, tol);
             let region = region_at(&faces, [0.0, 0.5], tol).expect(name);
@@ -1411,7 +1412,7 @@ mod tests {
         let half_disc = std::f64::consts::FRAC_PI_2;
         let tol = M.tolerance();
         let scene = scene_with(vec![d_shape([0.0, 0.0], 1.0)], 6);
-        let walls = wall_set(&scene.document, tol);
+        let walls = wall_set(&scene.session.document, tol);
         let region = region_at(&faces(&walls.sources, tol), [0.0, 0.5], tol).unwrap();
         let (area, exact) = net_area(&region, &walls.sources, tol);
         assert!(!exact);
@@ -1429,7 +1430,7 @@ mod tests {
             .collect();
         entities.push(d_shape([0.0, 0.0], 1.0));
         let scene = scene_with(entities, 6);
-        let walls = wall_set(&scene.document, tol);
+        let walls = wall_set(&scene.session.document, tol);
         let region = region_at(&faces(&walls.sources, tol), [2.0, 2.0], tol).unwrap();
         assert_eq!(region.holes.len(), 1);
         let (area, exact) = net_area(&region, &walls.sources, tol);
@@ -1619,7 +1620,7 @@ mod tests {
     fn sources_for(entities: Vec<EntityType>) -> (FxHashMap<Handle, BoundarySource>, f64) {
         let tol = 1.0e-6;
         let scene = scene_with(entities, 6);
-        (wall_set(&scene.document, tol).sources, tol)
+        (wall_set(&scene.session.document, tol).sources, tol)
     }
 
     #[track_caller]
@@ -1922,7 +1923,7 @@ mod tests {
             let k = unit.per_metre();
             let scene = scene_with(case_a(Form::Continua, unit), unit.insunits());
             let tol = unit.tolerance();
-            let s = wall_set(&scene.document, tol).sources;
+            let s = wall_set(&scene.session.document, tol).sources;
             let max = unit.metres(1.5);
             let r = rect_from_axis(&s, [4.05 * k, 0.0], [4.05 * k, 3.0 * k], max, tol).unwrap();
             assert!((r.thickness - 0.10 * k).abs() < 1e-9 * k, "{unit:?}");

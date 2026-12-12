@@ -78,9 +78,9 @@ impl<'a> HostSession<'a> {
             "CLAYER" => Some(HostSettingValue::Text(
                 self.document().header.current_layer_name.clone(),
             )),
-            "SNAPANG" => Some(HostSettingValue::Number(self.app.snap_angle_deg as f64)),
+            "SNAPANG" => Some(HostSettingValue::Number(self.app.prefs.snap_angle_deg as f64)),
             "CTAB" => Some(HostSettingValue::Text(
-                self.app.tabs[self.tab].scene.current_layout.clone(),
+                self.app.tabs[self.tab].scene.session.current_layout.clone(),
             )),
             "CTEXTSTYLE" => Some(HostSettingValue::Text(
                 self.document().header.current_text_style_name.clone(),
@@ -88,6 +88,46 @@ impl<'a> HostSession<'a> {
             "CELTYPE" => Some(HostSettingValue::Text(
                 self.document().header.current_linetype_name.clone(),
             )),
+            "CANNOSCALE" => Some(HostSettingValue::Text(
+                self.document().header.current_annotation_scale.clone(),
+            )),
+            "CANNOSCALEVALUE" => Some(HostSettingValue::Number(
+                self.document().header.annotation_scale_value,
+            )),
+            "TILEMODE" => Some(HostSettingValue::Number(f64::from(u8::from(
+                self.app.tabs[self.tab].scene.session.current_layout == "Model",
+            )))),
+            // 1 is the paper of a layout; a viewport answers with its own
+            // number (the VIEWPORT's id), the Model tab with its tiled one.
+            "CVPORT" => {
+                let scene = &self.app.tabs[self.tab].scene;
+                let id = if scene.session.current_layout == "Model" {
+                    2
+                } else {
+                    scene
+                        .session.active_viewport
+                        .and_then(|handle| match self.document().get_entity(handle) {
+                            Some(document::EntityType::Viewport(viewport)) => Some(viewport.id),
+                            _ => None,
+                        })
+                        .unwrap_or(1)
+                };
+                Some(HostSettingValue::Number(f64::from(id)))
+            }
+            // The current view: its height in drawing units, its centre, and
+            // the size of the drawing area in pixels (once it has been drawn).
+            "VIEWSIZE" => {
+                let camera = self.app.tabs[self.tab].scene.view_state.camera.borrow();
+                Some(HostSettingValue::Number(2.0 * f64::from(camera.ortho_size())))
+            }
+            "VIEWCTR" => {
+                let t = self.app.tabs[self.tab].scene.view_state.camera.borrow().target;
+                Some(HostSettingValue::Text(format!("{},{},{}", t.x, t.y, t.z)))
+            }
+            "SCREENSIZE" => {
+                let (w, h) = self.app.tabs[self.tab].scene.selection.borrow().view.vp_size;
+                (w > 0.0 && h > 0.0).then(|| HostSettingValue::Text(format!("{w},{h}")))
+            }
             // Every numeric and point variable `getvar` reads; a point comes
             // as "x,y,z".
             other => {
@@ -116,8 +156,8 @@ impl<'a> HostSession<'a> {
                 Ok(HostSettingValue::Text(layer))
             }
             ("SNAPANG", HostSettingValue::Number(angle)) if (angle as f32).is_finite() => {
-                self.app.snap_angle_deg = (angle as f32).rem_euclid(360.0);
-                Ok(HostSettingValue::Number(self.app.snap_angle_deg as f64))
+                self.app.prefs.snap_angle_deg = (angle as f32).rem_euclid(360.0);
+                Ok(HostSettingValue::Number(self.app.prefs.snap_angle_deg as f64))
             }
             ("SNAPANG", HostSettingValue::Number(_)) => {
                 Err("SNAPANG: finite number required".to_owned())

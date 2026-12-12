@@ -1524,8 +1524,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn project_on(scene: &Scene, zones: Vec<ZoneGeom>) -> ProjectGeometry {
-        let walls = wall_set(&scene.document, TOL);
-        project_geometry(&scene.document, &walls, &zones, LAYER_MURI, TOL)
+        let walls = wall_set(&scene.session.document, TOL);
+        project_geometry(&scene.session.document, &walls, &zones, LAYER_MURI, TOL)
     }
 
     /// `project_geometry` su `scene_with(entities, 6)` (metri), muri nuovi
@@ -1574,7 +1574,7 @@ mod tests {
     /// Zona demolita «muro tra due punti» sulle facce delle entità date.
     fn axis_zone_on(entities: Vec<EntityType>, p1: [f64; 2], p2: [f64; 2]) -> Option<ZoneGeom> {
         let scene = scene_with(entities, 6);
-        let sources = wall_set(&scene.document, TOL).sources;
+        let sources = wall_set(&scene.session.document, TOL).sources;
         let rect = rect_from_axis(&sources, p1, p2, MAX_WALL_THICKNESS_M, TOL).ok()?;
         Some(axis_zone_with(
             ZoneState::Demolito,
@@ -1715,7 +1715,7 @@ mod tests {
 
     /// Gli handle delle entità della scena del tipo dato, in ordine.
     fn handles_of(scene: &Scene, kind: &str) -> Vec<Handle> {
-        let doc = &scene.document;
+        let doc = &scene.session.document;
         doc.block_records
             .iter()
             .filter(|record| record.is_model_space())
@@ -1921,7 +1921,7 @@ mod tests {
     #[test]
     fn synthetic_handles_never_collide_with_walls() {
         let scene = scene_with(Vec::new(), 6);
-        let mut walls = wall_set(&scene.document, TOL);
+        let mut walls = wall_set(&scene.session.document, TOL);
         let high = Handle::new(FIRST_SYNTHETIC_HANDLE + 1);
         // Lontano dalla zona: resta. L'altro la attraversa: due pezzi.
         let mut line = document::entities::Line::from_points(
@@ -1938,7 +1938,7 @@ mod tests {
         ];
         walls.sources = sources_of(&walls.entities, TOL).0;
         let pg = project_geometry(
-            &scene.document,
+            &scene.session.document,
             &walls,
             &[axis_zone([4.05, 0.0], [4.05, 3.0], false)],
             LAYER_MURI,

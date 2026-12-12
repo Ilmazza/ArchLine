@@ -35,7 +35,7 @@ struct PluginRequest<'s, 'a> {
 
 impl<'s, 'a> PluginRequest<'s, 'a> {
     fn new(session: &'s mut HostSession<'a>, quiet: bool) -> Self {
-        let was_active = std::mem::replace(&mut session.app.plugin_request_active, true);
+        let was_active = std::mem::replace(&mut session.app.plugins.plugin_request_active, true);
         let was_scripted = std::mem::replace(&mut session.app.scripted_dispatch, true);
         if quiet {
             session.app.command_line.begin_quiet_replay();
@@ -67,7 +67,7 @@ impl Drop for PluginRequest<'_, '_> {
         if self.quiet {
             self.session.app.command_line.end_quiet_replay();
         }
-        self.session.app.plugin_request_active = self.was_active;
+        self.session.app.plugins.plugin_request_active = self.was_active;
         self.session.app.scripted_dispatch = self.was_scripted;
     }
 }
@@ -75,6 +75,7 @@ impl Drop for PluginRequest<'_, '_> {
 mod classes;
 mod commands;
 mod entities;
+mod groups_save;
 mod host_api;
 mod interactive;
 mod parametric_grips;
@@ -90,6 +91,7 @@ pub(in crate::app) use self::classes::{
     rows_from_entries, rows_from_schema,
 };
 pub(crate) use self::interactive::PluginProcessInteractiveAdapter;
+pub(crate) use self::interactive::PluginStepStandIn;
 pub(in crate::app) use self::interactive::convert_preview_wires;
 pub use self::quad::plugin_quad_panels;
 use self::validation::resolve_toggle_panel_id;
@@ -179,11 +181,11 @@ impl<'a> HostSession<'a> {
     }
 
     pub fn document(&self) -> &Document {
-        &self.app.tabs[self.tab].scene.document
+        &self.app.tabs[self.tab].scene.session.document
     }
 
     pub fn document_mut(&mut self) -> &mut Document {
-        &mut self.app.tabs[self.tab].scene.document
+        &mut self.app.tabs[self.tab].scene.session.document
     }
 
     fn nested_attribute(&self, handle: Handle) -> Option<EntityType> {
@@ -243,7 +245,7 @@ impl<'a> HostSession<'a> {
     }
 
     fn publish_document_view(&mut self) {
-        let doc = &self.app.tabs[self.tab].scene.document;
+        let doc = &self.app.tabs[self.tab].scene.session.document;
         // Only publish views that have been opened by a consumer. V3 is lazily
         // created by document_view(); V4 is tracked per-tab by the V4 manager.
         if let Some(store) = self.doc_store.as_mut() {
@@ -256,8 +258,8 @@ impl<'a> HostSession<'a> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let key = (self.tab_id(), self.app.tabs[self.tab].scene.geometry_epoch);
-            let key_changed = self.app.last_plugin_document != Some(key);
+            let key = (self.tab_id(), self.app.tabs[self.tab].scene.epochs.geometry_epoch);
+            let key_changed = self.app.plugin_ui.last_plugin_document != Some(key);
             if key_changed {
                 v4_support::publish_drawing_changed(key.0, key.1);
                 // The plain `DocumentChanged` follows the same immediate
@@ -283,8 +285,8 @@ impl<'a> HostSession<'a> {
                         // made.
                         self.publish_plugin_dirty_regions(snapshot);
                     }
-                    self.app.last_plugin_document =
-                        Some((self.tab_id(), self.app.tabs[self.tab].scene.geometry_epoch));
+                    self.app.plugin_ui.last_plugin_document =
+                        Some((self.tab_id(), self.app.tabs[self.tab].scene.epochs.geometry_epoch));
                 }
                 Err(e) => {
                     eprintln!(
@@ -312,11 +314,11 @@ impl<'a> HostSession<'a> {
         // `Ok` arm), so no snapshot failure can force the flag here.
         let snapshot_failed = false;
         let fresh = tab.take_document_boundary(snapshot, snapshot_failed);
-        v4_support::publish_document_delta(tab.id, tab.scene.geometry_epoch, fresh);
+        v4_support::publish_document_delta(tab.id, tab.scene.epochs.geometry_epoch, fresh);
     }
 
     fn geometry_epoch(&self) -> u64 {
-        self.app.tabs[self.tab].scene.geometry_epoch
+        self.app.tabs[self.tab].scene.epochs.geometry_epoch
     }
 
     /// Plugin-driven edits refresh the app-side selection caches exactly

@@ -25,7 +25,7 @@ impl OpenCADStudio {
     #[inline(never)]
     pub(super) fn classic_menu_bar(&self) -> Element<'static, Message> {
         menu_bar(&MenuCtx {
-            bindings: &self.shortcut_bindings,
+            bindings: &self.shortcut_editor.shortcut_bindings,
             tabs: self.classic_menu_tabs(),
         })
     }
@@ -39,8 +39,8 @@ mod tests {
     fn the_window_menu_lists_every_tab_and_flags_the_active_one() {
         let mut app = OpenCADStudio::new_for_test();
         // `TabNew` appends a drawing and makes it active.
-        let _ = app.update(Message::TabNew);
-        let _ = app.update(Message::TabNew);
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::New));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::New));
         assert_eq!(app.tabs.len(), 3);
         assert_ne!(app.active_tab, 0);
         let tabs = app.classic_menu_tabs();
@@ -378,7 +378,7 @@ mod tests {
             "release must publish HoldEnd"
         );
         assert!(
-            !messages.iter().any(|m| matches!(m, Message::RibbonToolClick { .. })),
+            !messages.iter().any(|m| matches!(m, Message::Ribbon(crate::ui::ribbon::RibbonMsg::ToolClick { .. }))),
             "a variant button must not run on press"
         );
     }

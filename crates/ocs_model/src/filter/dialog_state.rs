@@ -4,6 +4,7 @@
 
 use super::{
     Condition, Filter, Item, Op, QSelectPropertyChoice, QSelectResult, QSelectSample, QSelectScope,
+    QSelectTarget,
 };
 
 /// A row of the editor: one at the root, or one inside a group.
@@ -26,6 +27,8 @@ pub struct FilterSeed {
     pub filter: Filter,
     pub scope: QSelectScope,
     pub result: QSelectResult,
+    pub target: QSelectTarget,
+    pub set_name: String,
     pub invert: bool,
     pub show: bool,
 }
@@ -35,6 +38,8 @@ pub struct FilterDialogState {
     pub filter: Filter,
     pub scope: QSelectScope,
     pub result: QSelectResult,
+    pub target: QSelectTarget,
+    pub set_name: String,
     pub invert: bool,
     pub show: bool,
     pub candidate_count: usize,
@@ -50,6 +55,8 @@ pub struct FilterDialogState {
     /// The drawing's saved filters, and the one loaded.
     pub saved: Vec<String>,
     pub saved_name: Option<String>,
+    /// The loaded filter as it is stored, so an edited one shows "name *".
+    pub saved_snapshot: Option<Filter>,
     /// A new name being typed for Save as.
     pub save_as: Option<String>,
     /// Editing a layer filter for the Layer manager (#2610): the name it is
@@ -66,6 +73,9 @@ pub struct FilterDialogState {
     pub layer_filter_parents: Vec<String>,
     /// A picked object's properties, each ticked to become a row.
     pub sample: Option<QSelectSample>,
+    /// The filter as it was when the sample opened: the ticked rows are
+    /// added to it live, so an untick can take its row out again.
+    pub sample_base: Option<Filter>,
     /// Layer mode: what makes each found layer match, beside it.
     pub layer_reasons: Vec<String>,
     /// Layer mode: every layer, for From layer.

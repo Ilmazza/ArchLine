@@ -327,7 +327,7 @@ mod tests {
             case_a(form, M)
         };
         let scene = scene_with(entities, M.insunits());
-        let mut sources = wall_set_without_rooms(&scene.document, TOL).sources;
+        let mut sources = wall_set_without_rooms(&scene.session.document, TOL).sources;
         let mut vani = Vec::new();
         if let Some((bottom, height)) = door {
             let a = Aperture {
@@ -341,7 +341,7 @@ mod tests {
                 lintel: false,
                 bearing: None,
             };
-            let mut doc = scene.document.clone();
+            let mut doc = scene.session.document.clone();
             ensure_layer(&mut doc);
             doc.add_entity(aperture_polyline(&a).unwrap()).unwrap();
             crate::bim::aperture::add_fatto_thresholds(&doc, &mut sources, TOL);

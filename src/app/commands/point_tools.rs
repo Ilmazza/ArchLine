@@ -18,6 +18,8 @@ use crate::ui::window::point_tools::{CorridorPointsWindow, DuplicatePointWindow,
 #[derive(Debug, Default)]
 pub struct PointTools {
     pub point_group: Option<PointGroupWindow>,
+    /// Point Creation Settings.
+    pub settings: Option<crate::ui::window::point_settings::PointSettingsWindow>,
     pub corridor: Option<CorridorPointsWindow>,
     pub blocks: Option<PointBlocksWindow>,
     /// The block conversion waiting on its duplicate question.
@@ -116,11 +118,95 @@ pub fn point_groups(doc: &document::Document) -> Vec<(String, String, Vec<u32>, 
     out
 }
 
+/// The drawing's point group named `name` (`_All Points` included).
+fn point_group_handle(doc: &document::Document, name: &str) -> Option<Handle> {
+    doc.objects.iter().find_map(|(h, o)| {
+        let d = arch(o).filter(|o| o.dxf_name == "AECC_POINT_PG")?.decode();
+        let own = if d.strings.iter().any(|s| s == "AeccImpAllPointsPG") { "_All Points" } else { d.strings.first()?.as_str() };
+        (own == name).then_some(*h)
+    })
+}
+
 impl OpenCADStudio {
-    /// CREATEPOINTGROUP: the Point Group Properties window of a new group.
-    pub(in crate::app) fn open_point_group_window(&mut self) {
+    /// The Create Points pallet's gear: the drawing's point creation
+    /// settings in their window.
+    pub(crate) fn open_point_settings(&mut self) {
+        let doc = &self.tabs[self.active_tab].scene.session.document;
+        let settings = c3d::point_creation_settings(doc).unwrap_or_default();
+        let mut layers: Vec<String> = doc.layers.iter().map(|l| l.name.clone()).collect();
+        layers.sort_by_key(|l| l.to_lowercase());
+        // The drawing's default styles, as _All Points holds them.
+        let all = point_groups(doc).into_iter().find(|g| g.0 == "_All Points");
+        let name = |h: Option<u64>| h.and_then(|h| doc.objects.get(&Handle::new(h))).and_then(arch).map(style_name).unwrap_or_default();
+        let (point_style, label_style) = (name(all.as_ref().map(|g| g.3)), name(all.as_ref().map(|g| g.4)));
+        self.point_ui.point_tools.settings = Some(crate::ui::window::point_settings::PointSettingsWindow::new(settings, layers, point_style, label_style));
+        self.active_modal = Some(crate::app::ModalKind::PointSettings);
+    }
+
+    pub(in crate::app) fn on_point_settings(&mut self, message: crate::ui::window::point_settings::PointSettingsMsg) -> Task<Message> {
+        use crate::ui::window::point_settings::PointSettingsMsg as M;
+        let Some(w) = self.point_ui.point_tools.settings.as_mut() else { return Task::none() };
+        match message {
+            M::Fold(g) => {
+                if let Some(f) = w.folded.get_mut(g) {
+                    *f = !*f;
+                }
+            }
+            M::Pick(choice, label) => {
+                choice.pick(&mut w.settings, &label);
+            }
+            M::Layer(name) => w.settings.layer = w.layers.contains(&name).then_some(name),
+            M::Text(entry, value) => w.set_text(entry, value),
+            M::DismissError => w.error = None,
+            M::Help => self.command_line.push_info(
+                crate::t!("Sets how the point creation tools number, name, describe and elevate the points they make, and the layer they put them on; the values are saved in the drawing.").as_ref(),
+            ),
+            M::Ok => {
+                let settings = match w.settings() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        w.error = Some(e);
+                        return Task::none();
+                    }
+                };
+                let i = self.active_tab;
+                self.push_undo_snapshot(i, "CREATEPOINTS");
+                match c3d::set_point_creation_settings(&mut self.tabs[i].scene.session.document, &settings) {
+                    Ok(()) => {
+                        self.tabs[i].dirty = true;
+                        self.point_ui.point_tools.settings = None;
+                        self.close_active_modal();
+                    }
+                    Err(e) => {
+                        if let Some(w) = self.point_ui.point_tools.settings.as_mut() {
+                            w.error = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
+    /// The Create Points button: show the pallet (docked on the right the
+    /// first time), or close it when it is showing.
+    pub(crate) fn toggle_points_pallet(&mut self) -> Task<Message> {
+        use crate::ui::dock::PanelId;
+        if self.dock_panel_visible(PanelId::CreatePoints) {
+            return self.on_dock(crate::ui::dock::DockMsg::Close(PanelId::CreatePoints));
+        }
+        self.palettes.points_menu.open = true;
+        self.dock_open_at_default(PanelId::CreatePoints);
+        self.save_config();
+        Task::none()
+    }
+
+    /// CREATEPOINTGROUP: the Point Group Properties window of a new group,
+    /// or with `edit` of the drawing's group of that name, filled from it:
+    /// OK rewrites that group.
+    pub(in crate::app) fn open_point_group_window(&mut self, edit: Option<&str>) {
         let i = self.active_tab;
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let mut points: Vec<Point> = c3d::cogo_points(doc).iter().map(Point::of).collect();
         // Grid coordinates only under a projected coordinate system, by
         // the drawing's local-to-grid transformation.
@@ -174,10 +260,25 @@ impl OpenCADStudio {
         let index = |list: &[(String, u64)], h: Option<u64>| h.and_then(|h| list.iter().position(|s| s.1 == h)).unwrap_or(0);
         let point_style = index(&point_styles, all.map(|g| g.3));
         let label_style = index(&label_styles, all.map(|g| g.4));
-        let name = self.next_group_name(i, groups.len());
+        // The group edited: its handle, row, query and overrides.
+        let edited = edit.and_then(|name| {
+            let h = point_group_handle(doc, name)?;
+            let row = groups.iter().find(|g| g.0 == name)?.clone();
+            let group = doc.objects.get(&h).and_then(arch);
+            Some((h, row, c3d::point_group_query(doc, h).map(|q| pq::loaded(&q)), group.and_then(|g| g.point_group_overrides())))
+        });
+        let name = match &edited {
+            Some((_, row, ..)) => row.0.clone(),
+            None => self.next_group_name(i, groups.len()),
+        };
         let applied = (name.clone(), String::new());
-        let groups = groups.into_iter().map(|(name, description, numbers, ..)| GroupRow { name, description, numbers, picked: false }).collect();
-        self.point_tools.point_group = Some(PointGroupWindow {
+        // The group edited does not list itself on Point Groups.
+        let groups = groups
+            .into_iter()
+            .filter(|g| edited.is_none() || g.0 != name)
+            .map(|(name, description, numbers, ..)| GroupRow { name, description, numbers, picked: false })
+            .collect();
+        self.point_ui.point_tools.point_group = Some(PointGroupWindow {
             tab: PgTab::Information,
             name,
             description: String::new(),
@@ -206,7 +307,42 @@ impl OpenCADStudio {
             locked: false,
             applied,
             unit,
+            fixed: false,
+            stored: Vec::new(),
         });
+        if let (Some((h, row, loaded, overrides)), Some(w)) = (edited, self.point_ui.point_tools.point_group.as_mut()) {
+            w.description = row.1.clone();
+            w.point_style = index(&w.point_styles, Some(row.3));
+            w.label_style = index(&w.label_styles, Some(row.4));
+            w.written = Some(h);
+            w.applied = (row.0, row.1);
+            w.stored = row.2.clone();
+            // _All Points and a query this window cannot read keep their
+            // query: only the styles change.
+            match loaded {
+                Some(l) => {
+                    for g in &mut w.groups {
+                        g.picked = l.groups.contains(&g.name);
+                    }
+                    w.include = l.include;
+                    w.include_all = l.include_all;
+                    w.exclude = l.exclude;
+                    w.case_sensitive = l.case_sensitive;
+                    if let Some(rows) = l.rows {
+                        w.modify_query = true;
+                        w.rows = rows;
+                    }
+                }
+                None => w.fixed = true,
+            }
+            if let Some(o) = overrides {
+                w.override_style = o.point_style.is_some();
+                w.override_label = o.label_style.is_some();
+                w.override_elevation = (o.elevation.is_some(), o.elevation.map_or_else(|| "0".into(), |e| e.to_string()));
+                w.override_raw = (o.raw_description.is_some(), o.raw_description.unwrap_or_default());
+                w.locked = o.locked;
+            }
+        }
         self.active_modal = Some(crate::app::ModalKind::PointGroup);
     }
 
@@ -214,7 +350,7 @@ impl OpenCADStudio {
     /// an elevation the reference reports as a type mismatch on the command
     /// line with the query.
     fn point_group_refusal(&mut self, bad: Bad) {
-        let Some(state) = self.point_tools.point_group.as_mut() else { return };
+        let Some(state) = self.point_ui.point_tools.point_group.as_mut() else { return };
         match bad {
             Bad::Numbers => state.error = Some(crate::t!("Point list is not valid!").into_owned()),
             Bad::Mismatch => {
@@ -226,7 +362,7 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn on_point_group(&mut self, message: PointGroupMsg) -> Task<Message> {
         use crate::modules::civil::point_group_query::Rules;
-        let Some(state) = self.point_tools.point_group.as_mut() else { return Task::none() };
+        let Some(state) = self.point_ui.point_tools.point_group.as_mut() else { return Task::none() };
         state.error = None;
         // A locked group's window takes only its styles, the lock itself,
         // its tabs and lists, and the buttons (measured: every other field
@@ -247,7 +383,11 @@ impl OpenCADStudio {
                 | PointGroupMsg::Ok
                 | PointGroupMsg::Help
         );
-        if state.locked && editing {
+        // _All Points (and a query the window cannot read) keeps its name,
+        // description and query; its styles, overrides and lock change
+        // (measured: the name, description and query writes are refused).
+        let query_edit = editing && !matches!(message, PointGroupMsg::Override(..) | PointGroupMsg::OverrideText(..));
+        if (state.locked && editing) || (state.fixed && query_edit) {
             return Task::none();
         }
         match message {
@@ -435,14 +575,14 @@ impl OpenCADStudio {
                 let numbers: Vec<u32> = match n.or(state.list.picked) {
                     Some(n) => vec![n],
                     None => {
-                        let members = state.query().ok().and_then(|q| q.members(&state.points).ok()).unwrap_or_default();
+                        let members = state.members();
                         state.list.rows(&state.points, &members).iter().map(|p| p.number).collect()
                     }
                 };
                 let i = self.active_tab;
-                let handles: Vec<Handle> = numbers.iter().filter_map(|n| cogo_point_entity(&self.tabs[i].scene.document, *n)).collect();
+                let handles: Vec<Handle> = numbers.iter().filter_map(|n| cogo_point_entity(&self.tabs[i].scene.session.document, *n)).collect();
                 let scene = &mut self.tabs[i].scene;
-                scene.deselect_all();
+                scene.session.deselect_all();
                 for h in &handles {
                     scene.select_entity(*h, false);
                 }
@@ -462,7 +602,7 @@ impl OpenCADStudio {
             }
             PointGroupMsg::Ok => {
                 if self.write_point_group() {
-                    self.point_tools.point_group = None;
+                    self.point_ui.point_tools.point_group = None;
                     self.close_active_modal();
                 }
             }
@@ -487,10 +627,10 @@ impl OpenCADStudio {
             })
             .collect();
         self.tabs[i].active_cmd = None;
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         self.refresh_properties();
         self.refresh_selected_grips();
-        if let Some(state) = self.point_tools.point_group.as_mut() {
+        if let Some(state) = self.point_ui.point_tools.point_group.as_mut() {
             if !numbers.is_empty() {
                 let rules = if exclude { &mut state.exclude } else { &mut state.include };
                 rules.0[0].on = true;
@@ -504,14 +644,56 @@ impl OpenCADStudio {
     /// undo step; false when the window refused it.
     fn write_point_group(&mut self) -> bool {
         let i = self.active_tab;
-        let Some(state) = self.point_tools.point_group.as_ref() else { return false };
+        let Some(state) = self.point_ui.point_tools.point_group.as_ref() else { return false };
         // A locked group keeps the name and description last written
         // (measured: a name typed and then locked before Apply is not
         // taken; the group refuses a new name or description).
+        // A group whose query stays (_All Points, a query not read) takes
+        // its styles, overrides and lock.
+        if state.fixed {
+            let Some(h) = state.written else { return true };
+            let style = state.point_styles.get(state.point_style).map(|s| s.1);
+            let label = state.label_styles.get(state.label_style).map(|s| s.1);
+            let elevation = match state.override_elevation.0 {
+                true => match state.override_elevation.1.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() => Some(v),
+                    _ => {
+                        self.point_group_refusal(Bad::Mismatch);
+                        return false;
+                    }
+                },
+                false => None,
+            };
+            let overrides = c3d::PointGroupOverrides {
+                point_style: style.filter(|_| state.override_style),
+                label_style: label.filter(|_| state.override_label),
+                elevation,
+                raw_description: state.override_raw.0.then(|| state.override_raw.1.clone()),
+                locked: state.locked,
+                classification: c3d::PointGroupClassification::None,
+            };
+            let picked = state.styles_picked.then(|| (style.unwrap_or(0), label.unwrap_or(0)));
+            self.push_undo_snapshot(i, "CREATEPOINTGROUP");
+            let doc = &mut self.tabs[i].scene.session.document;
+            let result = picked.map_or(Ok(()), |(style, label)| c3d::set_point_group_styles(doc, h, style, label)).and_then(|()| c3d::set_point_group_overrides(doc, h, &overrides));
+            return match result {
+                Ok(()) => {
+                    self.tabs[i].dirty = true;
+                    self.tabs[i].scene.bump_geometry();
+                    true
+                }
+                Err(e) => {
+                    if let Some(state) = self.point_ui.point_tools.point_group.as_mut() {
+                        state.error = Some(e.to_string());
+                    }
+                    false
+                }
+            };
+        }
         let (name, description) = if state.locked { state.applied.clone() } else { (state.name.clone(), state.description.clone()) };
         let name = pq::clean_name(name.trim());
         let refuse = |s: &mut Self, error: String| {
-            if let Some(state) = s.point_tools.point_group.as_mut() {
+            if let Some(state) = s.point_ui.point_tools.point_group.as_mut() {
                 state.error = Some(error);
             }
             false
@@ -520,7 +702,7 @@ impl OpenCADStudio {
         if name.is_empty() {
             return refuse(self, crate::t!("Invalid name! Name must have at least one character.").into_owned());
         }
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let own = state.written.and_then(|h| doc.objects.get(&h)).and_then(arch).and_then(|a| a.decode().strings.first().cloned());
         if point_groups(doc).iter().any(|g| g.0 == name && Some(&g.0) != own.as_ref()) || name == "_All Points" {
             return refuse(self, duplicate());
@@ -556,7 +738,7 @@ impl OpenCADStudio {
         let written = state.written;
         let styles_picked = state.styles_picked;
         self.push_undo_snapshot(i, "CREATEPOINTGROUP");
-        let doc = &mut self.tabs[i].scene.document;
+        let doc = &mut self.tabs[i].scene.session.document;
         let result = (|| -> Result<Handle, document::error::DxfError> {
             let h = match written {
                 Some(h) => {
@@ -577,7 +759,11 @@ impl OpenCADStudio {
             Ok(h) => {
                 self.tabs[i].dirty = true;
                 self.tabs[i].scene.bump_geometry();
-                if let Some(state) = self.point_tools.point_group.as_mut() {
+                if let Some(state) = self.point_ui.point_tools.point_group.as_mut() {
+                    // The pallet's pick follows the group it names.
+                    if self.palettes.points_menu.selected.as_deref() == Some(state.applied.0.as_str()) {
+                        self.palettes.points_menu.selected = Some(name.clone());
+                    }
                     state.written = Some(h);
                     state.applied = (name.clone(), description);
                     state.name = name;
@@ -596,33 +782,9 @@ impl OpenCADStudio {
     }
 }
 
-impl PointGroupWindow {
-    /// The query statement, or the rules' text when they do not read.
-    pub fn query_text(&self) -> String {
-        match self.query() {
-            Ok(q) => q.statement(),
-            Err(_) => {
-                let mut copy = self.clone();
-                for rules in [&mut copy.include, &mut copy.exclude] {
-                    for (attr, rule) in pq::Rules::ORDER.iter().zip(rules.0.iter_mut()) {
-                        if pq::rule_terms(*attr, &rule.text).is_err() {
-                            rule.on = false;
-                        }
-                    }
-                }
-                let bad: Vec<String> = [&self.include, &self.exclude]
-                    .iter()
-                    .flat_map(|r| pq::Rules::ORDER.iter().zip(r.0.iter()).filter(|(a, rule)| rule.on && pq::rule_terms(**a, &rule.text).is_err()).map(|(a, rule)| format!("( {} = {} )", a.label(), rule.text)))
-                    .collect();
-                bad.join(" ")
-            }
-        }
-    }
-}
-
 /// The layer a tool's COGO points go on: the point creation layer of the
 /// drawing's settings, else the current layer (as CREATEPOINTMANUAL).
-fn point_layer(doc: &document::Document, current: String) -> String {
+pub(super) fn point_layer(doc: &document::Document, current: String) -> String {
     c3d::point_creation_layer(doc).filter(|l| doc.layers.get(l).is_some()).unwrap_or(current)
 }
 
@@ -697,7 +859,7 @@ impl OpenCADStudio {
     /// windows: measured).
     fn next_group_name(&mut self, i: usize, groups: usize) -> String {
         let id = self.tabs[i].id;
-        let last = self.point_tools.group_names.entry(id).or_insert(0);
+        let last = self.point_ui.point_tools.group_names.entry(id).or_insert(0);
         *last = (*last + 1).max(groups);
         format!("Point Group - ({})", *last)
     }
@@ -711,7 +873,7 @@ impl OpenCADStudio {
         let i = self.active_tab;
         let corridors: Vec<Handle> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|e| arch_entity(e).is_some_and(|a| a.dxf_name == "AECC_CORRIDOR"))
             .map(|e| e.common().handle)
@@ -731,7 +893,7 @@ impl OpenCADStudio {
     pub(in crate::app) fn open_corridor_points(&mut self, corridor: Handle) {
         let i = self.active_tab;
         self.tabs[i].active_cmd = None;
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let Some(data) = doc.get_entity(corridor).and_then(arch_entity) else { return };
         let codes: Vec<(String, bool)> = data.corridor_point_codes().into_iter().map(|c| (c, true)).collect();
         let lines = data.corridor_baselines();
@@ -796,7 +958,7 @@ impl OpenCADStudio {
         let group_name = self.next_group_name(i, groups);
         let (start, end) = baselines.first().map_or((0.0, 0.0), |b| (b.1, b.2));
         let text = |s: f64| format!("{}{mark}", crate::modules::civil::point_alignment::format_station(s));
-        self.point_tools.corridor = Some(CorridorPointsWindow {
+        self.point_ui.point_tools.corridor = Some(CorridorPointsWindow {
             corridor,
             baselines,
             stations,
@@ -818,7 +980,7 @@ impl OpenCADStudio {
     pub(in crate::app) fn corridor_range_picked(&mut self, args: &str) {
         let i = self.active_tab;
         self.tabs[i].active_cmd = None;
-        let Some(w) = self.point_tools.corridor.as_mut() else { return };
+        let Some(w) = self.point_ui.point_tools.corridor.as_mut() else { return };
         let parts: Vec<&str> = args.split_whitespace().collect();
         match parts[..] {
             ["cancel"] => self.command_line.push_output(&crate::t!("*Cancel*")),
@@ -854,9 +1016,9 @@ impl OpenCADStudio {
     /// code; then the point group holding them.
     fn corridor_points_ok(&mut self) {
         let i = self.active_tab;
-        let Some(state) = self.point_tools.corridor.clone() else { return };
+        let Some(state) = self.point_ui.point_tools.corridor.clone() else { return };
         let fail = |s: &mut Self, e: String| {
-            if let Some(w) = s.point_tools.corridor.as_mut() {
+            if let Some(w) = s.point_ui.point_tools.corridor.as_mut() {
                 w.error = Some(e);
             }
         };
@@ -866,7 +1028,7 @@ impl OpenCADStudio {
             None => (f64::NEG_INFINITY, f64::INFINITY),
         };
         let name = pq::clean_name(state.group_name.trim());
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         if !name.is_empty() && point_groups(doc).iter().any(|g| g.0 == name) {
             let e = crate::tf!("The name you entered ({}) is a duplicate, or pre-defined, or contains one or more of these invalid characters: <>/\\:;=|,*?'\"", name).into_owned();
             return fail(self, e);
@@ -894,14 +1056,14 @@ impl OpenCADStudio {
                 }
             }
         }
-        self.point_tools.corridor = None;
+        self.point_ui.point_tools.corridor = None;
         self.close_active_modal();
         if points.is_empty() {
             return;
         }
         self.push_undo_snapshot(i, "CREATEPOINTSFROMCORRIDOR");
-        let layer = point_layer(&self.tabs[i].scene.document, self.tabs[i].active_layer.clone());
-        let doc = &mut self.tabs[i].scene.document;
+        let layer = point_layer(&self.tabs[i].scene.session.document, self.tabs[i].active_layer.clone());
+        let doc = &mut self.tabs[i].scene.session.document;
         let mut numbers = Vec::new();
         let mut changes = Vec::new();
         let mut failed = None;
@@ -936,7 +1098,7 @@ impl OpenCADStudio {
     /// POINT block on layer 0 offered (measured).
     pub(in crate::app) fn open_point_blocks(&mut self) {
         let i = self.active_tab;
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         // The groups in the drawing's draw order, top first.
         let mut listed = point_groups(doc);
         let order = |name: &str| {
@@ -963,7 +1125,7 @@ impl OpenCADStudio {
         blocks.sort();
         let mut layers: Vec<String> = doc.layers.iter().map(|l| l.name.clone()).collect();
         layers.sort();
-        self.point_tools.blocks = Some(PointBlocksWindow {
+        self.point_ui.point_tools.blocks = Some(PointBlocksWindow {
             spatial: Spatial::None,
             window: None,
             display: None,
@@ -985,7 +1147,7 @@ impl OpenCADStudio {
     /// list follows it.
     fn write_group_order(&mut self) {
         let i = self.active_tab;
-        let Some(w) = self.point_tools.blocks.as_mut() else { return };
+        let Some(w) = self.point_ui.point_tools.blocks.as_mut() else { return };
         let Some(rows) = w.picker.as_ref() else { return };
         let order: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
         let handles: Vec<Handle> = rows.iter().map(|r| Handle::new(r.3)).collect();
@@ -995,7 +1157,7 @@ impl OpenCADStudio {
             return;
         }
         self.push_undo_snapshot(i, "CREATEBLOCKSFROMPOINTS");
-        match c3d::set_point_group_draw_order(&mut self.tabs[i].scene.document, &handles) {
+        match c3d::set_point_group_draw_order(&mut self.tabs[i].scene.session.document, &handles) {
             Ok(()) => self.tabs[i].dirty = true,
             Err(e) => self.command_line.push_error(&e.to_string()),
         }
@@ -1006,7 +1168,7 @@ impl OpenCADStudio {
         let i = self.active_tab;
         self.tabs[i].active_cmd = None;
         let v: Vec<f64> = corners.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-        if let Some(state) = self.point_tools.blocks.as_mut() {
+        if let Some(state) = self.point_ui.point_tools.blocks.as_mut() {
             if let [a, b, c, d] = v[..] {
                 state.window = Some(([a.min(c), b.min(d)], [a.max(c), b.max(d)]));
             }
@@ -1016,9 +1178,9 @@ impl OpenCADStudio {
 
     fn point_blocks_ok(&mut self) {
         let i = self.active_tab;
-        let Some(state) = self.point_tools.blocks.clone() else { return };
+        let Some(state) = self.point_ui.point_tools.blocks.clone() else { return };
         let fail = |s: &mut Self, e: String| {
-            if let Some(w) = s.point_tools.blocks.as_mut() {
+            if let Some(w) = s.point_ui.point_tools.blocks.as_mut() {
                 w.error = Some(e);
             }
         };
@@ -1037,7 +1199,7 @@ impl OpenCADStudio {
             (Spatial::Window, None) => return fail(self, crate::t!("Pick the window first.").into_owned()),
             (_, w) => w,
         };
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         // Group by group in name order (ordinal: "G2" before "_All
         // Points"), each group's points by number, a point once (measured:
         // G2 and _All Points gave 4, 5, 6, then 1, 2, 3, 7…).
@@ -1059,12 +1221,12 @@ impl OpenCADStudio {
             _ => true,
         });
         points.sort_by_key(|p| order.iter().position(|n| *n == p.number));
-        self.point_tools.blocks = None;
+        self.point_ui.point_tools.blocks = None;
         self.close_active_modal();
         self.push_undo_snapshot(i, "CREATEBLOCKSFROMPOINTS");
         self.ensure_point_block(i, &block);
-        let layer = if self.tabs[i].scene.document.layers.get(&state.layer).is_some() { state.layer.clone() } else { "0".to_string() };
-        self.point_tools.block_job = Some(BlockJob { block, layer, queue: points.into(), pending: None, converted: 0, answer: None });
+        let layer = if self.tabs[i].scene.session.document.layers.get(&state.layer).is_some() { state.layer.clone() } else { "0".to_string() };
+        self.point_ui.point_tools.block_job = Some(BlockJob { block, layer, queue: points.into(), pending: None, converted: 0, answer: None });
         self.run_block_job();
     }
 
@@ -1073,12 +1235,12 @@ impl OpenCADStudio {
     /// definitions (height 1, on layers ELEV, PNTS and DESC of colour 7).
     fn ensure_point_block(&mut self, i: usize, name: &str) {
         let scene = &mut self.tabs[i].scene;
-        if scene.document.block_records.get(name).is_some() {
+        if scene.session.document.block_records.get(name).is_some() {
             return;
         }
         for layer in ["ELEV", "PNTS", "DESC"] {
-            if scene.document.layers.get(layer).is_none() {
-                let _ = scene.document.layers.add(document::tables::Layer::new(layer));
+            if scene.session.document.layers.get(layer).is_none() {
+                let _ = scene.session.document.layers.add(document::tables::Layer::new(layer));
             }
         }
         let mut entities = vec![document::EntityType::Point(document::entities::Point::new())];
@@ -1097,19 +1259,19 @@ impl OpenCADStudio {
     fn run_block_job(&mut self) {
         let i = self.active_tab;
         loop {
-            let Some(job) = self.point_tools.block_job.as_mut() else { return };
+            let Some(job) = self.point_ui.point_tools.block_job.as_mut() else { return };
             let Some(p) = job.queue.pop_front() else { break };
             let number = p.number.to_string();
             let existing = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .entities()
                 .find(|e| matches!(e, document::EntityType::Insert(ins) if attribute(ins, "POINT") == Some(number.as_str())))
                 .map(|e| e.common().handle);
-            let answer = self.point_tools.block_job.as_ref().and_then(|j| j.answer);
+            let answer = self.point_ui.point_tools.block_job.as_ref().and_then(|j| j.answer);
             match (existing, answer) {
                 (Some(h), None) => {
-                    if let Some(job) = self.point_tools.block_job.as_mut() {
+                    if let Some(job) = self.point_ui.point_tools.block_job.as_mut() {
                         job.pending = Some((p, h));
                     }
                     self.active_modal = Some(crate::app::ModalKind::BlockDuplicate);
@@ -1127,7 +1289,7 @@ impl OpenCADStudio {
     }
 
     fn insert_point_block(&mut self, i: usize, p: &c3d::CogoPoint) {
-        let Some(job) = self.point_tools.block_job.as_mut() else { return };
+        let Some(job) = self.point_ui.point_tools.block_job.as_mut() else { return };
         let (block, layer) = (job.block.clone(), job.layer.clone());
         job.converted += 1;
         let scene = &mut self.tabs[i].scene;
@@ -1136,7 +1298,7 @@ impl OpenCADStudio {
         let mut insert = document::entities::Insert::new(block.clone(), document::types::Vector3::new(p.position.x, p.position.y, z));
         insert.common.layer = layer;
         let transform = crate::scene::render_graph::insert_transform_with_base(&insert, document::types::Vector3::ZERO);
-        for e in scene.document.entities_in_block(&block) {
+        for e in scene.session.document.entities_in_block(&block) {
             let document::EntityType::AttributeDefinition(def) = e else { continue };
             let value = match def.tag.to_uppercase().as_str() {
                 "ELEV" => format!("{z:.3}"),
@@ -1146,18 +1308,18 @@ impl OpenCADStudio {
                 "DESC" => p.full_description().unwrap_or_default(),
                 _ => def.default_value.clone(),
             };
-            let mut a = document::entities::AttributeEntity::from_definition(&def, Some(value));
+            let mut a = document::entities::AttributeEntity::from_definition(def, Some(value));
             document::entities::Entity::apply_transform(&mut a, &transform);
             insert.attributes.push(a);
         }
-        if let Ok(h) = scene.document.add_entity(document::EntityType::Insert(insert)) {
+        if let Ok(h) = scene.session.document.add_entity(document::EntityType::Insert(insert)) {
             scene.bump_entities(&[(h, crate::scene::ChangeKind::Added)]);
         }
         self.tabs[i].dirty = true;
     }
 
     pub(in crate::app) fn finish_block_job(&mut self) {
-        if let Some(job) = self.point_tools.block_job.take() {
+        if let Some(job) = self.point_ui.point_tools.block_job.take() {
             self.command_line.push_output(&crate::tf!("Converted {} COGO points to Block {}.", job.converted, job.block));
         }
     }
@@ -1180,13 +1342,13 @@ impl OpenCADStudio {
             .into_iter()
             .filter_map(|(h, e)| {
                 let document::EntityType::Insert(ins) = e else { return None };
-                let number = attribute(&ins, "POINT")?.trim().parse::<u32>().ok().filter(|n| *n > 0)?;
-                let z = attribute(&ins, "ELEV").and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(ins.insert_point.z);
-                let description = attribute(&ins, "DESC").map(str::to_string).filter(|d| !d.is_empty());
+                let number = attribute(ins, "POINT")?.trim().parse::<u32>().ok().filter(|n| *n > 0)?;
+                let z = attribute(ins, "ELEV").and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(ins.insert_point.z);
+                let description = attribute(ins, "DESC").map(str::to_string).filter(|d| !d.is_empty());
                 Some(Legacy { insert: h, number, position: [ins.insert_point.x, ins.insert_point.y, z], description })
             })
             .collect();
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         self.refresh_properties();
         self.refresh_selected_grips();
         self.tabs[i].active_cmd = None;
@@ -1195,7 +1357,7 @@ impl OpenCADStudio {
         }
         queue.sort_by_key(|l| l.insert.value());
         self.push_undo_snapshot(i, "REPLACELEGACYPOINTBLOCKS");
-        self.point_tools.legacy_job = Some(LegacyJob { queue: queue.into(), all: None, sequence: 100 });
+        self.point_ui.point_tools.legacy_job = Some(LegacyJob { queue: queue.into(), all: None, sequence: 100 });
         self.run_legacy_job();
     }
 
@@ -1204,22 +1366,22 @@ impl OpenCADStudio {
     fn run_legacy_job(&mut self) {
         let i = self.active_tab;
         loop {
-            let Some(job) = self.point_tools.legacy_job.as_mut() else { return };
+            let Some(job) = self.point_ui.point_tools.legacy_job.as_mut() else { return };
             let Some(item) = job.queue.front().cloned() else { break };
             let all = job.all;
-            let taken = cogo_point_entity(&self.tabs[i].scene.document, item.number).is_some();
+            let taken = cogo_point_entity(&self.tabs[i].scene.session.document, item.number).is_some();
             if taken && all.is_none() {
                 self.ask_duplicate(item.number);
                 return;
             }
-            if let Some(job) = self.point_tools.legacy_job.as_mut() {
+            if let Some(job) = self.point_ui.point_tools.legacy_job.as_mut() {
                 job.queue.pop_front();
             }
             match (taken, all) {
                 (true, Some((r, value, _))) => {
                     if !self.settle_legacy(i, &item, r, value) {
                         // The offset number is taken too: asked again.
-                        if let Some(job) = self.point_tools.legacy_job.as_mut() {
+                        if let Some(job) = self.point_ui.point_tools.legacy_job.as_mut() {
                             job.queue.push_front(item.clone());
                             job.all = None;
                         }
@@ -1230,15 +1392,15 @@ impl OpenCADStudio {
                 _ => self.write_legacy(i, &item, Some(item.number)),
             }
         }
-        self.point_tools.legacy_job = None;
+        self.point_ui.point_tools.legacy_job = None;
     }
 
     /// Duplicate Point Number for `number`; every question starts at Use
     /// next point number with an offset of 1 (measured: also when asked
     /// again), the sequence at the last number a sequence gave.
     fn ask_duplicate(&mut self, number: u32) {
-        let sequence = self.point_tools.legacy_job.as_ref().map_or(100, |j| j.sequence);
-        self.point_tools.duplicate = Some(DuplicatePointWindow {
+        let sequence = self.point_ui.point_tools.legacy_job.as_ref().map_or(100, |j| j.sequence);
+        self.point_ui.point_tools.duplicate = Some(DuplicatePointWindow {
             number,
             resolution: Resolution::UseNext,
             offset: "1".into(),
@@ -1251,14 +1413,14 @@ impl OpenCADStudio {
     /// A legacy block's COGO point, numbered `number` (`None`: the next free
     /// number); the block goes.
     fn write_legacy(&mut self, i: usize, item: &Legacy, number: Option<u32>) {
-        let layer = point_layer(&self.tabs[i].scene.document, self.tabs[i].active_layer.clone());
+        let layer = point_layer(&self.tabs[i].scene.session.document, self.tabs[i].active_layer.clone());
         let scene = &mut self.tabs[i].scene;
         let at = document::types::Vector3::new(item.position[0], item.position[1], item.position[2]);
         // Without a number, the drawing's next point number (measured: 12
         // after 1-11 and 100, not 101).
         let made = match number {
-            Some(n) => c3d::add_cogo_point(&mut scene.document, Some(n), at, item.description.as_deref(), None, Some(&layer)),
-            None => c3d::create_cogo_point(&mut scene.document, at, item.description.as_deref(), Some(&layer)).map(|(h, _)| h),
+            Some(n) => c3d::add_cogo_point(&mut scene.session.document, Some(n), at, item.description.as_deref(), None, Some(&layer)),
+            None => c3d::create_cogo_point(&mut scene.session.document, at, item.description.as_deref(), Some(&layer)).map(|(h, _)| h),
         };
         match made {
             Ok(h) => {
@@ -1273,7 +1435,7 @@ impl OpenCADStudio {
     /// A taken number settled as `r` (`value`: the offset or the sequence's
     /// next number); false when the offset number is taken too.
     fn settle_legacy(&mut self, i: usize, item: &Legacy, r: Resolution, value: u32) -> bool {
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let used: Vec<u32> = c3d::cogo_points(doc).iter().map(|p| p.number).collect();
         match r {
             Resolution::UseNext => self.write_legacy(i, item, None),
@@ -1293,7 +1455,7 @@ impl OpenCADStudio {
                 while used.contains(&n) {
                     n += 1;
                 }
-                if let Some(job) = self.point_tools.legacy_job.as_mut() {
+                if let Some(job) = self.point_ui.point_tools.legacy_job.as_mut() {
                     job.sequence = n;
                     if let Some((_, v, _)) = job.all.as_mut() {
                         *v = n + 1;
@@ -1316,7 +1478,7 @@ impl OpenCADStudio {
                 };
                 let at = document::types::Vector3::new(item.position[0], item.position[1], item.position[2]);
                 let scene = &mut self.tabs[i].scene;
-                match c3d::set_cogo_point(&mut scene.document, h, item.number, at, item.description.as_deref()) {
+                match c3d::set_cogo_point(&mut scene.session.document, h, item.number, at, item.description.as_deref()) {
                     Ok(()) => {
                         scene.bump_entities(&[(h, crate::scene::ChangeKind::Modified)]);
                         scene.erase_entities(&[item.insert]);
@@ -1331,13 +1493,13 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn on_point_tool(&mut self, message: PointToolMsg) -> Task<Message> {
         let i = self.active_tab;
-        if let Some(w) = self.point_tools.corridor.as_mut() {
+        if let Some(w) = self.point_ui.point_tools.corridor.as_mut() {
             w.error = None;
         }
-        if let Some(w) = self.point_tools.blocks.as_mut() {
+        if let Some(w) = self.point_ui.point_tools.blocks.as_mut() {
             w.error = None;
         }
-        let corridor = self.point_tools.corridor.as_mut();
+        let corridor = self.point_ui.point_tools.corridor.as_mut();
         match message {
             PointToolMsg::UserRange(on) => {
                 if let Some(w) = corridor {
@@ -1394,17 +1556,17 @@ impl OpenCADStudio {
                 self.active_modal = None;
                 // A station is taken along the baseline's alignment, within
                 // its station range.
-                let baseline = self.point_tools.corridor.as_ref().and_then(|w| w.baselines.get(w.baseline).cloned());
+                let baseline = self.point_ui.point_tools.corridor.as_ref().and_then(|w| w.baselines.get(w.baseline).cloned());
                 let alignment = baseline
                     .as_ref()
-                    .and_then(|b| self.tabs[i].scene.document.get_entity(Handle::new(b.3)).cloned());
+                    .and_then(|b| self.tabs[i].scene.session.document.get_entity(Handle::new(b.3)).cloned());
                 let range = baseline.map_or((0.0, 0.0), |b| (b.1, b.2));
                 let c = crate::modules::civil::point_pick::CorridorRangePickCommand::new(station, alignment, range);
                 self.command_line.push_info(&c.prompt());
                 self.tabs[i].active_cmd = Some(Box::new(c));
             }
             PointToolMsg::Spatial(s) => {
-                if let Some(w) = self.point_tools.blocks.as_mut() {
+                if let Some(w) = self.point_ui.point_tools.blocks.as_mut() {
                     w.spatial = s;
                 }
             }
@@ -1416,25 +1578,25 @@ impl OpenCADStudio {
                 self.tabs[i].active_cmd = Some(Box::new(c));
             }
             PointToolMsg::BlockGroup(k, on) => {
-                if let Some(g) = self.point_tools.blocks.as_mut().and_then(|w| w.groups.get_mut(k)) {
+                if let Some(g) = self.point_ui.point_tools.blocks.as_mut().and_then(|w| w.groups.get_mut(k)) {
                     g.1 = on;
                 }
             }
             PointToolMsg::PickGroups => {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let descriptions: Vec<(String, String)> = point_groups(doc).into_iter().map(|g| (g.0, g.1)).collect();
-                let rows = self.point_tools.blocks.as_ref().map(|w| {
+                let rows = self.point_ui.point_tools.blocks.as_ref().map(|w| {
                     w.groups
                         .iter()
                         .map(|(n, on)| (n.clone(), descriptions.iter().find(|d| d.0 == *n).map(|d| d.1.clone()).unwrap_or_default(), *on, group_handle(doc, n).map_or(0, |h| h.value())))
                         .collect()
                 });
-                if let Some(w) = self.point_tools.blocks.as_mut() {
+                if let Some(w) = self.point_ui.point_tools.blocks.as_mut() {
                     w.picker = rows;
                 }
             }
             PointToolMsg::PickerMove(m) => {
-                if let Some(rows) = self.point_tools.blocks.as_mut().and_then(|w| w.picker.as_mut()) {
+                if let Some(rows) = self.point_ui.point_tools.blocks.as_mut().and_then(|w| w.picker.as_mut()) {
                     m.apply(rows, |r| r.2);
                 }
             }
@@ -1442,41 +1604,41 @@ impl OpenCADStudio {
             // (measured).
             PointToolMsg::PickerApply => self.write_group_order(),
             PointToolMsg::PickerRow(k, on) => {
-                if let Some(row) = self.point_tools.blocks.as_mut().and_then(|w| w.picker.as_mut()).and_then(|p| p.get_mut(k)) {
+                if let Some(row) = self.point_ui.point_tools.blocks.as_mut().and_then(|w| w.picker.as_mut()).and_then(|p| p.get_mut(k)) {
                     row.2 = on;
                 }
             }
             PointToolMsg::PickerOk => {
                 self.write_group_order();
-                if let Some(w) = self.point_tools.blocks.as_mut() {
+                if let Some(w) = self.point_ui.point_tools.blocks.as_mut() {
                     if let Some(rows) = w.picker.take() {
                         w.groups = rows.into_iter().map(|(n, _, on, _)| (n, on)).collect();
                     }
                 }
             }
             PointToolMsg::PickerCancel => {
-                if let Some(w) = self.point_tools.blocks.as_mut() {
+                if let Some(w) = self.point_ui.point_tools.blocks.as_mut() {
                     w.picker = None;
                 }
             }
             PointToolMsg::UseExisting(on) => {
-                if let Some(w) = self.point_tools.blocks.as_mut() {
+                if let Some(w) = self.point_ui.point_tools.blocks.as_mut() {
                     // With no block to use, only a new one can be made.
                     w.use_existing = on && !w.blocks.is_empty();
                 }
             }
             PointToolMsg::Existing(name) => {
-                if let Some(w) = self.point_tools.blocks.as_mut() {
+                if let Some(w) = self.point_ui.point_tools.blocks.as_mut() {
                     w.existing = w.blocks.iter().position(|b| *b == name).unwrap_or(w.existing);
                 }
             }
             PointToolMsg::NewName(s) => {
-                if let Some(w) = self.point_tools.blocks.as_mut() {
+                if let Some(w) = self.point_ui.point_tools.blocks.as_mut() {
                     w.new_name = s;
                 }
             }
             PointToolMsg::Layer(s) => {
-                if let Some(w) = self.point_tools.blocks.as_mut() {
+                if let Some(w) = self.point_ui.point_tools.blocks.as_mut() {
                     w.layer = s;
                 }
             }
@@ -1484,10 +1646,10 @@ impl OpenCADStudio {
             PointToolMsg::BlockSkip | PointToolMsg::BlockOverwrite => {
                 self.active_modal = None;
                 let overwrite = matches!(message, PointToolMsg::BlockOverwrite);
-                if let Some(job) = self.point_tools.block_job.as_mut() {
+                if let Some(job) = self.point_ui.point_tools.block_job.as_mut() {
                     job.answer = Some(overwrite);
                 }
-                if let Some((p, old)) = self.point_tools.block_job.as_mut().and_then(|j| j.pending.take()) {
+                if let Some((p, old)) = self.point_ui.point_tools.block_job.as_mut().and_then(|j| j.pending.take()) {
                     if overwrite {
                         self.tabs[i].scene.erase_entities(&[old]);
                         self.insert_point_block(i, &p);
@@ -1496,41 +1658,41 @@ impl OpenCADStudio {
                 self.run_block_job();
             }
             PointToolMsg::Resolution(label) => {
-                if let Some(w) = self.point_tools.duplicate.as_mut() {
+                if let Some(w) = self.point_ui.point_tools.duplicate.as_mut() {
                     w.resolution = Resolution::ALL.into_iter().find(|r| crate::t!(r.label()) == label.as_str()).unwrap_or(w.resolution);
                 }
             }
             PointToolMsg::Offset(s) => {
-                if let Some(w) = self.point_tools.duplicate.as_mut() {
+                if let Some(w) = self.point_ui.point_tools.duplicate.as_mut() {
                     w.offset = s;
                 }
             }
             PointToolMsg::Sequence(s) => {
-                if let Some(w) = self.point_tools.duplicate.as_mut() {
+                if let Some(w) = self.point_ui.point_tools.duplicate.as_mut() {
                     w.sequence = s;
                 }
             }
             PointToolMsg::ApplyAll(on) => {
-                if let Some(w) = self.point_tools.duplicate.as_mut() {
+                if let Some(w) = self.point_ui.point_tools.duplicate.as_mut() {
                     w.apply_all = on;
                 }
             }
             PointToolMsg::DuplicateOk => {
-                let Some(w) = self.point_tools.duplicate.take() else { return Task::none() };
+                let Some(w) = self.point_ui.point_tools.duplicate.take() else { return Task::none() };
                 self.active_modal = None;
                 let value = match w.resolution {
                     Resolution::AddOffset => w.offset.trim().parse::<u32>().unwrap_or(1),
                     Resolution::SequenceFrom => w.sequence.trim().parse::<u32>().unwrap_or(100),
                     _ => 0,
                 };
-                let item = self.point_tools.legacy_job.as_mut().and_then(|j| j.queue.pop_front());
-                if let (true, Some(job)) = (w.apply_all, self.point_tools.legacy_job.as_mut()) {
+                let item = self.point_ui.point_tools.legacy_job.as_mut().and_then(|j| j.queue.pop_front());
+                if let (true, Some(job)) = (w.apply_all, self.point_ui.point_tools.legacy_job.as_mut()) {
                     job.all = Some((w.resolution, value, value));
                 }
                 if let Some(item) = item {
                     if !self.settle_legacy(i, &item, w.resolution, value) {
                         // The offset number is taken too: asked again.
-                        if let Some(job) = self.point_tools.legacy_job.as_mut() {
+                        if let Some(job) = self.point_ui.point_tools.legacy_job.as_mut() {
                             job.queue.push_front(item.clone());
                             job.all = None;
                         }

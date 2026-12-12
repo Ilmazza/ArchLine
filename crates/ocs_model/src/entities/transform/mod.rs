@@ -7,6 +7,10 @@ use glam::DVec3;
 
 mod apply;
 pub use apply::*;
+pub mod stretch_area;
+pub use stretch_area::*;
+pub mod stretch_plan;
+pub use stretch_plan::*;
 
 // ── Working plane ─────────────────────────────────────────────────────────
 
@@ -15,7 +19,7 @@ pub use apply::*;
 /// Points delivered to commands remain WCS points. Commands that construct
 /// planar geometry use this frame for their local calculations, then convert
 /// the result back to WCS for storage and preview.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorkingPlane {
     pub origin: DVec3,
     pub x: DVec3,

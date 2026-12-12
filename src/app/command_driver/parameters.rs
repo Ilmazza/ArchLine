@@ -39,7 +39,7 @@ impl OpenCADStudio {
 
     /// `Dynamic` or `Annotational`, the DCFORM setting.
     pub(crate) fn constraint_form_name(&self) -> &'static str {
-        if self.constraint_form_annotational {
+        if self.constraint_ui.constraint_form_annotational {
             "Annotational"
         } else {
             "Dynamic"
@@ -54,7 +54,7 @@ impl OpenCADStudio {
     ) -> Option<crate::modules::parametric::DimensionValueCommand> {
         use crate::scene::named_parameters::DrivingValue;
         let scene = &self.tabs[i].scene;
-        for set in &scene.parametric_constraints {
+        for set in &scene.session.parametric_constraints {
             let Some((id, _)) = set
                 .dimensions
                 .iter()
@@ -112,8 +112,8 @@ impl OpenCADStudio {
             return;
         }
         let pending = self.begin_undo(i, "Edit parameter", 0, true);
-        self.tabs[i].scene.record_undo_named_parameters_before();
-        self.tabs[i].scene.named_parameters = table;
+        self.tabs[i].scene.session.record_undo_named_parameters_before();
+        self.tabs[i].scene.session.named_parameters = table;
         self.resolve_named_parameter_edit(i, &target);
         self.tabs[i].scene.refresh_dynamic_dimension_texts();
         self.tabs[i].dirty = true;
@@ -135,8 +135,8 @@ impl OpenCADStudio {
             return;
         }
         let pending = self.begin_undo(i, "New parameter", 0, true);
-        self.tabs[i].scene.record_undo_named_parameters_before();
-        self.tabs[i].scene.named_parameters = table;
+        self.tabs[i].scene.session.record_undo_named_parameters_before();
+        self.tabs[i].scene.session.named_parameters = table;
         self.tabs[i].scene.sync_native_parametric_graph();
         self.tabs[i].dirty = true;
         if let Some(pd) = pending {
@@ -177,11 +177,11 @@ impl OpenCADStudio {
         }
         renamed.remove(old);
         let pending = self.begin_undo(i, "Rename parameter", 0, true);
-        self.tabs[i].scene.record_undo_named_parameters_before();
-        self.tabs[i].scene.named_parameters = renamed;
+        self.tabs[i].scene.session.record_undo_named_parameters_before();
+        self.tabs[i].scene.session.named_parameters = renamed;
         let scopes: Vec<_> = self.tabs[i]
             .scene
-            .parametric_constraints
+            .session.parametric_constraints
             .iter()
             .map(|set| set.scope)
             .collect();
@@ -228,7 +228,7 @@ impl OpenCADStudio {
         }
         let in_use = self.tabs[i]
             .scene
-            .parametric_constraints
+            .session.parametric_constraints
             .iter()
             .flat_map(|set| set.constraints.iter())
             .any(|constraint| {
@@ -240,7 +240,7 @@ impl OpenCADStudio {
             return;
         }
         let pending = self.begin_undo(i, "Delete parameter", 0, true);
-        self.tabs[i].scene.record_undo_named_parameters_before();
+        self.tabs[i].scene.session.record_undo_named_parameters_before();
         self.tabs[i].scene.named_parameters_mut().remove(name);
         self.tabs[i].scene.sync_native_parametric_graph();
         self.tabs[i].dirty = true;
@@ -283,8 +283,8 @@ impl OpenCADStudio {
             parameter.into_iter().collect(),
         );
         self.tabs[i].scene.bump_constraints_epoch();
-        if self.tabs[i].scene.selected_constraint == Some(id) {
-            self.tabs[i].scene.selected_constraint = None;
+        if self.tabs[i].scene.session.selection_set.selected_constraint == Some(id) {
+            self.tabs[i].scene.session.selection_set.selected_constraint = None;
         }
         let changes: Vec<(Handle, crate::scene::ChangeKind)> = touched
             .into_iter()
@@ -363,7 +363,7 @@ impl OpenCADStudio {
         // incremental" philosophy).
         let touched: Vec<Handle> = self.tabs[i]
             .scene
-            .parametric_constraints
+            .session.parametric_constraints
             .iter()
             .flat_map(|set| set.constraints.iter())
             .filter(|c| {
@@ -380,7 +380,7 @@ impl OpenCADStudio {
         // first point stays, as in the reference.
         let anchors: Vec<crate::scene::parametric_constraints::ParametricRef> = self.tabs[i]
             .scene
-            .parametric_constraints
+            .session.parametric_constraints
             .iter()
             .flat_map(|set| set.constraints.iter())
             .filter(|c| {
@@ -392,14 +392,14 @@ impl OpenCADStudio {
             })
             .flat_map(|c| {
                 crate::scene::parametric_constraints::dimensional_anchor_refs(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     &c.refs,
                 )
             })
             .collect();
         let pending = self.begin_undo(i, "Apply named parameters", touched.len(), true);
-        self.tabs[i].scene.record_undo_named_parameters_before();
-        self.tabs[i].scene.named_parameters = table;
+        self.tabs[i].scene.session.record_undo_named_parameters_before();
+        self.tabs[i].scene.session.named_parameters = table;
         self.tabs[i].scene.refresh_expression_sweeps();
         self.tabs[i].dirty = true;
         if !touched.is_empty() {
@@ -410,7 +410,7 @@ impl OpenCADStudio {
             self.tabs[i].scene.bump_entities_with_parametric_policy(
                 &changes,
                 &anchors,
-                self.constraint_solve_mode,
+                self.prefs.constraint_solve_mode,
             );
         } else {
             self.tabs[i].scene.sync_native_parametric_graph();
@@ -436,7 +436,7 @@ impl OpenCADStudio {
         let readers: Vec<&crate::scene::parametric_constraints::ParametricConstraint> = self
             .tabs[i]
             .scene
-            .parametric_constraints
+            .session.parametric_constraints
             .iter()
             .flat_map(|set| set.constraints.iter())
             .filter(|c| {
@@ -455,7 +455,7 @@ impl OpenCADStudio {
             .iter()
             .flat_map(|c| {
                 crate::scene::parametric_constraints::dimensional_anchor_refs(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     &c.refs,
                 )
             })
@@ -465,7 +465,7 @@ impl OpenCADStudio {
         // so it is only safe when all this parameter drives is a two-side
         // corner: a radius would be pinned to its current size, and the
         // three-point form needs the solver free to resize.
-        let retain_sizes = self.constraint_solve_mode
+        let retain_sizes = self.prefs.constraint_solve_mode
             && readers
                 .iter()
                 .all(|c| c.kind == crate::scene::parametric_constraints::ConstraintKind::Angle);
@@ -538,7 +538,7 @@ impl OpenCADStudio {
         }
 
         let pending = self.begin_undo(i, "Edit named parameter", 0, true);
-        self.tabs[i].scene.record_undo_named_parameters_before();
+        self.tabs[i].scene.session.record_undo_named_parameters_before();
 
         let (result, resolve_name) = match field {
             ParamField::Formula => (
@@ -580,7 +580,7 @@ impl OpenCADStudio {
         };
 
         if let Err(e) = result {
-            self.tabs[i].scene.take_undo_recording();
+            self.tabs[i].scene.session.take_undo_recording();
             self.command_line
                 .push_error(crate::tf!("Parameter '{}': {}", current.name, e).as_ref());
             self.refresh_properties();
@@ -590,7 +590,7 @@ impl OpenCADStudio {
         if field == ParamField::Name {
             let affected: Vec<usize> = self.tabs[i]
                 .scene
-                .parametric_constraints
+                .session.parametric_constraints
                 .iter()
                 .enumerate()
                 .filter_map(|(index, set)| {
@@ -603,8 +603,8 @@ impl OpenCADStudio {
                 })
                 .collect();
             for set_index in affected {
-                let scope = self.tabs[i].scene.parametric_constraints[set_index].scope;
-                let before = self.tabs[i].scene.parametric_constraints[set_index].clone();
+                let scope = self.tabs[i].scene.session.parametric_constraints[set_index].scope;
+                let before = self.tabs[i].scene.session.parametric_constraints[set_index].clone();
                 self.tabs[i]
                     .scene
                     .record_undo_parametric_constraints_before(scope, before);
@@ -612,7 +612,7 @@ impl OpenCADStudio {
                 // pointing at it — the glyph labels change with them.
                 let mut renamed = false;
                 for constraint in
-                    &mut self.tabs[i].scene.parametric_constraints[set_index].constraints
+                    &mut self.tabs[i].scene.session.parametric_constraints[set_index].constraints
                 {
                     if let Some(crate::scene::named_parameters::DrivingValue::Named(name)) =
                         &mut constraint.driving_param
@@ -651,7 +651,7 @@ impl OpenCADStudio {
         use crate::scene::parametric_constraints::dynamic_dimension_constraint;
         let handle = *self.property_target_handles(i).first()?;
         let (set, constraint) =
-            dynamic_dimension_constraint(&self.tabs[i].scene.parametric_constraints, handle)?;
+            dynamic_dimension_constraint(&self.tabs[i].scene.session.parametric_constraints, handle)?;
         let Some(DrivingValue::Named(name)) = &constraint.driving_param else {
             return None;
         };
@@ -678,7 +678,7 @@ impl OpenCADStudio {
             return Task::none();
         };
         let pending = self.begin_undo(i, "Constraint description", 0, true);
-        self.tabs[i].scene.record_undo_named_parameters_before();
+        self.tabs[i].scene.session.record_undo_named_parameters_before();
         self.tabs[i]
             .scene
             .named_parameters_mut()
@@ -713,7 +713,7 @@ impl OpenCADStudio {
                 }
                 self.apply_property_op(i, "Constraint form", &[handle], |app, handle| {
                     use crate::entities::dim_override as dov;
-                    let Some(mut entity) = app.tabs[i].scene.document.get_entity(handle).cloned()
+                    let Some(mut entity) = app.tabs[i].scene.session.document.get_entity(handle).cloned()
                     else {
                         return;
                     };
@@ -765,7 +765,7 @@ impl OpenCADStudio {
                 self.tabs[i]
                     .scene
                     .record_undo_parametric_constraints_before(scope, before);
-                self.tabs[i].scene.record_undo_named_parameters_before();
+                self.tabs[i].scene.session.record_undo_named_parameters_before();
                 let set = self.tabs[i].scene.parametric_constraint_set_mut(scope);
                 if let Some(constraint) = set.constraints.iter_mut().find(|c| c.id == id) {
                     constraint.enabled = !reference;
@@ -809,7 +809,7 @@ impl OpenCADStudio {
         let handles = self.property_target_handles(i);
         let name = handles.first().and_then(|handle| {
             let (_, constraint) =
-                dynamic_dimension_constraint(&self.tabs[i].scene.parametric_constraints, *handle)?;
+                dynamic_dimension_constraint(&self.tabs[i].scene.session.parametric_constraints, *handle)?;
             match &constraint.driving_param {
                 Some(DrivingValue::Named(name)) => Some(name.clone()),
                 _ => None,
@@ -850,7 +850,7 @@ impl OpenCADStudio {
             return Task::none();
         };
         let pending = self.begin_undo(i, "Delete named parameter", 0, true);
-        self.tabs[i].scene.record_undo_named_parameters_before();
+        self.tabs[i].scene.session.record_undo_named_parameters_before();
         self.tabs[i].scene.named_parameters_mut().remove(&name);
         self.resolve_named_parameter_edit(i, &name);
         if let Some(pd) = pending {
@@ -882,7 +882,7 @@ impl OpenCADStudio {
             n += 1;
         };
         let pending = self.begin_undo(i, "Add named parameter", 0, true);
-        self.tabs[i].scene.record_undo_named_parameters_before();
+        self.tabs[i].scene.session.record_undo_named_parameters_before();
         let _ = self.tabs[i].scene.named_parameters_mut().set(&name, "1");
         self.tabs[i].scene.sync_native_parametric_graph();
         self.tabs[i].dirty = true;
@@ -921,14 +921,14 @@ impl OpenCADStudio {
         i: usize,
         changed_handles: &[document::Handle],
     ) {
-        if !self.constraint_infer || changed_handles.is_empty() {
+        if !self.prefs.constraint_infer || changed_handles.is_empty() {
             return;
         }
         let scope = self.tabs[i].current_parametric_scope();
-        let owner = scope.owner_handle(&self.tabs[i].scene.document);
+        let owner = scope.owner_handle(&self.tabs[i].scene.session.document);
         let candidates = self.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .iter()
             .find(|record| record.handle == owner)
@@ -937,7 +937,7 @@ impl OpenCADStudio {
         let inferred = self.tabs[i].scene.inferred_parametric_constraints(
             scope,
             &candidates,
-            &self.auto_constrain_settings,
+            &self.prefs.auto_constrain,
         );
         let inferred: Vec<_> = inferred
             .into_iter()
@@ -969,7 +969,7 @@ impl OpenCADStudio {
             self.tabs[i].scene.note_parametric_constraint_applied(
                 scope,
                 id,
-                self.constraint_bar_display,
+                self.prefs.constraint_bar_display,
             );
         }
         touched.sort_unstable_by_key(|handle| handle.value());
@@ -981,7 +981,7 @@ impl OpenCADStudio {
         self.tabs[i].scene.bump_entities_with_parametric_policy(
             &changes,
             &[],
-            self.constraint_solve_mode,
+            self.prefs.constraint_solve_mode,
         );
     }
 }

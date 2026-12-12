@@ -1,4 +1,6 @@
 use super::*;
+use crate::ui::window::plugin_panel::PluginPanelMsg;
+use crate::ui::messages::PanelsMsg;
 
 fn api16_text_panel() -> ocs_plugin_api::dialog::PanelDef {
     use ocs_plugin_api::dialog::{DialogControl, PanelDef};
@@ -110,8 +112,8 @@ fn api16_panel_snapshot_uses_the_real_session_tab_without_document_writes() {
     assert_ne!(first_tab_id, second_tab_id);
     assert_eq!(app.active_tab, 0);
 
-    let first_document = app.tabs[0].scene.document.clone();
-    let second_document = app.tabs[1].scene.document.clone();
+    let first_document = app.tabs[0].scene.session.document.clone();
+    let second_document = app.tabs[1].scene.session.document.clone();
     let first = HostSession::new(&mut app, 0)
         .panel_snapshot_for_plugin("OWNER", "panel")
         .unwrap();
@@ -137,8 +139,8 @@ fn api16_panel_snapshot_uses_the_real_session_tab_without_document_writes() {
         );
         assert!(snapshot.errors.is_empty(), "{:?}", snapshot.errors);
     }
-    assert_eq!(app.tabs[0].scene.document, first_document);
-    assert_eq!(app.tabs[1].scene.document, second_document);
+    assert_eq!(app.tabs[0].scene.session.document, first_document);
+    assert_eq!(app.tabs[1].scene.session.document, second_document);
     assert_eq!(app.active_tab, 0);
     assert!(app.tabs[0].history.pending.is_none());
     assert!(app.tabs[1].history.pending.is_none());
@@ -150,7 +152,7 @@ fn api16_panel_snapshot_rejects_malformed_and_missing_panels_without_writes() {
 
     let mut app = OpenCADStudio::new_for_test();
     app.tabs[0].is_start = false;
-    let document_before = app.tabs[0].scene.document.clone();
+    let document_before = app.tabs[0].scene.session.document.clone();
     let undo_before = app.tabs[0].history.undo_stack.len();
     let mut host = HostSession::new(&mut app, 0);
     assert!(host.register_panel_for_plugin("OWNER", api16_number_panel()));
@@ -210,11 +212,11 @@ fn api17_panel_reset_preserves_owner_and_aliases_remain_authenticated() {
 
     // The built-in reset path must retain the authenticated owner and
     // restore the declaration's defaults, not brick subsequent access.
-    let _ = app.update(Message::PluginPanelButtonClick(
+    let _ = app.update(Message::PluginPanel(PluginPanelMsg::ButtonClick(
         "panel".to_string(),
         "reset".to_string(),
         Some("reset".to_string()),
-    ));
+    )));
     let mut host = HostSession::new(&mut app, 0);
     let snapshot = host
         .panel_snapshot_for_plugin("OWNER", "panel")
@@ -243,7 +245,7 @@ fn api17_explicit_plugin_panel_reopens_in_clean_screen_without_document_writes()
 
     let mut app = OpenCADStudio::new_for_test();
     app.tabs[0].is_start = false;
-    app.clean_screen = true;
+    app.clean_screen_saved.clean_screen = true;
     let mut host = HostSession::new(&mut app, 0);
     for id in ["cvifc.ifc_h_properties", "cvifc.ifc_v_properties"] {
         let panel = PanelDef::new(id, "IFC Alignment Segment")
@@ -280,7 +282,7 @@ fn api17_explicit_plugin_panel_reopens_in_clean_screen_without_document_writes()
     assert!(host.app.dock_panel_visible(panel_id));
     assert!(
         matches!(
-            host.app.dock.location(panel_id),
+            host.app.dock_ui.dock.location(panel_id),
             Some((crate::app::config::DockSide::Right, _))
         ),
         "an explicit show places a new panel into the default dock"
@@ -297,17 +299,17 @@ fn api17_explicit_plugin_panel_reopens_in_clean_screen_without_document_writes()
 fn plugin_panels_toggle_like_graphic_attributes_including_clean_screen() {
     let mut app = OpenCADStudio::new_for_test();
     app.tabs[0].is_start = false;
-    app.clean_screen = true;
+    app.clean_screen_saved.clean_screen = true;
     let graphic_id = crate::ui::dock::PanelId::GraphicAttributes;
     assert!(!app.dock_panel_visible(graphic_id));
-    let _ = app.update(crate::app::Message::ToggleGraphicAttributes);
-    assert!(app.show_graphic_attributes);
+    let _ = app.update(crate::app::Message::Panels(PanelsMsg::ToggleGraphicAttributes));
+    assert!(app.panels_shown.show_graphic_attributes);
     assert!(!app.dock_panel_visible(graphic_id));
-    let _ = app.update(crate::app::Message::ToggleGraphicAttributes);
-    assert!(!app.show_graphic_attributes);
+    let _ = app.update(crate::app::Message::Panels(PanelsMsg::ToggleGraphicAttributes));
+    assert!(!app.panels_shown.show_graphic_attributes);
     assert!(!app.dock_panel_visible(graphic_id));
-    let _ = app.update(crate::app::Message::ToggleGraphicAttributes);
-    assert!(app.show_graphic_attributes);
+    let _ = app.update(crate::app::Message::Panels(PanelsMsg::ToggleGraphicAttributes));
+    assert!(app.panels_shown.show_graphic_attributes);
     assert!(!app.dock_panel_visible(graphic_id));
 
     let mut host = HostSession::new(&mut app, 0);
@@ -315,7 +317,7 @@ fn plugin_panels_toggle_like_graphic_attributes_including_clean_screen() {
     assert!(host.register_panel_for_plugin("opencad.civil_ifc", api16_text_panel()));
     // Like Graphic Attributes, the panel stays hidden in Clean Screen;
     // opening it still binds its values without a document edit.
-    app.clean_screen = false;
+    app.clean_screen_saved.clean_screen = false;
     let mut host = HostSession::new(&mut app, 0);
     assert!(!host.app.dock_panel_visible(panel_id));
     assert!(host.toggle_panel_for_plugin("opencad.civil_ifc", "panel", None));
@@ -361,7 +363,7 @@ fn api17_update_panel_for_plugin_allows_owned_modal_dialog() {
     ));
     let field1 = |host: &HostSession| {
         host.app
-            .plugin_dialog_state
+            .plugins.plugin_dialog_state
             .as_ref()
             .unwrap()
             .text_values
@@ -380,4 +382,85 @@ fn api17_update_panel_for_plugin_allows_owned_modal_dialog() {
         )]),
     ));
     assert_eq!(field1(&host).as_deref(), Some("empty_id_update"));
+}
+
+/// A plugin that registers its open panel again with new labels (a plugin
+/// started again in another language does) keeps it open.
+#[test]
+fn reregistering_a_changed_panel_keeps_it_open() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    assert!(host.register_panel_for_plugin("OWNER", api16_text_panel()));
+    assert!(host.toggle_panel_for_plugin("OWNER", "panel", Some(true)));
+
+    let mut translated = api16_text_panel();
+    translated.title = "Tablero".into();
+    assert!(host.register_panel_for_plugin("OWNER", translated));
+
+    let panel = &host.app.plugin_panels["panel"];
+    assert_eq!(panel.def.title, "Tablero");
+    assert!(
+        panel.visible,
+        "the open panel closed when its plugin registered it again"
+    );
+}
+
+/// Asks for a text, then shows a dialog, then asks for a point.
+#[derive(Default)]
+struct AsksThenShowsDialog {
+    step: u32,
+}
+
+impl ocs_plugin_api::host::InteractiveCommand for AsksThenShowsDialog {
+    fn prompt(&self) -> String {
+        if self.step < 2 { "How many: " } else { "Base point: " }.to_owned()
+    }
+    fn on_point(&mut self, _pt: [f64; 3]) -> ocs_plugin_api::host::CommandStep {
+        ocs_plugin_api::host::CommandStep::Done
+    }
+    fn on_enter(&mut self) -> ocs_plugin_api::host::CommandStep {
+        if self.step == 0 {
+            self.step = 1;
+        }
+        ocs_plugin_api::host::CommandStep::NeedPoint
+    }
+    fn modal_dialog(&self) -> Option<ocs_plugin_api::dialog::DialogDef> {
+        (self.step == 1).then(|| ocs_plugin_api::dialog::DialogDef::new("Settings"))
+    }
+    fn on_dialog_response(
+        &mut self,
+        _response: ocs_plugin_api::dialog::DialogResponse,
+    ) -> ocs_plugin_api::host::CommandStep {
+        self.step = 2;
+        ocs_plugin_api::host::CommandStep::NeedPoint
+    }
+}
+
+/// A dialog a plugin command shows after one of its prompts opens, and the
+/// answered prompt is not printed again.
+#[test]
+fn a_dialog_shown_after_a_prompt_opens() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    HostSession::new(&mut app, 0).start_interactive(Box::new(AsksThenShowsDialog::default()));
+    assert!(!app.dialog_open(crate::app::ModalKind::PluginDialog));
+    let asked = |app: &OpenCADStudio, prompt: &str| {
+        app.command_line.history.iter().filter(|e| e.text.contains(prompt)).count()
+    };
+    let before = asked(&app, "How many");
+
+    let step = app.tabs[0].active_cmd.as_mut().unwrap().on_enter();
+    let _ = app.apply_cmd_result(step);
+    assert!(app.dialog_open(crate::app::ModalKind::PluginDialog), "the dialog did not open");
+    assert_eq!(
+        app.plugins.plugin_dialog_state.as_ref().unwrap().def.title,
+        "Settings"
+    );
+    assert_eq!(asked(&app, "How many"), before);
+
+    let _ = app.on_plugin_dialog_submit();
+    assert!(!app.dialog_open(crate::app::ModalKind::PluginDialog));
+    assert!(app.tabs[0].active_cmd.is_some());
+    assert_eq!(asked(&app, "Base point"), 1);
 }

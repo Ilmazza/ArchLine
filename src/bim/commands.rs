@@ -387,7 +387,7 @@ impl ZoneCommand {
 
     fn finish(&mut self, candidate: Candidate) -> CmdResult {
         self.step = Step::Done;
-        CmdResult::CommitEntitiesAndExit(vec![candidate.hatch()])
+        CmdResult::Edit(crate::command::result::DocumentEdit::CommitEntitiesAndExit(vec![candidate.hatch()]))
     }
 
     fn answer_varco(&mut self, varco: bool) -> CmdResult {
@@ -1043,13 +1043,32 @@ fn overlaps_in_part(a: &[Vec<[f64; 2]>], b: &[Vec<[f64; 2]>], tol: f64) -> bool 
 }
 
 impl CadCommand for ZoneCommand {
-    /// Le zone hanno già layer `AL-*` e colore ACI dello stato.
-    fn preserve_commit_layer(&self) -> bool {
-        true
+    fn commit_preferences(&self) -> Option<&dyn crate::command::CommitPreferences> {
+        Some(self)
     }
 
-    fn preserve_commit_style(&self) -> bool {
-        true
+    fn drag_selection(&self) -> Option<&dyn crate::command::DragSelection> {
+        Some(self)
+    }
+
+    fn drag_selection_mut(&mut self) -> Option<&mut dyn crate::command::DragSelection> {
+        Some(self)
+    }
+
+    fn pick_injection(&self) -> Option<&dyn crate::command::PickInjection> {
+        Some(self)
+    }
+
+    fn pick_injection_mut(&mut self) -> Option<&mut dyn crate::command::PickInjection> {
+        Some(self)
+    }
+
+    fn entity_pick_options(&self) -> Option<&dyn crate::command::EntityPickOptions> {
+        Some(self)
+    }
+
+    fn entity_pick_options_mut(&mut self) -> Option<&mut dyn crate::command::EntityPickOptions> {
+        Some(self)
     }
 
     fn name(&self) -> &'static str {
@@ -1219,26 +1238,8 @@ impl CadCommand for ZoneCommand {
         matches!(self.step, Step::Start)
     }
 
-    /// Il secondo angolo del rettangolo è libero: l'ortogonale lo
-    /// schiaccerebbe su una retta.
-    fn window_corner_pick(&self) -> bool {
-        matches!(self.step, Step::RectSecond { .. })
-    }
-
     fn needs_entity_pick(&self) -> bool {
         matches!(self.step, Step::Select { .. })
-    }
-
-    fn inject_before_entity_pick(&self) -> bool {
-        matches!(self.step, Step::Select { .. })
-    }
-
-    fn entity_pick_highlights_hover(&self) -> bool {
-        matches!(self.step, Step::Select { .. })
-    }
-
-    fn inject_picked_entity(&mut self, entity: EntityType) {
-        self.picked = Some(entity);
     }
 
     /// Solo una `LWPOLYLINE` chiusa: un altro oggetto ripete la domanda con il
@@ -1281,9 +1282,46 @@ impl CadCommand for ZoneCommand {
     }
 }
 
+impl crate::command::CommitPreferences for ZoneCommand {
+    /// Le zone hanno già layer `AL-*` e colore ACI dello stato.
+    fn preserve_commit_layer(&self) -> bool {
+        true
+    }
+
+    fn preserve_commit_style(&self) -> bool {
+        true
+    }
+}
+
+impl crate::command::DragSelection for ZoneCommand {
+    /// Il secondo angolo del rettangolo è libero: l'ortogonale lo
+    /// schiaccerebbe su una retta.
+    fn window_corner_pick(&self) -> bool {
+        matches!(self.step, Step::RectSecond { .. })
+    }
+}
+
+impl crate::command::PickInjection for ZoneCommand {
+    fn inject_before_entity_pick(&self) -> bool {
+        matches!(self.step, Step::Select { .. })
+    }
+
+    fn inject_picked_entity(&mut self, entity: EntityType) {
+        self.picked = Some(entity);
+    }
+}
+
+impl crate::command::EntityPickOptions for ZoneCommand {
+    fn entity_pick_highlights_hover(&self) -> bool {
+        matches!(self.step, Step::Select { .. })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::command::{CommitPreferences, DragSelection, PickInjection};
     use crate::bim::fixtures::{case_a, scene_with, Form, LAYER_MURI};
     use crate::bim::zone::{self, Zone, ZoneOrigin};
     use crate::bim::{walls, ACI_GIALLO, ACI_ROSSO, LAYER_DEMOLIZIONI, LAYER_NUOVE};
@@ -1298,7 +1336,7 @@ mod tests {
     /// senza zone e senza spessore precedente.
     fn snap(entities: Vec<EntityType>) -> ZoneSnapshot {
         let scene = scene_with(entities, 6);
-        let set = walls::wall_set(&scene.document, TOL);
+        let set = walls::wall_set(&scene.session.document, TOL);
         let faces = walls::faces(&set.sources, TOL);
         ZoneSnapshot {
             walls: set.sources,
@@ -1335,7 +1373,7 @@ mod tests {
     /// L'unica entità di un `CommitEntitiesAndExit`.
     #[track_caller]
     fn committed(result: CmdResult) -> EntityType {
-        let CmdResult::CommitEntitiesAndExit(mut entities) = result else {
+        let CmdResult::Edit(crate::command::result::DocumentEdit::CommitEntitiesAndExit(mut entities)) = result else {
             panic!("nessun commit")
         };
         assert_eq!(entities.len(), 1, "una sola campitura");
@@ -1409,7 +1447,7 @@ mod tests {
             CmdResult::NeedPoint
         ));
         assert!(c.prompt().starts_with("Zona 0,30 m². Varco"));
-        let CmdResult::CommitEntitiesAndExit(v) = c.on_text_input("N").unwrap() else {
+        let CmdResult::Edit(crate::command::result::DocumentEdit::CommitEntitiesAndExit(v)) = c.on_text_input("N").unwrap() else {
             panic!()
         };
         let z = zone::read_zone(Handle::new(1), &v[0]).unwrap().zone;
@@ -2038,7 +2076,7 @@ mod tests {
     fn snap_in(entities: Vec<EntityType>, unit: DrawingUnit) -> ZoneSnapshot {
         let scene = scene_with(entities, unit.insunits());
         let tol = unit.tolerance();
-        let set = walls::wall_set(&scene.document, tol);
+        let set = walls::wall_set(&scene.session.document, tol);
         let faces = walls::faces(&set.sources, tol);
         ZoneSnapshot {
             walls: set.sources,

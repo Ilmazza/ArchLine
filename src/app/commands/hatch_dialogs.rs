@@ -14,15 +14,15 @@ impl OpenCADStudio {
         let gap = self.tabs[i]
             .active_cmd
             .as_ref()
-            .and_then(|command| command.hatch_gap_tolerance())
+            .and_then(|command| command.hatch_panel().and_then(|c| c.hatch_gap_tolerance()))
             .unwrap_or(0.0);
-        if self.scripted_dispatch || self.hatch_boundary_warning_off {
+        if self.scripted_dispatch || self.prefs.hatch_boundary_warning_off {
             self.command_line
                 .push_output(&crate::tr!("hatch-cmd", "no-valid-boundary"));
             self.hatch_reprompt();
             return;
         }
-        self.hatch_boundary_warning = Some(BoundaryWarningState {
+        self.hatch_ui.hatch_boundary_warning = Some(BoundaryWarningState {
             gap,
             ..Default::default()
         });
@@ -32,12 +32,12 @@ impl OpenCADStudio {
     pub(in crate::app) fn update_hatch_dialog(&mut self, message: HatchDialogMsg) -> Task<Message> {
         match message {
             HatchDialogMsg::WarningDetails(on) => {
-                if let Some(state) = self.hatch_boundary_warning.as_mut() {
+                if let Some(state) = self.hatch_ui.hatch_boundary_warning.as_mut() {
                     state.details = on;
                 }
             }
             HatchDialogMsg::WarningDontShow(on) => {
-                if let Some(state) = self.hatch_boundary_warning.as_mut() {
+                if let Some(state) = self.hatch_ui.hatch_boundary_warning.as_mut() {
                     state.dont_show = on;
                 }
             }
@@ -49,9 +49,9 @@ impl OpenCADStudio {
     /// Closing the boundary warning: keep "Do not show this message again"
     /// and ask the prompt again.
     pub(in crate::app) fn close_hatch_boundary_warning(&mut self) {
-        if let Some(state) = self.hatch_boundary_warning.take() {
-            if state.dont_show && !self.hatch_boundary_warning_off {
-                self.hatch_boundary_warning_off = true;
+        if let Some(state) = self.hatch_ui.hatch_boundary_warning.take() {
+            if state.dont_show && !self.prefs.hatch_boundary_warning_off {
+                self.prefs.hatch_boundary_warning_off = true;
                 self.save_config();
             }
         }

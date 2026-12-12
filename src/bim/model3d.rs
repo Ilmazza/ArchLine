@@ -157,8 +157,8 @@ mod tests {
     /// Caso A con la porta esistente, locali A e B e altezza 2,70.
     fn scene(form: Form, height: Option<f64>) -> Scene {
         let mut scene = scene_with(case_a_with_door(form, M), M.insunits());
-        ensure_layers(&mut scene.document);
-        ensure_layer(&mut scene.document);
+        ensure_layers(&mut scene.session.document);
+        ensure_layer(&mut scene.session.document);
         scene.add_entity(
             aperture_polyline(&Aperture {
                 kind: ApertureKind::Porta,
@@ -175,13 +175,13 @@ mod tests {
         );
         let rec = record::ProjectRecord {
             default_height: height,
-            ..record::read(&scene.document)
+            ..record::read(&scene.session.document)
         };
-        record::write(&mut scene.document, &rec);
+        record::write(&mut scene.session.document, &rec);
         for (name, seed) in [("A", [2.0, 1.5]), ("B", [6.0, 1.5])] {
-            let walls = wall_set_without_rooms(&scene.document, TOL);
+            let walls = wall_set_without_rooms(&scene.session.document, TOL);
             let mut sources = walls.sources.clone();
-            crate::bim::aperture::add_fatto_thresholds(&scene.document, &mut sources, TOL);
+            crate::bim::aperture::add_fatto_thresholds(&scene.session.document, &mut sources, TOL);
             let all = faces(&sources, TOL);
             let found = measure_at(&all, None, &sources, seed, M, TOL).expect("locale");
             let computed = Computed {
@@ -202,7 +202,7 @@ mod tests {
     }
 
     fn demolish_tramezzo(scene: &mut Scene) {
-        let walls = wall_set_without_rooms(&scene.document, TOL);
+        let walls = wall_set_without_rooms(&scene.session.document, TOL);
         let rect = rect_from_axis(&walls.sources, [4.05, 0.0], [4.05, 3.0], MAX_WALL_THICKNESS_M, TOL)
             .expect("tramezzo");
         let zone = Zone {
@@ -237,7 +237,7 @@ mod tests {
     fn without_works_fatto_and_progetto_are_the_same_model() {
         for form in [Form::Continua, Form::ChiusaPerMuro] {
             let scene = scene(form, Some(2.7));
-            let (fatto, progetto) = build_models(&scene.document, &OPTS);
+            let (fatto, progetto) = build_models(&scene.session.document, &OPTS);
             for (model, what) in [(&fatto, "fatto"), (&progetto, "progetto")] {
                 assert!(model.notices.is_empty(), "{form:?} {what}: {:?}", model.notices);
                 assert_eq!(model.floors, 2, "{form:?} {what}");
@@ -259,7 +259,7 @@ mod tests {
         for form in [Form::Continua, Form::ChiusaPerMuro] {
             let mut scene = scene(form, Some(2.7));
             demolish_tramezzo(&mut scene);
-            let (fatto, progetto) = build_models(&scene.document, &OPTS);
+            let (fatto, progetto) = build_models(&scene.session.document, &OPTS);
             let top_f = at_z(&fatto, 2.7, Tone::Mass);
             let top_p = at_z(&progetto, 2.7, Tone::Mass);
             assert!((top_f - 7.26).abs() < 1e-9, "{form:?}: fatto {top_f}");
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn without_heights_there_are_no_prisms_only_notices_and_floors() {
         let scene = scene(Form::Continua, None);
-        let (fatto, _) = build_models(&scene.document, &OPTS);
+        let (fatto, _) = build_models(&scene.session.document, &OPTS);
         assert_eq!(fatto.prisms, 0);
         assert!(!fatto.notices.is_empty());
         assert!(fatto.faces.iter().all(|f| f.tone == Tone::Floor), "{:?}", fatto.faces.len());

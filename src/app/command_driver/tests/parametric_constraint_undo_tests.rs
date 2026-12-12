@@ -1,5 +1,7 @@
+
 #[cfg(test)]
 mod parametric_constraint_undo_tests {
+    use crate::ui::properties::PropMsg;
     use super::super::*;
     use crate::scene::parametric_constraints::{ConstraintKind, ParametricRef, ParametricScope};
 
@@ -47,12 +49,12 @@ mod parametric_constraint_undo_tests {
             point: glam::DVec3::new(point[0], point[1], 0.0),
             whole_curve: false,
         };
-        let _ = app.apply_cmd_result(CmdResult::AddCoincidentConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddCoincidentConstraint {
             first: pick(first),
             second: pick(second),
             multiple: false,
             label: "Coincident constraint",
-        });
+        }));
     }
 
     fn assert_geometry_unchanged(
@@ -64,7 +66,7 @@ mod parametric_constraint_undo_tests {
         const EPS: f64 = 1.0e-10;
         let actual = app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .unwrap_or_else(|| panic!("{stage}: entity {handle:?} disappeared"));
         match (expected, actual) {
@@ -104,7 +106,7 @@ mod parametric_constraint_undo_tests {
     }
 
     fn circle_center_radius(app: &OpenCADStudio, handle: Handle) -> ([f64; 2], f64) {
-        match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Circle(circle)) => {
                 ([circle.center.x, circle.center.y], circle.radius)
             }
@@ -113,7 +115,7 @@ mod parametric_constraint_undo_tests {
     }
 
     fn line_angle_deg(app: &OpenCADStudio, handle: Handle) -> f64 {
-        match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Line(l)) => (l.end.y - l.start.y)
                 .atan2(l.end.x - l.start.x)
                 .to_degrees(),
@@ -122,7 +124,7 @@ mod parametric_constraint_undo_tests {
     }
 
     fn line_segment(app: &OpenCADStudio, handle: Handle) -> ([f64; 2], [f64; 2]) {
-        match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Line(l)) => ([l.start.x, l.start.y], [l.end.x, l.end.y]),
             other => panic!("expected a Line, got {other:?}"),
         }
@@ -149,12 +151,12 @@ mod parametric_constraint_undo_tests {
         let vertical = add_line(&mut app, 0.0, 0.0, 0.0, 100.0);
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .get_entity_mut(vertical)
             .unwrap()
             .common_mut()
             .layer = "WALLS".to_string();
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Parallel,
             refs: vec![
                 ParametricRef::whole(horizontal),
@@ -162,12 +164,12 @@ mod parametric_constraint_undo_tests {
             ],
             driving_param: None,
             label: "Parallel constraint",
-        });
+        }));
         assert_segment_unmoved(&app, horizontal, [0.0, 0.0], [100.0, 0.0]);
         assert_eq!(
             app.tabs[app.active_tab]
                 .scene
-                .document
+                .session.document
                 .get_entity(vertical)
                 .unwrap()
                 .common()
@@ -188,7 +190,7 @@ mod parametric_constraint_undo_tests {
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let vertical = add_line(&mut app, 0.0, 0.0, 0.0, 100.0);
         let horizontal = add_line(&mut app, 0.0, 0.0, 100.0, 0.0);
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Parallel,
             refs: vec![
                 ParametricRef::whole(vertical),
@@ -196,7 +198,7 @@ mod parametric_constraint_undo_tests {
             ],
             driving_param: None,
             label: "Parallel constraint",
-        });
+        }));
         assert_segment_unmoved(&app, vertical, [0.0, 0.0], [0.0, 100.0]);
         let angle = line_angle_deg(&app, horizontal);
         assert!(
@@ -213,12 +215,12 @@ mod parametric_constraint_undo_tests {
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let datum = add_line(&mut app, 0.0, 0.0, 100.0, 0.0);
         let reversed = add_line(&mut app, 0.0, 50.0, -100.0, 50.0);
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Parallel,
             refs: vec![ParametricRef::whole(datum), ParametricRef::whole(reversed)],
             driving_param: None,
             label: "Parallel constraint",
-        });
+        }));
         assert_segment_unmoved(&app, datum, [0.0, 0.0], [100.0, 0.0]);
         assert_segment_unmoved(&app, reversed, [0.0, 50.0], [-100.0, 50.0]);
     }
@@ -230,8 +232,8 @@ mod parametric_constraint_undo_tests {
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let horizontal = add_line(&mut app, 0.0, 0.0, 100.0, 0.0);
         let vertical = add_line(&mut app, 0.0, 0.0, 0.0, 100.0);
-        let epoch = app.tabs[app.active_tab].scene.geometry_epoch;
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        let epoch = app.tabs[app.active_tab].scene.epochs.geometry_epoch;
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Parallel,
             refs: vec![
                 ParametricRef::whole(horizontal),
@@ -239,7 +241,7 @@ mod parametric_constraint_undo_tests {
             ],
             driving_param: None,
             label: "Parallel constraint",
-        });
+        }));
         let delta = app.tabs[app.active_tab]
             .scene
             .replay_since(epoch)
@@ -260,7 +262,7 @@ mod parametric_constraint_undo_tests {
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let horizontal = add_line(&mut app, 0.0, 0.0, 100.0, 0.0);
         let vertical = add_line(&mut app, 0.0, 0.0, 0.0, 100.0);
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Parallel,
             refs: vec![
                 ParametricRef::whole(horizontal),
@@ -268,7 +270,7 @@ mod parametric_constraint_undo_tests {
             ],
             driving_param: None,
             label: "Parallel constraint",
-        });
+        }));
         let turned = line_segment(&app, vertical);
         app.undo_steps(1);
         assert_segment_unmoved(&app, vertical, [0.0, 0.0], [0.0, 100.0]);
@@ -285,11 +287,11 @@ mod parametric_constraint_undo_tests {
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let circle = add_circle(&mut app, 0.0, 0.0, 20.0);
         let line = add_line(&mut app, -100.0, 221.0, 100.0, 221.0);
-        let _ = app.apply_cmd_result(CmdResult::AddTangentConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddTangentConstraint {
             first: ParametricRef::whole(circle),
             second: ParametricRef::whole(line),
             label: "Tangent constraint",
-        });
+        }));
         let (center, radius) = circle_center_radius(&app, circle);
         assert!(
             center[0].abs() < 1e-9 && center[1].abs() < 1e-9 && (radius - 20.0).abs() < 1e-9,
@@ -313,11 +315,11 @@ mod parametric_constraint_undo_tests {
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let line = add_line(&mut app, -100.0, 0.0, 100.0, 0.0);
         let circle = add_circle(&mut app, 0.0, 50.0, 20.0);
-        let _ = app.apply_cmd_result(CmdResult::AddTangentConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddTangentConstraint {
             first: ParametricRef::whole(line),
             second: ParametricRef::whole(circle),
             label: "Tangent constraint",
-        });
+        }));
         assert_segment_unmoved(&app, line, [-100.0, 0.0], [100.0, 0.0]);
         let (center, radius) = circle_center_radius(&app, circle);
         assert!(
@@ -337,12 +339,12 @@ mod parametric_constraint_undo_tests {
         let original_angle = line_angle_deg(&app, line);
         assert!((original_angle - 16.699244).abs() < 1e-3);
 
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Horizontal,
             refs: vec![ParametricRef::whole(line)],
             driving_param: None,
             label: "Horizontal constraint",
-        });
+        }));
         assert!(
             line_angle_deg(&app, line).abs() < 1e-6,
             "constraint should have leveled the line"
@@ -396,15 +398,15 @@ mod parametric_constraint_undo_tests {
         let first = add_line(&mut app, 0.0, 0.0, 10.0, 0.0);
         let second = add_line(&mut app, 20.0, 0.0, 30.0, 0.0);
 
-        let _ = app.apply_cmd_result(CmdResult::AddPerpendicularConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddPerpendicularConstraint {
             first: ParametricRef::whole(first),
             second: ParametricRef::whole(second),
             first_fixed: ParametricRef::whole(first),
             second_start: ParametricRef::point(second, 0),
             label: "Perpendicular constraint",
-        });
+        }));
 
-        let line = |handle| match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        let line = |handle| match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Line(line)) => line.clone(),
             other => panic!("expected a Line, got {other:?}"),
         };
@@ -442,7 +444,7 @@ mod parametric_constraint_undo_tests {
             .add_entity(document::EntityType::LwPolyline(polyline));
         let corner = |app: &OpenCADStudio, k: usize| {
             let Some(document::EntityType::LwPolyline(p)) =
-                app.tabs[app.active_tab].scene.document.get_entity(handle)
+                app.tabs[app.active_tab].scene.session.document.get_entity(handle)
             else {
                 panic!("expected the polyline");
             };
@@ -451,13 +453,13 @@ mod parametric_constraint_undo_tests {
             (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y)
         };
         for (first, second) in [(0usize, 1usize), (1, 2)] {
-            let _ = app.apply_cmd_result(CmdResult::AddPerpendicularConstraint {
+            let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddPerpendicularConstraint {
                 first: ParametricRef::segment(handle, first),
                 second: ParametricRef::segment(handle, second),
                 first_fixed: ParametricRef::segment(handle, first),
                 second_start: ParametricRef::point(handle, second as i32),
                 label: "Perpendicular constraint",
-            });
+            }));
         }
         assert!(corner(&app, 1).abs() < 1.0e-7, "{}", corner(&app, 1));
         assert!(corner(&app, 2).abs() < 1.0e-7, "{}", corner(&app, 2));
@@ -469,22 +471,22 @@ mod parametric_constraint_undo_tests {
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let handle = add_line(&mut app, 0.0, 0.0, 5.0, 2.0);
         let (original_start, original_end, original_length) =
-            match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+            match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
                 Some(document::EntityType::Line(line)) => (line.start, line.end, line.length()),
                 other => panic!("expected a Line, got {other:?}"),
             };
         let direction = document::types::Vector3::new(3.0, 4.0, 0.0).normalize();
 
-        let _ = app.apply_cmd_result(CmdResult::AddHorizontalConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddHorizontalConstraint {
             kind: crate::scene::parametric_constraints::ConstraintKind::Horizontal,
             selection: crate::command::HorizontalConstraintSelection::Reference(
                 ParametricRef::whole(handle),
             ),
             direction,
             label: "Horizontal constraint",
-        });
+        }));
 
-        let line = match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        let line = match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Line(line)) => line,
             other => panic!("expected a Line, got {other:?}"),
         };
@@ -499,7 +501,7 @@ mod parametric_constraint_undo_tests {
         assert_eq!(constraint.axis_direction, Some(direction));
 
         app.undo_steps(1);
-        let line = match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        let line = match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Line(line)) => line,
             other => panic!("expected a Line after undo, got {other:?}"),
         };
@@ -514,7 +516,7 @@ mod parametric_constraint_undo_tests {
         );
 
         app.redo_steps(1);
-        let line = match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        let line = match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Line(line)) => line,
             other => panic!("expected a Line after redo, got {other:?}"),
         };
@@ -539,7 +541,7 @@ mod parametric_constraint_undo_tests {
             whole_curve: false,
         };
 
-        let _ = app.apply_cmd_result(CmdResult::AddHorizontalConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddHorizontalConstraint {
             kind: crate::scene::parametric_constraints::ConstraintKind::Horizontal,
             selection: crate::command::HorizontalConstraintSelection::Points(
                 pick(first, glam::DVec3::ZERO),
@@ -547,9 +549,9 @@ mod parametric_constraint_undo_tests {
             ),
             direction: document::types::Vector3::UNIT_X,
             label: "Horizontal constraint",
-        });
+        }));
 
-        let line = |handle| match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        let line = |handle| match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Line(line)) => line,
             other => panic!("expected a Line, got {other:?}"),
         };
@@ -569,16 +571,16 @@ mod parametric_constraint_undo_tests {
             .scene
             .add_entity(document::EntityType::Ellipse(ellipse));
 
-        let _ = app.apply_cmd_result(CmdResult::AddHorizontalConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddHorizontalConstraint {
             kind: crate::scene::parametric_constraints::ConstraintKind::Horizontal,
             selection: crate::command::HorizontalConstraintSelection::Reference(
                 ParametricRef::ellipse_minor_axis(handle),
             ),
             direction: document::types::Vector3::UNIT_X,
             label: "Horizontal constraint",
-        });
+        }));
 
-        let ellipse = match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        let ellipse = match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Ellipse(ellipse)) => ellipse,
             other => panic!("expected an Ellipse, got {other:?}"),
         };
@@ -602,7 +604,7 @@ mod parametric_constraint_undo_tests {
         app.tabs[app.active_tab].active_cmd = Some(Box::new(
             crate::modules::draw::draw::line::LineCommand::new(),
         ));
-        let _ = app.apply_cmd_result(CmdResult::CommitEntity(new_line));
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::CommitEntity(new_line)));
 
         assert_eq!(
             app.tabs[app.active_tab]
@@ -622,18 +624,18 @@ mod parametric_constraint_undo_tests {
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let line = add_line(&mut app, 0.0, 0.0, 10.0, 3.0);
 
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Horizontal,
             refs: vec![ParametricRef::whole(line)],
             driving_param: None,
             label: "Horizontal constraint",
-        });
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        }));
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Horizontal,
             refs: vec![ParametricRef::whole(line)],
             driving_param: None,
             label: "Horizontal constraint",
-        }); // exact duplicate — flagged redundant once bumped
+        })); // exact duplicate — flagged redundant once bumped
         app.tabs[app.active_tab]
             .scene
             .bump_entities(&[(line, crate::scene::ChangeKind::Modified)]);
@@ -677,19 +679,19 @@ mod parametric_constraint_undo_tests {
         let mut app = OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let line = add_line(&mut app, 0.0, 0.0, 10.0, 3.0);
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Horizontal,
             refs: vec![ParametricRef::whole(line)],
             driving_param: None,
             label: "Horizontal constraint",
-        });
+        }));
         let id = app.tabs[app.active_tab]
             .scene
             .parametric_constraint_set(ParametricScope::ModelSpace)
             .unwrap()
             .constraints[0]
             .id;
-        app.tabs[app.active_tab].scene.selected_constraint = Some(id);
+        app.tabs[app.active_tab].scene.session.selection_set.selected_constraint = Some(id);
 
         app.delete_parametric_constraint(id);
         assert!(app.tabs[app.active_tab]
@@ -698,7 +700,7 @@ mod parametric_constraint_undo_tests {
             .unwrap()
             .constraints
             .is_empty());
-        assert_eq!(app.tabs[app.active_tab].scene.selected_constraint, None);
+        assert_eq!(app.tabs[app.active_tab].scene.session.selection_set.selected_constraint, None);
 
         app.undo_steps(1);
         assert_eq!(
@@ -725,14 +727,14 @@ mod parametric_constraint_undo_tests {
         // The constraint is added *before* the parameter exists -- allowed,
         // same as `ParameterTable::set`'s own forward-reference tolerance;
         // it just doesn't resolve to anything until the parameter is defined.
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Distance,
             refs: vec![ParametricRef::point(line, 0), ParametricRef::point(line, 1)],
             driving_param: Some(crate::scene::named_parameters::DrivingValue::Named(
                 "target_len".to_string(),
             )),
             label: "Distance constraint",
-        });
+        }));
 
         app.named_parameter_editor_rows =
             vec![crate::ui::window::named_parameters::ParamEditorRow {
@@ -748,7 +750,7 @@ mod parametric_constraint_undo_tests {
                 .resolve("target_len"),
             Ok(8.0)
         );
-        let (start, end) = match app.tabs[app.active_tab].scene.document.get_entity(line) {
+        let (start, end) = match app.tabs[app.active_tab].scene.session.document.get_entity(line) {
             Some(document::EntityType::Line(l)) => (l.start, l.end),
             other => panic!("expected a Line, got {other:?}"),
         };
@@ -761,7 +763,7 @@ mod parametric_constraint_undo_tests {
         // Redefining the parameter and re-applying should ripple again.
         app.named_parameter_editor_rows[0].formula = "3".to_string();
         app.apply_named_parameter_editor_rows();
-        let (start, end) = match app.tabs[app.active_tab].scene.document.get_entity(line) {
+        let (start, end) = match app.tabs[app.active_tab].scene.session.document.get_entity(line) {
             Some(document::EntityType::Line(l)) => (l.start, l.end),
             other => panic!("expected a Line, got {other:?}"),
         };
@@ -779,7 +781,7 @@ mod parametric_constraint_undo_tests {
                 .resolve("target_len"),
             Ok(8.0)
         );
-        let length_after_undo = match app.tabs[app.active_tab].scene.document.get_entity(line) {
+        let length_after_undo = match app.tabs[app.active_tab].scene.session.document.get_entity(line) {
             Some(document::EntityType::Line(line)) => line.length(),
             other => panic!("expected a Line, got {other:?}"),
         };
@@ -849,16 +851,16 @@ mod parametric_constraint_undo_tests {
                 .expect("no-selection page has the On/Off row")
         };
         let start = shown(&app);
-        assert_eq!(start, app.show_constraint_values);
+        assert_eq!(start, app.prefs.show_constraint_values);
 
         // What a click on the button sends: the opposite of what it shows.
-        let _ = app.update(Message::ShowConstraintValuesChanged(!shown(&app)));
-        assert_eq!(app.show_constraint_values, !start);
+        let _ = app.update(Message::Options(crate::ui::window::options::OptionsMsg::ShowConstraintValuesChanged(!shown(&app))));
+        assert_eq!(app.prefs.show_constraint_values, !start);
         assert_eq!(shown(&app), !start, "button must show the new state");
 
-        let _ = app.update(Message::ShowConstraintValuesChanged(!shown(&app)));
+        let _ = app.update(Message::Options(crate::ui::window::options::OptionsMsg::ShowConstraintValuesChanged(!shown(&app))));
         assert_eq!(
-            app.show_constraint_values, start,
+            app.prefs.show_constraint_values, start,
             "second press turns it back"
         );
         assert_eq!(shown(&app), start);
@@ -877,17 +879,17 @@ mod parametric_constraint_undo_tests {
         let mut app = OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let line = add_line(&mut app, 0.0, 0.0, 10.0, 0.0);
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Distance,
             refs: vec![ParametricRef::point(line, 0), ParametricRef::point(line, 1)],
             driving_param: Some(crate::scene::named_parameters::DrivingValue::Named(
                 "len".to_string(),
             )),
             label: "Distance constraint",
-        });
+        }));
 
         // Add: the first row is auto-named "param1".
-        let _ = app.update(Message::PropParamAddNew);
+        let _ = app.update(Message::Prop(PropMsg::ParamAddNew));
         assert!(app.tabs[app.active_tab]
             .scene
             .named_parameters()
@@ -901,11 +903,11 @@ mod parametric_constraint_undo_tests {
 
         // Rename param1 -> len (commit-on-submit, not per keystroke: input
         // alone must not touch the table yet).
-        let _ = app.update(Message::PropParamInput {
+        let _ = app.update(Message::Prop(PropMsg::ParamInput {
             index,
             field: ParamField::Name,
             value: "len".to_string(),
-        });
+        }));
         assert!(
             app.tabs[app.active_tab]
                 .scene
@@ -913,10 +915,10 @@ mod parametric_constraint_undo_tests {
                 .contains("param1"),
             "typing alone must not commit"
         );
-        let _ = app.update(Message::PropParamCommit {
+        let _ = app.update(Message::Prop(PropMsg::ParamCommit {
             index,
             field: ParamField::Name,
-        });
+        }));
         assert!(!app.tabs[app.active_tab]
             .scene
             .named_parameters()
@@ -928,15 +930,15 @@ mod parametric_constraint_undo_tests {
 
         // Redefine its formula to 8 and confirm the Distance constraint
         // (already referencing "len" by name, defined before this) re-solves.
-        let _ = app.update(Message::PropParamInput {
+        let _ = app.update(Message::Prop(PropMsg::ParamInput {
             index,
             field: ParamField::Formula,
             value: "8".to_string(),
-        });
-        let _ = app.update(Message::PropParamCommit {
+        }));
+        let _ = app.update(Message::Prop(PropMsg::ParamCommit {
             index,
             field: ParamField::Formula,
-        });
+        }));
         assert_eq!(
             app.tabs[app.active_tab]
                 .scene
@@ -944,7 +946,7 @@ mod parametric_constraint_undo_tests {
                 .resolve("len"),
             Ok(8.0)
         );
-        let (start, end) = match app.tabs[app.active_tab].scene.document.get_entity(line) {
+        let (start, end) = match app.tabs[app.active_tab].scene.session.document.get_entity(line) {
             Some(document::EntityType::Line(l)) => (l.start, l.end),
             other => panic!("expected a Line, got {other:?}"),
         };
@@ -955,7 +957,7 @@ mod parametric_constraint_undo_tests {
         );
 
         // Delete: the row is gone from the table.
-        let _ = app.update(Message::PropParamDelete(index));
+        let _ = app.update(Message::Prop(PropMsg::ParamDelete(index)));
         assert!(!app.tabs[app.active_tab]
             .scene
             .named_parameters()
@@ -971,17 +973,17 @@ mod parametric_constraint_undo_tests {
         let a = add_line(&mut app, 0.0, 0.0, 10.0, 0.0);
         let b = add_line(&mut app, 0.0, 5.0, 10.0, 5.0);
         let unrelated = add_line(&mut app, 20.0, 20.0, 30.0, 20.0);
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Parallel,
             refs: vec![ParametricRef::whole(a), ParametricRef::whole(b)],
             driving_param: None,
             label: "Parallel constraint",
-        });
+        }));
         app.tabs[app.active_tab]
             .scene
             .select_entity(unrelated, true);
 
-        let _ = app.update(Message::PropConstraintLinkClick(vec![a, b]));
+        let _ = app.update(Message::Prop(PropMsg::ConstraintLinkClick(vec![a, b])));
 
         let selected: std::collections::HashSet<Handle> = app.tabs[app.active_tab]
             .scene
@@ -1090,7 +1092,7 @@ mod parametric_constraint_undo_tests {
         let a = add_line(&mut app, 0.0, 0.0, 5.0, 0.0);
         let b = add_line(&mut app, 20.0, 0.0, 20.0, 5.0); // deliberately far from `a`, so the two picks are unambiguous
 
-        let _ = app.apply_cmd_result(CmdResult::AddCoincidentConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddCoincidentConstraint {
             first: crate::command::CoincidentPick {
                 handle: Some(a),
                 point: glam::DVec3::new(5.0, 0.0, 0.0),
@@ -1103,7 +1105,7 @@ mod parametric_constraint_undo_tests {
             },
             multiple: false,
             label: "Coincident constraint",
-        });
+        }));
 
         let set = app.tabs[app.active_tab]
             .scene
@@ -1118,12 +1120,12 @@ mod parametric_constraint_undo_tests {
             "the constraint should reference both lines"
         );
         let Some(document::EntityType::Line(first)) =
-            app.tabs[app.active_tab].scene.document.get_entity(a)
+            app.tabs[app.active_tab].scene.session.document.get_entity(a)
         else {
             panic!("expected first line");
         };
         let Some(document::EntityType::Line(second)) =
-            app.tabs[app.active_tab].scene.document.get_entity(b)
+            app.tabs[app.active_tab].scene.session.document.get_entity(b)
         else {
             panic!("expected second line");
         };
@@ -1155,7 +1157,7 @@ mod parametric_constraint_undo_tests {
             .map(|&handle| {
                 app.tabs[app.active_tab]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(handle)
                     .unwrap()
                     .clone()
@@ -1179,11 +1181,11 @@ mod parametric_constraint_undo_tests {
             add_coincident_at(&mut app, elements[first], elements[second], point);
             assert_all_unmoved(&app, &format!("coincident at joint {joint}"));
 
-            let _ = app.apply_cmd_result(CmdResult::AddTangentConstraint {
+            let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddTangentConstraint {
                 first: ParametricRef::whole(elements[first]),
                 second: ParametricRef::whole(elements[second]),
                 label: "Tangent constraint",
-            });
+            }));
             assert_all_unmoved(&app, &format!("tangent at joint {joint}"));
         }
     }
@@ -1197,13 +1199,13 @@ mod parametric_constraint_undo_tests {
         let second = add_line(&mut app, 20.0, 0.0, 20.0, 5.0);
         let first_before = app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .get_entity(first)
             .unwrap()
             .clone();
         assert!(line_segment(&app, second).0[0] - 5.0 > 1.0);
 
-        let _ = app.apply_cmd_result(CmdResult::AddCoincidentConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddCoincidentConstraint {
             first: crate::command::CoincidentPick {
                 handle: Some(first),
                 point: glam::DVec3::new(5.0, 0.0, 0.0),
@@ -1216,11 +1218,11 @@ mod parametric_constraint_undo_tests {
             },
             multiple: false,
             label: "Coincident constraint",
-        });
+        }));
 
         let (document::EntityType::Line(expected), Some(document::EntityType::Line(actual))) = (
             &first_before,
-            app.tabs[app.active_tab].scene.document.get_entity(first),
+            app.tabs[app.active_tab].scene.session.document.get_entity(first),
         ) else {
             panic!("the first reference changed entity type");
         };
@@ -1251,7 +1253,7 @@ mod parametric_constraint_undo_tests {
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let _a = add_line(&mut app, 0.0, 0.0, 5.0, 0.0);
 
-        let _ = app.apply_cmd_result(CmdResult::AddCoincidentConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddCoincidentConstraint {
             first: crate::command::CoincidentPick {
                 handle: Some(_a),
                 point: glam::DVec3::new(5.0, 0.0, 0.0),
@@ -1264,7 +1266,7 @@ mod parametric_constraint_undo_tests {
             },
             multiple: false,
             label: "Coincident constraint",
-        });
+        }));
 
         assert_eq!(
             app.tabs[app.active_tab]

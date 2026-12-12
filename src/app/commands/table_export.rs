@@ -9,7 +9,7 @@ use crate::command::{CadCommand, CmdResult};
 use document::{Document, EntityType, Handle};
 use glam::DVec3;
 use iced::Task;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The CSV text of the table `handle`.
 fn table_csv(doc: &Document, handle: Handle) -> Result<String, String> {
@@ -20,7 +20,8 @@ fn table_csv(doc: &Document, handle: Handle) -> Result<String, String> {
 }
 
 /// Writes the table `handle` to `path`.
-pub(crate) fn export_table(doc: &Document, handle: Handle, path: &Path) -> Result<(), String> {
+#[cfg(test)]
+pub(crate) fn export_table(doc: &Document, handle: Handle, path: &std::path::Path) -> Result<(), String> {
     std::fs::write(path, table_csv(doc, handle)?).map_err(|error| error.to_string())
 }
 
@@ -71,7 +72,7 @@ impl OpenCADStudio {
         let handle = Handle::new(cmd.strip_prefix("TABLEEXPORT_BEGIN:")?.parse().ok()?);
         // The text is taken now: handles belong to one document, and the tab
         // that is active when the dialog answers may be another one.
-        let csv = match table_csv(&self.tabs[i].scene.document, handle) {
+        let csv = match table_csv(&self.tabs[i].scene.session.document, handle) {
             Ok(csv) => csv,
             Err(error) => {
                 self.command_line.push_error(&error);
@@ -143,7 +144,7 @@ mod tests {
         let mut app = fresh_app();
         let handle = add_table(&mut app);
         let path = temp_csv("write");
-        export_table(&app.tabs[app.active_tab].scene.document, handle, &path).unwrap();
+        export_table(&app.tabs[app.active_tab].scene.session.document, handle, &path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(text, "Porta,90\r\n\"a,b\",\"dice \"\"x\"\"\"");
@@ -156,7 +157,7 @@ mod tests {
             .scene
             .add_entity(EntityType::Line(Line::from_points(Vector3::ZERO, Vector3::new(1.0, 0.0, 0.0))));
         let path = temp_csv("refuse");
-        let error = export_table(&app.tabs[app.active_tab].scene.document, line, &path).unwrap_err();
+        let error = export_table(&app.tabs[app.active_tab].scene.session.document, line, &path).unwrap_err();
         assert!(!path.exists());
         assert!(error.to_lowercase().contains("table"), "got {error:?}");
     }
@@ -167,7 +168,7 @@ mod tests {
         let handle = add_table(&mut app);
         let path = temp_csv("result");
         let from = app.command_line.history.len();
-        let csv = table_csv(&app.tabs[app.active_tab].scene.document, handle).unwrap();
+        let csv = table_csv(&app.tabs[app.active_tab].scene.session.document, handle).unwrap();
         let _ = app.on_table_export_result(csv, Some(path.clone()));
         let written = path.exists();
         let _ = std::fs::remove_file(&path);
@@ -181,10 +182,10 @@ mod tests {
     fn the_csv_is_the_one_taken_when_the_command_started() {
         let mut app = fresh_app();
         let handle = add_table(&mut app);
-        let csv = table_csv(&app.tabs[app.active_tab].scene.document, handle).unwrap();
+        let csv = table_csv(&app.tabs[app.active_tab].scene.session.document, handle).unwrap();
         app.automation_op(r#"{"op":"new"}"#);
         assert!(
-            !matches!(app.tabs[app.active_tab].scene.document.get_entity(handle), Some(EntityType::Table(_))),
+            !matches!(app.tabs[app.active_tab].scene.session.document.get_entity(handle), Some(EntityType::Table(_))),
             "the new tab must not hold the table"
         );
         let path = temp_csv("othertab");

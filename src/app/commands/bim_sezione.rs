@@ -88,13 +88,13 @@ impl OpenCADStudio {
             return self.finish_dispatch(SEZIONE);
         };
         self.bim_pending = None;
-        let cuts = cuts_in(&self.tabs[i].scene.document);
+        let cuts = cuts_in(&self.tabs[i].scene.session.document);
         if cuts.is_empty() {
             self.command_line
                 .push_error("AL_SEZIONE: nessun taglio nel disegno. Traccialo con AL_TAGLIO.");
             return Task::none();
         }
-        let build = build_sections(&self.tabs[i].scene.document, &cuts, &section_options(unit));
+        let build = build_sections(&self.tabs[i].scene.session.document, &cuts, &section_options(unit));
         let what = format!("per {} tagli", cuts.len());
         self.bim_write_drawings(i, SEZIONE, DrawingKind::Sezione, None, build, unit, &what);
         Task::none()
@@ -132,7 +132,7 @@ impl OpenCADStudio {
         };
         self.bim_pending = None;
         let build = build_elevations(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             &name,
             normal,
             &section_options(unit),
@@ -166,7 +166,7 @@ impl OpenCADStudio {
             ));
             return;
         }
-        let old: Vec<Handle> = drawings_in(&self.tabs[i].scene.document, kind)
+        let old: Vec<Handle> = drawings_in(&self.tabs[i].scene.session.document, kind)
             .into_iter()
             .filter(|(_, found, _)| name.map_or(true, |n| n == found))
             .map(|(handle, _, _)| handle)
@@ -178,14 +178,14 @@ impl OpenCADStudio {
             return;
         }
         let per_metre = unit.per_metre();
-        let anchor = existing_anchor_of(&self.tabs[i].scene.document, kind, name)
+        let anchor = existing_anchor_of(&self.tabs[i].scene.session.document, kind, name)
             .unwrap_or_else(|| right_of_model(&self.tabs[i].scene, unit));
         let drawings = build.drawings.len();
         let placed = place(build.drawings, anchor, TEXT_HEIGHT_M * per_metre);
 
-        if section_place::missing_layer(&self.tabs[i].scene.document) {
+        if section_place::missing_layer(&self.tabs[i].scene.session.document) {
             self.push_undo_snapshot(i, "AL_LAYER");
-            section_place::ensure_layer(&mut self.tabs[i].scene.document);
+            section_place::ensure_layer(&mut self.tabs[i].scene.session.document);
             self.tabs[i].dirty = true;
             self.finish_pending_history(i);
             self.refresh_layer_panel();

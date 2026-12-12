@@ -12,6 +12,7 @@ use document::classes::civil::{
 use document::objects::ObjectType;
 use document::entities::{EntityType, ExtendedEntityData};
 use document::types::Handle;
+use std::sync::Arc;
 
 use crate::display::render_entity::{RenderEntity, RenderObject};
 use crate::display::proxy_graphics::{
@@ -22,9 +23,18 @@ use document::types::Vector2;
 const NAN: [f64; 3] = [f64::NAN; 3];
 
 type Key = (usize, usize);
+/// The COGO point database, shared by every point entity: cheap (handle,
+/// byte length) fingerprint -> (records' full-bytes content key, points).
+type CogoPointCache = std::collections::HashMap<u64, (u64, std::sync::Arc<Vec<CogoPoint>>)>;
+/// One point group: its numbers, its style references and its overrides.
+type PointGroup = (std::sync::Arc<Vec<u32>>, Vec<u64>, Option<document::classes::civil::PointGroupOverrides>);
 
 /// Decoded geometry of the slow kinds (TIN, corridor), keyed by the record
 /// bytes it came from; an edited record has new bytes and decodes again.
+/// Callers that decode megabyte buffers (a TIN surface's edge set) cache
+/// `Arc<_>`: a hit then hands out the shared buffer instead of a full copy,
+/// and every consumer between the cache and the wire pipeline reads it in
+/// place.
 // ponytail: never evicts; bound it if drawings are edited heavily in one session.
 fn cached<T: Clone + Default + Send + Sync + 'static>(
     data: &ArchEntityData,
@@ -67,7 +77,7 @@ pub fn render(data: &ArchEntityData, handle: u64, document: &document::Document)
         return None;
     }
     let drawn = decoded(data, handle, document)?;
-    let points = chains(drawn.polylines.into_iter().map(|p| p.points));
+    let points = chains(drawn.polylines.into_iter().map(|p| Arc::unwrap_or_clone(p.points)));
     (points.len() >= 2).then(|| RenderEntity {
         object: RenderObject::Lines(points),
         snap_pts: Vec::new(),
@@ -131,6 +141,12 @@ fn component(document: &document::Document, components: Option<&[DisplayComponen
 
 /// Lines drawn with a component's style; nothing when it is hidden.
 fn styled(out: &mut Decoded, style: Option<ProxyStyle>, points: Vec<[f64; 3]>) {
+    styled_shared(out, style, Arc::new(points))
+}
+
+/// Same, for points another holder (the decoded-geometry cache) already owns:
+/// the buffer is shared, not copied.
+fn styled_shared(out: &mut Decoded, style: Option<ProxyStyle>, points: Arc<Vec<[f64; 3]>>) {
     if let Some(style) = style {
         if points.len() > 1 {
             out.polylines.push(ProxyPolyline { points, style });
@@ -162,7 +178,7 @@ fn is_major_contour(z: f64, major: f64) -> bool {
 pub fn surface_contours(data: &ArchEntityData, document: &document::Document) -> Vec<Vec<[f64; 3]>> {
     let handles = data.decode().handles;
     let Some((minor, major)) = contour_intervals(document, &handles) else { return Vec::new() };
-    let Some(surface) = data.tin_surface() else { return Vec::new() };
+    let Some(surface) = surface_tin(data) else { return Vec::new() };
     let components = style_components(document, &handles, "AECC_SURFACE_STYLE");
     let shown = |index| component(document, components.as_deref(), index).is_some();
     let (major_shown, minor_shown) = (shown(SURFACE_MAJOR_CONTOUR), shown(SURFACE_MINOR_CONTOUR));
@@ -174,25 +190,306 @@ pub fn surface_contours(data: &ArchEntityData, document: &document::Document) ->
         .collect()
 }
 
+/// Whether a surface is large enough for the question. Measured: the same
+/// drawing is asked about or not depending on the memory free before the
+/// application starts, whatever the surface style shows: a grid of 360 000
+/// nodes is not asked about with 3.8 GB free and is with 2.7 GB, one of
+/// 640 000 is not with 5.8 GB, one of 1 000 000 is with 5.7 GB (about
+/// 8.5 KB a node); a TIN of 360 000 vertices is not with 3.9 GB and is with
+/// 3.3 GB (about 10.4 KB a vertex). The memory counted is the one available
+/// as the drawing opens, with what this program itself holds given back.
+// ponytail: fitted limits; without a memory figure the node counts measured
+// on the first morning's machine stand in.
+fn is_large(data: &ArchEntityData) -> bool {
+    const GRID_NODE_BYTES: f64 = 8.5 * 1024.0;
+    const TIN_VERTEX_BYTES: f64 = 10.4 * 1024.0;
+    let (count, bytes, fallback) = match grid_surface(data) {
+        Some(g) => (g.columns.iter().map(|c| c.nodes.len()).sum::<usize>(), GRID_NODE_BYTES, 272_000),
+        None => match data.tin_surface() {
+            Some(t) => (t.vertices.len(), TIN_VERTEX_BYTES, 256_000),
+            None => return false,
+        },
+    };
+    match crate::sysinfo::ram_available_without_us() {
+        0 => count >= fallback,
+        free => count as f64 * bytes > free as f64,
+    }
+}
+
+/// The large surfaces the question asks about: those not already drawn
+/// with less detail (measured: a drawing whose large surface was saved with
+/// less detail opens without the question).
+fn large(doc: &document::Document) -> Vec<(Handle, &ArchEntityData)> {
+    doc.entities()
+        .filter_map(|e| match e {
+            EntityType::Extended(x) => match &x.data {
+                ExtendedEntityData::Arch(d) if matches!(d.dxf_name.as_str(), "AECC_TIN_SURFACE" | "AECC_GRID_SURFACE") && !is_reduced(d) && is_large(d) => Some((e.common().handle, d)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The names of the drawing's large surfaces the question asks about.
+pub fn large_surfaces(doc: &document::Document) -> Vec<String> {
+    large(doc).into_iter().map(|(_, d)| d.surface_name().unwrap_or_default()).collect()
+}
+
+/// Sets the less detail choice of the drawing's large surfaces, kept in
+/// their records (measured: the choice is saved with the drawing); their
+/// handles.
+pub fn set_large_surfaces_less_detail(doc: &mut document::Document, on: bool) -> Vec<Handle> {
+    let handles: Vec<Handle> = large(doc).into_iter().map(|(h, _)| h).collect();
+    for h in &handles {
+        if let Some(EntityType::Extended(x)) = doc.get_entity_mut(*h) {
+            if let ExtendedEntityData::Arch(d) = &mut x.data {
+                d.set_surface_less_detail(on);
+            }
+        }
+    }
+    handles
+}
+
+/// Whether the surface is drawn with less detail; such a surface is rebuilt
+/// from its record rather than drawn from the display cache it was saved with.
+pub fn is_reduced(data: &ArchEntityData) -> bool {
+    data.surface_less_detail() == Some(true)
+}
+
+/// Drawing units a logical pixel of the model view, as last given by
+/// [`set_view_scale`] (0 before any).
+// ponytail: one value for the whole process, the active drawing's; a second
+// drawing open at another scale draws its less-detail surfaces for that one
+// until it becomes current again.
+static VIEW_SCALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sets the model view's scale (drawing units a logical pixel) that the
+/// surfaces drawn with less detail pick their contours for.
+pub fn set_view_scale(world_per_pixel: f64) {
+    VIEW_SCALE.store(world_per_pixel.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn view_scale() -> f64 {
+    f64::from_bits(VIEW_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// What a surface drawn with less detail needs between its contours at a
+/// view of `world_per_pixel` drawing units a logical pixel; 0 where it
+/// shows all its contours. Measured on grids of 1 and 2 units, elevation
+/// ranges of 5, 10 and 20 and minor intervals of 0.5 and 1: all contours
+/// (majors included) while a device pixel is under 0.2395·spacing^0.485
+/// units; past it a first level, a second at √2 times that, no more. A
+/// level needs range²·2^(level−1)/100: a range of 10 shows 1 then 2, one of
+/// 20 already 2, one of 5 never fewer contours (see [`less_detail_interval`]).
+// ponytail: fitted to those samples (the range enters squared because a
+// range of 5 is never thinned out at the second level); a TIN takes the mean
+// spacing of its points.
+pub fn less_detail_step(data: &ArchEntityData, world_per_pixel: f64) -> f64 {
+    if !(world_per_pixel > 0.0 && world_per_pixel.is_finite()) {
+        return 0.0;
+    }
+    let (spacing, range) = cached(data, 0x5u64 << 56, |d| {
+        let (spacing, zs): (f64, Vec<f64>) = match grid_surface(d) {
+            Some(g) => ((g.spacing.x * g.spacing.y).abs().sqrt(), g.columns.iter().flat_map(|c| c.nodes.iter().flatten().copied()).collect()),
+            None => {
+                let t = d.tin_surface()?;
+                let points: Vec<_> = t.vertices.iter().filter(|v| v.flags & 0x80 != 0 && v.flags & 1 == 0).map(|v| v.position).collect();
+                let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+                for p in &points {
+                    lo = [lo[0].min(p.x), lo[1].min(p.y)];
+                    hi = [hi[0].max(p.x), hi[1].max(p.y)];
+                }
+                (((hi[0] - lo[0]) * (hi[1] - lo[1]) / points.len().max(1) as f64).sqrt(), points.iter().map(|p| p.z).collect())
+            }
+        };
+        let (lo, hi) = zs.iter().fold((f64::MAX, f64::MIN), |(a, b), z| (a.min(*z), b.max(*z)));
+        Some((spacing, if hi > lo { hi - lo } else { 0.0 }))
+    });
+    let start = 0.2395 * spacing.powf(0.485);
+    let device = world_per_pixel / display_scale();
+    if !(start > 0.0) || range <= 0.0 || device < start {
+        return 0.0;
+    }
+    let level = ((2.0 * (device / start).log2()).floor() as i32 + 1).clamp(1, 2);
+    range * range / 100.0 * f64::from(1 << (level - 1))
+}
+
+/// The contour interval a surface drawn with less detail shows for the
+/// style's `minor` interval and the `step` [`less_detail_step`] asks for: the
+/// minor interval times the largest power of two not above the step, at most
+/// four times it; elevations that fall on a major interval are drawn as
+/// majors.
+pub fn less_detail_interval(minor: f64, step: f64) -> f64 {
+    if !(minor > 0.0) || step <= minor {
+        return minor;
+    }
+    minor * (step / minor).log2().floor().clamp(0.0, 2.0).exp2()
+}
+
+/// Device pixels to a logical pixel of the screen.
+fn display_scale() -> f64 {
+    #[cfg(target_os = "windows")]
+    {
+        // SAFETY: no arguments; returns the system DPI.
+        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() };
+        if dpi > 0 {
+            return f64::from(dpi) / 96.0;
+        }
+    }
+    1.0
+}
+
+/// The surfaces drawn with less detail, with their record.
+pub fn reduced_surfaces(doc: &document::Document) -> Vec<(Handle, &ArchEntityData)> {
+    doc.entities()
+        .filter_map(|e| match e {
+            EntityType::Extended(x) => match &x.data {
+                ExtendedEntityData::Arch(d) if matches!(d.dxf_name.as_str(), "AECC_TIN_SURFACE" | "AECC_GRID_SURFACE") && is_reduced(d) => Some((e.common().handle, d)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// A TIN surface's triangulation, or a grid surface's grid as triangles.
+pub fn surface_tin(data: &ArchEntityData) -> Option<TinSurface> {
+    data.tin_surface().or_else(|| grid_surface(data).map(|g| g.to_tin()))
+}
+
+/// The grids read from the files beside their drawings, by record.
+fn file_grids() -> &'static std::sync::Mutex<std::collections::HashMap<Vec<String>, std::sync::Arc<document::classes::civil::GridSurface>>> {
+    static GRIDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Vec<String>, std::sync::Arc<document::classes::civil::GridSurface>>>> = std::sync::OnceLock::new();
+    GRIDS.get_or_init(Default::default)
+}
+
+/// The member name and date of each grid file, by record: read from the
+/// file, or given when the grid was made. Measured: the application names
+/// the member as a temporary file (`tmp<hex>.tmp`, not the handle), dates
+/// it when the grid was made, and copies the file as it is on a later save
+/// (a new name included).
+fn file_members() -> &'static std::sync::Mutex<std::collections::HashMap<Vec<String>, (String, zip::DateTime)>> {
+    static MEMBERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Vec<String>, (String, zip::DateTime)>>> = std::sync::OnceLock::new();
+    MEMBERS.get_or_init(Default::default)
+}
+
+/// The local time as a zip date (1980-01-01 where it cannot be read).
+fn zip_now() -> zip::DateTime {
+    #[cfg(target_os = "windows")]
+    {
+        let mut t = unsafe { std::mem::zeroed::<windows_sys::Win32::Foundation::SYSTEMTIME>() };
+        // SAFETY: `t` is a writable SYSTEMTIME.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+        let b = |v: u16| u8::try_from(v).unwrap_or(0);
+        zip::DateTime::from_date_and_time(t.wYear, b(t.wMonth), b(t.wDay), b(t.wHour), b(t.wMinute), b(t.wSecond)).unwrap_or_default()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        zip::DateTime::default()
+    }
+}
+
+/// A grid surface's grid, from its record or (a million nodes or more) from
+/// the file beside its drawing that [`load_file_grids`] read.
+pub fn grid_surface(data: &ArchEntityData) -> Option<document::classes::civil::GridSurface> {
+    data.grid_surface().or_else(|| {
+        data.grid_surface_file()?;
+        file_grids().lock().ok()?.get(&data.decode().strings).map(|g| (**g).clone())
+    })
+}
+
+/// Keeps the grid of a surface just made whose nodes go to a file beside
+/// the drawing (written with it, see [`write_file_grids`]).
+pub fn register_file_grid(data: &ArchEntityData, grid: document::classes::civil::GridSurface) {
+    if data.grid_surface_file().is_some() {
+        let key = data.decode().strings;
+        if let Ok(mut members) = file_members().lock() {
+            let seed = key.iter().rev().find_map(|s| s.strip_suffix(".grs")?.strip_prefix('_').and_then(|h| u64::from_str_radix(h, 16).ok())).unwrap_or(0);
+            members.entry(key.clone()).or_insert_with(|| (format!("tmp{:X}.tmp", seed & 0xFFFF), zip_now()));
+        }
+        if let Ok(mut grids) = file_grids().lock() {
+            grids.insert(key, std::sync::Arc::new(grid));
+        }
+    }
+}
+
+/// Writes the files of the drawing's grids kept beside it, named after the
+/// drawing saved at `path` (the reference writes them on every save, a new
+/// name included).
+pub fn write_file_grids(doc: &document::Document, path: &std::path::Path) {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else { return };
+    for e in doc.entities() {
+        let EntityType::Extended(x) = e else { continue };
+        let ExtendedEntityData::Arch(data) = &x.data else { continue };
+        let Some(suffix) = data.grid_surface_file() else { continue };
+        let Some(grid) = grid_surface(data) else { continue };
+        let member = document::classes::civil::grid_file_member(&grid);
+        let write = || -> zip::result::ZipResult<()> {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join(format!("{}{suffix}", stem.to_string_lossy())))?);
+            let (name, date) = file_members().lock().ok().and_then(|m| m.get(&data.decode().strings).cloned()).unwrap_or_else(|| (format!("tmp{:X}.tmp", e.common().handle.value() & 0xFFFF), zip_now()));
+            zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).last_modified_time(date))?;
+            std::io::Write::write_all(&mut zip, &member)?;
+            zip.finish().map(|_| ())
+        };
+        // The drawing names this file: a failed write leaves the grid
+        // unreadable on the next open, so say so.
+        if let Err(err) = write() {
+            log::warn!("grid surface file {stem:?}{suffix} not written: {err}");
+        }
+    }
+}
+
+/// Reads the grid files of the drawing at `path`'s grid surfaces
+/// (`<drawing name>_<handle>.grs`, a zip archive of one member), before
+/// anything draws them.
+pub fn load_file_grids(doc: &document::Document, path: &std::path::Path) {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else { return };
+    for e in doc.entities() {
+        let EntityType::Extended(x) = e else { continue };
+        let ExtendedEntityData::Arch(data) = &x.data else { continue };
+        let Some(suffix) = data.grid_surface_file() else { continue };
+        let file = dir.join(format!("{}{suffix}", stem.to_string_lossy()));
+        let member = std::fs::File::open(&file).ok().and_then(|f| zip::ZipArchive::new(f).ok()).and_then(|mut z| {
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut m = z.by_index(0).ok()?;
+            let named = (m.name().ok()?.to_string(), m.last_modified().unwrap_or_default());
+            std::io::Read::read_to_end(&mut m, &mut bytes).ok()?;
+            Some((bytes, named))
+        });
+        if let Some((grid, named)) = member.and_then(|(m, named)| Some((data.grid_surface_from_file(&m)?, named))) {
+            let key = data.decode().strings;
+            if let Ok(mut members) = file_members().lock() {
+                members.insert(key.clone(), named);
+            }
+            if let Ok(mut grids) = file_grids().lock() {
+                grids.insert(key, std::sync::Arc::new(grid));
+            }
+        }
+    }
+}
+
 fn tin_surface(data: &ArchEntityData, document: &document::Document, out: &mut Decoded) {
     let handles = data.decode().handles;
     let components = style_components(document, &handles, "AECC_SURFACE_STYLE");
     let components = components.as_deref();
-    let draw = |out: &mut Decoded, index: usize, tag: u64, build: &dyn Fn(&TinSurface) -> Vec<[f64; 3]>| {
+    let draw = |out: &mut Decoded, index: usize, tag: u64, build: &dyn Fn(&TinSurface) -> Arc<Vec<[f64; 3]>>| {
         if let Some(style) = component(document, components, index) {
-            styled(out, Some(style), cached(data, tag, |d| Some(build(&d.tin_surface()?))));
+            styled_shared(out, Some(style), cached(data, tag, |d| Some(build(&surface_tin(d)?))));
         }
     };
-    draw(out, SURFACE_TRIANGLES, 1, &tin_edges);
+    draw(out, SURFACE_TRIANGLES, 1, &|surface| Arc::new(tin_edges(surface)));
     draw(out, SURFACE_BOUNDARY, 2, &|surface| {
-        chains(
+        Arc::new(chains(
             surface
                 .boundary()
                 .into_iter()
                 .map(|run| run.into_iter().map(|p| [p.x, p.y, p.z]).collect()),
-        )
+        ))
     });
     if let Some((minor, major)) = contour_intervals(document, &handles) {
+        // Less detail: the contours the model view's scale leaves.
+        let minor = if is_reduced(data) { less_detail_interval(minor, less_detail_step(data, view_scale())) } else { minor };
         let is_major = move |z: f64| is_major_contour(z, major);
         let contours = move |surface: &TinSurface, want_major: bool| {
             chains(
@@ -204,8 +501,8 @@ fn tin_surface(data: &ArchEntityData, document: &document::Document, out: &mut D
             )
         };
         let tag = |kind: u64, interval: f64| kind ^ interval.to_bits().rotate_left(8);
-        draw(out, SURFACE_MAJOR_CONTOUR, tag(3, major) ^ minor.to_bits(), &|s| contours(s, true));
-        draw(out, SURFACE_MINOR_CONTOUR, tag(4, minor) ^ major.to_bits(), &|s| contours(s, false));
+        draw(out, SURFACE_MAJOR_CONTOUR, tag(3, major) ^ minor.to_bits(), &|s| Arc::new(contours(s, true)));
+        draw(out, SURFACE_MINOR_CONTOUR, tag(4, minor) ^ major.to_bits(), &|s| Arc::new(contours(s, false)));
     }
 }
 
@@ -480,6 +777,11 @@ fn area_border(shape: &document::classes::civil::SubassemblyShape, area: &[u32])
         Some((*l.first()?, *l.last()?))
     };
     let mut remaining: Vec<(u32, u32)> = area.iter().map(|&l| ends(l)).collect::<Option<_>>()?;
+    // An area without links has no border (and must not stop the drawing
+    // from opening).
+    if remaining.is_empty() {
+        return None;
+    }
     let (a, b) = remaining.remove(0);
     let mut ring = vec![a, b];
     while !remaining.is_empty() {
@@ -509,33 +811,115 @@ fn subassembly_origin(
 }
 
 /// Every edge of the drawn triangles once, NaN-separated.
+///
+/// The per-triangle emission depends only on the triangle's index (a shared
+/// edge is emitted by the lower-numbered triangle), so the walk parallelizes
+/// over triangle ranges in two passes — count, then fill at prefix offsets —
+/// and the assembled points are exactly the sequential walk's. The wasm build
+/// (no rayon) and the tests keep the sequential walk.
 fn tin_edges(surface: &TinSurface) -> Vec<[f64; 3]> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tin_edges_parallel(surface)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        tin_edges_sequential(surface)
+    }
+}
+
+/// Whether triangle `index` emits `edge`: a shared edge between two drawn
+/// triangles is emitted by the lower-numbered one.
+fn tin_edge_emitted(surface: &TinSurface, index: usize, edge: usize) -> bool {
+    let triangle = &surface.triangles[index];
+    if !triangle.is_visible() {
+        return false;
+    }
+    let neighbor = triangle.neighbors[edge];
+    !(neighbor >= 0 && surface.triangles[neighbor as usize].is_visible() && (neighbor as usize) < index)
+}
+
+/// The edges of triangles `range` into `out`, which is exactly their
+/// assembled length; `first` says no edge was emitted before `range`, whose
+/// own first edge then carries no NaN separator.
+fn tin_edges_fill(out: &mut [[f64; 3]], surface: &TinSurface, range: std::ops::Range<usize>, mut first: bool) {
     let at = |v: u32| {
         let p = surface.vertices[v as usize].position;
         [p.x, p.y, p.z]
     };
-    let mut points = Vec::new();
-    for (index, triangle) in surface.triangles.iter().enumerate() {
-        if !triangle.is_visible() {
-            continue;
-        }
+    let mut w = 0;
+    for index in range {
+        let triangle = &surface.triangles[index];
         for edge in 0..3 {
-            let neighbor = triangle.neighbors[edge];
-            // A shared edge between two drawn triangles is emitted by the
-            // lower-numbered one.
-            let shared = neighbor >= 0
-                && surface.triangles[neighbor as usize].is_visible()
-                && (neighbor as usize) < index;
-            if shared {
+            if !tin_edge_emitted(surface, index, edge) {
                 continue;
             }
-            if !points.is_empty() {
-                points.push(NAN);
+            if !first {
+                out[w] = NAN;
+                w += 1;
+            } else {
+                first = false;
             }
-            points.push(at(triangle.vertices[edge]));
-            points.push(at(triangle.vertices[(edge + 1) % 3]));
+            out[w] = at(triangle.vertices[edge]);
+            out[w + 1] = at(triangle.vertices[(edge + 1) % 3]);
+            w += 2;
         }
     }
+    debug_assert_eq!(w, out.len());
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn tin_edges_sequential(surface: &TinSurface) -> Vec<[f64; 3]> {
+    let count: usize = (0..surface.triangles.len())
+        .map(|index| (0..3).filter(|&edge| tin_edge_emitted(surface, index, edge)).count())
+        .sum();
+    let mut points = vec![[f64::NAN; 3]; count * 3 - usize::from(count > 0)];
+    tin_edges_fill(&mut points, surface, 0..surface.triangles.len(), true);
+    points
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn tin_edges_parallel(surface: &TinSurface) -> Vec<[f64; 3]> {
+    use rayon::prelude::*;
+    let n = surface.triangles.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    // ~30 chunks for the million-point surfaces; a small surface gets one.
+    const CHUNK: usize = 1 << 16;
+    let counts: Vec<usize> = surface
+        .triangles
+        .par_chunks(CHUNK)
+        .enumerate()
+        .map(|(chunk, triangles)| {
+            (0..triangles.len())
+                .map(|k| (0..3).filter(|&edge| tin_edge_emitted(surface, chunk * CHUNK + k, edge)).count())
+                .sum()
+        })
+        .collect();
+    let Some(first) = counts.iter().position(|&c| c > 0) else {
+        return Vec::new();
+    };
+    // Each edge writes 3 points (separator + endpoints); the globally first
+    // edge is the separator-free one, in the first emitting chunk.
+    let lens: Vec<usize> = counts
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| c * 3 - usize::from(i == first))
+        .collect();
+    let mut points = vec![[f64::NAN; 3]; lens.iter().sum::<usize>()];
+    // Split the output once, sequentially, then fill the chunks in parallel.
+    let mut slices = Vec::with_capacity(lens.len());
+    let mut rest: &mut [[f64; 3]] = &mut points;
+    for len in &lens {
+        let (chunk_out, tail) = rest.split_at_mut(*len);
+        slices.push(chunk_out);
+        rest = tail;
+    }
+    slices
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(i, out)| tin_edges_fill(out, surface, (i * CHUNK)..((i * CHUNK + CHUNK).min(n)), i == first));
     points
 }
 
@@ -591,7 +975,7 @@ const DEFAULT_PLOTTED_HEIGHT: f64 = 0.0025;
 pub fn decoded(data: &ArchEntityData, handle: u64, document: &document::Document) -> Option<Decoded> {
     let mut out = Decoded::default();
     match data.civil_kind()? {
-        CivilKind::TinSurface => tin_surface(data, document, &mut out),
+        CivilKind::TinSurface | CivilKind::GridSurface => tin_surface(data, document, &mut out),
         CivilKind::Alignment => alignment(data, document, &mut out),
         CivilKind::ProfileView => {
             profile_view(data, document, &mut out);
@@ -635,16 +1019,66 @@ fn parcel(data: &ArchEntityData, document: &document::Document, out: &mut Decode
     let (_, face) = data.parcel_face()?;
     let site = data.parcel_site()?;
     // The site's container: the topology record that refers to the site.
-    let topology = document.objects.values().find_map(|o| match o {
-        ObjectType::Arch(a) if a.decode().handles.contains(&site) => a.topology(),
-        _ => None,
-    })?;
+    // W2: found once and memoized against a fingerprint of the object set
+    // plus the topology record's bytes (was: a decode-per-object scan per
+    // parcel; measured 20 ms/parcel on 4,569 objects).
+    let topology = site_topology(document, site)?;
     let components = style_components(document, &data.decode().handles, "AECC_PARCEL_STYLE");
     let style = component(document, components.as_deref(), 0).or(Some(ProxyStyle::default()));
     for run in topology.face_polylines(face) {
         styled(out, style, run.into_iter().map(|p| [p.x, p.y, 0.0]).collect());
     }
     Some(())
+}
+
+/// The sites' topologies, indexed for the whole document and memoized
+/// against a fingerprint of the object set: every arch object that carries
+/// a topology maps each handle it refers to, so a parcel's site (or a
+/// feature line's or lot line's container) resolves by one map lookup.
+/// The fingerprint hashes every arch object's (handle, byte length) — a
+/// pass with no record decoding — so a hit costs that pass; a miss (an
+/// added or removed object) rebuilds the index in one decoding pass.
+/// (Was: a decode-per-object scan per parcel; measured 20 ms per parcel on
+/// a 4,569-object document, ~1 s across 55 parcels.)
+fn site_topology(document: &document::Document, site: u64) -> Option<document::classes::civil::Topology> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Index = std::collections::HashMap<u64, document::classes::civil::Topology>;
+    static CACHE: OnceLock<Mutex<(u64, Arc<Index>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((0, Arc::default())));
+    // Fingerprint pass: no record decoding.
+    let fp = {
+        let mut hasher = DefaultHasher::new();
+        for o in document.objects.values() {
+            let ObjectType::Arch(a) = o else { continue };
+            (a.handle.value(), a.raw_dwg_data.as_ref().map_or(0, |b| b.len())).hash(&mut hasher);
+        }
+        hasher.finish()
+    };
+    let index = {
+        let guard = cache.lock().ok()?;
+        if guard.0 == fp {
+            Arc::clone(&guard.1)
+        } else {
+            drop(guard);
+            // Rebuild: one decoding pass over the objects.
+            let mut index: Index = std::collections::HashMap::new();
+            for o in document.objects.values() {
+                let ObjectType::Arch(a) = o else { continue };
+                let Some(topology) = a.topology() else { continue };
+                for h in a.decode().handles {
+                    index.insert(h, topology.clone());
+                }
+            }
+            let index = Arc::new(index);
+            if let Ok(mut guard) = cache.lock() {
+                *guard = (fp, Arc::clone(&index));
+            }
+            index
+        }
+    };
+    index.get(&site).cloned()
 }
 
 /// A lot line without a drawn cache: its edge in its site's topology.
@@ -688,14 +1122,62 @@ pub fn cogo_point_position(entity: &EntityType, document: &document::Document) -
 }
 
 /// The point database entry a COGO point entity shows.
-// ponytail: decodes the whole database per point; cache it by record bytes
-// if drawings with many uncached points get slow.
+/// W1: the whole point database, decoded once and shared by every point
+/// entity (was: one full AECC_POINT_NODE decode per point entity; measured
+/// 2.2–3.6 ms each, 5.7–8.8 s across 2,405 points). The key hashes every
+/// point node's record bytes in handle order, so an edited or renumbered
+/// database decodes again.
 fn cogo_point_of(data: &ArchEntityData, document: &document::Document) -> Option<CogoPoint> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<CogoPointCache>> = OnceLock::new();
     let number = data.cogo_point_number()?;
-    document.objects.values().find_map(|o| match o {
-        ObjectType::Arch(node) if node.dxf_name == "AECC_POINT_NODE" => node.cogo_points().into_iter().find(|p| p.number == number),
-        _ => None,
-    })
+    // Two-level key: the cheap (handle, byte length) fingerprint answers
+    // the per-point calls; the records' full bytes are hashed only when the
+    // fingerprint changes (an edit), so a same-length edit is caught by any
+    // edit that reshapes the object set. See the round report's fidelity note.
+    let mut nodes: Vec<&ArchObject> = document
+        .objects
+        .values()
+        .filter_map(|o| match o {
+            ObjectType::Arch(a) if a.dxf_name == "AECC_POINT_NODE" => Some(a),
+            _ => None,
+        })
+        .collect();
+    nodes.sort_by_key(|n| n.handle.value());
+    let mut hasher = DefaultHasher::new();
+    for n in &nodes {
+        (n.handle.value(), n.raw_dwg_data.as_ref().map_or(0, |b| b.len())).hash(&mut hasher);
+    }
+    let cheap = hasher.finish();
+    let mut hasher = DefaultHasher::new();
+    hasher.write_u64(cheap);
+    for n in &nodes {
+        n.raw_dwg_data.hash(&mut hasher);
+    }
+    let key = hasher.finish();
+    let cache = CACHE.get_or_init(Default::default);
+    let mut cache = cache.lock().ok()?;
+    if let Some((built_key, points)) = cache.get(&cheap).map(|e| (e.0, Arc::clone(&e.1))) {
+        if built_key == key {
+            // Same nodes at the same shapes as when this entry was built.
+            let index = points.binary_search_by_key(&number, |p| p.number).ok()?;
+            return Some(points[index].clone());
+        }
+    }
+    let points = match cache.get(&key) {
+        Some(_) => Arc::clone(&cache.get(&key).expect("just checked").1),
+        None => {
+            let mut points: Vec<CogoPoint> = nodes.iter().flat_map(|n| n.cogo_points()).collect();
+            points.sort_by_key(|p| p.number);
+            let points = Arc::new(points);
+            cache.insert(cheap, (key, Arc::clone(&points)));
+            points
+        }
+    };
+    let index = points.binary_search_by_key(&number, |p| p.number).ok()?;
+    Some(points[index].clone())
 }
 
 /// Point style components (`PointDisplayStyleType`).
@@ -709,18 +1191,12 @@ const POINT_LABEL: usize = 1;
 // ponytail: the group node's order is taken as the display order, top first;
 // check against a drawing whose groups are reordered.
 fn point_styles(point: &CogoPoint, document: &document::Document) -> (u64, u64) {
-    let groups = document.objects.values().find_map(|o| match o {
-        ObjectType::Arch(node) if node.dxf_name == "AECC_POINT_GROUP_NODE" => Some(node.decode().handles),
-        _ => None,
-    });
-    for group in groups.unwrap_or_default() {
-        let Some(g) = object_arch(document, group).filter(|g| g.dxf_name == "AECC_POINT_PG") else { continue };
-        if !g.point_group_numbers().contains(&point.number) {
+    for (g, refs, overrides) in point_group_index(document).iter() {
+        if !g.contains(&point.number) {
             continue;
         }
-        let refs = g.decode().handles;
         let (label, style) = (refs.first().copied().unwrap_or(0), refs.get(1).copied().unwrap_or(0));
-        let o = g.point_group_overrides();
+        let o = overrides;
         let pick = |overridden: bool, own: u64, group: u64| if overridden || own == 0 { group } else { own };
         return (
             pick(o.as_ref().is_some_and(|o| o.point_style.is_some()), point.style, style),
@@ -728,6 +1204,49 @@ fn point_styles(point: &CogoPoint, document: &document::Document) -> (u64, u64) 
         );
     }
     (point.style, point.label_style)
+}
+
+/// The point groups, indexed: each group's numbers, its style references
+/// and its overrides, memoized against the group records' bytes (was: a
+/// group-node and point-group decode per point entity).
+fn point_group_index(document: &document::Document) -> std::sync::Arc<Vec<PointGroup>> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<u64, std::sync::Arc<Vec<PointGroup>>>>> = OnceLock::new();
+    let mut nodes: Vec<&ArchObject> = document
+        .objects
+        .values()
+        .filter_map(|o| match o {
+            ObjectType::Arch(a) if a.dxf_name == "AECC_POINT_GROUP_NODE" => Some(a),
+            _ => None,
+        })
+        .collect();
+    nodes.sort_by_key(|n| n.handle.value());
+    let mut hasher = DefaultHasher::new();
+    for n in &nodes {
+        n.handle.value().hash(&mut hasher);
+        n.raw_dwg_data.hash(&mut hasher);
+    }
+    let key = hasher.finish();
+    let cache = CACHE.get_or_init(Default::default);
+    let mut cache = cache.lock().expect("point group cache");
+    if let Some(hit) = cache.get(&key) {
+        return Arc::clone(hit);
+    }
+    let mut out: Vec<PointGroup> = Vec::new();
+    for node in &nodes {
+        for group in node.decode().handles {
+            let Some(g) = object_arch(document, group).filter(|g| g.dxf_name == "AECC_POINT_PG") else { continue };
+            let numbers: Arc<Vec<u32>> = Arc::new(g.point_group_numbers());
+            let refs = g.decode().handles;
+            let overrides = g.point_group_overrides();
+            out.push((numbers, refs, overrides));
+        }
+    }
+    let out = Arc::new(out);
+    cache.insert(key, Arc::clone(&out));
+    out
 }
 
 /// Whether a COGO point's stored z means it has no elevation.
@@ -741,21 +1260,58 @@ fn cogo_point(data: &ArchEntityData, document: &document::Document, out: &mut De
     let at = Vector2::new(point.position.x, point.position.y);
     let (point_style, label_style) = point_styles(&point, document);
     let components = style_components(document, &[point_style], "AECC_POINT_STYLE");
-    if let Some(symbol) = object_arch(document, point_style).and_then(|o| o.marker()) {
-        marker(out, component(document, components.as_deref(), POINT_MARKER), at, &symbol, drawing_scale(document));
+    let symbol = object_arch(document, point_style).and_then(|o| o.marker());
+    if let Some(symbol) = &symbol {
+        marker(out, component(document, components.as_deref(), POINT_MARKER), at, symbol, drawing_scale(document));
     }
     if component(document, components.as_deref(), POINT_LABEL).is_some() {
         if let Some(style) = object_arch(document, label_style).filter(|o| o.dxf_name == "AECC_LABEL_COLLECTOR_STYLE") {
             let style = collector(document, style);
             let elevation = point.position.z;
-            let value = move |field: u32, options: &[u32]| {
-                (field == property::POINT_ELEVATION && has_elevation(elevation)).then(|| LabelPart::format_value(options, elevation))
+            let number = point.number;
+            let description = point.description.clone().unwrap_or_default();
+            let value = move |field: u32, options: &[u32]| match field {
+                property::POINT_ELEVATION => has_elevation(elevation).then(|| LabelPart::format_value(options, elevation)),
+                POINT_NUMBER_FIELD => Some(number.to_string()),
+                POINT_DESCRIPTION_FIELD => Some(description.clone()),
+                _ => None,
             };
-            place(out, document, &style, at, 0.0, &value);
+            // Each component hangs from its anchor on the marker's box
+            // (measured on the point labels: number at the top right,
+            // elevation at the middle right, description at the bottom
+            // right).
+            let half = symbol.map_or(0.0, |m| m.size * if m.absolute { 1.0 } else { drawing_scale(document) } / 2.0);
+            let mut anchors: Vec<Option<u8>> = style.components.iter().map(|c| c.anchor_point).collect();
+            anchors.dedup();
+            anchors.sort();
+            anchors.dedup();
+            for anchor in anchors {
+                let keep: Vec<usize> = (0..style.components.len()).filter(|&k| style.components[k].anchor_point == anchor).collect();
+                let part = LabelStyle {
+                    layer: style.layer,
+                    components: keep.iter().map(|&k| style.components[k].clone()).collect(),
+                    colors: keep.iter().filter_map(|&k| style.colors.get(k).copied()).collect(),
+                    ticks: Vec::new(),
+                    lines: Vec::new(),
+                    shown_lines: 0,
+                    font: style.font.clone(),
+                };
+                let offset = match anchor {
+                    Some(4) => Vector2::new(half, half),
+                    Some(9) => Vector2::new(half, 0.0),
+                    Some(10) => Vector2::new(half, -half),
+                    _ => Vector2::new(0.0, 0.0),
+                };
+                place(out, document, &part, at + offset, 0.0, &value);
+            }
         }
     }
     Some(())
 }
+
+/// Label fields of a COGO point: its number and its (full) description.
+const POINT_NUMBER_FIELD: u32 = 16_797_697;
+const POINT_DESCRIPTION_FIELD: u32 = 67_129_348;
 
 /// The Properties field of a COGO point's name, which the codec's point database keeps.
 pub const COGO_POINT_NAME: &str = "ext_civil_point_name";
@@ -841,6 +1397,45 @@ fn other_properties(data: &ArchEntityData, handle: u64, document: &document::Doc
             Some(f) => vec![row("Name", "ext_civil_name", f.name), row("Site", "ext_civil_site", f.site)],
             None => Vec::new(),
         },
+        // A surface's name and description; a grid's spacing, orientation
+        // and size; a volume surface's base and comparison.
+        "AECC_TIN_SURFACE" | "AECC_GRID_SURFACE" => {
+            let strings = data.decode().strings;
+            let name = data.surface_name().unwrap_or_default();
+            let description = strings.iter().position(|s| *s == name).and_then(|k| strings.get(k + 1)).cloned().unwrap_or_default();
+            let mut rows = vec![row("Name", "ext_civil_name", name), row("Description", "ext_civil_description", description)];
+            if let Some(g) = grid_surface(data) {
+                rows.push(row("Grid X-spacing", "ext_civil_grid_x", format!("{:.3}", g.spacing.x)));
+                rows.push(row("Grid Y-spacing", "ext_civil_grid_y", format!("{:.3}", g.spacing.y)));
+                rows.push(row("Orientation", "ext_civil_grid_orientation", format!("{:.4}", g.orientation.to_degrees())));
+                rows.push(row("Columns", "ext_civil_grid_columns", g.columns.len().to_string()));
+                rows.push(row("Rows", "ext_civil_grid_rows", g.rows.to_string()));
+                if let Some((lo, hi)) = g.elevation_range() {
+                    rows.push(row("Minimum elevation", "ext_civil_min_elevation", format!("{lo:.3}")));
+                    rows.push(row("Maximum elevation", "ext_civil_max_elevation", format!("{hi:.3}")));
+                }
+            }
+            let volume = data.tin_definitions().and_then(|(d, _)| d.into_iter().find(|d| matches!(d.operation, document::classes::civil::TinOperation::TinVolume { .. } | document::classes::civil::TinOperation::GridVolume { .. })));
+            if let Some(d) = volume {
+                rows.push(row("Base Surface", "ext_civil_base_surface", d.sources.get(1).map(|h| surface_name_of(document, *h)).unwrap_or_default()));
+                rows.push(row("Comparison Surface", "ext_civil_comparison_surface", d.sources.first().map(|h| surface_name_of(document, *h)).unwrap_or_default()));
+                let (cut_factor, fill_factor) = match d.operation {
+                    document::classes::civil::TinOperation::TinVolume { cut_factor, fill_factor } | document::classes::civil::TinOperation::GridVolume { cut_factor, fill_factor, .. } => (cut_factor, fill_factor),
+                    _ => (1.0, 1.0),
+                };
+                rows.push(row("Cut Factor", "ext_civil_cut_factor", format!("{cut_factor:.3}")));
+                rows.push(row("Fill Factor", "ext_civil_fill_factor", format!("{fill_factor:.3}")));
+                if let Some(surface) = surface_tin(data) {
+                    // Adjusted by the factors.
+                    let (cut, fill) = cut_fill(surface.visible_triangles());
+                    let (cut, fill) = (cut * cut_factor, fill * fill_factor);
+                    rows.push(row("Cut volume", "ext_civil_cut_volume", format!("{cut:.3}")));
+                    rows.push(row("Fill volume", "ext_civil_fill_volume", format!("{fill:.3}")));
+                    rows.push(row("Net volume", "ext_civil_net_volume", format!("{:.3}", fill - cut)));
+                }
+            }
+            rows
+        }
         "AECC_SVNETWORK" => data.survey_network_name().map(|n| vec![row("Name", "ext_civil_name", n)]).unwrap_or_default(),
         "AECC_SUPERELEVATION_DIAGRAM_VIEW" => match data.superelevation_view() {
             Some(v) => vec![row("Name", "ext_civil_name", v.name), row("Alignment", "ext_civil_alignment", name_of(v.alignment))],
@@ -852,6 +1447,42 @@ fn other_properties(data: &ArchEntityData, handle: u64, document: &document::Doc
         return Vec::new();
     }
     vec![crate::entities::object::PropSection { title: crate::t!("Class").into_owned(), props: rows }]
+}
+
+/// Cut and fill volumes (both positive) of a volume surface, whose
+/// elevations are the comparison surface minus the base: a triangle whose
+/// depths change sign is split along its zero line, so both are exact.
+fn cut_fill(triangles: impl Iterator<Item = [document::types::Vector3; 3]>) -> (f64, f64) {
+    let (mut cut, mut fill) = (0.0, 0.0);
+    for [p, q, r] in triangles {
+        let area = ((q.x - p.x) * (r.y - p.y) - (r.x - p.x) * (q.y - p.y)).abs() / 2.0;
+        let d = [p.z, q.z, r.z];
+        let total = area * (d[0] + d[1] + d[2]) / 3.0;
+        // The signed volume of the corner the zero line cuts off at `i`.
+        let corner = |i: usize| {
+            let (a, b, c) = (d[i], d[(i + 1) % 3], d[(i + 2) % 3]);
+            area * a.powi(3) / (3.0 * (a - b) * (a - c))
+        };
+        let above = match d.iter().filter(|z| **z > 0.0).count() {
+            0 => 0.0,
+            1 => corner(d.iter().position(|z| *z > 0.0).unwrap_or(0)),
+            2 => total - corner(d.iter().position(|z| *z <= 0.0).unwrap_or(0)),
+            _ => total,
+        };
+        fill += above;
+        cut += above - total;
+    }
+    (cut, fill)
+}
+
+fn surface_name_of(document: &document::Document, h: u64) -> String {
+    match document.get_entity(Handle::new(h)) {
+        Some(EntityType::Extended(x)) => match &x.data {
+            ExtendedEntityData::Arch(a) => a.surface_name().unwrap_or_default(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
 }
 
 fn shown_stations(alignment: Option<&ArchEntityData>) -> impl Fn(f64) -> f64 {
@@ -866,7 +1497,7 @@ fn alignment_among<'a>(document: &'a document::Document, handles: &[u64]) -> Opt
 
 fn line(out: &mut Decoded, points: Vec<[f64; 3]>) {
     out.polylines.push(ProxyPolyline {
-        points,
+        points: Arc::new(points),
         style: ProxyStyle::default(),
     });
 }
@@ -885,6 +1516,9 @@ struct LabelStyle {
     lines: Vec<(f64, f64)>,
     /// Shown line components, whether or not their length is read.
     shown_lines: usize,
+    /// The font of the style's own text style; none: the drawing's
+    /// Standard (`label_font`).
+    font: Option<String>,
 }
 
 /// A label's own line components draw on the label's layer.
@@ -1037,7 +1671,9 @@ fn collector(document: &document::Document, style: &ArchObject) -> LabelStyle {
         .filter_map(|h| object_arch(document, *h))
         .filter(|o| o.dxf_name == "AECC_LABEL_RADIAL_LINE_STYLE" && o.label_component_visible())
         .count();
-    LabelStyle { layer, components, colors, ticks, lines, shown_lines }
+    // The style's text style, when it names one.
+    let font = handles.iter().find_map(|h| document.text_styles.iter().find(|s| s.handle.value() == *h)).map(|s| s.font_file.clone());
+    LabelStyle { layer, components, colors, ticks, lines, shown_lines, font }
 }
 
 /// Stroke font of Civil 3D label text: the drawing's Standard text style
@@ -1178,7 +1814,7 @@ fn place(
                 width_factor: 1.0,
                 oblique: 0.0,
                 text: line_text,
-                font: label_font(document),
+                font: style.font.clone().unwrap_or_else(|| label_font(document)),
                 style: ProxyStyle {
                     layer: style.layer,
                     color: style.colors.get(k).copied().unwrap_or(ProxyColor::ByBlock),
@@ -1510,16 +2146,6 @@ fn point_at(run: &[Vector2], distance: f64) -> Option<(Vector2, Vector2)> {
     last.filter(|_| left <= end_tolerance)
 }
 
-/// Reading angle that keeps text upright.
-fn upright(angle: f64) -> f64 {
-    let a = angle.rem_euclid(std::f64::consts::TAU);
-    if a > std::f64::consts::FRAC_PI_2 && a <= 3.0 * std::f64::consts::FRAC_PI_2 {
-        a - std::f64::consts::PI
-    } else {
-        a
-    }
-}
-
 fn label_group(data: &ArchEntityData, handle: u64, document: &document::Document, out: &mut Decoded) -> Option<()> {
     use property as p;
     let handles = data.decode().handles;
@@ -1784,7 +2410,7 @@ fn label_group(data: &ArchEntityData, handle: u64, document: &document::Document
                     // Anchored components sit at the piece's start, the rest
                     // at its middle.
                     let x = if component.anchor_point.is_some() { at(start) } else { at(start + length / 2.0) };
-                    let single = LabelStyle { layer: style.layer, components: vec![component.clone()], colors: Vec::new(), ticks: Vec::new(), lines: Vec::new(), shown_lines: 0 };
+                    let single = LabelStyle { layer: style.layer, components: vec![component.clone()], colors: Vec::new(), ticks: Vec::new(), lines: Vec::new(), shown_lines: 0, font: style.font.clone() };
                     place(out, document, &single, Vector2::new(x, slot.top - slot.height / 2.0), 0.0, &value);
                 }
             }
@@ -2044,6 +2670,7 @@ fn label_group(data: &ArchEntityData, handle: u64, document: &document::Document
                                 ticks: Vec::new(),
                                 lines: Vec::new(),
                                 shown_lines: 0,
+                                font: style.font.clone(),
                             };
                             place(out, document, &single, from + Vector2::new(0.0, dy), std::f64::consts::FRAC_PI_2, &value);
                         }
@@ -2182,6 +2809,7 @@ fn band_texts(
             ticks: Vec::new(),
             lines: Vec::new(),
             shown_lines: 0,
+            font: style.font.clone(),
         };
         place(out, document, &single, Vector2::new(x, y), 0.0, value);
     }
@@ -2464,5 +3092,112 @@ mod tests {
         assert!((a.x - 0.75f64.sqrt()).abs() < 1e-9 && (a.y - 0.5).abs() < 1e-9);
         assert!((b.x - 9.0).abs() < 1e-9);
         assert!(footprints[0].contains(v(0.2, 0.2)) && !footprints[1].contains(v(8.0, 0.0)));
+    }
+}
+
+#[cfg(test)]
+mod cut_fill_tests {
+    use document::types::Vector3;
+
+    /// The unit square as two triangles, at depth `f(x, y)`.
+    fn square(f: fn(f64, f64) -> f64) -> Vec<[Vector3; 3]> {
+        let v = |x: f64, y: f64| Vector3::new(x, y, f(x, y));
+        vec![[v(0.0, 0.0), v(1.0, 0.0), v(1.0, 1.0)], [v(0.0, 0.0), v(1.0, 1.0), v(0.0, 1.0)]]
+    }
+
+    #[test]
+    fn crossing_planes_split_at_the_zero_line() {
+        let close = |(cut, fill): (f64, f64), want: (f64, f64)| (cut - want.0).abs() < 1e-12 && (fill - want.1).abs() < 1e-12;
+        assert!(close(super::cut_fill(square(|_, _| 2.0).into_iter()), (0.0, 2.0)));
+        assert!(close(super::cut_fill(square(|x, _| -x).into_iter()), (0.5, 0.0)));
+        assert!(close(super::cut_fill(square(|x, _| x - 0.5).into_iter()), (0.125, 0.125)));
+        assert!(close(super::cut_fill(square(|x, y| x + y - 1.0).into_iter()), (1.0 / 6.0, 1.0 / 6.0)));
+    }
+}
+
+#[cfg(test)]
+mod tin_edges_tests {
+    use document::classes::civil::{TinSurface, TinTriangle, TinVertex};
+    use document::types::Vector3;
+
+    /// A triangulated `quads × quads` grid (2 triangles per quad, shared
+    /// edges wired to the lower triangle as the renderer assumes), with every
+    /// seventh triangle hidden and every eleventh deleted so visibility and
+    /// the shared-edge rule both bite.
+    fn grid(quads: usize) -> TinSurface {
+        let at = |i: usize, j: usize| Vector3::new(i as f64, j as f64, ((i * 7 + j * 13) % 11) as f64);
+        let mut vertices = Vec::new();
+        for j in 0..=quads {
+            for i in 0..=quads {
+                let p = at(i, j);
+                vertices.push(TinVertex { position: p, flags: 0, triangle: -1 });
+            }
+        }
+        let v = |i: usize, j: usize| (j * (quads + 1) + i) as u32;
+        let mut triangles = Vec::new();
+        for j in 0..quads {
+            for i in 0..quads {
+                // A = [p0, p1, p3], B = [p0, p3, p2]; A.2 / B.0 share the
+                // quad diagonal, A.1 / right B.2 and B.1 / upper A.0 the
+                // quad sides.
+                let hidden = (j * quads + i) % 7 == 3;
+                let deleted = (j * quads + i) % 11 == 5;
+                let flags = if hidden { 0x1 } else if deleted { 0x4 } else { 0 };
+                triangles.push(TinTriangle { vertices: [v(i, j), v(i + 1, j), v(i + 1, j + 1)], neighbors: [-1, -1, -1], flags });
+                triangles.push(TinTriangle { vertices: [v(i, j), v(i + 1, j + 1), v(i, j + 1)], neighbors: [-1, -1, -1], flags });
+                let a = triangles.len() - 2;
+                let b = triangles.len() - 1;
+                triangles[a].neighbors[2] = b as i32;
+                triangles[b].neighbors[0] = a as i32;
+            }
+        }
+        // The quad sides: triangle `2 * (j * quads + i)` is A, `+1` B.
+        let a = |i: usize, j: usize| 2 * (j * quads + i);
+        let b = |i: usize, j: usize| 2 * (j * quads + i) + 1;
+        for j in 0..quads {
+            for i in 0..quads {
+                if i + 1 < quads {
+                    triangles[a(i, j)].neighbors[1] = b(i + 1, j) as i32;
+                    triangles[b(i + 1, j)].neighbors[2] = a(i, j) as i32;
+                }
+                if j + 1 < quads {
+                    triangles[b(i, j)].neighbors[1] = a(i, j + 1) as i32;
+                    triangles[a(i, j + 1)].neighbors[0] = b(i, j) as i32;
+                }
+            }
+        }
+        TinSurface { vertices, triangles, corners: [0, quads as u32, v(quads, quads), v(0, quads)] }
+    }
+
+    #[test]
+    fn parallel_walk_matches_the_sequential_walk_bit_for_bit() {
+        let surface = grid(280); // 156,800 triangles: several parallel chunks
+        let sequential = super::tin_edges_sequential(&surface);
+        let parallel = super::tin_edges(&surface);
+        assert_eq!(parallel.len(), sequential.len());
+        let bits = |p: &[[f64; 3]]| p.iter().map(|q| q.map(f64::to_bits)).collect::<Vec<_>>();
+        assert_eq!(bits(&parallel), bits(&sequential));
+    }
+
+    #[test]
+    fn edges_are_emitted_once_with_nan_separators() {
+        // One quad, both triangles visible: five distinct edges (the diagonal
+        // is shared), each drawn once, NaN between, none before the first.
+        let surface = grid(1);
+        let points = super::tin_edges(&surface);
+        assert_eq!(points.len(), 5 * 3 - 1);
+        assert_eq!(points[0], [0.0, 0.0, 0.0]);
+        let separators = points.iter().filter(|p| p[0].is_nan()).count();
+        assert_eq!(separators, 4);
+        // Hiding the second triangle drops its two exclusive hull edges (the
+        // diagonal stays: the shared one belonged to the first); hiding both
+        // drops everything.
+        let mut surface = grid(1);
+        surface.triangles[1].flags = 0x1;
+        assert_eq!(super::tin_edges(&surface).len(), 3 * 3 - 1);
+        let mut surface = grid(1);
+        surface.triangles[0].flags = 0x1;
+        surface.triangles[1].flags = 0x4;
+        assert!(super::tin_edges(&surface).is_empty());
     }
 }

@@ -22,14 +22,14 @@ impl OpenCADStudio {
             return Task::none();
         }
         self.bim_pending = None;
-        if cut::missing_layer(&self.tabs[i].scene.document) {
+        if cut::missing_layer(&self.tabs[i].scene.session.document) {
             self.push_undo_snapshot(i, "AL_LAYER");
-            cut::ensure_layer(&mut self.tabs[i].scene.document);
+            cut::ensure_layer(&mut self.tabs[i].scene.session.document);
             self.tabs[i].dirty = true;
             self.finish_pending_history(i);
             self.refresh_layer_panel();
         }
-        let taken = cuts_in(&self.tabs[i].scene.document)
+        let taken = cuts_in(&self.tabs[i].scene.session.document)
             .into_iter()
             .map(|found| found.cut.name)
             .collect();

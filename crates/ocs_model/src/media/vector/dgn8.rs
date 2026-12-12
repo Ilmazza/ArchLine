@@ -250,6 +250,7 @@ impl<'a> Cfb<'a> {
 const STREAM_LIMIT: u64 = 512 << 20;
 
 /// A DGN stream: raw, or zlib data after a 16-byte header.
+#[cfg(test)]
 fn inflate(data: &[u8]) -> Vec<u8> {
     inflate_at_most(data, STREAM_LIMIT)
 }
@@ -295,6 +296,7 @@ fn element_stream_within(data: &[u8], budget: &mut usize) -> Vec<u8> {
 /// An element stream inflated. One holding no elements is its 16-byte header
 /// alone, with no zlib data after it: it adds nothing, rather than its header
 /// bytes in front of the elements of the streams after it (#2820).
+#[cfg(test)]
 fn element_stream(data: &[u8]) -> Vec<u8> {
     if data.len() <= 16 {
         return Vec::new();
@@ -982,6 +984,7 @@ fn read_run(run: &[&[u8]], styles: &Styles, xf: &Xf) -> Raw {
             filled: matches!(kind(e), 6 | 14)
                 && e.windows(4).any(|w| w == [0x07, 0x10, 0x41, 0x00]),
             construction: false,
+            invisible: u32_at(e, 40).is_some_and(|v| v & 0x0080 != 0),
         };
         let stroke = Some((color, -1.0));
         let d3 = is_3d(e);

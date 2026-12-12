@@ -7,6 +7,9 @@ use crate::app::settings::MenuBarPosition;
 use crate::app::{Message, OpenCADStudio};
 use crate::ui::interface_settings::{InterfaceMsg, Snapshot, INTERFACE_SETTINGS_ID};
 use crate::ui::ribbon::RibbonLayout;
+use crate::ui::window::options::OptionsMsg;
+use crate::ui::ribbon::RibbonMsg;
+use crate::ui::messages::PanelsMsg;
 
 /// The theme names the popover offers: every built-in theme, then Custom.
 /// Built once; the list does not change while the app runs.
@@ -43,8 +46,11 @@ impl OpenCADStudio {
                 }
             }
             InterfaceMsg::List(list) => self.interface_settings.open_list = list,
+            InterfaceMsg::ToolbarTab(id) => self.interface_settings.toolbar_tab = Some(id),
             InterfaceMsg::Layout(toolbar) => self.set_interface_layout(toolbar),
-            InterfaceMsg::Theme(name) => return self.update(Message::OptionsThemeChanged(name)),
+            InterfaceMsg::Theme(name) => {
+                return self.update(Message::Options(OptionsMsg::ThemeChanged(name)))
+            }
             InterfaceMsg::QatShown(shown) => self.edit_ribbon_layout(|layout| {
                 layout.qat_hidden = !shown;
             }),
@@ -52,28 +58,28 @@ impl OpenCADStudio {
                 layout.qat_position = position;
             }),
             InterfaceMsg::MenuBarShown(shown) => {
-                self.show_menu_bar = shown;
+                self.prefs.show_menu_bar = shown;
                 self.persist_settings_if_changed();
             }
             InterfaceMsg::MenuBarPosition(position) => {
-                self.menu_bar_position = position;
+                self.prefs.menu_bar_position = position;
                 self.persist_settings_if_changed();
             }
             InterfaceMsg::FileTabsShown(shown) => {
-                if self.show_file_tabs != shown {
-                    return self.update(Message::ToggleFileTabs);
+                if self.panels_shown.show_file_tabs != shown {
+                    return self.update(Message::Panels(PanelsMsg::ToggleFileTabs));
                 }
             }
             InterfaceMsg::FileTabsAbove(above) => {
-                self.file_tabs_above_docks = above;
+                self.doc_tabs_ui.file_tabs_above_docks = above;
                 self.save_config();
             }
             InterfaceMsg::CommandLineShown(shown) => {
-                self.command_line_hidden = !shown;
+                self.prefs.command_line_hidden = !shown;
                 self.persist_settings_if_changed();
             }
             InterfaceMsg::StatusBarShown(shown) => {
-                self.status_bar_hidden = !shown;
+                self.prefs.status_bar_hidden = !shown;
                 self.persist_settings_if_changed();
             }
             InterfaceMsg::MinimizeTo(pref) => {
@@ -83,9 +89,9 @@ impl OpenCADStudio {
             InterfaceMsg::PanelTitles(on) => self.edit_ribbon_layout(|layout| {
                 layout.show_panel_titles = on;
             }),
-            InterfaceMsg::Centered(on) => return self.update(Message::RibbonCenteredChanged(on)),
+            InterfaceMsg::Centered(on) => return self.update(Message::Ribbon(RibbonMsg::CenteredChanged(on))),
             InterfaceMsg::WheelTabs(on) => {
-                return self.update(Message::RibbonWheelTabsChanged(on));
+                return self.update(Message::Ribbon(RibbonMsg::WheelTabsChanged(on)));
             }
             InterfaceMsg::Toolbar {
                 module,
@@ -109,8 +115,8 @@ impl OpenCADStudio {
             }
             InterfaceMsg::Options => {
                 self.ribbon.close_dropdown();
-                self.options_tab = crate::ui::window::options::OptionsTab::Display;
-                return self.update(Message::OptionsOpen);
+                self.prefs.options_tab = crate::ui::window::options::OptionsTab::Display;
+                return self.update(Message::Options(OptionsMsg::Open));
             }
         }
         Task::none()
@@ -136,14 +142,14 @@ impl OpenCADStudio {
     /// toolbars, and the first time Toolbar shows the default ones. RIBBON
     /// and RIBBONCLOSE only open or close the ribbon.
     pub(in crate::app) fn set_interface_layout(&mut self, toolbar: bool) {
-        self.ribbon_closed = toolbar;
+        self.prefs.ribbon_closed = toolbar;
         self.ribbon.closed = toolbar;
         // Also when the ribbon was already closed (RIBBONCLOSE): the sets
         // follow the layout, and Toolbar the first time gets its defaults.
         let origin = self.toolbar_origin();
         self.ribbon.switch_toolbar_set(toolbar, origin);
         if toolbar {
-            self.show_menu_bar = true;
+            self.prefs.show_menu_bar = true;
         }
         self.persist_settings_if_changed();
     }
@@ -151,38 +157,46 @@ impl OpenCADStudio {
     /// What the popover shows.
     pub(in crate::app) fn interface_snapshot(&self) -> Snapshot {
         let layout = self.ribbon.layout();
-        let toolbar_layout = self.ribbon_closed;
+        let toolbar_layout = self.prefs.ribbon_closed;
         let is_start = self.tabs[self.active_tab].is_start;
-        let menus_fall_back = self.menu_bar_position == MenuBarPosition::TitleBar
+        let menus_fall_back = self.prefs.menu_bar_position == MenuBarPosition::TitleBar
             && self.draws_title_bar()
             && !self
                 .ribbon
-                .menus_fit_title_bar(self.ribbon_closed || self.clean_screen, is_start);
-        // The Home tab's panels, then any other toolbar shown.
+                .menus_fit_title_bar(self.prefs.ribbon_closed || self.clean_screen_saved.clean_screen, is_start);
+        // The panels of the tab picked above them (Home at first).
+        let toolbar_tabs = self.ribbon.toolbar_tabs();
+        let toolbar_tab = self
+            .interface_settings
+            .toolbar_tab
+            .filter(|id| toolbar_tabs.iter().any(|(tab, _)| tab == id))
+            .unwrap_or("draw");
         let toolbars = self
             .ribbon
             .toolbars()
             .into_iter()
-            .filter(|(module, _, shown)| *module == "draw" || *shown)
+            .filter(|(module, _, _)| *module == toolbar_tab)
             .collect();
         let floating = &layout.floating;
         Snapshot {
             toolbar_layout,
             themes: theme_names().to_vec(),
-            theme: self.ui_theme.name.clone(),
+            theme: self.theme.ui_theme.name.clone(),
             qat_shown: !layout.qat_hidden,
             qat_position: layout.qat_position,
-            menu_bar_shown: self.show_menu_bar,
-            menu_bar_position: self.menu_bar_position,
+            menu_bar_shown: self.prefs.show_menu_bar,
+            menu_bar_position: self.prefs.menu_bar_position,
             menus_fall_back,
-            file_tabs_shown: self.show_file_tabs,
-            file_tabs_above: self.file_tabs_above_docks,
-            command_line_shown: !self.command_line_hidden,
-            status_bar_shown: !self.status_bar_hidden,
+            file_tabs_shown: self.panels_shown.show_file_tabs,
+            file_tabs_above: self.doc_tabs_ui.file_tabs_above_docks,
+            command_line_shown: !self.prefs.command_line_hidden,
+            status_bar_shown: !self.prefs.status_bar_hidden,
             minimize_pref: layout.minimize_pref,
             panel_titles: layout.show_panel_titles,
             centered: layout.centered,
             wheel_tabs: layout.wheel_switches_tabs,
+            toolbar_tabs,
+            toolbar_tab,
             toolbars,
             toolbar_titles_side: !floating.is_empty()
                 && floating.iter().all(|panel| panel.extras_right),
@@ -209,6 +223,22 @@ mod tests {
             .collect()
     }
 
+    /// Toolbars lists the panels of the tab picked above them, Home first.
+    #[test]
+    fn toolbars_list_the_panels_of_the_picked_tab() {
+        let mut app = app();
+        let tabs = |snap: &Snapshot| -> Vec<&'static str> {
+            snap.toolbars.iter().map(|(module, _, _)| *module).collect()
+        };
+        let snap = app.interface_snapshot();
+        assert!(snap.toolbar_tabs.iter().any(|(id, _)| *id == "annotate"));
+        assert!(!tabs(&snap).is_empty() && tabs(&snap).iter().all(|m| *m == "draw"));
+        let _ = app.update(Message::Interface(M::ToolbarTab("annotate")));
+        let snap = app.interface_snapshot();
+        assert_eq!(snap.toolbar_tab, "annotate");
+        assert!(!tabs(&snap).is_empty() && tabs(&snap).iter().all(|m| *m == "annotate"));
+    }
+
     #[test]
     fn the_popover_opens_toggles_and_closes() {
         let mut app = app();
@@ -219,7 +249,7 @@ mod tests {
         let _ = app.update(Message::Interface(M::Open));
         assert!(app.interface_settings_open());
         // A press outside it closes it as any ribbon dropdown.
-        let _ = app.update(Message::CloseRibbonDropdown);
+        let _ = app.update(Message::Panels(PanelsMsg::CloseRibbonDropdown));
         assert!(!app.interface_settings_open());
         // INTERFACESETTINGS opens it.
         app.automation_op(r#"{"op":"new"}"#);
@@ -244,8 +274,8 @@ mod tests {
         let mut app = app();
         app.ribbon.set_window_size((1600.0, 1000.0));
         let _ = app.update(Message::Interface(M::Layout(true)));
-        assert!(app.ribbon_closed);
-        assert!(app.show_menu_bar);
+        assert!(app.prefs.ribbon_closed);
+        assert!(app.prefs.show_menu_bar);
         assert_eq!(
             shown_toolbars(&app),
             ["Draw", "Modify", "Layers", "Properties"]
@@ -257,7 +287,7 @@ mod tests {
         layout.floating[0].x = 321.0;
         app.ribbon.set_layout(layout);
         let _ = app.update(Message::Interface(M::Layout(false)));
-        assert!(!app.ribbon_closed);
+        assert!(!app.prefs.ribbon_closed);
         assert!(shown_toolbars(&app).is_empty());
         let _ = app.update(Message::Interface(M::Layout(true)));
         assert_eq!(app.ribbon.layout().floating[0].x, 321.0);
@@ -295,7 +325,7 @@ mod tests {
         let origin = app.toolbar_origin();
         assert!(app.ribbon.show_toolbar("draw", "Block", true, origin));
         let _ = app.run_command_line("RIBBONCLOSE");
-        assert!(app.ribbon_closed);
+        assert!(app.prefs.ribbon_closed);
 
         // Toolbar: its own defaults, the Ribbon layout's panel set aside.
         let _ = app.run_command_line("WSCURRENT CLASSIC");
@@ -345,14 +375,14 @@ mod tests {
         let _ = app.update(Message::Interface(M::QatPosition(QatPosition::BelowRibbon)));
         let _ = app.update(Message::Interface(M::Layout(true)));
         assert_eq!(
-            app.ribbon.qat_placement(app.ribbon_closed),
+            app.ribbon.qat_placement(app.prefs.ribbon_closed),
             Some(QatPosition::TitleBar)
         );
         let snap = app.interface_snapshot();
         assert_eq!(snap.qat_position, QatPosition::BelowRibbon);
         let _ = app.update(Message::Interface(M::Layout(false)));
         assert_eq!(
-            app.ribbon.qat_placement(app.ribbon_closed),
+            app.ribbon.qat_placement(app.prefs.ribbon_closed),
             Some(QatPosition::BelowRibbon)
         );
         let _ = app.update(Message::Interface(M::QatShown(false)));
@@ -396,9 +426,9 @@ mod tests {
         // STATUSBAR reads and writes the same switch.
         app.automation_op(r#"{"op":"new"}"#);
         let _ = app.run_command_line("STATUSBAR 1");
-        assert!(!app.status_bar_hidden);
+        assert!(!app.prefs.status_bar_hidden);
         let _ = app.run_command_line("STATUSBAR 0");
-        assert!(app.status_bar_hidden);
+        assert!(app.prefs.status_bar_hidden);
         // The popover builds in both layouts, every list open.
         for toolbar in [false, true] {
             let _ = app.update(Message::Interface(M::Layout(toolbar)));

@@ -1,5 +1,6 @@
 // Layers, tables, linetypes, layouts, blocks and styles.
 
+use super::entities::fill_scripted_hatch;
 use super::validation::{block_nests, validated_layer_name, validated_symbol_name};
 use super::*;
 
@@ -226,7 +227,8 @@ impl<'a> HostSession<'a> {
             other @ (TableOperation::LinetypeCreate { .. }
             | TableOperation::LinetypeModify { .. }
             | TableOperation::LinetypeRename { .. }
-            | TableOperation::LinetypeDelete { .. }) => self.linetype_operation(other),
+            | TableOperation::LinetypeDelete { .. }
+            | TableOperation::LinetypeLoad { .. }) => self.linetype_operation(other),
             other @ (TableOperation::LayoutCreate { .. }
             | TableOperation::LayoutRename { .. }
             | TableOperation::LayoutDelete { .. }
@@ -236,6 +238,33 @@ impl<'a> HostSession<'a> {
             TableOperation::CustomPropertiesSet { properties } => {
                 self.custom_properties_set(properties)
             }
+            TableOperation::BlockUnitsSet { name, units } => self.block_units_set(&name, units),
+            TableOperation::BlockVisibilitySet { insert, state } => {
+                self.block_visibility_set(insert, &state)
+            }
+            TableOperation::GroupCreate { name, members } => self.group_create(&name, &members),
+            TableOperation::GroupAppend { name, members } => self.group_append(&name, &members),
+            TableOperation::GroupRemove { name, members } => self.group_remove(&name, &members),
+            TableOperation::GroupDelete { name } => self.group_delete(&name),
+            TableOperation::DrawingSaveAs { path } => self.drawing_save_as(&path),
+            other @ TableOperation::DrawingPropertiesSet { .. } => {
+                self.drawing_properties_set(other)
+            }
+            TableOperation::DrawingOpen { path, layout } => {
+                self.drawing_open(path.trim(), layout.as_deref())
+            }
+            TableOperation::CivilPointStylesSet {
+                object,
+                style,
+                label_style,
+            } => self.civil_point_styles_set(object, style, label_style),
+            TableOperation::LayerViewportColor {
+                layers,
+                layout,
+                viewports,
+                except,
+                color,
+            } => self.layer_viewport_color(&layers, layout.as_deref(), &viewports, &except, color),
             other => self.style_operation(other),
         }
     }
@@ -247,7 +276,7 @@ impl<'a> HostSession<'a> {
     /// The user's SCRIPTCOMMANDS switch. Every route a script can take to the
     /// command line goes through this, not only `run_command`.
     pub(super) fn script_commands_allowed(&self) -> Result<(), String> {
-        if self.app.script_commands {
+        if self.app.prefs.script_commands {
             Ok(())
         } else {
             Err("running commands from a script is turned off (SCRIPTCOMMANDS = 0); turn it on at the command line with SCRIPTCOMMANDS 1".to_owned())
@@ -325,6 +354,30 @@ impl<'a> HostSession<'a> {
                 self.finish_linetype_change(&[linetype.name]);
                 Ok(handle)
             }
+            TableOperation::LinetypeLoad { definition } => {
+                let names: Vec<String> = crate::io::linetypes::source_entries(&definition)
+                    .into_iter()
+                    .map(|(name, _, _)| name)
+                    .collect();
+                let first = names.first().cloned().ok_or("the definition holds no linetype")?;
+                if let Some(taken) =
+                    names.iter().find(|name| self.document().line_types.get(name).is_some())
+                {
+                    return Err(format!("linetype {taken:?} already exists"));
+                }
+                self.push_undo("Load linetype");
+                crate::io::linetypes::populate_document_from_source(
+                    self.document_mut(),
+                    &definition,
+                    None,
+                );
+                self.finish_linetype_change(&names);
+                self.document()
+                    .line_types
+                    .get(&first)
+                    .map(|linetype| linetype.handle)
+                    .ok_or_else(|| "the linetype could not be added".to_owned())
+            }
             _ => Err("unsupported table operation".to_owned()),
         }
     }
@@ -391,7 +444,7 @@ impl<'a> HostSession<'a> {
                     | (i16::from(self.document().header.paper_space_limit_check) << 1);
                 let plot_style = self
                     .app
-                    .active_plot_style
+                    .plot_style_panel.active_plot_style
                     .as_ref()
                     .map(|style| style.name.clone())
                     .unwrap_or_default();
@@ -436,7 +489,7 @@ impl<'a> HostSession<'a> {
                         }
                     }
                 }
-                if self.app.tabs[self.tab].scene.current_layout == from {
+                if self.app.tabs[self.tab].scene.session.current_layout == from {
                     self.app.tabs[self.tab].scene.set_current_layout(to);
                 }
                 self.finish_layout_change();
@@ -448,7 +501,7 @@ impl<'a> HostSession<'a> {
                     return Err("the Model layout cannot be deleted".to_owned());
                 }
                 self.push_undo("Delete layout");
-                if self.app.tabs[self.tab].scene.current_layout == name {
+                if self.app.tabs[self.tab].scene.session.current_layout == name {
                     let _ = self.app.on_layout_switch("Model".to_owned());
                 }
                 if !self.app.tabs[self.tab].scene.delete_layout(&name) {
@@ -622,10 +675,368 @@ impl<'a> HostSession<'a> {
         }
         self.push_undo("Drawing properties");
         let tab = &mut self.app.tabs[self.tab];
-        tab.scene.document.summary_info.custom_properties = list;
+        tab.scene.session.document.summary_info.custom_properties = list;
         tab.dirty = true;
         // Fields showing a custom property read it again, as after DWGPROPS OK.
         tab.scene.update_summary_field_hosts();
+        self.publish_document_view();
+        Ok(Handle::NULL)
+    }
+
+    /// `TableOperation::BlockUnitsSet`: the Units row of the block properties.
+    fn block_units_set(&mut self, name: &str, units: i16) -> Result<Handle, String> {
+        let (name, handle) = editable_block(self.document(), name.trim())?;
+        if !(0..=24).contains(&units) {
+            return Err(format!("{units} is not an insertion units code (0-24)"));
+        }
+        if self.document().block_records.get(&name).map(|r| r.units) == Some(units) {
+            return Ok(handle);
+        }
+        self.push_undo("Modify block");
+        if let Some(record) = self.document_mut().block_records.get_mut(&name) {
+            record.units = units;
+        }
+        self.finish_block_change();
+        Ok(handle)
+    }
+
+    /// `TableOperation::BlockVisibilitySet`: the Visibility row of a block
+    /// reference.
+    fn block_visibility_set(&mut self, insert: Handle, state: &str) -> Result<Handle, String> {
+        let index = OpenCADStudio::visibility_state_index(self.document(), insert, state)?;
+        let scene = &self.app.tabs[self.tab].scene;
+        if scene.is_layer_locked(insert) {
+            return Err(format!("entity {insert:?} is on a locked layer"));
+        }
+        if scene.native_edit_disabled(insert) {
+            return Err(format!("entity {insert:?} cannot be edited"));
+        }
+        let Some(index) = index else {
+            return Ok(insert);
+        };
+        self.push_undo("Visibility State");
+        if !OpenCADStudio::set_visibility_state(&mut self.app.tabs[self.tab].scene, insert, index) {
+            return Err(format!("visibility state \"{state}\" could not be shown"));
+        }
+        self.finish_block_change();
+        self.refresh_grips_of_active_tab();
+        Ok(insert)
+    }
+
+    /// `HostApi::xrefs`: the External References palette's list, a DWG
+    /// xref with its model-space references and their bounds.
+    pub fn xrefs(&mut self) -> Vec<ocs_plugin_api::host::XrefInfo> {
+        use crate::io::xref_model::{RefKind, RefStatus};
+        let entries = self.app.refresh_xref_report(self.tab);
+        let scene = &self.app.tabs[self.tab].scene;
+        let document = &scene.session.document;
+        let model = scene.model_space_block_handle();
+        entries
+            .iter()
+            .map(|entry| {
+                let placed: Vec<&document::entities::Insert> =
+                    if entry.kind == RefKind::DwgXref && entry.parent_key.is_none() {
+                        document
+                            .entities()
+                            .filter_map(|entity| match entity {
+                                EntityType::Insert(insert)
+                                    if insert.common.owner_handle == model
+                                        && insert.block_name.eq_ignore_ascii_case(&entry.name) =>
+                                {
+                                    Some(insert)
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let local = (entry.status == RefStatus::Loaded)
+                    .then(|| document.block_records.get(&entry.name))
+                    .flatten()
+                    .and_then(|record| scene.visible_block_bounds(record.handle));
+                let extents = local.and_then(|(lo, hi)| {
+                    let mut bounds: Option<([f64; 3], [f64; 3])> = None;
+                    for insert in &placed {
+                        let transform = crate::scene::render_graph::insert_transform(document, insert);
+                        for corner in 0..8 {
+                            let pick = |bit: usize, a: f64, b: f64| if corner & bit == 0 { a } else { b };
+                            let p = transform.apply(document::types::Vector3::new(
+                                pick(1, lo.x, hi.x),
+                                pick(2, lo.y, hi.y),
+                                pick(4, lo.z, hi.z),
+                            ));
+                            let p = [p.x, p.y, p.z];
+                            let (min, max) = bounds.get_or_insert((p, p));
+                            for axis in 0..3 {
+                                min[axis] = min[axis].min(p[axis]);
+                                max[axis] = max[axis].max(p[axis]);
+                            }
+                        }
+                    }
+                    bounds
+                });
+                ocs_plugin_api::host::XrefInfo {
+                    name: entry.name.clone(),
+                    kind: crate::app::control::xrefs::kind_name(entry.kind).to_owned(),
+                    status: crate::app::control::ref_status_name(entry.status).to_owned(),
+                    saved_path: entry.saved_path.clone(),
+                    resolved_path: entry.found_at.clone(),
+                    nested: entry.parent_key.is_some(),
+                    inserts: placed.iter().map(|insert| insert.common.handle).collect(),
+                    extents,
+                }
+            })
+            .collect()
+    }
+
+    /// `TableOperation::DrawingPropertiesSet`: what DWGPROPS OK does with the
+    /// listed values, the custom list replaced whole when given.
+    fn drawing_properties_set(
+        &mut self,
+        operation: ocs_plugin_api::host::TableOperation,
+    ) -> Result<Handle, String> {
+        use ocs_plugin_api::host::TableOperation;
+        let TableOperation::DrawingPropertiesSet {
+            title,
+            subject,
+            author,
+            keywords,
+            comments,
+            revision_number,
+            hyperlink_base,
+            custom,
+        } = operation
+        else {
+            return Err("unsupported table operation".to_owned());
+        };
+        let document = self.document();
+        let mut info = document.summary_info.clone();
+        if info.hyperlink_base.is_empty() {
+            // As DWGPROPS shows it: the summary, else the header.
+            info.hyperlink_base = document.header.hyperlink_base.clone();
+        }
+        let shown = info.clone();
+        for (field, value) in [
+            (&mut info.title, title),
+            (&mut info.subject, subject),
+            (&mut info.author, author),
+            (&mut info.keywords, keywords),
+            (&mut info.comments, comments),
+            (&mut info.revision_number, revision_number),
+            (&mut info.hyperlink_base, hyperlink_base),
+        ] {
+            if let Some(value) = value {
+                *field = value;
+            }
+        }
+        if let Some(list) = custom {
+            crate::app::drawing_properties::check_custom_names(&list)?;
+            info.custom_properties = list
+                .into_iter()
+                .map(|(name, value)| (name.trim().to_owned(), value))
+                .collect();
+        }
+        if info == shown {
+            return Ok(Handle::NULL);
+        }
+        self.push_undo("Drawing properties");
+        let tab = &mut self.app.tabs[self.tab];
+        let document = &mut tab.scene.session.document;
+        document.header.hyperlink_base = info.hyperlink_base.clone();
+        document.summary_info = info;
+        tab.dirty = true;
+        // Fields showing Title, Author or a custom property read it again.
+        tab.scene.update_summary_field_hosts();
+        self.publish_document_view();
+        Ok(Handle::NULL)
+    }
+
+    /// `TableOperation::DrawingOpen`: what opening a sheet from the sheet set
+    /// manager does — the tab already showing the drawing, else the drawing
+    /// opened — driven to the end so the drawing is active on return.
+    fn drawing_open(&mut self, path: &str, layout: Option<&str>) -> Result<Handle, String> {
+        use crate::app::Message;
+        use crate::ui::messages::{FileOpenMsg, TabMsg};
+        let path = std::path::PathBuf::from(path);
+        let tab = match self.app.tab_showing(&path) {
+            Some(k) => k,
+            None => {
+                if !path.is_file() {
+                    return Err(format!("drawing {:?} does not exist", path.display().to_string()));
+                }
+                let task = self.app.update(Message::FileOpen(FileOpenMsg::OpenRecent(path.clone())));
+                self.app.drive_headless_task(task)?;
+                self.app
+                    .tab_showing(&path)
+                    .ok_or_else(|| format!("drawing {:?} did not open", path.display().to_string()))?
+            }
+        };
+        if self.app.active_tab != tab {
+            let task = self.app.update(Message::Tab(TabMsg::Switch(tab)));
+            self.app.drive_headless_task(task)?;
+        }
+        self.tab = tab;
+        match layout {
+            Some(name) => self.table_operation(ocs_plugin_api::host::TableOperation::LayoutSetCurrent {
+                name: name.to_owned(),
+            }),
+            None => {
+                self.publish_document_view();
+                Ok(Handle::NULL)
+            }
+        }
+    }
+
+    /// `TableOperation::CivilPointStylesSet`: the styles a point group's
+    /// properties (or a COGO point's label style) set, in one undo step.
+    fn civil_point_styles_set(
+        &mut self,
+        object: Handle,
+        style: Option<Handle>,
+        label_style: Option<Handle>,
+    ) -> Result<Handle, String> {
+        use document::classes::civil as c3d;
+        use document::objects::ObjectType;
+        let doc = &self.app.tabs[self.tab].scene.session.document;
+        // A point group keeps the style it is not given.
+        let group = match doc.objects.get(&object) {
+            Some(ObjectType::Arch(a)) if a.dxf_name == "AECC_POINT_PG" => {
+                let refs = a.decode().handles;
+                Some((
+                    style.map_or(refs.get(1).copied().unwrap_or(0), |h| h.value()),
+                    label_style.map_or(refs.first().copied().unwrap_or(0), |h| h.value()),
+                ))
+            }
+            _ => None,
+        };
+        let point_label = match (group, style, label_style) {
+            (Some(_), _, _) => None,
+            (None, Some(_), _) => {
+                return Err("a COGO point takes a label style only; its point group gives the point style".to_owned())
+            }
+            (None, None, None) => return Err("no style given".to_owned()),
+            (None, None, Some(label)) => Some(label),
+        };
+        let own_scope = !self.undo_group_open();
+        self.push_undo("Civil point styles");
+        let doc = &mut self.app.tabs[self.tab].scene.session.document;
+        let result = match (group, point_label) {
+            (Some((style, label)), _) => c3d::set_point_group_styles(doc, object, style, label),
+            (None, Some(label)) => c3d::set_cogo_point_label_style(doc, object, label),
+            (None, None) => unreachable!("checked above"),
+        };
+        if let Err(error) = result {
+            if own_scope {
+                self.app.discard_last_undo_entry(self.tab);
+            }
+            return Err(error.to_string());
+        }
+        self.app.tabs[self.tab].dirty = true;
+        self.app.tabs[self.tab].scene.bump_geometry();
+        self.publish_document_view();
+        Ok(object)
+    }
+
+    /// `TableOperation::LayerViewportColor`: what VPLAYER COLOR writes, for
+    /// every matching layer in every target viewport, under one undo step.
+    /// Everything is checked before anything is written.
+    fn layer_viewport_color(
+        &mut self,
+        layers: &str,
+        layout: Option<&str>,
+        viewports: &[Handle],
+        except: &[Handle],
+        color: document::types::Color,
+    ) -> Result<Handle, String> {
+        use document::objects::{KnownXRecordKind as Kind, ObjectType, XRecordValue as Value};
+        let packed = crate::scene::view::render::pack_layer_override_color(&color)
+            .ok_or_else(|| "the colour must be an index 1-255 or a true colour".to_owned())?;
+        let patterns: Vec<&str> = layers
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if patterns.is_empty() {
+            return Err("no layer name or pattern given".to_owned());
+        }
+        let doc = self.document();
+        let layer_handles: Vec<Handle> = doc
+            .layers
+            .iter()
+            .filter(|l| {
+                patterns
+                    .iter()
+                    .any(|p| ocs_base::wildcard::wildcard_match_with_digits(&l.name, p))
+            })
+            .map(|l| l.handle)
+            .collect();
+        if layer_handles.is_empty() {
+            return Err(format!("no layer matches {layers:?}"));
+        }
+        let layout = layout.map(str::trim).filter(|n| !n.is_empty());
+        let blocks: Vec<Handle> = doc
+            .objects
+            .values()
+            .filter_map(|object| match object {
+                ObjectType::Layout(l)
+                    if !l.block_record.is_null()
+                        && !l.name.eq_ignore_ascii_case("Model")
+                        && layout.is_none_or(|n| l.name.eq_ignore_ascii_case(n)) =>
+                {
+                    Some(l.block_record)
+                }
+                _ => None,
+            })
+            .collect();
+        if let Some(name) = layout {
+            if blocks.is_empty() {
+                return Err(format!("paper-space layout {name:?} does not exist"));
+            }
+        }
+        let floating: Vec<Handle> = doc
+            .entities()
+            .filter_map(|e| match e {
+                document::EntityType::Viewport(vp)
+                    if blocks.contains(&vp.common.owner_handle)
+                        && !crate::scene::Scene::is_sheet_viewport(doc, vp) =>
+                {
+                    Some(vp.common.handle)
+                }
+                _ => None,
+            })
+            .collect();
+        if let Some(missing) = viewports.iter().find(|h| !floating.contains(h)) {
+            return Err(format!(
+                "{missing:?} is not a floating viewport of the layout(s) named"
+            ));
+        }
+        let targets: Vec<Handle> = floating
+            .into_iter()
+            .filter(|h| viewports.is_empty() || viewports.contains(h))
+            .filter(|h| !except.contains(h))
+            .collect();
+        if targets.is_empty() {
+            return Err("no viewport to apply the colour to".to_owned());
+        }
+        self.push_undo("VPLAYER");
+        let doc = self.document_mut();
+        for layer in &layer_handles {
+            for vp in &targets {
+                doc.set_layer_viewport_override(
+                    *layer,
+                    Kind::LayerViewportColorOverride,
+                    *vp,
+                    Value::Int32(packed),
+                );
+            }
+        }
+        let tab = &mut self.app.tabs[self.tab];
+        tab.dirty = true;
+        tab.scene.bump_geometry();
+        let doc_layers = tab.scene.session.document.layers.clone();
+        let vp_info = tab.scene.viewport_list();
+        tab.layers.sync_with_viewports(&doc_layers, vp_info);
         self.publish_document_view();
         Ok(Handle::NULL)
     }
@@ -646,24 +1057,6 @@ impl<'a> HostSession<'a> {
     ) -> Result<Handle, String> {
         use document::entities::EntityType as E;
         use ocs_plugin_api::host::TableOperation;
-        let editable_block = |doc: &Document, name: &str| -> Result<(String, Handle), String> {
-            let record = doc
-                .block_records
-                .get(name)
-                .ok_or_else(|| format!("block {name:?} does not exist"))?;
-            if record.is_layout()
-                || record.is_anonymous()
-                || record.flags.is_xref
-                || record.flags.is_xref_overlay
-                || record.name.contains('|')
-            {
-                return Err(format!(
-                    "block {:?} is a layout, anonymous or externally referenced block",
-                    record.name
-                ));
-            }
-            Ok((record.name.clone(), record.handle))
-        };
         match operation {
             TableOperation::BlockCreate {
                 name,
@@ -778,7 +1171,7 @@ impl<'a> HostSession<'a> {
                             .to_owned(),
                     );
                 }
-                if self.app.tabs[self.tab].scene.block_edit_block.is_some() {
+                if self.app.tabs[self.tab].scene.block_edit.block_edit_block.is_some() {
                     return Err(
                         "finish the open block editor before adding entities to a block".to_owned(),
                     );
@@ -794,7 +1187,11 @@ impl<'a> HostSession<'a> {
                     }
                 }
                 entity.common_mut().owner_handle = record_handle;
-                ocs_plugin_api::entity_coverage::validate_new_canvas_entity(&entity)?;
+                fill_scripted_hatch(&mut entity)?;
+                // As in a space, a hatch may get its boundary after it is made.
+                if !matches!(&entity, E::Hatch(hatch) if hatch.paths.is_empty()) {
+                    ocs_plugin_api::entity_coverage::validate_new_canvas_entity(&entity)?;
+                }
                 ocs_plugin_api::entity_coverage::bind_canvas_entity_references(
                     self.document(),
                     &mut entity,
@@ -812,9 +1209,9 @@ impl<'a> HostSession<'a> {
                 entity.common_mut().owner_handle = record_handle;
                 // The scene routes an add into the block being edited; reuse that
                 // path so the entity gets the same preparation as any new entity.
-                self.app.tabs[self.tab].scene.block_edit_block = Some(record_handle);
+                self.app.tabs[self.tab].scene.block_edit.block_edit_block = Some(record_handle);
                 let handle = self.add_entity(entity);
-                self.app.tabs[self.tab].scene.block_edit_block = None;
+                self.app.tabs[self.tab].scene.block_edit.block_edit_block = None;
                 if handle.is_null() {
                     return Err(format!("the entity could not be added to block {name:?}"));
                 }
@@ -1349,4 +1746,25 @@ fn apply_dim_style_json(
 fn resolve_linetype(doc: &mut document::Document, name: &str) -> Option<String> {
     crate::io::linetypes::ensure_catalog_linetype(doc, name);
     doc.line_types.get(name).map(|lt| lt.name.clone())
+}
+
+/// The block `name` (any case) a plugin may change: its stored name and
+/// handle, or why not (missing, a layout, anonymous, external).
+fn editable_block(doc: &Document, name: &str) -> Result<(String, Handle), String> {
+    let record = doc
+        .block_records
+        .get(name)
+        .ok_or_else(|| format!("block {name:?} does not exist"))?;
+    if record.is_layout()
+        || record.is_anonymous()
+        || record.flags.is_xref
+        || record.flags.is_xref_overlay
+        || record.name.contains('|')
+    {
+        return Err(format!(
+            "block {:?} is a layout, anonymous or externally referenced block",
+            record.name
+        ));
+    }
+    Ok((record.name.clone(), record.handle))
 }

@@ -7,6 +7,8 @@ use super::*;
 use crate::app::node_graph::ops;
 use crate::ui::node_graph::{GraphMsg, NodeRow, ObjectKind, PaletteItem};
 use graph::{Kind, NodeId, Port};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ui::messages::BackgroundMsg;
 
 type Parsed<T> = Result<T, Value>;
 
@@ -81,7 +83,7 @@ impl OpenCADStudio {
             }
             "state" => Task::none(),
             "show" | "hide" => {
-                if self.show_node_graph != (action == "show") {
+                if self.panels_shown.show_node_graph != (action == "show") {
                     self.on_graph(GraphMsg::Toggle)
                 } else {
                     Task::none()
@@ -239,7 +241,7 @@ impl OpenCADStudio {
         crate::app::update::background_task(
             "Node graph load",
             move || reader(&path),
-            move |read| Message::GraphLoadRead(tab_id, generation, read),
+            move |read| Message::Background(BackgroundMsg::GraphLoadRead(tab_id, generation, read)),
         )
     }
 
@@ -389,7 +391,7 @@ impl OpenCADStudio {
             .collect();
         let port = |port: &Port| json!({ "node": port.node, "field": port.field });
         json!({
-            "visible": self.show_node_graph,
+            "visible": self.panels_shown.show_node_graph,
             "nodes": nodes,
             "links": graph.engine.links.iter().map(|link| json!({
                 "from": port(&link.from),
@@ -426,7 +428,7 @@ mod shape_node_tests {
         let i = app.active_tab;
         let made = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::LwPolyline(polyline) => Some(polyline.clone()),
@@ -493,7 +495,7 @@ mod radial_dimension_node_tests {
             let i = app.active_tab;
             let circle = app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .entities()
                 .next()
                 .unwrap()
@@ -517,7 +519,7 @@ mod radial_dimension_node_tests {
             }
             let dimension = app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .entities()
                 .find_map(|entity| match entity {
                     document::EntityType::Dimension(dimension) => {
@@ -554,7 +556,7 @@ mod object_node_tests {
             let _ = app.graph_run(i);
             let made = app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .entities()
                 .any(|entity| kind.matches(entity));
             assert!(made, "{} made nothing", kind.name());
@@ -582,11 +584,11 @@ mod create_node_tests {
         let i = app.active_tab;
         let first = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .next()
             .map(|e| json!({"handle": e.common().handle.value()}));
-        let before = app.tabs[i].scene.document.entities().count();
+        let before = app.tabs[i].scene.session.document.entities().count();
         let spec = super::ops::resolve(node).expect("node type");
         let id = app.tabs[i].graph.add_node(
             super::PaletteItem::Op(spec),
@@ -602,7 +604,7 @@ mod create_node_tests {
         }
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .skip(before)
             .map(|entity| match entity {
@@ -690,7 +692,7 @@ mod create_node_tests {
             assert!(
                 app.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .entities()
                     .any(|e| kind.matches(e)),
                 "{}",
@@ -709,7 +711,7 @@ mod modify_node_tests {
     fn h(app: &crate::app::OpenCADStudio, n: usize) -> Value {
         let e = app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .entities()
             .nth(n)
             .unwrap();
@@ -719,7 +721,7 @@ mod modify_node_tests {
         Value::Array(
             app.tabs[app.active_tab]
                 .scene
-                .document
+                .session.document
                 .entities()
                 .map(|e| json!({"handle": e.common().handle.value()}))
                 .collect(),
@@ -728,11 +730,11 @@ mod modify_node_tests {
     fn state(app: &crate::app::OpenCADStudio) -> Vec<String> {
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .entities()
             .map(|e| {
                 let mut j = crate::app::automation::entity_json(
-                    &app.tabs[app.active_tab].scene.document,
+                    &app.tabs[app.active_tab].scene.session.document,
                     e,
                     "geometry",
                     None,
@@ -986,7 +988,7 @@ mod modify_node_tests {
             use crate::command::StepInput;
             let line = app.tabs[app.active_tab]
                 .scene
-                .document
+                .session.document
                 .entities()
                 .next()
                 .unwrap()

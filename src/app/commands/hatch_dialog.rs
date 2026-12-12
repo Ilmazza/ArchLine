@@ -154,7 +154,7 @@ impl OpenCADStudio {
         // A window left over from an abandoned flow must not leak into this one.
         self.hatch_dialog_cancel();
         let i = self.active_tab;
-        let (target, plane) = match self.tabs[i].scene.document.get_entity(handle) {
+        let (target, plane) = match self.tabs[i].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Hatch(hatch)) => {
                 (EditTarget::from_hatch(handle, hatch), hatch_plane(hatch))
             }
@@ -186,7 +186,7 @@ impl OpenCADStudio {
         let [handle] = selected.as_slice() else {
             return None;
         };
-        match self.tabs[i].scene.document.get_entity(*handle) {
+        match self.tabs[i].scene.session.document.get_entity(*handle) {
             Some(document::EntityType::Hatch(_)) => Some(*handle),
             _ => None,
         }
@@ -202,7 +202,7 @@ impl OpenCADStudio {
         }
         let i = self.active_tab;
         matches!(
-            self.tabs[i].scene.document.get_entity(handle),
+            self.tabs[i].scene.session.document.get_entity(handle),
             Some(document::EntityType::Hatch(_))
         )
         .then(|| self.hatch_dialog_open_edit(handle))
@@ -226,21 +226,21 @@ impl OpenCADStudio {
         if !crate::workspace::is_classic() {
             return None;
         }
-        if self.tabs[i].active_cmd.is_some() || self.tabs[i].scene.current_layout != "Model" {
+        if self.tabs[i].active_cmd.is_some() || self.tabs[i].scene.session.current_layout != "Model" {
             return None;
         }
         let double = self.second_click_of_a_double_click(cursor);
         let is_hatch = matches!(
-            self.tabs[i].scene.document.get_entity(handle),
+            self.tabs[i].scene.session.document.get_entity(handle),
             Some(document::EntityType::Hatch(_))
         );
         if !double || !is_hatch {
             return None;
         }
         // The double-click is used up: a third quick press is a new gesture.
-        self.last_vp_click_time = None;
-        self.grip_hover = None;
-        self.grip_popup = None;
+        self.point_input.last_vp_click_time = None;
+        self.grip_edit.grip_hover = None;
+        self.grip_edit.grip_popup = None;
         self.tabs[i]
             .scene
             .selection
@@ -253,9 +253,10 @@ impl OpenCADStudio {
     /// a double-click: the thresholds of the double-click in
     /// `on_viewport_left_release`.
     fn second_click_of_a_double_click(&self, cursor: iced::Point) -> bool {
-        self.last_vp_click_time
+        self.point_input.last_vp_click_time
             .is_some_and(|time| time.elapsed().as_millis() < 400)
             && self
+                .point_input
                 .last_vp_click_pos
                 .is_some_and(|last| (cursor.x - last.x).hypot(cursor.y - last.y) < 8.0)
     }
@@ -277,11 +278,11 @@ impl OpenCADStudio {
     /// The hatch whose grip is hot in tab `i`, with no command running, in
     /// model space.
     fn hot_hatch_grip(&self, i: usize) -> Option<Handle> {
-        if self.tabs[i].active_cmd.is_some() || self.tabs[i].scene.current_layout != "Model" {
+        if self.tabs[i].active_cmd.is_some() || self.tabs[i].scene.session.current_layout != "Model" {
             return None;
         }
         let handle = self.tabs[i].active_grip.as_ref()?.handle;
-        match self.tabs[i].scene.document.get_entity(handle) {
+        match self.tabs[i].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Hatch(_)) => Some(handle),
             _ => None,
         }
@@ -296,8 +297,8 @@ impl OpenCADStudio {
         if self.hot_hatch_grip(i).is_none() {
             return;
         }
-        self.last_vp_click_time = Some(iced::time::Instant::now());
-        self.last_vp_click_pos = Some(self.tile_point(i, canvas));
+        self.point_input.last_vp_click_time = Some(iced::time::Instant::now());
+        self.point_input.last_vp_click_pos = Some(self.tile_point(i, canvas));
     }
 
     /// A press while a grip of a hatch is hot: when it is the second
@@ -317,16 +318,16 @@ impl OpenCADStudio {
         let handle = self.hot_hatch_grip(i)?;
         let double = self.second_click_of_a_double_click(self.tile_point(i, canvas));
         // Paired or not, the recorded click is used up.
-        self.last_vp_click_time = None;
+        self.point_input.last_vp_click_time = None;
         if !double {
             return None;
         }
-        self.grip_pending = None;
+        self.grip_edit.grip_pending = None;
         if self.cancel_active_grip_edit() {
             self.command_line.input.clear();
         }
-        self.grip_hover = None;
-        self.grip_popup = None;
+        self.grip_edit.grip_hover = None;
+        self.grip_edit.grip_popup = None;
         self.tabs[i]
             .scene
             .selection
@@ -383,7 +384,7 @@ impl OpenCADStudio {
         // What the user changed is measured against the window as it opened;
         // what they left alone is the hatch as it is now (it may have changed
         // while the window was hidden for the origin pick).
-        let current = match self.tabs[i].scene.document.get_entity(handle) {
+        let current = match self.tabs[i].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Hatch(hatch)) => {
                 crate::modules::draw::draw::hatch_edit_settings::EditTarget::from_hatch(
                     handle, hatch,
@@ -447,7 +448,7 @@ impl OpenCADStudio {
         if !state.can_ok() {
             return Task::none();
         }
-        let document_origin = self.tabs[i].scene.document.hatch_origin();
+        let document_origin = self.tabs[i].scene.session.document.hatch_origin();
         let Some(command) = hatch_command_from_state(state, document_origin) else {
             return Task::none();
         };
@@ -598,7 +599,7 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn hatch_restore_selection(&mut self, index: usize, saved: Vec<Handle>) {
-        self.tabs[index].scene.deselect_all();
+        self.tabs[index].scene.session.deselect_all();
         for handle in saved {
             self.tabs[index].scene.select_entity(handle, false);
         }
@@ -640,7 +641,7 @@ impl OpenCADStudio {
         let (plane, boundary_sources, outlines) = self.hatch_boundary_context(i);
         let saved = (kind == AddKind::Objects).then(|| self.selected_handles(i));
         if saved.is_some() {
-            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.session.deselect_all();
         }
         let command = HatchCommand::collecting(
             boundary_sources.clone(),
@@ -670,7 +671,7 @@ impl OpenCADStudio {
     /// The hatch origin the next command should use: the picked one when the
     /// dialog is in "Specified origin" mode, the drawing's otherwise.
     fn hatch_origin_for(&self, i: usize) -> [f64; 2] {
-        let document = self.tabs[i].scene.document.hatch_origin();
+        let document = self.tabs[i].scene.session.document.hatch_origin();
         match self.hatch_dialog.as_ref() {
             Some(state) if state.settings.origin_mode == OriginMode::Specified => {
                 state.specified_origin.unwrap_or(document)
@@ -723,7 +724,7 @@ impl OpenCADStudio {
         if state.edit.is_some() || !state.can_ok() {
             return Task::none();
         }
-        let document_origin = self.tabs[i].scene.document.hatch_origin();
+        let document_origin = self.tabs[i].scene.session.document.hatch_origin();
         let Some(command) = hatch_command_from_state(state, document_origin) else {
             return Task::none();
         };
@@ -814,7 +815,7 @@ impl OpenCADStudio {
 
     /// The `Dispatch` strings the hidden-step commands end with. A successful
     /// Pick/Select round does not come this way: it is
-    /// `CmdResult::HatchBoundariesPicked`.
+    /// `CmdResult::Request(crate::command::result::HostRequest::HatchBoundariesPicked)`.
     pub(in crate::app) fn dispatch_hatch_dialog(
         &mut self,
         cmd: &str,
@@ -896,7 +897,7 @@ mod tests {
     }
 
     fn hatch_count(app: &OpenCADStudio) -> usize {
-        app.tabs[app.active_tab].scene.hatches.len()
+        app.tabs[app.active_tab].scene.models.hatches.len()
     }
 
     #[test]
@@ -918,7 +919,7 @@ mod tests {
         // Paper space has no UCS plane: the default plane is used.
         let mut app = new_app();
         let i = app.active_tab;
-        app.tabs[i].scene.current_layout = "Layout1".to_string();
+        app.tabs[i].scene.session.current_layout = "Layout1".to_string();
         assert!(!app.tabs[i].editing_model_space(), "really in paper space");
         for (x0, y0, x1, y1) in [
             (0.0, 0.0, 20.0, 0.0),
@@ -1030,7 +1031,7 @@ mod tests {
         let mut app = app_with_rectangle();
         let _ = app.dispatch_command("HATCH");
         app.hatch_dialog.as_mut().unwrap().regions.push(region());
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert_eq!(hatch_count(&app), 1);
     }
 
@@ -1090,7 +1091,7 @@ mod tests {
     #[test]
     fn script_lines_run_hatch_without_a_dialog() {
         let mut app = app_with_rectangle();
-        let _ = app.update(Message::ScriptLine("HATCH".into()));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("HATCH".into())));
         assert_runs_dialog_free(&mut app, "ScriptLine");
         assert!(!app.scripted_dispatch, "the flag is restored afterwards");
     }
@@ -1098,8 +1099,8 @@ mod tests {
     #[test]
     fn interactive_hatch_still_opens_the_dialog_after_a_script() {
         let mut app = app_with_rectangle();
-        let _ = app.update(Message::ScriptLine("HATCH".into()));
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("HATCH".into())));
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         let _ = app.dispatch_command("HATCH");
         assert_eq!(app.active_modal, Some(ModalKind::Hatch));
     }
@@ -1108,7 +1109,7 @@ mod tests {
     fn the_flag_is_restored_when_a_channel_nests() {
         let mut app = app_with_rectangle();
         app.scripted_dispatch = true;
-        let _ = app.update(Message::ScriptLine("HATCH".into()));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("HATCH".into())));
         assert!(app.scripted_dispatch, "an outer scripted run stays scripted");
         app.scripted_dispatch = false;
     }
@@ -1148,7 +1149,7 @@ mod tests {
             let active = app.tabs[app.active_tab].active_cmd.as_ref();
             assert_eq!(active.map(|c| c.name()), Some(name), "{command} runs upstream's command");
             assert!(
-                active.and_then(|c| c.hatch_settings()).is_some(),
+                active.and_then(|c| c.hatch_panel().and_then(|p| p.hatch_settings())).is_some(),
                 "{command}: the Hatch panel has settings to show"
             );
         }
@@ -1156,14 +1157,12 @@ mod tests {
         crate::workspace::set_classic(false);
         let _ = app.dispatch_command("-HATCH");
         let i = app.active_tab;
-        let result = app.tabs[i]
-            .active_cmd
-            .as_mut()
-            .unwrap()
-            .on_point(glam::DVec3::new(10.0, 5.0, 0.0));
-        let _ = app.apply_cmd_result(result);
+        assert!(app.tabs[i].active_cmd.is_some(), "-HATCH runs");
+        // Through the command driver, which loads the boundary sources of a
+        // deferred HATCH (upstream v2026.49), as a click does.
+        let _ = app.feed_command(crate::command::StepInput::Point(glam::DVec3::new(10.0, 5.0, 0.0)));
         let _ = app.feed_command(crate::command::StepInput::Enter);
-        let handle = *app.tabs[i].scene.hatches.keys().next().expect("a hatch");
+        let handle = *app.tabs[i].scene.models.hatches.keys().next().expect("a hatch");
         assert!(app.hatch_double_click(handle).is_none(), "double-click stays upstream's");
         let mut app = app_with_rectangle();
         crate::workspace::set_classic(true);
@@ -1283,9 +1282,9 @@ mod tests {
         app.tabs[i].scene.select_entity(keep, false);
         let _ = app.dispatch_command("HATCH");
         let _ = app.update(Message::HatchDialogAdd(AddKind::Objects));
-        assert!(app.tabs[i].scene.selected.is_empty(), "starts with an empty selection");
+        assert!(app.tabs[i].scene.session.selection_set.selected.is_empty(), "starts with an empty selection");
         let _ = app.feed_command(StepInput::Escape);
-        assert!(app.tabs[i].scene.selected.contains(&keep), "selection restored");
+        assert!(app.tabs[i].scene.session.selection_set.selected.contains(&keep), "selection restored");
         assert_eq!(app.active_modal, Some(ModalKind::Hatch));
     }
 
@@ -1298,7 +1297,7 @@ mod tests {
         let _ = app.dispatch_command("HATCH");
         let _ = app.update(Message::HatchDialogAdd(AddKind::Objects));
         let _ = app.feed_command(StepInput::Enter);
-        assert!(app.tabs[i].scene.selected.contains(&keep));
+        assert!(app.tabs[i].scene.session.selection_set.selected.contains(&keep));
         assert_eq!(app.active_modal, Some(ModalKind::Hatch));
     }
 
@@ -1340,7 +1339,7 @@ mod tests {
         assert!(app.tabs[i].active_cmd.is_some());
         assert_eq!(hatch_count(&app), 0);
         assert!(
-            !app.tabs[i].scene.preview_hatches.is_empty(),
+            !app.tabs[i].scene.previews.preview_hatches.is_empty(),
             "the preview is drawn while the dialog is hidden"
         );
         let _ = app.feed_command(StepInput::Enter);
@@ -1348,7 +1347,7 @@ mod tests {
         assert_eq!(app.hatch_dialog.as_ref().unwrap().flow, Flow::None);
         assert_eq!(hatch_count(&app), 0);
         assert!(
-            app.tabs[i].scene.preview_hatches.is_empty(),
+            app.tabs[i].scene.previews.preview_hatches.is_empty(),
             "the preview is gone once the dialog is back"
         );
     }
@@ -1491,15 +1490,15 @@ mod tests {
         // First round: A. The unrelated global selection is hidden meanwhile.
         app.tabs[i].scene.select_entity(far, false);
         let _ = app.update(Message::HatchDialogAdd(AddKind::Objects));
-        assert!(app.tabs[i].scene.selected.is_empty(), "round 1 starts empty");
+        assert!(app.tabs[i].scene.session.selection_set.selected.is_empty(), "round 1 starts empty");
         choose_objects(&mut app, square_a.clone());
         assert_eq!(app.hatch_dialog.as_ref().unwrap().regions.len(), 1);
-        assert!(app.tabs[i].scene.selected.contains(&far), "selection restored");
+        assert!(app.tabs[i].scene.session.selection_set.selected.contains(&far), "selection restored");
 
         // Second round: B shares the middle line already used by A.
         let _ = app.update(Message::HatchDialogAdd(AddKind::Objects));
         assert!(
-            app.tabs[i].scene.selected.is_empty(),
+            app.tabs[i].scene.session.selection_set.selected.is_empty(),
             "round 2 does not inherit the global selection"
         );
         choose_objects(&mut app, square_b);
@@ -1562,7 +1561,7 @@ mod tests {
                 StepInput::Enter
             };
             let _ = app.feed_command(input);
-            let selected = &app.tabs[i].scene.selected;
+            let selected = &app.tabs[i].scene.session.selection_set.selected;
             assert!(!selected.contains(&other), "round pick must not leak");
             assert_eq!(selected.contains(&keep), had_selection);
             assert_eq!(selected.len(), usize::from(had_selection));
@@ -1634,7 +1633,7 @@ mod tests {
     }
 
     fn hatches_in(app: &OpenCADStudio, tab: usize) -> usize {
-        app.tabs[tab].scene.hatches.len()
+        app.tabs[tab].scene.models.hatches.len()
     }
 
     #[test]
@@ -1642,7 +1641,7 @@ mod tests {
         for flow in FLOWS {
             let mut app = app_with_rectangle();
             let (first, second) = open_second_tab(&mut app);
-            let _ = app.update(Message::TabSwitch(first));
+            let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
             // A selection that encloses nothing: no region is seeded from it.
             let keep = add_selected_line(&mut app, first, 100.0);
             let other = add_selected_line(&mut app, second, 200.0);
@@ -1657,7 +1656,7 @@ mod tests {
             } else {
                 assert_eq!(app.selected_handles(first), vec![keep], "{flow}: untouched mid-flow");
             }
-            let _ = app.update(Message::TabSwitch(second));
+            let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(second)));
             assert!(app.hatch_dialog.is_none(), "{flow}: state dropped");
             assert!(app.active_modal.is_none(), "{flow}: no dialog");
             assert!(app.tabs[first].active_cmd.is_none(), "{flow}: owner's command stopped");
@@ -1676,7 +1675,7 @@ mod tests {
             let (first, second) = open_second_tab(&mut app);
             let survivor_id = app.tabs[second].id;
             let survivor_line = add_selected_line(&mut app, second, 200.0);
-            let _ = app.update(Message::TabSwitch(first));
+            let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
             add_selected_line(&mut app, first, 100.0);
             open_dialog(&mut app);
             start_flow(&mut app, flow);
@@ -1684,7 +1683,7 @@ mod tests {
             let id = app.tabs[first].id;
             assert!(!app.tabs[first].dirty, "{flow}: a dirty tab would only ask to save");
             let tabs_before = app.tabs.len();
-            let _ = app.update(Message::TabClose(id));
+            let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Close(id)));
             assert_eq!(app.tabs.len(), tabs_before - 1, "{flow}: tab closed");
             assert!(app.tabs.iter().all(|tab| tab.id != id), "{flow}: owner gone");
             assert!(app.hatch_dialog.is_none(), "{flow}");
@@ -1708,9 +1707,9 @@ mod tests {
     fn switching_tab_with_the_dialog_visible_closes_it() {
         let mut app = app_with_rectangle();
         let (first, second) = open_second_tab(&mut app);
-        let _ = app.update(Message::TabSwitch(first));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
         open_dialog(&mut app);
-        let _ = app.update(Message::TabSwitch(second));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(second)));
         assert!(app.hatch_dialog.is_none());
         assert!(app.active_modal.is_none());
     }
@@ -1719,28 +1718,28 @@ mod tests {
     fn selection_is_restored_when_a_select_round_is_abandoned() {
         let mut app = new_app();
         let (first, second) = open_second_tab(&mut app);
-        let _ = app.update(Message::TabSwitch(first));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
         let keep = add_line(&mut app, 100.0, 100.0, 110.0, 100.0);
         app.tabs[first].scene.select_entity(keep, false);
         let _ = app.dispatch_command("HATCH");
         let _ = app.update(Message::HatchDialogAdd(AddKind::Objects));
-        let _ = app.update(Message::TabSwitch(second));
-        assert!(app.tabs[first].scene.selected.contains(&keep));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(second)));
+        assert!(app.tabs[first].scene.session.selection_set.selected.contains(&keep));
     }
 
     #[test]
     fn a_stale_collector_result_is_never_applied_to_another_tab() {
         let mut app = app_with_rectangle();
         let (first, second) = open_second_tab(&mut app);
-        let _ = app.update(Message::TabSwitch(first));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
         open_dialog(&mut app);
         let _ = app.update(Message::HatchDialogAdd(AddKind::Points));
         // The user somehow lands on the other tab with the result still in flight.
         app.active_tab = second;
-        let _ = app.apply_cmd_result(crate::command::CmdResult::HatchBoundariesPicked {
+        let _ = app.apply_cmd_result(crate::command::CmdResult::Request(crate::command::result::HostRequest::HatchBoundariesPicked {
             regions: vec![region()],
             objects: Vec::new(),
-        });
+        }));
         assert!(app.hatch_dialog.is_none());
         assert_eq!(hatch_count(&app), 0);
         assert_eq!(hatches_in(&app, first), 0);
@@ -1758,11 +1757,11 @@ mod tests {
         for text in cases {
             let mut app = app_with_rectangle();
             let (first, second) = open_second_tab(&mut app);
-            let _ = app.update(Message::TabSwitch(first));
+            let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
             open_dialog(&mut app);
             start_flow(&mut app, "pick");
             assert!(app.tabs[first].active_cmd.is_some(), "{text}: flow started");
-            let hatch_origin = app.tabs[second].scene.document.hatch_origin();
+            let hatch_origin = app.tabs[second].scene.session.document.hatch_origin();
             app.active_tab = second;
             let _ = app.dispatch_command(text);
             assert!(app.hatch_dialog.is_none(), "{text}: state discarded");
@@ -1772,7 +1771,7 @@ mod tests {
             assert_eq!(hatches_in(&app, first), 0, "{text}");
             assert_eq!(hatches_in(&app, second), 0, "{text}");
             assert_eq!(
-                app.tabs[second].scene.document.hatch_origin(),
+                app.tabs[second].scene.session.document.hatch_origin(),
                 hatch_origin,
                 "{text}: active document untouched"
             );
@@ -1783,7 +1782,7 @@ mod tests {
     fn ok_on_another_tab_is_refused() {
         let mut app = app_with_rectangle();
         let (first, second) = open_second_tab(&mut app);
-        let _ = app.update(Message::TabSwitch(first));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
         open_dialog(&mut app);
         app.hatch_dialog.as_mut().unwrap().regions.push(region());
         app.active_tab = second;
@@ -1830,9 +1829,9 @@ mod tests {
         open_dialog(&mut app);
         let _ = app.update(Message::HatchDialogAdd(AddKind::Objects));
         let _ = app.dispatch_command("LINE");
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         // The user now selects a closed rectangle and starts HATCH again.
-        app.tabs[i].scene.deselect_all();
+        app.tabs[i].scene.session.deselect_all();
         for handle in add_rect(&mut app, 0.0, 0.0, 20.0, 10.0) {
             app.tabs[i].scene.select_entity(handle, false);
         }
@@ -1847,11 +1846,11 @@ mod tests {
     fn a_tab_switch_after_an_interrupted_flow_leaves_the_new_command_alone() {
         let mut app = app_with_rectangle();
         let (first, second) = open_second_tab(&mut app);
-        let _ = app.update(Message::TabSwitch(first));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
         open_dialog(&mut app);
         let _ = app.update(Message::HatchDialogAdd(AddKind::Points));
         let _ = app.dispatch_command("LINE");
-        let _ = app.update(Message::TabSwitch(second));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(second)));
         assert_eq!(command_name(&app, first), Some("LINE"), "the LINE of the owner tab survives");
     }
 
@@ -1874,14 +1873,14 @@ mod tests {
     fn closing_all_tabs_discarding_a_dirty_owner_abandons_its_flow() {
         let mut app = app_with_rectangle();
         let (first, _second) = open_second_tab(&mut app);
-        let _ = app.update(Message::TabSwitch(first));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
         open_dialog(&mut app);
         let _ = app.update(Message::HatchDialogAdd(AddKind::Objects));
         app.tabs[first].dirty = true;
         let owner_id = app.tabs[first].id;
-        let _ = app.update(Message::DocTabCloseAll);
+        let _ = app.update(Message::DocTab(crate::ui::messages::DocTabMsg::CloseAll));
         assert!(app.tabs.iter().any(|tab| tab.id == owner_id), "waiting for the answer");
-        let _ = app.update(Message::UnsavedDialogDiscard);
+        let _ = app.update(Message::UnsavedDialog(crate::ui::messages::UnsavedDialogMsg::Discard));
         assert!(app.tabs.iter().all(|tab| tab.id != owner_id), "owner tab discarded");
         assert!(app.hatch_dialog.is_none(), "the flow went with its tab");
         assert!(app.active_modal.is_none());
@@ -1894,8 +1893,8 @@ mod tests {
         open_dialog(&mut app);
         let _ = app.update(Message::HatchDialogAdd(AddKind::Points));
         app.tabs[0].dirty = true;
-        let _ = app.update(Message::DocTabCloseAll);
-        let _ = app.update(Message::UnsavedDialogDiscard);
+        let _ = app.update(Message::DocTab(crate::ui::messages::DocTabMsg::CloseAll));
+        let _ = app.update(Message::UnsavedDialog(crate::ui::messages::UnsavedDialogMsg::Discard));
         assert!(app.hatch_dialog.is_none());
     }
 
@@ -1907,8 +1906,8 @@ mod tests {
         app.hatch_dialog.as_mut().unwrap().regions.push(region());
         let _ = app.update(Message::HatchDialogOk);
         assert_eq!(hatch_count(&app), 1);
-        let hatch = *app.tabs[i].scene.hatches.keys().next().unwrap();
-        assert!(app.tabs[i].scene.selected.is_empty(), "nothing stays selected");
+        let hatch = *app.tabs[i].scene.models.hatches.keys().next().unwrap();
+        assert!(app.tabs[i].scene.session.selection_set.selected.is_empty(), "nothing stays selected");
         assert_eq!(app.tabs[i].prev_selection, vec![hatch], "available as Previous");
         assert!(app.tabs[i].active_cmd.is_none());
     }
@@ -1940,12 +1939,12 @@ mod tests {
         }
         let _ = app.update(Message::HatchDialogOk);
         assert_eq!(hatch_count(&app), 2);
-        assert!(app.tabs[i].scene.selected.is_empty(), "no grips left on the last hatch");
+        assert!(app.tabs[i].scene.session.selection_set.selected.is_empty(), "no grips left on the last hatch");
         // The commit handler selects each new hatch exclusively (as with
         // -HATCH), so "Previous" holds the last one.
         let previous = app.tabs[i].prev_selection.clone();
         assert_eq!(previous.len(), 1);
-        assert!(app.tabs[i].scene.hatches.contains_key(&previous[0]));
+        assert!(app.tabs[i].scene.models.hatches.contains_key(&previous[0]));
     }
 
     #[test]
@@ -1953,7 +1952,7 @@ mod tests {
         let mut app = app_with_rectangle();
         let i = app.active_tab;
         let _ = app.dispatch_command("LINE");
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         assert_eq!(app.tabs[i].last_cmd.as_deref(), Some("LINE"));
         let _ = app.dispatch_command("HATCH");
         assert_eq!(app.tabs[i].last_cmd.as_deref(), Some("HATCH"));
@@ -1987,7 +1986,7 @@ mod tests {
     // ── Spec §10: undo, origin, entry points ───────────────────────────────
 
     fn entity_count(app: &OpenCADStudio) -> usize {
-        app.tabs[app.active_tab].scene.document.entities().count()
+        app.tabs[app.active_tab].scene.session.document.entities().count()
     }
 
     #[test]
@@ -2021,7 +2020,7 @@ mod tests {
             if extra_boundaries {
                 assert!(entity_count(&app) > before + 1, "{case}: the outlines were kept");
             }
-            let _ = app.update(Message::Undo);
+            let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
             assert_eq!(hatch_count(&app), 0, "{case}: one undo removes the hatches");
             assert_eq!(entity_count(&app), before, "{case}: and everything else OK made");
         }
@@ -2082,6 +2081,7 @@ mod tests {
     fn saved_pattern_base(app: &OpenCADStudio) -> [f64; 2] {
         let hatches: Vec<_> = app.tabs[app.active_tab]
             .scene
+            .session
             .document
             .entities()
             .filter_map(|entity| match entity {
@@ -2099,19 +2099,17 @@ mod tests {
     fn command_line_pattern_base(origin: [f64; 2]) -> [f64; 2] {
         let mut app = app_on_a_tilted_plane();
         let i = app.active_tab;
-        assert!(app.tabs[i].scene.document.set_hatch_origin(origin));
+        assert!(app.tabs[i].scene.session.document.set_hatch_origin(origin));
         // Upstream v2026.45: -HATCH starts with HPNAME (`_SOLID`); the window
         // starts with its own default pattern, so the command line gets it too.
         crate::modules::draw::draw::hatch::set_hpname(
             &crate::modules::draw::draw::hatch_settings::HatchSettings::default().pattern,
         );
         let _ = app.dispatch_command("-HATCH");
-        let result = app.tabs[i]
-            .active_cmd
-            .as_mut()
-            .expect("-HATCH runs")
-            .on_point(glam::DVec3::new(10.0, 5.0, 5.0));
-        let _ = app.apply_cmd_result(result);
+        assert!(app.tabs[i].active_cmd.is_some(), "-HATCH runs");
+        // Through the command driver, which loads the boundary sources of a
+        // deferred HATCH (upstream v2026.49), as a click does.
+        let _ = app.feed_command(StepInput::Point(glam::DVec3::new(10.0, 5.0, 5.0)));
         let _ = app.feed_command(StepInput::Enter);
         saved_pattern_base(&app)
     }
@@ -2152,7 +2150,7 @@ mod tests {
         open_dialog(&mut app);
         pick_the_tilted_rectangle(&mut app);
         // The drawing origin changes after the dialog opened and after the Add.
-        assert!(app.tabs[i].scene.document.set_hatch_origin([7.0, 8.0]));
+        assert!(app.tabs[i].scene.session.document.set_hatch_origin([7.0, 8.0]));
         let _ = app.update(Message::HatchDialogOk);
         let got = saved_pattern_base(&app);
         assert_close(got, [7.0, 8.0], "the current origin");
@@ -2168,7 +2166,7 @@ mod tests {
             crate::modules::draw::draw::hatch_settings::OriginMode::Specified,
         )));
         pick_the_tilted_rectangle(&mut app);
-        assert!(app.tabs[i].scene.document.set_hatch_origin([7.0, 8.0]));
+        assert!(app.tabs[i].scene.session.document.set_hatch_origin([7.0, 8.0]));
         let _ = app.update(Message::HatchDialogOk);
         assert_close(saved_pattern_base(&app), [7.0, 8.0], "falls back to the current origin");
     }
@@ -2179,7 +2177,7 @@ mod tests {
         open_dialog(&mut app);
         app.hatch_dialog.as_mut().unwrap().regions.push(region());
         let _ = app.update(Message::HatchDialogField(Field::Angle("x".into())));
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert_eq!(hatch_count(&app), 0);
         assert_eq!(app.active_modal, Some(ModalKind::Hatch), "still open");
         assert!(app.hatch_dialog.is_some());
@@ -2189,7 +2187,7 @@ mod tests {
     fn enter_with_no_area_does_nothing() {
         let mut app = app_with_rectangle();
         open_dialog(&mut app);
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert_eq!(hatch_count(&app), 0);
         assert_eq!(app.active_modal, Some(ModalKind::Hatch));
     }
@@ -2198,10 +2196,10 @@ mod tests {
     fn the_ribbon_hatch_button_opens_the_dialog() {
         use crate::modules::ModuleEvent;
         let mut app = app_with_rectangle();
-        let _ = app.update(Message::RibbonToolClick {
+        let _ = app.update(Message::Ribbon(crate::ui::ribbon::RibbonMsg::ToolClick {
             tool_id: "HATCH".to_string(),
             event: ModuleEvent::Command("HATCH".to_string()),
-        });
+        }));
         assert_eq!(app.active_modal, Some(ModalKind::Hatch));
         assert!(app.hatch_dialog.is_some());
         assert!(app.tabs[app.active_tab].active_cmd.is_none());
@@ -2387,10 +2385,10 @@ mod tests {
     #[test]
     fn the_keyboard_escape_takes_the_same_path() {
         let mut app = app_with_palette();
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         assert!(palette_of(&app).is_none());
         assert_eq!(app.active_modal, Some(ModalKind::Hatch));
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         assert!(app.hatch_dialog.is_none());
     }
 
@@ -2407,14 +2405,14 @@ mod tests {
     fn enter_with_the_palette_open_applies_it_and_creates_nothing() {
         let mut app = app_with_palette();
         palette_do(&mut app, PaletteAction::Pick("BRICK".into()));
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert_eq!(pattern_of(&app), "BRICK");
         assert!(palette_of(&app).is_none());
         assert!(app.hatch_dialog.is_some(), "the window stays open");
         assert_eq!(app.active_modal, Some(ModalKind::Hatch));
         assert_eq!(hatch_count(&app), 0, "Enter was not the window's OK");
         // the next Enter is the window's OK
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert_eq!(hatch_count(&app), 1);
     }
 
@@ -2425,7 +2423,7 @@ mod tests {
         let _ = app.dispatch_command("HATCH");
         app.hatch_dialog.as_mut().unwrap().regions.push(region());
         palette_do(&mut app, PaletteAction::Open);
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert!(palette_of(&app).is_some());
         assert_eq!(hatch_count(&app), 0);
         assert!(app.hatch_dialog.is_some());
@@ -2481,11 +2479,11 @@ mod tests {
     fn switching_tab_with_the_palette_open_discards_everything() {
         let mut app = app_with_rectangle();
         let (first, second) = open_second_tab(&mut app);
-        let _ = app.update(Message::TabSwitch(first));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
         open_dialog(&mut app);
         palette_do(&mut app, PaletteAction::Open);
         assert!(palette_of(&app).is_some());
-        let _ = app.update(Message::TabSwitch(second));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(second)));
         assert!(app.hatch_dialog.is_none());
         assert!(app.active_modal.is_none());
     }
@@ -2532,9 +2530,9 @@ mod tests {
         }
         let _ = app.update(Message::HatchDialogOk);
         let i = app.active_tab;
-        assert_eq!(app.tabs[i].scene.hatches.len(), 1, "one hatch made");
+        assert_eq!(app.tabs[i].scene.models.hatches.len(), 1, "one hatch made");
         app.hatch_last = HatchSettings::default();
-        *app.tabs[i].scene.hatches.keys().next().unwrap()
+        *app.tabs[i].scene.models.hatches.keys().next().unwrap()
     }
 
     /// The rectangle (four lines) with an associative ANSI31 hatch.
@@ -2546,7 +2544,7 @@ mod tests {
     }
 
     fn stored(app: &OpenCADStudio, handle: Handle) -> document::entities::Hatch {
-        match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Hatch(hatch)) => (**hatch).clone(),
             other => panic!("not a hatch: {other:?}"),
         }
@@ -2554,7 +2552,7 @@ mod tests {
 
     fn set_stored(app: &mut OpenCADStudio, handle: Handle, edit: impl FnOnce(&mut document::entities::Hatch)) {
         let i = app.active_tab;
-        match app.tabs[i].scene.document.get_entity_mut(handle) {
+        match app.tabs[i].scene.session.document.get_entity_mut(handle) {
             Some(document::EntityType::Hatch(hatch)) => edit(hatch),
             other => panic!("not a hatch: {other:?}"),
         }
@@ -2630,15 +2628,15 @@ mod tests {
         let (mut app, hatch) = app_with_hatch();
         let before = stored(&app, hatch);
         let (first, second) = open_second_tab(&mut app);
-        let _ = app.update(Message::TabSwitch(first));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
         let _ = app.hatch_dialog_open_edit(hatch);
         field(&mut app, Field::OriginMode(OriginMode::Specified));
         let _ = app.update(Message::HatchDialogPickOrigin);
         assert!(app.tabs[first].active_cmd.is_some(), "the origin pick runs");
-        let _ = app.update(Message::TabSwitch(second));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(second)));
         assert!(app.hatch_dialog.is_none() && app.active_modal.is_none());
         assert!(app.tabs[first].active_cmd.is_none(), "the owner's pick is stopped");
-        assert_eq!(app.tabs[first].scene.document.get_entity(hatch).cloned(),
+        assert_eq!(app.tabs[first].scene.session.document.get_entity(hatch).cloned(),
             Some(document::EntityType::Hatch(Box::new(before))));
     }
 
@@ -2690,7 +2688,7 @@ mod tests {
         assert_eq!(after.paths, before.paths, "boundaries and their links untouched");
         assert_eq!(hatch_count(&app), 1, "the same hatch, no new one");
         assert_eq!(undo_depth(&app), depth + 1, "one undo step");
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
         assert_eq!(stored(&app, hatch), before, "one undo restores it all");
     }
 
@@ -2714,7 +2712,7 @@ mod tests {
         expected(&mut want);
         assert_eq!(stored(app, hatch), want);
         assert_eq!(undo_depth(app), depth + 1, "one undo step");
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
         assert_eq!(stored(app, hatch), before, "one undo restores it all");
     }
 
@@ -2799,7 +2797,7 @@ mod tests {
         {
             use crate::entities::hatch_fill::FillKind;
             use crate::scene::model::hatch_model::HatchPattern;
-            let model = &app.tabs[app.active_tab].scene.hatches[&hatch].pattern;
+            let model = &app.tabs[app.active_tab].scene.models.hatches[&hatch].pattern;
             let follows = match to {
                 FillKind::Solid => matches!(model, HatchPattern::Solid),
                 FillKind::Pattern => matches!(model, HatchPattern::Pattern(_)),
@@ -2809,13 +2807,13 @@ mod tests {
         }
         assert_eq!(after.paths, before.paths, "boundaries and links");
         assert_eq!(undo_depth(app), depth + 1, "one undo step");
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
         // As text: a hatch from a file may hold NaN, which is not equal to itself.
         assert_eq!(format!("{:?}", stored(app, hatch)), format!("{before:?}"), "one undo restores it all");
         assert_eq!(undo_depth(app), depth);
-        let _ = app.update(Message::Redo);
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Redo));
         assert_eq!(stored(app, hatch), after, "and one redo brings it back");
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
         assert_eq!(format!("{:?}", stored(app, hatch)), format!("{before:?}"));
         after
     }
@@ -2922,9 +2920,9 @@ mod tests {
         field(&mut app, Field::IslandStyle(HatchStyleType::Outer));
         let _ = app.update(Message::HatchDialogOk);
         let i = app.active_tab;
-        assert_eq!(app.tabs[i].scene.hatches.len(), 1, "one hatch made");
+        assert_eq!(app.tabs[i].scene.models.hatches.len(), 1, "one hatch made");
         app.hatch_last = HatchSettings::default();
-        let hatch = *app.tabs[i].scene.hatches.keys().next().unwrap();
+        let hatch = *app.tabs[i].scene.models.hatches.keys().next().unwrap();
         let before = stored(&app, hatch);
         assert_eq!(before.paths.len(), 2, "outer boundary and island");
         assert!(before.is_associative);
@@ -2937,7 +2935,7 @@ mod tests {
         assert!(g.is_associative);
         assert_eq!(g.common, before.common);
         // `convert` leaves the conversion undone: redo it, then back.
-        let _ = app.update(Message::Redo);
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Redo));
         assert_eq!(stored(&app, hatch), g);
         let p = convert(&mut app, hatch, &[Field::Tab(FillTab::Hatch)], FillKind::Pattern);
         assert_eq!(p.paths, before.paths);
@@ -2985,7 +2983,7 @@ mod tests {
             let mut want = before.clone();
             want.common.color = document::types::Color::Index(1);
             assert_eq!(text(&stored(&app, solid)), text(&want), "scale {scale}: only the colour");
-            let _ = app.update(Message::Undo);
+            let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
             assert_eq!(text(&stored(&app, solid)), text(&before));
 
             // The style alone, then the angle alone (the scale stays unusable).
@@ -2995,7 +2993,7 @@ mod tests {
             let mut want = before.clone();
             want.style = HatchStyleType::Outer;
             assert_eq!(text(&stored(&app, solid)), text(&want), "scale {scale}: only the style");
-            let _ = app.update(Message::Undo);
+            let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
 
             let _ = app.hatch_dialog_open_edit(solid);
             field(&mut app, Field::Angle("30".into()));
@@ -3007,7 +3005,7 @@ mod tests {
                 scale.to_bits(),
                 "scale {scale}: the angle edit leaves it alone"
             );
-            let _ = app.update(Message::Undo);
+            let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
             assert_eq!(text(&stored(&app, solid)), text(&before));
         }
     }
@@ -3037,7 +3035,7 @@ mod tests {
         use crate::entities::hatch_fill::FillKind;
         use crate::modules::draw::draw::hatch_settings::{FillTab, HatchColor};
         use crate::scene::model::hatch_model::HatchPattern;
-        let model = |app: &OpenCADStudio, h: Handle| app.tabs[app.active_tab].scene.hatches[&h].clone();
+        let model = |app: &OpenCADStudio, h: Handle| app.tabs[app.active_tab].scene.models.hatches[&h].clone();
         let (mut app, hatch) = app_with_hatch();
         let before = stored(&app, hatch);
         assert_eq!(FillKind::of(&before), FillKind::Pattern);
@@ -3059,7 +3057,7 @@ mod tests {
             "the scene's model follows the kind"
         );
         assert_eq!(undo_depth(&app), depth + 1, "one undo step");
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
         assert_eq!(stored(&app, hatch), before, "one undo restores it all");
         assert!(!matches!(model(&app, hatch).pattern, HatchPattern::Gradient { .. }));
 
@@ -3077,7 +3075,7 @@ mod tests {
         assert_eq!(after.style, before.style);
         assert!(matches!(model(&app, hatch).pattern, HatchPattern::Solid));
         assert_eq!(undo_depth(&app), depth + 1, "one undo step");
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
         assert_eq!(stored(&app, hatch), before, "one undo restores it all");
     }
 
@@ -3173,7 +3171,7 @@ mod tests {
         // from the command line must rebuild it, not only edit the entity.
         use crate::scene::model::hatch_model::HatchPattern;
         let (mut app, hatch) = app_with_hatch();
-        let spacing = |app: &OpenCADStudio| match &app.tabs[app.active_tab].scene.hatches[&hatch].pattern {
+        let spacing = |app: &OpenCADStudio| match &app.tabs[app.active_tab].scene.models.hatches[&hatch].pattern {
             HatchPattern::Pattern(f) => (f[0].dx.powi(2) + f[0].dy.powi(2)).sqrt(),
             other => panic!("{other:?}"),
         };
@@ -3190,7 +3188,7 @@ mod tests {
 
     #[test]
     fn cancel_and_escape_change_nothing() {
-        for close in [Message::CloseModal, Message::CommandEscape] {
+        for close in [Message::CloseModal, Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape)] {
             let (mut app, hatch) = app_with_hatch();
             let before = stored(&app, hatch);
             let depth = undo_depth(&app);
@@ -3260,7 +3258,7 @@ mod tests {
         let depth = undo_depth(&app);
         let _ = app.hatch_dialog_open_edit(hatch);
         let _ = app.update(Message::HatchDialogOk);
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert_eq!(app.active_modal, Some(ModalKind::Hatch));
         assert_eq!(edit_handle(&app), Some(hatch), "the same edit window, still open");
         assert_eq!(stored(&app, hatch), before);
@@ -3272,7 +3270,7 @@ mod tests {
         let (mut app, hatch) = app_with_hatch();
         let _ = app.hatch_dialog_open_edit(hatch);
         field(&mut app, Field::Scale("2".into()));
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert_eq!(stored(&app, hatch).pattern_scale, 2.0);
         assert!(app.hatch_dialog.is_none());
     }
@@ -3322,7 +3320,7 @@ mod tests {
         let _ = app.update(Message::HatchDialogOk);
         assert!(app.hatch_dialog.is_none() && app.active_modal.is_none(), "closed");
         assert!(app.tabs[i].active_cmd.is_none(), "no HATCHEDIT left running");
-        assert!(app.tabs[i].scene.document.get_entity(hatch).is_none());
+        assert!(app.tabs[i].scene.session.document.get_entity(hatch).is_none());
         assert_eq!(undo_depth(&app), depth, "nothing applied");
         assert!(last_line(&app).contains("not found"), "{}", last_line(&app));
     }
@@ -3340,7 +3338,7 @@ mod tests {
         let _ = app.update(Message::HatchDialogOk);
         assert!(app.hatch_dialog.is_none());
         assert!(app.tabs[i].active_cmd.is_none());
-        assert!(app.tabs[i].scene.document.get_entity(hatch).is_none());
+        assert!(app.tabs[i].scene.session.document.get_entity(hatch).is_none());
     }
 
     #[test]
@@ -3350,7 +3348,7 @@ mod tests {
         let _ = app.hatch_dialog_open_edit(hatch);
         field(&mut app, Field::Scale("2".into()));
         let i = app.active_tab;
-        app.tabs[i].scene.document.layers.get_mut("0").unwrap().flags.locked = true;
+        app.tabs[i].scene.session.document.layers.get_mut("0").unwrap().flags.locked = true;
         let _ = app.update(Message::HatchDialogOk);
         assert!(app.hatch_dialog.is_none());
         assert!(app.tabs[i].active_cmd.is_none(), "no HATCHEDIT left running");
@@ -3404,7 +3402,7 @@ mod tests {
             let (mut app, hatch) = app_with_hatch();
             let before = stored(&app, hatch);
             let (first, second) = open_second_tab(&mut app);
-            let _ = app.update(Message::TabSwitch(first));
+            let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
             let _ = app.hatch_dialog_open_edit(hatch);
             field(&mut app, Field::Scale("2".into()));
             assert_eq!(edit_handle(&app), Some(hatch));
@@ -3412,11 +3410,11 @@ mod tests {
                 // A dirty tab would only ask to save first.
                 app.tabs[first].dirty = false;
                 let id = app.tabs[first].id;
-                let _ = app.update(Message::TabClose(id));
+                let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Close(id)));
                 assert!(app.tabs.iter().all(|tab| tab.id != id), "owner closed");
             } else {
-                let _ = app.update(Message::TabSwitch(second));
-                assert_eq!(app.tabs[first].scene.document.get_entity(hatch).cloned(),
+                let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(second)));
+                assert_eq!(app.tabs[first].scene.session.document.get_entity(hatch).cloned(),
                     Some(document::EntityType::Hatch(Box::new(before.clone()))), "untouched");
             }
             assert!(app.hatch_dialog.is_none(), "close={close}");
@@ -3429,7 +3427,7 @@ mod tests {
         let (mut app, hatch) = app_with_hatch();
         let before = stored(&app, hatch);
         let (first, second) = open_second_tab(&mut app);
-        let _ = app.update(Message::TabSwitch(first));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
         let _ = app.hatch_dialog_open_edit(hatch);
         field(&mut app, Field::Scale("2".into()));
         assert_eq!(edit_handle(&app), Some(hatch));
@@ -3508,7 +3506,7 @@ mod tests {
     fn a_hatch_on_a_locked_layer_does_not_open_the_window() {
         let (mut app, hatch) = app_with_hatch();
         let i = app.active_tab;
-        app.tabs[i].scene.document.layers.get_mut("0").unwrap().flags.locked = true;
+        app.tabs[i].scene.session.document.layers.get_mut("0").unwrap().flags.locked = true;
         let _ = app.hatch_dialog_open_edit(hatch);
         assert!(app.hatch_dialog.is_none() && app.active_modal.is_none());
         assert!(last_line(&app).contains("locked"), "{}", last_line(&app));
@@ -3518,7 +3516,7 @@ mod tests {
 
     fn select_only(app: &mut OpenCADStudio, handle: Handle) {
         let i = app.active_tab;
-        app.tabs[i].scene.deselect_all();
+        app.tabs[i].scene.session.deselect_all();
         app.tabs[i].scene.select_entity(handle, false);
     }
 
@@ -3537,10 +3535,10 @@ mod tests {
         use crate::modules::ModuleEvent;
         let (mut app, hatch) = app_with_hatch();
         select_only(&mut app, hatch);
-        let _ = app.update(Message::RibbonToolClick {
+        let _ = app.update(Message::Ribbon(crate::ui::ribbon::RibbonMsg::ToolClick {
             tool_id: "HATCHEDIT".to_string(),
             event: ModuleEvent::Command("HATCHEDIT".to_string()),
-        });
+        }));
         assert_eq!(edit_handle(&app), Some(hatch));
     }
 
@@ -3555,7 +3553,7 @@ mod tests {
         let i = app.active_tab;
         let window = (
             stored(&app, hatch).style,
-            app.tabs[i].scene.selected.is_empty(),
+            app.tabs[i].scene.session.selection_set.selected.is_empty(),
             app.tabs[i].prev_selection.clone(),
             app.tabs[i].active_cmd.is_none(),
             last_line(&app),
@@ -3569,7 +3567,7 @@ mod tests {
         let i = app.active_tab;
         let command_line = (
             stored(&app, hatch).style,
-            app.tabs[i].scene.selected.is_empty(),
+            app.tabs[i].scene.session.selection_set.selected.is_empty(),
             app.tabs[i].prev_selection.clone(),
             app.tabs[i].active_cmd.is_none(),
             last_line(&app),
@@ -3606,7 +3604,7 @@ mod tests {
 
         let (mut app, hatch) = app_with_hatch();
         select_only(&mut app, hatch);
-        let _ = app.update(Message::ScriptLine("HATCHEDIT".into()));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("HATCHEDIT".into())));
         assert!(!app.scripted_dispatch, "the flag is restored");
         assert_command_line_hatchedit(&mut app, hatch, "ScriptLine");
     }
@@ -3664,7 +3662,7 @@ mod tests {
         let mut copy = stored(&app, hatch);
         copy.common.handle = Handle::NULL;
         let second = app.tabs[i].scene.add_entity(document::EntityType::Hatch(Box::new(copy)));
-        assert!(app.tabs[i].scene.hatches.contains_key(&second), "a second hatch");
+        assert!(app.tabs[i].scene.models.hatches.contains_key(&second), "a second hatch");
         select_only(&mut app, hatch);
         app.tabs[i].scene.select_entity(second, false);
         assert_eq!(app.selected_handles(i).len(), 2);
@@ -3718,6 +3716,7 @@ mod tests {
         let i = app.active_tab;
         let p = app.tabs[i]
             .scene
+            .view_state
             .camera
             .borrow()
             .project(
@@ -3732,9 +3731,9 @@ mod tests {
     fn double_click(app: &mut OpenCADStudio, x: f64, y: f64) {
         let p = screen_point(app, x, y);
         for _ in 0..2 {
-            let _ = app.update(Message::ViewportMove(p));
-            let _ = app.update(Message::ViewportLeftPressAt(p));
-            let _ = app.update(Message::ViewportLeftRelease);
+            let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::Move(p)));
+            let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftPressAt(p)));
+            let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftRelease));
         }
     }
 
@@ -3756,6 +3755,7 @@ mod tests {
         let i = app.active_tab;
         let lines: Vec<Handle> = app.tabs[i]
             .scene
+            .session
             .document
             .entities()
             .filter(|entity| matches!(entity, document::EntityType::Line(_)))
@@ -3797,7 +3797,7 @@ mod tests {
     fn double_clicking_a_hatch_on_a_locked_layer_opens_nothing() {
         let (mut app, _hatch) = app_with_hatch();
         let i = app.active_tab;
-        app.tabs[i].scene.document.layers.get_mut("0").unwrap().flags.locked = true;
+        app.tabs[i].scene.session.document.layers.get_mut("0").unwrap().flags.locked = true;
         frame(&mut app);
         double_click(&mut app, 4.0, 4.0);
         assert!(app.hatch_dialog.is_none() && app.active_modal.is_none());
@@ -3806,9 +3806,9 @@ mod tests {
 
     fn click(app: &mut OpenCADStudio, x: f64, y: f64) {
         let p = screen_point(app, x, y);
-        let _ = app.update(Message::ViewportMove(p));
-        let _ = app.update(Message::ViewportLeftPressAt(p));
-        let _ = app.update(Message::ViewportLeftRelease);
+        let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::Move(p)));
+        let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftPressAt(p)));
+        let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftRelease));
     }
 
     /// HATCHEDIT is past its pick step, and its options edit `hatch`.
@@ -3839,6 +3839,7 @@ mod tests {
         let i = app.active_tab;
         let lines: Vec<Handle> = app.tabs[i]
             .scene
+            .session
             .document
             .entities()
             .filter(|entity| matches!(entity, document::EntityType::Line(_)))
@@ -3860,8 +3861,8 @@ mod tests {
         app.snapper.snap_enabled = false;
         app.snapper.grid_snap_on = false;
         app.snapper.otrack_enabled = false;
-        app.ortho_mode = false;
-        app.polar_mode = false;
+        app.drafting_settings.ortho_mode = false;
+        app.prefs.polar = false;
     }
 
     /// A pattern is picked on its lines: slide the hatch's ANSI31 lines
@@ -3898,16 +3899,16 @@ mod tests {
         line_through(&mut app, hatch, 10.0, 5.0);
         click(&mut app, 10.0, 5.0);
         let i = app.active_tab;
-        assert!(app.tabs[i].scene.selected.contains(&hatch), "the first click selects it");
+        assert!(app.tabs[i].scene.session.selection_set.selected.contains(&hatch), "the first click selects it");
         // Time passes: the next press is not the second half of a double-click.
-        app.last_vp_click_time = None;
+        app.point_input.last_vp_click_time = None;
         let before = stored(&app, hatch);
         let grip = screen_point(&app, 10.0, 5.0);
-        let _ = app.update(Message::ViewportMove(grip));
-        let _ = app.update(Message::ViewportLeftPressAt(grip));
+        let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::Move(grip)));
+        let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftPressAt(grip)));
         assert!(app.tabs[i].active_grip.is_some(), "the grip is engaged");
-        let _ = app.update(Message::ViewportMove(screen_point(&app, 12.0, 6.0)));
-        let _ = app.update(Message::ViewportLeftRelease);
+        let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::Move(screen_point(&app, 12.0, 6.0))));
+        let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftRelease));
         assert!(app.hatch_dialog.is_none() && app.active_modal.is_none());
         assert!(app.tabs[i].active_grip.is_none(), "the drag was committed");
         assert_ne!(stored(&app, hatch).pattern, before.pattern, "the pattern moved");
@@ -3917,8 +3918,8 @@ mod tests {
     /// some time ago.
     fn select_hatch_earlier(app: &mut OpenCADStudio, hatch: Handle) {
         click(app, 4.0, 4.0);
-        assert!(app.tabs[app.active_tab].scene.selected.contains(&hatch));
-        app.last_vp_click_time = None;
+        assert!(app.tabs[app.active_tab].scene.session.selection_set.selected.contains(&hatch));
+        app.point_input.last_vp_click_time = None;
     }
 
     #[test]
@@ -3934,9 +3935,9 @@ mod tests {
         // grip has already dragged the pattern a little.
         let p = screen_point(&app, 10.0, 5.0);
         for at in [p, iced::Point::new(p.x + 4.0, p.y + 3.0)] {
-            let _ = app.update(Message::ViewportMove(at));
-            let _ = app.update(Message::ViewportLeftPressAt(at));
-            let _ = app.update(Message::ViewportLeftRelease);
+            let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::Move(at)));
+            let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftPressAt(at)));
+            let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftRelease));
         }
         let i = app.active_tab;
         assert!(app.tabs[i].active_grip.is_none(), "the hot grip is dropped");
@@ -4003,9 +4004,9 @@ mod tests {
         let depth = undo_depth(app);
         let p = screen_point(app, 10.0, 5.0);
         for at in [p, iced::Point::new(p.x + 4.0, p.y + 3.0)] {
-            let _ = app.update(Message::ViewportMove(at));
-            let _ = app.update(Message::ViewportLeftPressAt(at));
-            let _ = app.update(Message::ViewportLeftRelease);
+            let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::Move(at)));
+            let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftPressAt(at)));
+            let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftRelease));
         }
         let i = app.active_tab;
         assert!(app.tabs[i].active_grip.is_none(), "the hot grip is dropped");
@@ -4042,7 +4043,7 @@ mod tests {
             let i = app.active_tab;
             assert!(app.tabs[i].active_grip.is_some(), "pause={pause}: the grip is hot");
             if pause {
-                app.last_vp_click_time = None;
+                app.point_input.last_vp_click_time = None;
             }
             click(&mut app, 12.0, 6.0);
             assert!(app.tabs[i].active_grip.is_none(), "pause={pause}: placed");
@@ -4059,8 +4060,8 @@ mod tests {
         frame(&mut app);
         click(&mut app, 33.0, 0.0);
         let i = app.active_tab;
-        assert!(app.tabs[i].scene.selected.contains(&line));
-        app.last_vp_click_time = None;
+        assert!(app.tabs[i].scene.session.selection_set.selected.contains(&line));
+        app.point_input.last_vp_click_time = None;
         let depth = undo_depth(&app);
         // The first click makes the midpoint grip hot; the quick second one
         // places it, as it always did (a grip edit, one undo step).
@@ -4078,7 +4079,7 @@ mod tests {
         // (35, 0) is the line's midpoint grip once the first click selects it.
         double_click(&mut app, 35.0, 0.0);
         let i = app.active_tab;
-        assert!(app.tabs[i].scene.selected.contains(&line));
+        assert!(app.tabs[i].scene.session.selection_set.selected.contains(&line));
         assert!(app.tabs[i].active_grip.is_some(), "the grip is engaged as before");
         assert!(app.hatch_dialog.is_none() && app.active_modal.is_none());
     }

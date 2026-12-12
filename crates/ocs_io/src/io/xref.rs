@@ -502,7 +502,7 @@ pub fn unresolved_xref_names(infos: &[XrefInfo]) -> Vec<String> {
 // ── In-session xref byte registry (web) ────────────────────────────────
 //
 // The browser exposes no filesystem behind the path a drawing's XREF block
-// carries, so the web build keeps the bytes of every DWG/DXF the user picked
+// carries, so the web build keeps the bytes of every DWG/DXF or IFC the user picked
 // or dropped, keyed by file name — the xref counterpart of
 // `image_model::register_source`. Resolution matches a block-record's
 // `xref_path` against the registry by trailing file name (case-insensitive),
@@ -567,20 +567,6 @@ pub fn merged_copies() -> &'static Mutex<HashMap<Handle, HashMap<Handle, Handle>
 fn loaded_identities() -> &'static Mutex<HashMap<(String, Handle), String>> {
     static IDS: OnceLock<Mutex<HashMap<(String, Handle), String>>> = OnceLock::new();
     IDS.get_or_init(|| Mutex::new(HashMap::default()))
-}
-
-/// Record `loaded` as the drawing behind `br_handle`; true when the block
-/// held a different known drawing before.
-#[cfg(test)]
-fn replaced_by_other_drawing(host_guid: &str, br_handle: Handle, loaded: &str) -> bool {
-    if host_guid.is_empty() || loaded.is_empty() {
-        return false;
-    }
-    let Ok(mut ids) = loaded_identities().lock() else {
-        return false;
-    };
-    ids.insert((host_guid.to_string(), br_handle), loaded.to_string())
-        .is_some_and(|previous| !previous.eq_ignore_ascii_case(loaded))
 }
 
 /// Point every dimension reference at an old xref copy to the copy of the
@@ -676,10 +662,7 @@ fn xref_inserts(doc: &Document, br_handle: Handle) -> HashSet<Handle> {
 /// own drawing (`xref_paths`). A file does not hold the copies, and their
 /// handles last one session; [`link_stored_references`] is the way back.
 fn store_references_by_source(doc: &mut Document, br_handle: Handle) {
-    #[cfg(not(target_arch = "wasm32"))]
     let ifc_keys = ifc_slice::source_keys(doc, br_handle);
-    #[cfg(target_arch = "wasm32")]
-    let ifc_keys = None;
     let sources: HashMap<Handle, Handle> = if let Some(keys) = ifc_keys {
         keys
     } else {
@@ -824,6 +807,11 @@ pub fn register_source(name: &str, bytes: Arc<Vec<u8>>) {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (map, order) = &mut *cache;
+        // A differently-cased name is still the same browser source.
+        // Keep only the newest spelling/bytes so lookup cannot return a
+        // previous revision from a hash-map iteration in arbitrary order.
+        map.retain(|key, _| key == name || !same_file_name(key, name));
+        order.retain(|key| key == name || !same_file_name(key, name));
         if !map.contains_key(name) {
             order.push_back(name.to_string());
             while order.len() > SOURCE_CAP {
@@ -953,9 +941,12 @@ fn read_outcome_from_bytes(
     } else {
         ext.clone()
     };
+    let file_len = bytes.len() as u64;
     let outcome = match effective.as_str() {
         "dwg" => {
-            let mut reader = DwgReader::from_stream(std::io::Cursor::new(bytes));
+            let options = ocs_save::dwg_read_options(false, file_len);
+            let mut reader =
+                DwgReader::from_stream_with_options(std::io::Cursor::new(bytes), options);
             if let Some(progress) = progress {
                 reader.set_progress_callback(progress);
             }
@@ -965,7 +956,7 @@ fn read_outcome_from_bytes(
             .and_then(|reader| reader.read_with_stats()),
         _ => return Err(format!("Unsupported file format: .{ext}")),
     };
-    let outcome = outcome.map_err(|error| error.to_string())?;
+    let outcome = outcome.map_err(|error| ocs_save::dwg_read_error_message(&error, file_len))?;
     if !outcome.stats.has_usable_drawing_data() {
         return Err("initial read returned no source drawing records".to_string());
     }
@@ -1034,9 +1025,43 @@ fn resolve_xrefs_with_filter(
     honor_unloaded: bool,
     session: Option<&ocs_save::IfccadSession>,
 ) -> Vec<XrefInfo> {
+    resolve_xrefs_with_ifc_batch(
+        doc,
+        base_dir,
+        progress,
+        only,
+        honor_unloaded,
+        session,
+        ifc_slice::ReadBatch::default(),
+    )
+}
+
+/// Exercise the browser's registered-source reader and the same resolver
+/// and merge on the native test host.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn resolve_xrefs_from_registered_ifc(doc: &mut Document) -> Vec<XrefInfo> {
+    resolve_xrefs_with_ifc_batch(
+        doc,
+        Path::new(""),
+        None,
+        None,
+        false,
+        None,
+        ifc_slice::ReadBatch::from_registry(),
+    )
+}
+
+fn resolve_xrefs_with_ifc_batch(
+    doc: &mut Document,
+    base_dir: &Path,
+    progress: Option<std::sync::Arc<dyn Fn(usize, usize) + Send + Sync>>,
+    only: Option<&HashSet<Handle>>,
+    honor_unloaded: bool,
+    session: Option<&ocs_save::IfccadSession>,
+    ifc_sources: ifc_slice::ReadBatch,
+) -> Vec<XrefInfo> {
     let mut result = Vec::new();
-    #[cfg(not(target_arch = "wasm32"))]
-    let ifc_views = ifc_slice::views(doc);
+    let ifc_views = ifc_slice::view_requests(doc);
     // Auto-resolve every xref — frustum + LOD culling keep GPU cost bounded.
     let mut xref_entries: Vec<(String, String, Handle)> = Vec::new();
     for br in doc.block_records.iter() {
@@ -1077,8 +1102,6 @@ fn resolve_xrefs_with_filter(
             .map(|_| std::sync::atomic::AtomicU16::new(0))
             .collect(),
     );
-    #[cfg(not(target_arch = "wasm32"))]
-    let ifc_sources = ifc_slice::ReadBatch::default();
     let parsed: Vec<(String, String, Handle, XrefRead)> = xref_entries
         .into_par_iter()
         .enumerate()
@@ -1109,12 +1132,10 @@ fn resolve_xrefs_with_filter(
             let format = session
                 .and_then(|s| s.external_source(br_handle))
                 .map(|source| source.source.format());
-            #[cfg(not(target_arch = "wasm32"))]
-            let ifc_read = ifc_views
-                .get(&br_handle)
-                .map(|view| ifc_sources.read(&raw_path, base_dir, view));
-            #[cfg(target_arch = "wasm32")]
-            let ifc_read = None;
+            let ifc_read = ifc_views.get(&br_handle).map(|view| match view {
+                Ok(view) => ifc_sources.read(&raw_path, base_dir, view),
+                Err(error) => ifc_slice::failed_read(&raw_path, base_dir, error),
+            });
             let mut read = if let Some(read) = ifc_read {
                 read
             } else if let Some(bytes) =
@@ -1181,10 +1202,7 @@ fn resolve_xrefs_with_filter(
             (block_name, raw_path, br_handle, read)
         })
         .collect();
-    #[cfg(not(target_arch = "wasm32"))]
     drop(ifc_sources);
-
-    #[cfg(not(target_arch = "wasm32"))]
     let updated_ifc: Vec<_> = parsed
         .iter()
         .filter(|(_, _, handle, read)| {
@@ -1192,17 +1210,14 @@ fn resolve_xrefs_with_filter(
         })
         .map(|(name, _, handle, _)| (name.clone(), *handle))
         .collect();
-    #[cfg(not(target_arch = "wasm32"))]
     for (_, handle) in &updated_ifc {
         store_references_by_source(doc, *handle);
     }
     merge_xref_reads_in_session(doc, parsed, &mut result, progress.as_ref(), session);
-    #[cfg(not(target_arch = "wasm32"))]
     ifc_slice::warn_unresolved(doc, &updated_ifc, &mut result);
     result
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub mod ifc_slice;
 
 /// What the read of one referenced drawing found, before the merge: the
@@ -1324,6 +1339,7 @@ fn read_xref_file_for_format(
             Some(IfccadExternalSourceFormat::Dwg) => matches!(ext.as_str(), "dwg" | "dwt" | "dws"),
             Some(IfccadExternalSourceFormat::Dxf) => ext == "dxf",
             Some(IfccadExternalSourceFormat::Ifccad) => false,
+            Some(_) => false,
             None => matches!(ext.as_str(), "dwg" | "dwt" | "dws" | "dxf"),
         };
         if ordinary_cad_path {
@@ -2424,6 +2440,30 @@ fn merge_source_entities(
     maps: &XrefSymbolMaps,
 ) -> (usize, HashMap<Handle, Handle>) {
     let source_ms_handle = source.header.model_space_block_handle;
+    // Clip objects are owned by occurrences, not by their block definition.
+    // Reuse the clipboard's object graph capture/remapping, retaining raw
+    // matrices and inversion records rather than recreating a planar boundary.
+    let clip_owners: Vec<_> = source
+        .entities()
+        .filter(|entity| {
+            matches!(entity, EntityType::Insert(_)) && entity.common().xdictionary_handle.is_some()
+        })
+        .cloned()
+        .collect();
+    let clips: Vec<_> =
+        ocs_session::clipboard::ClipboardDeps::capture_extension_objects(source, &clip_owners)
+            .into_iter()
+            .filter(|capture| {
+                capture.attribute_index.is_none()
+                    && capture.objects.iter().any(|(_, object)| {
+                        matches!(object, document::objects::ObjectType::SpatialFilter(_))
+                    })
+            })
+            .collect();
+    let clip_handles: HashSet<_> = clips
+        .iter()
+        .map(|capture| capture.src_entity_handle)
+        .collect();
     let mut entity_handle_map: HashMap<Handle, Handle> = HashMap::default();
     let mut unremapped = 0usize;
     for (old_h, mut entity) in ordered_source_entities(source) {
@@ -2438,7 +2478,14 @@ fn merge_source_entities(
         let old_owner = entity.common().owner_handle;
         let new_owner = if old_owner == source_ms_handle {
             let base = source.header.model_space_insertion_base;
-            entity.translate(Vector3::new(-base.x, -base.y, -base.z));
+            // A zero base (the common XREF case) makes the translate an
+            // identity — but for ACIS volume entities `translate` still parses
+            // and re-serializes every body's SAB to recompose the placement
+            // (measured at ~1.9 s across the five-file Clinic XREF set), so
+            // skip it outright when there is nothing to apply.
+            if base != Vector3::ZERO {
+                entity.translate(Vector3::new(-base.x, -base.y, -base.z));
+            }
             target_br
         } else if let Some(&h) = maps.br_handles.get(&old_owner) {
             h
@@ -2446,10 +2493,35 @@ fn merge_source_entities(
             continue;
         };
         entity.common_mut().owner_handle = new_owner;
+        if clip_handles.contains(&old_h) {
+            // The source root is a foreign handle until its own graph is copied.
+            entity.common_mut().xdictionary_handle = None;
+        }
         // Clear the foreign handle so document assigns a new one.
         set_handle(&mut entity, Handle::NULL);
         if let Ok(new_h) = target.add_entity(entity) {
             entity_handle_map.insert(old_h, new_h);
+        }
+    }
+    let mut records: std::collections::HashMap<_, _> = maps
+        .br_handles
+        .iter()
+        .map(|(&old, &new)| (old, new))
+        .collect();
+    records.extend(entity_handle_map.iter().map(|(&old, &new)| (old, new)));
+    for capture in clips {
+        let Some(&owner) = entity_handle_map.get(&capture.src_entity_handle) else {
+            continue;
+        };
+        if let Some(root) = ocs_session::clipboard::kernel::recreate_ext_subtree(
+            target,
+            &capture,
+            Some(owner),
+            &records,
+        ) {
+            if let Some(entity) = target.get_entity_mut(owner) {
+                entity.common_mut().xdictionary_handle = Some(root);
+            }
         }
     }
     (unremapped, entity_handle_map)
@@ -2466,9 +2538,9 @@ fn set_handle(entity: &mut EntityType, h: Handle) {
     entity.common_mut().handle = h;
 }
 
+pub use crate::entities::xref_info::{XrefInfo, XrefStatus};
 /// Re-exported so CLI + tests share one derivation with the model.
 pub use crate::io::xref_model::child_key;
-pub use crate::entities::xref_info::{XrefInfo, XrefStatus};
 
 /// Unified reference list for the XREF manager.
 ///
@@ -2598,6 +2670,101 @@ pub fn apply_native_source_status(
         let entry = reference_entry_from_row(row);
         entries.push(entry);
     }
+}
+
+/// Size and modification time of a file: what a remembered read of it is
+/// checked against. `None` on the web and for a file that cannot be read, so
+/// nothing is reused there.
+pub fn file_stamp(path: &str) -> Option<(u64, std::time::SystemTime)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// One directly referenced drawing as the reference list walks it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct NestedScanKey {
+    path: String,
+    root_key: u64,
+    locator: String,
+    host: Option<String>,
+}
+
+/// What walking a referenced drawing found, with the files it read.
+#[derive(Clone)]
+struct NestedScan {
+    stamps: Vec<(String, (u64, std::time::SystemTime))>,
+    circular_root: bool,
+    diagnostic: Option<String>,
+    rows: Vec<ocs_save::ExternalReferenceRow>,
+}
+
+/// The reference list is collected again after every edit while its palette
+/// is open. Reading each referenced drawing again each time took seconds on a
+/// large plan, though an edit of the open drawing does not change the files;
+/// a walk is reused while every file it read keeps its size and time.
+fn nested_scans() -> &'static Mutex<HashMap<NestedScanKey, NestedScan>> {
+    static SCANS: OnceLock<Mutex<HashMap<NestedScanKey, NestedScan>>> = OnceLock::new();
+    SCANS.get_or_init(|| Mutex::new(HashMap::default()))
+}
+
+fn cached_nested_scan(key: &NestedScanKey) -> Option<NestedScan> {
+    let scan = nested_scans()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .cloned()?;
+    scan.stamps
+        .iter()
+        .all(|(path, stamp)| file_stamp(path) == Some(*stamp))
+        .then_some(scan)
+}
+
+/// Keep a walk only when every file it depends on could be stamped: the
+/// root, read before the walk, and each nested file it found. A nested
+/// reference it could not find may turn up without any of those changing,
+/// so such a walk is done again next time.
+fn remember_nested_scan(
+    key: NestedScanKey,
+    root_stamp: Option<(u64, std::time::SystemTime)>,
+    scan: &NestedScan,
+) {
+    let Some(root_stamp) = root_stamp else {
+        return;
+    };
+    let mut stamps = vec![(key.path.clone(), root_stamp)];
+    for row in &scan.rows {
+        if row.status == "Unloaded" {
+            continue;
+        }
+        let Some(found) = &row.found_at else {
+            return;
+        };
+        let Some(stamp) = file_stamp(found) else {
+            return;
+        };
+        stamps.push((found.clone(), stamp));
+    }
+    let mut scans = nested_scans()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if scans.len() >= 64 {
+        scans.clear();
+    }
+    scans.insert(
+        key,
+        NestedScan {
+            stamps,
+            ..scan.clone()
+        },
+    );
 }
 
 fn reference_entry_from_row(
@@ -2878,25 +3045,45 @@ fn collect_entries_impl(
         let Some(path) = &root.found_at else {
             continue;
         };
-        let mut read = read_xref_file_for_format(path, base_dir, None, None);
-        if graph::prepare_read(
-            doc,
-            Handle::new(root.key),
-            &root.saved_path,
-            &mut read,
-            None,
-        )
-        .is_err()
-        {
-            continue;
-        }
-        if read.circular_root {
+        let key = NestedScanKey {
+            path: path.clone(),
+            root_key: root.key,
+            locator: root.saved_path.clone(),
+            host: doc.source_path.clone(),
+        };
+        let scan = match cached_nested_scan(&key) {
+            Some(scan) => scan,
+            None => {
+                let stamp = file_stamp(path);
+                let mut read = read_xref_file_for_format(path, base_dir, None, None);
+                if graph::prepare_read(
+                    doc,
+                    Handle::new(root.key),
+                    &root.saved_path,
+                    &mut read,
+                    None,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let scan = NestedScan {
+                    stamps: Vec::new(),
+                    circular_root: read.circular_root,
+                    diagnostic: read.graph_diagnostics.first().cloned(),
+                    rows: std::mem::take(&mut read.nested_rows),
+                };
+                remember_nested_scan(key, stamp, &scan);
+                scan
+            }
+        };
+        if scan.circular_root {
             if let Some(entry) = entries.iter_mut().find(|e| e.key == root.key) {
                 entry.status = RefStatus::Circular;
-                entry.diagnostic = read.graph_diagnostics.first().cloned();
+                entry.diagnostic = scan.diagnostic.clone();
             }
         }
-        for row in read.nested_rows {
+        for row in scan.rows {
             let mut entry = reference_entry_from_row(row);
             entry.status = decide_status(
                 entry.status,
@@ -4831,13 +5018,6 @@ mod tests {
     }
 
     #[test]
-    fn nested_child_key_never_aliases_host() {
-        let host_key = 42u64;
-        let nested = child_key(100, "DETAIL", "refs/detail.dwg");
-        assert_ne!(nested, host_key);
-    }
-
-    #[test]
     fn set_ref_path_stores_verbatim() {
         let (mut doc, key) = xref_doc_with("PLAN", "old/path.dwg");
         set_ref_path(&mut doc, key, "new\\raw path.dwg").expect("set path");
@@ -6166,16 +6346,42 @@ mod web_registry_tests {
     fn register_source_supersedes_a_cached_parse_of_the_same_file() {
         let _registry = registry_guard();
         let name = "Registry-Supersede-Plan.dwg";
+        register_source(name, Arc::new(vec![1]));
         register_parsed(name, outcome());
         // Re-registering the same file under a differently-cased path name
         // must drop the stale parse so a reload re-reads the new bytes.
         register_source("registry-supersede-plan.DWG", Arc::new(vec![9]));
         assert!(take_parsed(name).is_none());
+        assert!(registered_bytes(name).is_none());
         // And the fresh bytes are what the registry hands back.
         assert_eq!(
             find_registered_source(name).as_deref(),
             Some("registry-supersede-plan.DWG")
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn registered_ifc_slices_share_one_model_per_reload_batch() {
+        let _registry = registry_guard();
+        let file = "Registry-Shared-Model.ifc";
+        let alias = "registry-shared-model.IFC";
+        let original = crate::ifc_plan::TWO_WALLS_FIXTURE;
+        register_source(file, Arc::new(original.to_vec()));
+        let model = crate::ifc_plan::load_model(original).unwrap();
+        let cut = ifc_slice::View::new(&model, 0, 1.2, 1.5).unwrap();
+        let lower_cut = ifc_slice::View::new(&model, 0, 1.0, 1.5).unwrap();
+        let batch = ifc_slice::ReadBatch::from_registry();
+        let first = batch.read(file, Path::new(""), &cut);
+        assert!(matches!(first.outcome, Some(Ok(_))));
+
+        register_source(alias, Arc::new(b"not an IFC file".to_vec()));
+        // A second slice of the source in the same operation uses its
+        // first snapshot, even if a source is registered in the meantime.
+        let second = batch.read(alias, Path::new(""), &lower_cut);
+        assert!(matches!(second.outcome, Some(Ok(_))));
+        let fresh = ifc_slice::ReadBatch::from_registry().read(file, Path::new(""), &cut);
+        assert!(matches!(fresh.outcome, Some(Err(ref error)) if error.contains("STEP content")));
     }
 
     #[test]
@@ -6279,7 +6485,6 @@ mod web_registry_tests {
         }
         assert_eq!(std::fs::read(host.join(&n1)).unwrap(), b"first");
         assert_eq!(std::fs::read(host.join(&n2)).unwrap(), b"second");
-
 
         let _ = std::fs::remove_dir_all(&root);
     }

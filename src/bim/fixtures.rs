@@ -262,7 +262,7 @@ pub(crate) fn move_to_layer(doc: &mut Document, handle: Handle, layer: &str) {
 /// layer nominati dalle entità si creano accesi, scongelati e sbloccati.
 pub(crate) fn scene_with(entities: Vec<EntityType>, insunits: i16) -> crate::scene::Scene {
     let mut scene = crate::scene::Scene::new();
-    scene.document.header.insertion_units = insunits;
+    scene.session.document.header.insertion_units = insunits;
     for entity in entities {
         scene.add_entity(entity);
     }

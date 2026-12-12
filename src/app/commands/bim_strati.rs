@@ -115,8 +115,8 @@ impl OpenCADStudio {
     /// Riscrive le stratigrafie in un passo di annullamento a sé.
     fn bim_strati_save(&mut self, i: usize, all: &[Stratigraphy]) -> bool {
         self.push_undo_snapshot(i, CMD);
-        strata::write_all(&mut self.tabs[i].scene.document, all);
-        if strata::read_all(&self.tabs[i].scene.document) != all {
+        strata::write_all(&mut self.tabs[i].scene.session.document, all);
+        if strata::read_all(&self.tabs[i].scene.session.document) != all {
             self.drop_unchanged_pending_history(i);
             self.command_line
                 .push_error(&format!("{CMD}: impossibile salvare le stratigrafie nel disegno."));
@@ -148,7 +148,7 @@ impl OpenCADStudio {
             kind,
             layers,
         };
-        let mut all = strata::read_all(&self.tabs[i].scene.document);
+        let mut all = strata::read_all(&self.tabs[i].scene.session.document);
         if let Err(message) = strata::add(&mut all, new.clone()) {
             self.command_line.push_error(&format!("{CMD}: {message}"));
             return;
@@ -166,7 +166,7 @@ impl OpenCADStudio {
     }
 
     fn bim_strati_elenco(&mut self, i: usize, unit: DrawingUnit) {
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let all = strata::read_all(doc);
         if all.is_empty() {
             self.command_line
@@ -204,14 +204,14 @@ impl OpenCADStudio {
 
     fn bim_strati_rimuovi(&mut self, i: usize, rest: &str) {
         let (name, _) = split_token(rest);
-        let mut all = strata::read_all(&self.tabs[i].scene.document);
+        let mut all = strata::read_all(&self.tabs[i].scene.session.document);
         if !strata::remove(&mut all, name) {
             self.command_line
                 .push_error(&format!("{CMD}: nessuna stratigrafia «{name}»."));
             return;
         }
         if self.bim_strati_save(i, &all) {
-            let left = assignments_in(&self.tabs[i].scene.document)
+            let left = assignments_in(&self.tabs[i].scene.session.document)
                 .iter()
                 .filter(|(_, _, n)| n.eq_ignore_ascii_case(name))
                 .count();
@@ -234,7 +234,7 @@ impl OpenCADStudio {
         unit: DrawingUnit,
     ) -> Option<Targets> {
         let scene = &self.tabs[i].scene;
-        let doc = &scene.document;
+        let doc = &scene.session.document;
         let mut targets = Targets::default();
         let candidates: Vec<(Handle, Option<Element>)> = match point {
             Some(p) => {
@@ -292,7 +292,7 @@ impl OpenCADStudio {
         let values = name.map(strata_assign::encode);
         self.apply_property_op(i, CMD, handles, |app, handle| {
             set_entity_xdata(
-                &mut app.tabs[i].scene.document,
+                &mut app.tabs[i].scene.session.document,
                 handle,
                 APP_STRATIGRAFIA,
                 values.clone(),
@@ -325,7 +325,7 @@ impl OpenCADStudio {
 
     fn bim_strati_assegna(&mut self, i: usize, rest: &str, unit: DrawingUnit) {
         let (name, rest) = split_token(rest);
-        let all = strata::read_all(&self.tabs[i].scene.document);
+        let all = strata::read_all(&self.tabs[i].scene.session.document);
         let Some(chosen) = strata::find(&all, name).cloned() else {
             self.command_line
                 .push_error(&format!("{CMD}: nessuna stratigrafia «{name}»."));
@@ -341,7 +341,7 @@ impl OpenCADStudio {
         let Some(targets) = self.bim_strati_targets(i, point, unit) else {
             return;
         };
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let (fit, wrong): (Vec<_>, Vec<_>) = targets
             .found
             .iter()
@@ -374,7 +374,7 @@ impl OpenCADStudio {
         let Some(targets) = self.bim_strati_targets(i, point, unit) else {
             return;
         };
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let changed: Vec<Handle> = targets
             .found
             .iter()
@@ -408,14 +408,14 @@ impl OpenCADStudio {
             return self.finish_dispatch(PARTICOLARE);
         };
         self.bim_pending = None;
-        let all = strata::read_all(&self.tabs[i].scene.document);
+        let all = strata::read_all(&self.tabs[i].scene.session.document);
         if all.is_empty() {
             self.command_line.push_info(&format!(
                 "{PARTICOLARE}: nessuna stratigrafia nel disegno (AL_STRATIGRAFIA Nuova): i                  particolari già nel disegno restano com'erano."
             ));
             return Task::none();
         }
-        let old: Vec<Handle> = detail::details_in(&self.tabs[i].scene.document)
+        let old: Vec<Handle> = detail::details_in(&self.tabs[i].scene.session.document)
             .into_iter()
             .map(|(handle, _)| handle)
             .collect();
@@ -425,7 +425,7 @@ impl OpenCADStudio {
             ));
             return Task::none();
         }
-        let anchor = detail::existing_anchor(&self.tabs[i].scene.document).unwrap_or_else(|| {
+        let anchor = detail::existing_anchor(&self.tabs[i].scene.session.document).unwrap_or_else(|| {
             self.tabs[i]
                 .scene
                 .model_space_extents()
@@ -438,9 +438,9 @@ impl OpenCADStudio {
         });
         let placed = detail::place(&all, unit, anchor);
 
-        if detail::missing_layer(&self.tabs[i].scene.document) {
+        if detail::missing_layer(&self.tabs[i].scene.session.document) {
             self.push_undo_snapshot(i, "AL_LAYER");
-            detail::ensure_layer(&mut self.tabs[i].scene.document);
+            detail::ensure_layer(&mut self.tabs[i].scene.session.document);
             self.tabs[i].dirty = true;
             self.finish_pending_history(i);
             self.refresh_layer_panel();

@@ -13,11 +13,12 @@ use crate::calc::{CalcContext, SysVar, SysVars};
 use crate::command::CadCommand;
 use crate::modules::draw::inquiry::calc_pick::{CalcPickCommand, PickKind};
 use crate::ui::dock::PanelId;
-use crate::ui::window::quick_calc::{full_text, FormMsg, QuickCalcMsg, VarMsg, INPUT_ID};
+use crate::ui::window::quick_calc::{FormMsg, QuickCalcMsg, VarMsg, INPUT_ID};
+use crate::ui::command_line::CommandLineMsg;
 
 /// The drawing's system variables `getvar` can read, as of now.
 pub(super) fn sysvars(tab: &DocumentTab) -> SysVars {
-    let h = &tab.scene.document.header;
+    let h = &tab.scene.session.document.header;
     let n = |v: f64| SysVar::Number(v);
     let i = |v: i16| SysVar::Number(f64::from(v));
     let mut map: HashMap<&'static str, SysVar> = HashMap::from([
@@ -77,12 +78,12 @@ pub(super) fn sysvars(tab: &DocumentTab) -> SysVars {
 
 /// Millimetres per drawing unit; a unitless drawing counts as millimetres.
 pub(super) fn base_unit(tab: &DocumentTab) -> f64 {
-    super::properties::insunits_to_mm(tab.scene.document.header.insertion_units).unwrap_or(1.0)
+    super::properties::insunits_to_mm(tab.scene.session.document.header.insertion_units).unwrap_or(1.0)
 }
 
 /// The drawing unit as the preview names it (`in mm`).
 fn unit_label(tab: &DocumentTab) -> &'static str {
-    match tab.scene.document.header.insertion_units {
+    match tab.scene.session.document.header.insertion_units {
         1 => "in",
         2 => "ft",
         3 => "mi",
@@ -123,15 +124,15 @@ impl OpenCADStudio {
         width: f32,
         chrome: crate::ui::dock::Chrome,
     ) -> Element<'a, Message> {
-        let pick_step = tab.active_cmd.as_ref().and_then(|c| c.quick_calc_step());
+        let pick_step = tab.active_cmd.as_ref().and_then(|c| c.host_display().and_then(|c| c.quick_calc_step()));
         crate::ui::window::quick_calc::view(
-            &self.quick_calc,
+            &self.palettes.quick_calc,
             crate::ui::window::quick_calc::Inputs {
                 sysvars: Some(sysvars(tab)),
                 base_unit: base_unit(tab),
                 unit_label: unit_label(tab),
                 pick_step,
-                theme: self.active_theme.clone(),
+                theme: self.theme.active_theme.clone(),
             },
             width,
             chrome,
@@ -140,7 +141,7 @@ impl OpenCADStudio {
 
     fn quick_calc_context(&self) -> CalcContext {
         let tab = &self.tabs[self.active_tab];
-        self.quick_calc.context(base_unit(tab), Some(sysvars(tab)))
+        self.palettes.quick_calc.context(base_unit(tab), Some(sysvars(tab)))
     }
 
     /// A numeric Properties entry as the value it stands for: the
@@ -164,8 +165,8 @@ impl OpenCADStudio {
         if self.dock_panel_visible(PanelId::QuickCalc) {
             return self.on_dock(crate::ui::dock::DockMsg::Close(PanelId::QuickCalc));
         }
-        self.pallet_as_window(PanelId::QuickCalc);
-        self.quick_calc.show = true;
+        self.float_on_first_open(PanelId::QuickCalc);
+        self.palettes.quick_calc.show = true;
         self.dock_open_at_default(PanelId::QuickCalc);
         self.save_config();
         focus_input()
@@ -183,23 +184,23 @@ impl OpenCADStudio {
         }
         let base = key.rsplit('+').next().unwrap_or(key);
         // An open flyout closes first, wherever the focus is.
-        if base == "ESCAPE" && self.quick_calc.flyout.is_some() {
-            self.quick_calc.flyout = None;
+        if base == "ESCAPE" && self.palettes.quick_calc.flyout.is_some() {
+            self.palettes.quick_calc.flyout = None;
             return Some(Task::none());
         }
         // Escape in the variable form cancels it.
-        if base == "ESCAPE" && self.quick_calc.typing && self.quick_calc.form.is_some() {
-            self.quick_calc.form = None;
+        if base == "ESCAPE" && self.palettes.quick_calc.typing && self.palettes.quick_calc.form.is_some() {
+            self.palettes.quick_calc.form = None;
             return Some(Task::none());
         }
-        if !self.quick_calc.typing {
+        if !self.palettes.quick_calc.typing {
             return None;
         }
         let accel = key.starts_with("CTRL+") || key.starts_with("CMD+");
         if base == "ESCAPE" && self.tabs[self.active_tab].active_cmd.is_none() {
-            self.quick_calc.typing = false;
-            self.quick_calc.input.clear();
-            self.quick_calc.hist_idx = None;
+            self.palettes.quick_calc.typing = false;
+            self.palettes.quick_calc.input.clear();
+            self.palettes.quick_calc.hist_idx = None;
             return Some(Task::none());
         }
         if accel && matches!(base, "ENTER" | "RETURN") {
@@ -209,189 +210,45 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn on_quick_calc(&mut self, msg: QuickCalcMsg) -> Task<Message> {
-        // Only these evaluate the input; building the context (every
-        // variable, the drawing's system variables) for a keystroke is waste.
-        let ctx = matches!(
-            msg,
-            QuickCalcMsg::Submit
-                | QuickCalcMsg::Key(crate::ui::window::quick_calc::Key::Eval)
-                | QuickCalcMsg::PasteToCommandLine
-                | QuickCalcMsg::Copy
-                | QuickCalcMsg::Memory(_)
-        )
-        .then(|| self.quick_calc_context());
-        let ctx = || ctx.as_ref().expect("built for this message");
-        let qc = &mut self.quick_calc;
-        // Doing anything else in the pallet closes an open flyout.
-        if !matches!(
-            msg,
-            QuickCalcMsg::Flyout(_)
-                | QuickCalcMsg::CloseFlyout
-                | QuickCalcMsg::Key(_)
-                | QuickCalcMsg::Memory(_)
-                | QuickCalcMsg::MemoryInsert(_)
-                | QuickCalcMsg::FlashExpired
-                | QuickCalcMsg::HistoryStep(_)
-        ) {
-            qc.flyout = None;
-        }
-        match msg {
-            QuickCalcMsg::Input(text) => {
-                qc.input = text;
-                qc.hist_idx = None;
-                qc.typing = true;
+        use crate::ui::window::quick_calc::{QuickCalcEffect as Effect, QuickCalcPalette};
+        // Only the messages that evaluate the input build the context: every
+        // variable and the drawing's system variables, waste for a keystroke.
+        let ctx = QuickCalcPalette::needs_context(&msg).then(|| self.quick_calc_context());
+        match self.palettes.quick_calc.update(msg, ctx.as_ref()) {
+            Effect::None => Task::none(),
+            Effect::FocusInput => focus_input(),
+            Effect::CursorToEnd => {
+                iced::widget::operation::move_cursor_to_end(iced::widget::Id::new(INPUT_ID))
+            }
+            Effect::Save => {
+                self.save_quick_calc_settings();
                 Task::none()
             }
-            QuickCalcMsg::Submit | QuickCalcMsg::Key(crate::ui::window::quick_calc::Key::Eval) => {
-                qc.typing = true;
-                if qc.submit(ctx()).is_some_and(|done| done.assign.is_some()) {
-                    self.save_quick_calc_settings();
-                }
+            Effect::SaveAndFocus => {
+                self.save_quick_calc_settings();
                 focus_input()
             }
-            QuickCalcMsg::PasteToCommandLine => {
-                let Some(value) = qc.current_value(ctx()) else {
-                    qc.set_flash(crate::t!("Nothing to paste yet").into_owned());
-                    return Task::none();
-                };
-                let text = full_text(&value);
-                qc.set_flash(
-                    crate::tf!("Sent {} to the command line", value.display()).into_owned(),
-                );
-                qc.typing = false;
+            Effect::PasteToCommandLine(text) => {
                 self.command_line.input.push_str(&text);
                 iced::widget::operation::focus(iced::widget::Id::new(
                     crate::ui::command_line::CMD_INPUT_ID,
                 ))
             }
-            QuickCalcMsg::Copy => match qc.current_value(ctx()) {
-                Some(value) => {
-                    qc.set_flash(crate::tf!("Copied {}", value.display()).into_owned());
-                    copy_to_clipboard(full_text(&value))
-                }
-                None => {
-                    qc.set_flash(crate::t!("Nothing to copy yet").into_owned());
-                    Task::none()
-                }
-            },
-            QuickCalcMsg::HistoryCopy(i) => match qc.history.get(i) {
-                Some(entry) => {
-                    let value = entry.value;
-                    qc.set_flash(crate::tf!("Copied {}", value.display()).into_owned());
-                    copy_to_clipboard(full_text(&value))
-                }
-                None => Task::none(),
-            },
-            QuickCalcMsg::Pick(kind) => self.quick_calc_pick(kind),
-            QuickCalcMsg::CancelPick => {
+            Effect::Copy(text) => copy_to_clipboard(text),
+            Effect::Pick(kind) => self.quick_calc_pick(kind),
+            Effect::CancelPick => {
                 let i = self.active_tab;
                 if self.tabs[i]
                     .active_cmd
                     .as_ref()
-                    .is_some_and(|c| c.quick_calc_step().is_some())
+                    .is_some_and(|c| c.host_display().and_then(|c| c.quick_calc_step()).is_some())
                 {
-                    return self.update(Message::CommandEscape);
+                    return self.update(Message::CommandLine(CommandLineMsg::Escape));
                 }
-                self.quick_calc.pick = None;
+                self.palettes.quick_calc.pick = None;
                 Task::none()
             }
-            QuickCalcMsg::Picked(value) => {
-                qc.pick = None;
-                qc.insert_value(&value);
-                qc.typing = true;
-                focus_input()
-            }
-            QuickCalcMsg::ToggleAngleMode => {
-                qc.toggle_angle_mode();
-                self.save_quick_calc_settings();
-                Task::none()
-            }
-            QuickCalcMsg::ClearHistory => {
-                qc.history.clear();
-                qc.hist_idx = None;
-                Task::none()
-            }
-            QuickCalcMsg::HistoryLoad(i) => {
-                if let Some(entry) = qc.history.get(i) {
-                    qc.input = entry.expr.clone();
-                    qc.hist_idx = Some(i);
-                    qc.typing = true;
-                }
-                focus_input()
-            }
-            QuickCalcMsg::HistoryStep(up) => {
-                qc.history_step(up);
-                iced::widget::operation::move_cursor_to_end(iced::widget::Id::new(INPUT_ID))
-            }
-            QuickCalcMsg::Key(key) => {
-                if let Some(status) = qc.press(key) {
-                    qc.set_flash(status);
-                }
-                qc.typing = true;
-                focus_input()
-            }
-            QuickCalcMsg::Memory(op) => {
-                if let Some(status) = qc.memory_op(op, ctx()) {
-                    qc.set_flash(status);
-                }
-                qc.typing = true;
-                focus_input()
-            }
-            QuickCalcMsg::MemoryInsert(index) => {
-                qc.memory_insert(index);
-                qc.typing = true;
-                focus_input()
-            }
-            QuickCalcMsg::SetKeypadMode(mode) => {
-                qc.set_keypad_mode(mode);
-                self.save_quick_calc_settings();
-                Task::none()
-            }
-            QuickCalcMsg::Flyout(flyout) => {
-                qc.toggle_flyout(flyout);
-                Task::none()
-            }
-            QuickCalcMsg::CloseFlyout => {
-                qc.flyout = None;
-                Task::none()
-            }
-            QuickCalcMsg::Toggle(section) => {
-                qc.toggle(section);
-                self.save_quick_calc_settings();
-                Task::none()
-            }
-            QuickCalcMsg::UnitCat(cat) => {
-                qc.set_unit_cat(cat);
-                Task::none()
-            }
-            QuickCalcMsg::UnitFrom(unit) => {
-                qc.unit_from = unit;
-                Task::none()
-            }
-            QuickCalcMsg::UnitTo(unit) => {
-                qc.unit_to = unit;
-                Task::none()
-            }
-            QuickCalcMsg::UnitValue(value) => {
-                qc.unit_value = value;
-                Task::none()
-            }
-            QuickCalcMsg::UnitSwap => {
-                (qc.unit_from, qc.unit_to) = (qc.unit_to, qc.unit_from);
-                Task::none()
-            }
-            QuickCalcMsg::UnitInsert => {
-                if let Some(literal) = qc.converted_literal() {
-                    qc.append(&literal);
-                    qc.typing = true;
-                }
-                focus_input()
-            }
-            QuickCalcMsg::Var(msg) => self.on_quick_calc_variable(msg),
-            QuickCalcMsg::FlashExpired => {
-                qc.expire_flash();
-                Task::none()
-            }
+            Effect::Var(msg) => self.on_quick_calc_variable(msg),
         }
     }
 
@@ -401,7 +258,7 @@ impl OpenCADStudio {
         // Only New and Save evaluate; the snapshot of the drawing's system
         // variables is built for them alone.
         let sys = matches!(msg, VarMsg::New | VarMsg::Form(FormMsg::Save)).then(|| sysvars(tab));
-        let qc = &mut self.quick_calc;
+        let qc = &mut self.palettes.quick_calc;
         let insert = |qc: &mut crate::ui::window::quick_calc::QuickCalcPalette, name: &str| {
             qc.append(&format!("${name}"));
             qc.typing = true;
@@ -467,13 +324,13 @@ impl OpenCADStudio {
     fn quick_calc_pick(&mut self, kind: PickKind) -> Task<Message> {
         let i = self.active_tab;
         if self.tabs[i].active_cmd.is_some() {
-            self.quick_calc
+            self.palettes.quick_calc
                 .set_flash(crate::t!("Finish the current command first").into_owned());
             return Task::none();
         }
-        self.quick_calc.pick = Some(kind);
-        self.quick_calc.typing = false;
-        let cmd = CalcPickCommand::new(kind, self.quick_calc.mode);
+        self.palettes.quick_calc.pick = Some(kind);
+        self.palettes.quick_calc.typing = false;
+        let cmd = CalcPickCommand::new(kind, self.palettes.quick_calc.mode);
         self.command_line.push_info(&cmd.prompt());
         self.tabs[i].active_cmd = Some(Box::new(cmd));
         Task::none()
@@ -491,7 +348,7 @@ mod tests {
         let mut app = OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let i = app.active_tab;
-        app.tabs[i].scene.document.header.insertion_units = 4;
+        app.tabs[i].scene.session.document.header.insertion_units = 4;
         app
     }
 
@@ -575,12 +432,12 @@ mod tests {
                 QuickCalcMsg::Var(VarMsg::Delete),
             ],
         );
-        assert!(app.quick_calc.variables.is_empty());
+        assert!(app.palettes.quick_calc.variables.is_empty());
         assert!(app.current_settings().quick_calc.variables.is_empty());
-        assert!(app.quick_calc.flash.is_some());
+        assert!(app.palettes.quick_calc.flash.is_some());
         enter(&mut app, "getvar(insunits) + getvar(luprec)");
-        let expected = 4.0 + f64::from(app.tabs[i].scene.document.header.linear_unit_precision);
-        assert_eq!(app.quick_calc.ans, Some(Value::Number(expected)));
+        let expected = 4.0 + f64::from(app.tabs[i].scene.session.document.header.linear_unit_precision);
+        assert_eq!(app.palettes.quick_calc.ans, Some(Value::Number(expected)));
     }
 
     #[test]
@@ -591,7 +448,7 @@ mod tests {
         let _ = app.dispatch_command("LINE");
         send(&mut app, [QuickCalcMsg::Pick(PickKind::Point)]);
         assert_eq!(app.tabs[i].active_cmd.as_ref().unwrap().name(), "LINE");
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
         send(
             &mut app,
             [
@@ -600,20 +457,20 @@ mod tests {
             ],
         );
         let cmd = app.tabs[i].active_cmd.as_mut().unwrap();
-        assert_eq!(cmd.quick_calc_step(), Some(1));
+        assert_eq!(cmd.host_display().and_then(|c| c.quick_calc_step()), Some(1));
         cmd.on_point(DVec3::ZERO);
         let done = cmd.on_point(DVec3::new(0.0, 3600.0, 0.0));
         let _ = app.apply_cmd_result(done);
         assert!(app.tabs[i].active_cmd.is_none());
         // The routed message, as the runtime delivers it.
         send(&mut app, [QuickCalcMsg::Picked(Value::Number(3600.0))]);
-        assert_eq!(app.quick_calc.input, "wall + 3600");
+        assert_eq!(app.palettes.quick_calc.input, "wall + 3600");
     }
 
     #[test]
     fn keyboard_paste_and_memory() {
         let mut app = app();
-        app.quick_calc.show = true;
+        app.palettes.quick_calc.show = true;
         app.dock_open_at_default(PanelId::QuickCalc);
         // Ctrl+Enter sends the value to the command line as a coordinate.
         send(&mut app, [QuickCalcMsg::Input("[1,2] * 2".into())]);
@@ -629,13 +486,13 @@ mod tests {
             ],
         );
         assert!(app.quick_calc_shortcut("ESCAPE").is_some());
-        assert_eq!(app.quick_calc.flyout, None);
+        assert_eq!(app.palettes.quick_calc.flyout, None);
         send(&mut app, [QuickCalcMsg::Memory(MemoryOp::Store)]);
         assert!(app.quick_calc_shortcut("ESCAPE").is_some());
-        assert!(app.quick_calc.input.is_empty());
+        assert!(app.palettes.quick_calc.input.is_empty());
         // Not while typing elsewhere.
-        app.quick_calc.input = "12".into();
-        app.quick_calc.typing = false;
+        app.palettes.quick_calc.input = "12".into();
+        app.palettes.quick_calc.typing = false;
         assert!(app.quick_calc_shortcut("ESCAPE").is_none());
         // The memory flyout inserts a stored value.
         send(
@@ -646,7 +503,7 @@ mod tests {
                 QuickCalcMsg::MemoryInsert(0),
             ],
         );
-        assert_eq!(app.quick_calc.input, "870");
-        assert_eq!(app.quick_calc.flyout, None);
+        assert_eq!(app.palettes.quick_calc.input, "870");
+        assert_eq!(app.palettes.quick_calc.flyout, None);
     }
 }

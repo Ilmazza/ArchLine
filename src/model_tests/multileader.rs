@@ -32,6 +32,7 @@ fn mleader_arabic_text_tessellation() {
         None,
         [0.0, 0.0, 0.0, 1.0],
         1.0,
+        Default::default(),
     );
 
     // Find the text wire model:
@@ -83,6 +84,7 @@ fn background_mask_switch_masks_with_background() {
         None,
         bg_color,
         1.0,
+        Default::default(),
     );
     let mask = wires
         .iter()
@@ -126,6 +128,7 @@ fn background_fill_follows_codes_292_and_291() {
             None,
             [0.1, 0.2, 0.3, 1.0],
             1.0,
+            Default::default(),
         );
         wires
             .iter()
@@ -214,6 +217,7 @@ fn annotative_mleader_ignores_overall_scale() {
             None,
             [0.0, 0.0, 0.0, 1.0],
             1.0,
+            Default::default(),
         ))
     };
 
@@ -291,6 +295,7 @@ fn mleader_right_underline_attachment_meets_landing() {
         None,
         [0.0, 0.0, 0.0, 1.0],
         1.0,
+        Default::default(),
     );
     let leader_top = wires[0]
         .points
@@ -361,6 +366,7 @@ fn tess(ml: &MultiLeader) -> Vec<WireModel> {
         None,
         [0.0, 0.0, 0.0, 1.0],
         1.0,
+        Default::default(),
     )
 }
 
@@ -582,6 +588,7 @@ fn rotated_text_attaches_to_its_connection() {
             None,
             [0.0, 0.0, 0.0, 1.0],
             1.0,
+            Default::default(),
         )
     };
     // Ink perp-distance above the connection: smallest projection of any
@@ -707,6 +714,7 @@ fn underline_reaches_the_connection_without_a_landing() {
         None,
         [0.0, 0.0, 0.0, 1.0],
         1.0,
+        Default::default(),
     );
     let row = wires
         .iter()
@@ -888,4 +896,279 @@ fn leader_type_none_draws_no_arrowhead_or_landing() {
         "no arrowhead at the hidden leader's tip"
     );
     assert!(!hidden_pts.iter().any(on_landing), "no landing");
+}
+
+mod inline_bylayer_tests {
+    use super::*;
+    use crate::entities::text_support::{resolve_inline_color, InlineColor};
+    use crate::scene::convert::multileader_tess::MultiLeaderTess;
+
+    /// A cyan-text MLEADER on a red layer whose content is `\C256;` (ByLayer).
+    fn leader_on_a_red_layer() -> (document::Document, MultiLeader) {
+        let mut document = document::Document::new();
+        let mut layer = document::tables::Layer::new("ROJO");
+        layer.color = document::types::Color::Index(1);
+        document.layers.add(layer).unwrap();
+        let mut ml = MultiLeader::default();
+        ml.content_type = LeaderContentType::MText;
+        ml.context.text_string = r"{\C256;BYLAYER} TEXT".to_string();
+        ml.context.text_height = 2.5;
+        ml.path_type = MultiLeaderPathType::StraightLineSegments;
+        ml.common.layer = "ROJO".to_string();
+        ml.text_color = document::types::Color::Index(4);
+        ml.context.text_color = document::types::Color::Index(4);
+        (document, ml)
+    }
+
+    #[test]
+    fn inline_bylayer_run_takes_the_layer_colour_on_screen() {
+        let (document, ml) = leader_on_a_red_layer();
+        let cyan = [0.0, 1.0, 1.0, 1.0];
+        let wires = ml.tessellate(
+            &document,
+            document::Handle::default(),
+            false,
+            cyan,
+            1.0,
+            1.0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+            Default::default(),
+        );
+        let red = resolve_inline_color(&InlineColor::Aci(1), None).expect("red");
+        let runs: Vec<_> = wires
+            .iter()
+            .flat_map(|w| w.searchable_text.iter())
+            .map(|r| (r.text.clone(), r.color))
+            .collect();
+        assert!(
+            runs.iter()
+                .any(|(text, c)| text.contains("BYLAYER") && [c[0], c[1], c[2]] == red),
+            "the `\\C256;` run is not in the layer's red: {runs:?}"
+        );
+        assert!(
+            runs.iter()
+                .any(|(text, c)| text.contains("TEXT") && *c == cyan),
+            "the rest keeps the leader's text colour: {runs:?}"
+        );
+    }
+
+    #[test]
+    fn underline_of_a_coloured_run_takes_the_run_colour_on_screen() {
+        // The underline of a `\C256;` run is in the layer's red, as its
+        // glyphs are, not in the leader's cyan text colour.
+        let (document, mut ml) = leader_on_a_red_layer();
+        ml.context.text_string = r"{\C256;\LBYLAYER\l} TEXT".to_string();
+        let cyan = [0.0, 1.0, 1.0, 1.0];
+        let wires = ml.tessellate(
+            &document,
+            document::Handle::default(),
+            false,
+            cyan,
+            1.0,
+            1.0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+            Default::default(),
+        );
+        let red = resolve_inline_color(&InlineColor::Aci(1), None).expect("red");
+        let strokes: Vec<_> = wires
+            .iter()
+            .filter(|w| !w.points.is_empty())
+            .map(|w| (w.color, w.points.len()))
+            .collect();
+        assert!(
+            strokes.iter().any(|(c, _)| [c[0], c[1], c[2]] == red),
+            "no stroke wire in the layer's red: {strokes:?}"
+        );
+    }
+}
+
+mod colour_seven_on_paper_tests {
+    use super::*;
+    use crate::scene::convert::multileader_tess::MultiLeaderTess;
+
+    const PAPER: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+    const BLACK: [f32; 3] = [0.0, 0.0, 0.0];
+
+    /// A yellow-text MLEADER drawn on white paper.
+    fn on_paper(text: &str, text_color: document::types::Color) -> Vec<WireModel> {
+        let mut ml = MultiLeader::default();
+        ml.content_type = LeaderContentType::MText;
+        ml.context.text_string = text.to_string();
+        ml.context.text_height = 2.5;
+        ml.path_type = MultiLeaderPathType::StraightLineSegments;
+        ml.text_color = text_color;
+        ml.context.text_color = text_color;
+        ml.tessellate(
+            &document::Document::new(),
+            document::Handle::default(),
+            false,
+            [1.0, 1.0, 0.0, 1.0],
+            1.0,
+            1.0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            PAPER,
+            1.0,
+            Default::default(),
+        )
+    }
+
+    fn runs(wires: &[WireModel]) -> Vec<(String, [f32; 3])> {
+        wires
+            .iter()
+            .flat_map(|w| w.searchable_text.iter())
+            .map(|r| (r.text.clone(), [r.color[0], r.color[1], r.color[2]]))
+            .collect()
+    }
+
+    #[test]
+    fn an_inline_colour_seven_run_is_black_on_paper() {
+        // `\C7;` is white on a dark screen and black on white paper, as a
+        // plain MTEXT draws it.
+        let wires = on_paper(r"{\C7;SEVEN} YELLOW", document::types::Color::Index(2));
+        let runs = runs(&wires);
+        assert!(
+            runs.iter().any(|(t, c)| t.contains("SEVEN") && *c == BLACK),
+            "the `\\C7;` run is not black on white paper: {runs:?}"
+        );
+        assert!(
+            runs.iter()
+                .any(|(t, c)| t.contains("YELLOW") && *c == [1.0, 1.0, 0.0]),
+            "the rest keeps the leader's yellow text colour: {runs:?}"
+        );
+    }
+
+    #[test]
+    fn the_underline_of_a_colour_seven_run_is_black_on_paper() {
+        let wires = on_paper(r"{\C7;\LSEVEN\l} YELLOW", document::types::Color::Index(2));
+        let strokes: Vec<_> = wires
+            .iter()
+            .filter(|w| !w.points.is_empty())
+            .map(|w| [w.color[0], w.color[1], w.color[2]])
+            .collect();
+        assert!(
+            strokes.contains(&BLACK),
+            "the underline of the `\\C7;` run is not black on white paper: {strokes:?}"
+        );
+    }
+
+    #[test]
+    fn a_colour_seven_text_colour_is_black_on_paper() {
+        let wires = on_paper("SEVEN", document::types::Color::Index(7));
+        let runs = runs(&wires);
+        assert!(
+            runs.iter().any(|(t, c)| t.contains("SEVEN") && *c == BLACK),
+            "text colour 7 is not black on white paper: {runs:?}"
+        );
+    }
+}
+
+/// A DWG keeps the text height in the context only: the panel shows that one,
+/// before its scale, and not the entity's default.
+#[test]
+fn panel_shows_the_drawn_text_and_arrowhead_size() {
+    let mut ml = landed_leader("A", TextAttachmentType::MiddleOfTopLine);
+    ml.text_height = 0.18;
+    ml.arrowhead_size = 2.5;
+    ml.context.text_height = 1.44;
+    ml.context.arrowhead_size = 1.2;
+    ml.context.scale_factor = 1.0;
+    let shown = |ml: &MultiLeader, field: &str| {
+        crate::entities::multileader::properties(ml)
+            .into_iter()
+            .flat_map(|section| section.props)
+            .find(|prop| prop.field == field)
+            .map(|prop| format!("{:?}", prop.value))
+            .unwrap()
+    };
+    assert!(shown(&ml, "text_height").contains("1.44"));
+    assert!(shown(&ml, "arrowhead_size").contains("1.2"));
+    // At another scale, the size a typed value would be.
+    ml.context.scale_factor = 2.0;
+    assert!(shown(&ml, "text_height").contains("0.72"));
+    assert!(shown(&ml, "arrowhead_size").contains("0.6"));
+}
+
+/// Ink x-extents of the upper and lower line of a two-line label.
+fn two_line_extents(wires: &[WireModel]) -> ([f32; 2], [f32; 2]) {
+    let pts: Vec<[f32; 3]> = wires
+        .iter()
+        .flat_map(|w| w.text_verts.iter().map(|v| v.pos))
+        .collect();
+    assert!(!pts.is_empty(), "no glyphs drawn");
+    let (lo, hi) = pts
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p[1]), b.max(p[1])));
+    let mid = 0.5 * (lo + hi);
+    let span = |upper: bool| {
+        pts.iter()
+            .filter(|p| (p[1] > mid) == upper)
+            .fold([f32::MAX, f32::MIN], |[a, b], p| [a.min(p[0]), b.max(p[0])])
+    };
+    (span(true), span(false))
+}
+
+#[test]
+fn justify_aligns_lines_inside_the_attachment_block() {
+    use document::entities::multileader::TextAttachmentPointType;
+    // Glyph quads, not ink: a quad's padding and the font's side bearings
+    // differ between W and I by a fraction of the height.
+    let tol = 0.3 * H as f32;
+    let label = |point, align| {
+        let mut ml = landed_leader(r"WWWWWWWWWW\PII", TextAttachmentType::MiddleOfText);
+        ml.context.text_attachment_point = point;
+        ml.context.text_alignment = align;
+        ml.text_alignment = align;
+        ml.property_override_flags
+            .insert(MultiLeaderPropertyOverrideFlags::TEXT_ALIGNMENT);
+        two_line_extents(&tess(&ml))
+    };
+
+    for point in [
+        TextAttachmentPointType::TopLeft,
+        TextAttachmentPointType::TopCenter,
+        TextAttachmentPointType::TopRight,
+    ] {
+        let (l1, l2) = label(point, TextAlignmentType::Left);
+        let (c1, c2) = label(point, TextAlignmentType::Center);
+        let (r1, r2) = label(point, TextAlignmentType::Right);
+        // The long line spans the block: the attachment point alone places it.
+        for (a, b) in [(l1, c1), (l1, r1)] {
+            assert!(
+                (a[0] - b[0]).abs() < tol && (a[1] - b[1]).abs() < tol,
+                "{point:?}: block moved {a:?} -> {b:?}"
+            );
+        }
+        // The short line follows Justify inside it.
+        assert!((l2[0] - l1[0]).abs() < tol, "{point:?} Left: {l1:?} / {l2:?}");
+        assert!((r2[1] - r1[1]).abs() < tol, "{point:?} Right: {r1:?} / {r2:?}");
+        assert!(
+            ((c2[0] + c2[1]) - (c1[0] + c1[1])).abs() < 2.0 * tol,
+            "{point:?} Center: {c1:?} / {c2:?}"
+        );
+        assert!(r2[0] - l2[0] > 3.0 * H as f32, "{point:?}: short line did not move");
+    }
+
+    // An inline paragraph alignment keeps priority over Justify.
+    let mut ml = landed_leader(r"\pxqr;WWWWWWWWWW\PII", TextAttachmentType::MiddleOfText);
+    ml.context.text_alignment = TextAlignmentType::Left;
+    ml.property_override_flags
+        .insert(MultiLeaderPropertyOverrideFlags::TEXT_ALIGNMENT);
+    let (a1, a2) = two_line_extents(&tess(&ml));
+    assert!((a2[1] - a1[1]).abs() < tol, r"inline \pqr lost: {a1:?} / {a2:?}");
 }

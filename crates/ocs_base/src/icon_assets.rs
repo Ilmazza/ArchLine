@@ -104,9 +104,6 @@ pub static RESIZE: &[u8] = include_bytes!("../../../assets/icons/ui/resize.svg")
 /// Move a dialog or pallet into a window of its own.
 pub static DETACH: &[u8] = include_bytes!("../../../assets/icons/ui/window_detach.svg");
 
-/// Bring a window of its own back into the main window.
-pub static DOCK_BACK: &[u8] = include_bytes!("../../../assets/icons/ui/window_dock_back.svg");
-
 pub static PIN: &[u8] = include_bytes!("../../../assets/icons/ui/pin.svg");
 
 /// `PIN` tilted 30°: the pin while auto-hide is on.
@@ -172,6 +169,11 @@ pub static ALERT: &[u8] = include_bytes!("../../../assets/icons/ui/alert.svg");
 pub static WARNING: &[u8] = include_bytes!("../../../assets/icons/ui/warning.svg");
 
 pub static IMAGE: &[u8] = include_bytes!("../../../assets/icons/ui/image.svg");
+pub static HELP: &[u8] = include_bytes!("../../../assets/icons/ui/help.svg");
+pub static KEYBOARD: &[u8] = include_bytes!("../../../assets/icons/ui/keyboard.svg");
+pub static PENCIL: &[u8] = include_bytes!("../../../assets/icons/ui/pencil.svg");
+pub static PLAY: &[u8] = include_bytes!("../../../assets/icons/ui/play.svg");
+pub static TERMINAL: &[u8] = include_bytes!("../../../assets/icons/ui/terminal.svg");
 
 pub static LOCK: &[u8] = include_bytes!("../../../assets/icons/ui/lock.svg");
 

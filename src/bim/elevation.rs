@@ -445,7 +445,7 @@ mod tests {
     /// Facce, contorni di A e B e le loro altezze.
     fn plan(heights: [Option<f64>; 2]) -> (Vec<Vec<[f64; 2]>>, Vec<Vec<[f64; 2]>>, Vec<(String, Height)>) {
         let scene = scene_with(case_a(Form::Continua, M), M.insunits());
-        let walls = wall_set_without_rooms(&scene.document, TOL);
+        let walls = wall_set_without_rooms(&scene.session.document, TOL);
         let all = faces(&walls.sources, TOL);
         let outlines = [[2.0, 1.5], [6.0, 1.5]]
             .into_iter()

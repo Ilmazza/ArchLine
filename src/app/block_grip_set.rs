@@ -1,6 +1,7 @@
 use super::{Message, OpenCADStudio};
 use crate::command::{CadCommand, CmdResult};
 use iced::Task;
+use crate::command::result::DocumentEdit;
 
 impl OpenCADStudio {
     pub(in crate::app) fn start_block_grip_set(&mut self) -> Task<Message> {
@@ -13,7 +14,7 @@ impl OpenCADStudio {
         match crate::modules::block_editor::grip_set::GripSetCommand::new(
             tab.id,
             session.br_handle,
-            &tab.scene.document,
+            &tab.scene.session.document,
             tab.selected_authoring,
         ) {
             Ok(command) => {
@@ -60,7 +61,7 @@ impl OpenCADStudio {
             return Task::none();
         };
         let Ok(locations) = crate::scene::block_grips::config::locations(
-            &tab.scene.document,
+            &tab.scene.session.document,
             definition,
             parameter,
         ) else {
@@ -75,7 +76,7 @@ impl OpenCADStudio {
         } else {
             point.x = value;
         }
-        let mut staged = tab.scene.document.clone();
+        let mut staged = tab.scene.session.document.clone();
         match crate::scene::block_grips::config::set_location(
             &mut staged,
             definition,
@@ -121,26 +122,26 @@ impl OpenCADStudio {
             return Task::none();
         };
         let Ok(expected) =
-            crate::scene::block_grips::config::snapshot(&tab.scene.document, definition)
+            crate::scene::block_grips::config::snapshot(&tab.scene.session.document, definition)
         else {
             return Task::none();
         };
-        self.set_block_parameter_grips(CmdResult::SetBlockParameterGrips {
+        self.set_block_parameter_grips(CmdResult::Edit(DocumentEdit::SetBlockParameterGrips {
             document: tab.id,
             definition,
             parameter,
             expected,
             count: Some(count),
-        })
+        }))
     }
     pub(super) fn set_block_parameter_grips(&mut self, result: CmdResult) -> Task<Message> {
-        let CmdResult::SetBlockParameterGrips {
+        let CmdResult::Edit(DocumentEdit::SetBlockParameterGrips {
             document,
             definition,
             parameter,
             expected,
             count,
-        } = result
+        }) = result
         else {
             unreachable!()
         };
@@ -150,14 +151,14 @@ impl OpenCADStudio {
             || tab.active_block_edit_session().map(|s| s.br_handle) != Some(definition)
             || expected
                 .iter()
-                .any(|(h, object)| tab.scene.document.objects.get(h) != Some(object))
+                .any(|(h, object)| tab.scene.session.document.objects.get(h) != Some(object))
         {
             self.command_line.push_error(
                 crate::t!("The parameter or editor session changed; restart BGRIPSET.").as_ref(),
             );
             return Task::none();
         }
-        let mut staged = tab.scene.document.clone();
+        let mut staged = tab.scene.session.document.clone();
         match crate::scene::block_grips::config::set(&mut staged, definition, parameter, count) {
             Ok(changed) => {
                 if changed {

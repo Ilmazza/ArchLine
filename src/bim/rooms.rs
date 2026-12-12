@@ -1716,7 +1716,7 @@ mod tests {
         tol: f64,
     ) -> (Vec<Vec<[f64; 2]>>, FxHashMap<Handle, BoundarySource>) {
         let scene = scene_with(entities, 6);
-        let walls = wall_set(&scene.document, tol);
+        let walls = wall_set(&scene.session.document, tol);
         assert_eq!(walls.off_plane, 0);
         (faces(&walls.sources, tol), walls.sources)
     }
@@ -1772,7 +1772,7 @@ mod tests {
     /// tramezzo è lo stesso nelle due forme).
     fn axis_zone(p1: [f64; 2], p2: [f64; 2], varco: bool) -> ZoneGeom {
         let scene = scene_with(case_a(Form::Continua, M), 6);
-        let sources = wall_set(&scene.document, TOL).sources;
+        let sources = wall_set(&scene.session.document, TOL).sources;
         let rect = rect_from_axis(&sources, p1, p2, MAX_WALL_THICKNESS_M, TOL).expect("muro");
         axis_zone_with(ZoneState::Demolito, ZoneOrigin::MuroDuePunti, rect, varco)
     }
@@ -1792,7 +1792,7 @@ mod tests {
         progetto: &[Room],
     ) -> (Vec<Computed>, Vec<Notice>) {
         let scene = scene_with(entities, 6);
-        let walls = wall_set(&scene.document, TOL);
+        let walls = wall_set(&scene.session.document, TOL);
         let survey_faces = faces(&walls.sources, TOL);
         let fatto_regions: Vec<Region> = fatto
             .iter()
@@ -1802,7 +1802,7 @@ mod tests {
                     .0
             })
             .collect();
-        let pg = project_geometry(&scene.document, &walls, zones, LAYER_MURI, TOL);
+        let pg = project_geometry(&scene.session.document, &walls, zones, LAYER_MURI, TOL);
         let (pg_sources, off_plane) = sources_of(&pg.room_entities, TOL);
         assert_eq!(off_plane, 0);
         let pg_faces = faces(&pg_sources, TOL);
@@ -2168,12 +2168,12 @@ mod tests {
     fn project_room_closed_by_gap_tolerance_is_approximate() {
         let hpgaptol = 0.005;
         let scene = scene_with(open_corner(0.002, false), 6);
-        let walls = wall_set(&scene.document, hpgaptol);
+        let walls = wall_set(&scene.session.document, hpgaptol);
         let survey_faces = faces(&walls.sources, hpgaptol);
         let fatto_a = fatto("A", [2.0, 1.5]);
         let (region, ..) =
             compute_at(&survey_faces, &walls.sources, fatto_a.seed, M, hpgaptol).expect("A");
-        let pg = project_geometry(&scene.document, &walls, &[], LAYER_MURI, hpgaptol);
+        let pg = project_geometry(&scene.session.document, &walls, &[], LAYER_MURI, hpgaptol);
         let (pg_sources, _) = sources_of(&pg.room_entities, hpgaptol);
         let pg_faces = faces(&pg_sources, hpgaptol);
         let (rooms, notices) = project_rooms(
@@ -3464,8 +3464,8 @@ mod tests {
             ] {
                 for entities in [case_a(form, M), with_pillar.clone()] {
                     let scene = scene_with(entities, 6);
-                    let walls = wall_set(&scene.document, TOL);
-                    let pg = project_geometry(&scene.document, &walls, &zones, LAYER_MURI, TOL);
+                    let walls = wall_set(&scene.session.document, TOL);
+                    let pg = project_geometry(&scene.session.document, &walls, &zones, LAYER_MURI, TOL);
                     let (pg_sources, _) = sources_of(&pg.room_entities, TOL);
                     let pg_faces = faces(&pg_sources, TOL);
                     for region in crate::bim::walls::face_regions(&pg_faces, TOL) {

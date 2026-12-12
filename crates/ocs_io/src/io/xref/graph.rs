@@ -70,25 +70,34 @@ pub struct PreparedXrefClosure {
 fn edges(source: &ParsedXrefSource) -> Vec<XrefEdge> {
     // Follow ordinary block INSERTs as well, without treating unused definitions
     // or AutoCAD's cached dependent records as direct placements.
-    let mut owners = vec![source.document.header.model_space_block_handle];
+    // The INSERTs grouped by owner in one pass: walking the owners with a
+    // scan of every entity each cost blocks × entities, which on an exported
+    // plan with thousands of blocks held the window for seconds per edit.
+    let model = source.document.header.model_space_block_handle;
+    let mut inserts: HashMap<Handle, Vec<&str>> = HashMap::default();
+    for entity in source.document.entities() {
+        if let EntityType::Insert(insert) = entity {
+            let owner = entity.common().owner_handle;
+            let owner = if owner.is_null() { model } else { owner };
+            inserts
+                .entry(owner)
+                .or_default()
+                .push(insert.block_name.as_str());
+        }
+    }
+    let mut owners = vec![model];
     let mut seen = HashSet::default();
     let mut refs = HashSet::default();
     while let Some(owner) = owners.pop() {
         if !seen.insert(owner) {
             continue;
         }
-        for entity in source.document.entities().filter(|e| {
-            e.common().owner_handle == owner
-                || (owner == source.document.header.model_space_block_handle
-                    && e.common().owner_handle.is_null())
-        }) {
-            if let EntityType::Insert(insert) = entity {
-                if let Some(record) = source.document.block_records.get(&insert.block_name) {
-                    if record.flags.is_xref || record.flags.is_xref_overlay {
-                        refs.insert(record.handle);
-                    } else {
-                        owners.push(record.handle);
-                    }
+        for name in inserts.get(&owner).into_iter().flatten() {
+            if let Some(record) = source.document.block_records.get(name) {
+                if record.flags.is_xref || record.flags.is_xref_overlay {
+                    refs.insert(record.handle);
+                } else {
+                    owners.push(record.handle);
                 }
             }
         }
@@ -465,6 +474,7 @@ impl XrefResourceAccess for ProductionAccess<'_> {
                         .unwrap_or_else(|| document::ifccad::IfccadExternalSource {
                             id: document::ifccad::IfccadExternalSourceId(edge.handle.value()),
                             name: edge.name,
+                            cad_path_spelling: Some(edge.locator.clone()),
                             location: document::external_source_location_from_cad_path(
                                 &edge.locator,
                             )
@@ -527,6 +537,12 @@ impl XrefResourceAccess for ProductionAccess<'_> {
             XrefResourceId::Desktop(path) => {
                 let lookup =
                     resolved_child_path(source, edge).unwrap_or_else(|| PathBuf::from(path));
+                if ifc_slice::is_ifc(&lookup) {
+                    return Err(
+                        "Nested IFC references are not supported; attach the IFC slice directly."
+                            .into(),
+                    );
+                }
                 read_xref_file_for_format(
                     &lookup.to_string_lossy(),
                     source.path.parent().unwrap_or(Path::new(".")),
@@ -539,6 +555,12 @@ impl XrefResourceAccess for ProductionAccess<'_> {
                 let bytes = session
                     .source_resource_bytes(*resource)
                     .ok_or("Source bytes unavailable")?;
+                if ifc_slice::is_ifc(Path::new(&bytes.file_name)) {
+                    return Err(
+                        "Nested IFC references are not supported; attach the IFC slice directly."
+                            .into(),
+                    );
+                }
                 read_source_bytes_for_format(
                     &bytes.file_name,
                     &bytes.bytes,

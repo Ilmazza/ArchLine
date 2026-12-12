@@ -6,6 +6,8 @@ use document::entities::LwPolyline;
 use document::types::Vector2;
 use document::{EntityType, Handle};
 use glam::DVec3;
+use crate::ui::messages::ViewportMsg;
+use crate::ui::messages::HistoryMsg;
 
 fn app_with_polyline() -> (OpenCADStudio, usize, Handle) {
     let mut app = OpenCADStudio::new_for_test();
@@ -19,7 +21,7 @@ fn app_with_polyline() -> (OpenCADStudio, usize, Handle) {
     let handle = app.tabs[i]
         .scene
         .add_entity(EntityType::LwPolyline(polyline));
-    app.tabs[i].scene.selected.insert(handle);
+    app.tabs[i].scene.session.selection_set.selected.insert(handle);
     app.refresh_selected_grips();
     (app, i, handle)
 }
@@ -43,7 +45,7 @@ fn press_ctrl(app: &mut OpenCADStudio) {
 }
 
 fn polyline(app: &OpenCADStudio, i: usize, handle: Handle) -> LwPolyline {
-    match app.tabs[i].scene.document.get_entity(handle) {
+    match app.tabs[i].scene.session.document.get_entity(handle) {
         Some(EntityType::LwPolyline(polyline)) => polyline.clone(),
         other => panic!("expected a polyline, found {other:?}"),
     }
@@ -99,7 +101,7 @@ fn the_click_after_ctrl_removes_the_vertex_as_one_undo_step() {
     press_ctrl(&mut app);
 
     // The cursor has nothing to place while the removal waits for a click.
-    let _ = app.update(Message::ViewportMove(iced::Point::new(50.0, 50.0)));
+    let _ = app.update(Message::Viewport(ViewportMsg::Move(iced::Point::new(50.0, 50.0))));
     assert_eq!(
         polyline(&app, i, handle).vertices[1].location,
         Vector2::new(10.0, 0.0)
@@ -108,9 +110,9 @@ fn the_click_after_ctrl_removes_the_vertex_as_one_undo_step() {
     let _ = app.on_viewport_left_release();
     assert_eq!(polyline(&app, i, handle).vertices.len(), 2);
     assert!(app.tabs[i].active_grip.is_none());
-    assert!(app.grip_ctrl_cycle.is_none());
+    assert!(app.grip_edit.grip_ctrl_cycle.is_none());
 
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     assert_eq!(polyline(&app, i, handle).vertices.len(), 3);
 }
 
@@ -148,7 +150,7 @@ fn escape_during_the_cycle_restores_the_polyline() {
     assert!(app.cancel_active_grip_edit());
     assert_eq!(polyline(&app, i, handle).vertices.len(), 3);
     assert!(app.tabs[i].active_grip.is_none());
-    assert!(app.grip_ctrl_cycle.is_none());
+    assert!(app.grip_edit.grip_ctrl_cycle.is_none());
 }
 
 #[test]
@@ -160,11 +162,11 @@ fn ctrl_leaves_other_grips_alone() {
     let i = app.active_tab;
     let line = Line::from_points(Vector3::new(0.0, 0.0, 0.0), Vector3::new(10.0, 0.0, 0.0));
     let handle = app.tabs[i].scene.add_entity(EntityType::Line(line));
-    app.tabs[i].scene.selected.insert(handle);
+    app.tabs[i].scene.session.selection_set.selected.insert(handle);
     app.refresh_selected_grips();
     pick_up(&mut app, i, handle, 0, DVec3::ZERO);
     press_ctrl(&mut app);
-    assert!(app.grip_ctrl_cycle.is_none());
+    assert!(app.grip_edit.grip_ctrl_cycle.is_none());
     assert_eq!(
         app.tabs[i].active_grip.as_ref().map(|grip| grip.grip_id),
         Some(0)

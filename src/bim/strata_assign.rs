@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn only_new_zones_and_project_seeds_are_elements() {
         let mut scene = scene_with(case_a(Form::Continua, M), M.insunits());
-        ensure_layers(&mut scene.document);
+        ensure_layers(&mut scene.session.document);
         let new = scene.add_entity(zone(ZoneState::Nuovo));
         let old = scene.add_entity(zone(ZoneState::Demolito));
         let seed = |phase| {
@@ -212,7 +212,7 @@ mod tests {
             )
         };
         let project = scene.add_entity(seed(Phase::Progetto));
-        let doc = &scene.document;
+        let doc = &scene.session.document;
         let of = |h: Handle| element_of(h, doc.get_entity(h).unwrap());
         assert_eq!(of(new), Some(Element::NewWall));
         assert_eq!(of(old), None);
@@ -224,25 +224,25 @@ mod tests {
     #[test]
     fn assignments_and_targets() {
         let mut scene = scene_with(case_a(Form::Continua, M), M.insunits());
-        ensure_layers(&mut scene.document);
+        ensure_layers(&mut scene.session.document);
         let new = scene.add_entity(zone(ZoneState::Nuovo));
-        if let Some(entity) = scene.document.get_entity_mut(new) {
+        if let Some(entity) = scene.session.document.get_entity_mut(new) {
             entity.common_mut().extended_data.upsert_record(record("T12"));
         }
-        let found = assignments_in(&scene.document);
+        let found = assignments_in(&scene.session.document);
         assert_eq!(found, vec![(new, Some(Element::NewWall), "T12".to_string())]);
         // Il punto sull'asse della zona nuova la trova; un punto nel locale B
         // trova il contorno dato.
         let outline = vec![[4.2, 0.0], [8.0, 0.0], [8.0, 3.0], [4.2, 3.0]];
         let rooms = vec![(Handle::new(999), outline)];
         assert_eq!(
-            target_at(&scene.document, [2.0, 1.5], &rooms),
+            target_at(&scene.session.document, [2.0, 1.5], &rooms),
             Some((new, Element::NewWall))
         );
         assert_eq!(
-            target_at(&scene.document, [6.0, 1.5], &rooms),
+            target_at(&scene.session.document, [6.0, 1.5], &rooms),
             Some((Handle::new(999), Element::ProjectRoom))
         );
-        assert_eq!(target_at(&scene.document, [-5.0, -5.0], &rooms), None);
+        assert_eq!(target_at(&scene.session.document, [-5.0, -5.0], &rooms), None);
     }
 }

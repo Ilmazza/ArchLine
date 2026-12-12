@@ -3,12 +3,12 @@
 # Remove a name when its handler gets an undo step. A new name needs a reason.
 
 # By design: the drawing is made, opened or saved. These are not edits.
-FileOpened
-SaveFinished(SaveOutcome)
-UnsavedDialogSave
-ScriptLine during EXIT
-ScriptPump
-TabNew
+DocumentFile(FileOpened)
+Save(Finished)
+UnsavedDialog(Save)
+Script(Line) during EXIT
+Script(Pump)
+Tab(New)
 automation:new
 automation:open
 automation:save
@@ -25,24 +25,24 @@ GeometryCleanup(Keep)
 # and the end of the command or of the grip edit completes one undo step
 # (`finish_live_entity_history`, `push_entity_group_history`).
 CommandInput during PLINE
-CommandOptionPick during PLINE
-ContextMenuPick(Grip)
-GripMenuPick
+CommandLine(OptionPick) during PLINE
+ContextMenu(Pick)
+Grip(MenuPick)
 SetModifiers
-ViewportLeftPressAt(Point) during PLINE
+Viewport(LeftPressAt) during PLINE
 
 # By design: a cancelled command takes back what it placed, and a cancelled
 # grip edit puts back the entity that it changed.
-CommandEscape
-CommandEscape during BACTION
+CommandLine(Escape)
+CommandLine(Escape) during BACTION
 
 # By design: view state. A viewport's stale saved view is corrected when
 # the viewport becomes active.
-EnterViewport(Handle) during ALIGNSPACE
+Space(EnterViewport) during ALIGNSPACE
 
 # No undo step when the guard was added, and known then: a layout becomes
 # current (the first use of a layout also adds its viewport).
-LayoutSwitch
+Layout(Switch)
 automation:run TILEMODE
 control:layout_activate
 
@@ -51,8 +51,8 @@ control:layout_activate
 # palette and the ribbon record an undo step for these.)
 CommandInput LINETYPE
 Linetype(SetCurrent)
-ScriptLine -LINETYPE
-ScriptLine during LINETYPE
+Script(Line) -LINETYPE
+Script(Line) during LINETYPE
 automation:run CLAYER
 automation:run COLOR
 automation:run LINETYPE
@@ -68,34 +68,32 @@ Linetype(Delete)
 Linetype(New)
 Linetype(SaveToLibrary)
 Linetype(Select)
-LinetypeLoaded(Some)
-StyleRenameCommit(Linetype)
-StyleRenameCommit(Text)
-StyleRenameStart(Text)
-TableStyleDialogOpen
+Linetype(Loaded)
+StyleRename(Commit)
+StyleRename(Start)
+TableStyle(DialogOpen)
 TextStyleCard(NewOk)
-TextStyleDialogCopy
+TextStyle(DialogCopy)
 
 # The block editor opens.
-BlockEditPickerApply
+BlockEdit(PickerApply)
 automation:run -BEDIT
 
 # Drawing variables, view state and plot settings.
-AnnoObjectScaleToggle
-DispSilhChanged
-IsolinesChanged
-LayerMenu
-OptionsCloseDiscard
-PlotDlg(Commit)
-RibbonToolClick
-SetRenderMode(FlatShaded)
-SetRenderMode(GouraudShaded)
-ShortcutPressed
-SyncViewportAnnotationScale
-TabSwitch
+AnnoObject(ScaleToggle)
+Options(DispSilhChanged)
+Options(IsolinesChanged)
+Layer(Menu)
+Options(Close)
+Plot(Dlg)
+Ribbon(ToolClick)
+RenderMenu(SetRenderMode)
+Shortcut(Pressed)
+Viewport(SyncViewportAnnotationScale)
+Tab(Switch)
 # The outgoing drawing's snap and ortho settings are saved during a tab switch.
-TabSwitch during HATCH
-TabSwitch during LINE
+Tab(Switch) during HATCH
+Tab(Switch) during LINE
 automation:run INSUNITS
 automation:run MSLTSCALE
 automation:run REVCLOUD

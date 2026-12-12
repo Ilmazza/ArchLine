@@ -42,15 +42,16 @@ fn the_field_dialog_follows_a_polyline_it_measures() {
     let _ = app.run_command_line("FIELD");
     send(&mut app, Message::FieldDialog(FieldDialogMsg::Name("Object")));
     let _ = app.run_command_line(&format!("_FIELD_OBJECT {:X}", handle.value()));
-    let state = app.field_dialog.as_ref().expect("the dialog is open");
+    let state = app.field_dialogs.field_dialog.as_ref().expect("the dialog is open");
     assert_eq!(state.object_prop, Some("Area"));
     // Insert, then click the text into place.
     send(&mut app, Message::FieldDialog(FieldDialogMsg::Ok));
     assert!(app.tabs[i].active_cmd.is_some(), "the placement command should be waiting for a point");
     send(&mut app, Message::CommandInput("10,10".to_string()));
-    send(&mut app, Message::CommandSubmit);
+    send(&mut app, Message::CommandLine(crate::ui::command_line::CommandLineMsg::Submit));
     let text = app.tabs[i]
         .scene
+        .session
         .document
         .entities()
         .find_map(|entity| match entity {
@@ -58,19 +59,19 @@ fn the_field_dialog_follows_a_polyline_it_measures() {
             _ => None,
         })
         .expect("the field text was placed");
-    let shown = |app: &OpenCADStudio| match app.tabs[i].scene.document.get_entity(text) {
+    let shown = |app: &OpenCADStudio| match app.tabs[i].scene.session.document.get_entity(text) {
         Some(EntityType::MText(text)) => text.value.clone(),
         other => panic!("not a text: {other:?}"),
     };
     assert_eq!(shown(&app), "120000.000000");
 
     // Widen the room by a metre; UPDATEFIELD brings the text along.
-    if let Some(EntityType::LwPolyline(room)) = app.tabs[i].scene.document.get_entity_mut(handle) {
+    if let Some(EntityType::LwPolyline(room)) = app.tabs[i].scene.session.document.get_entity_mut(handle) {
         room.vertices[1].location.x = 500.0;
         room.vertices[2].location.x = 500.0;
     }
     assert_eq!(shown(&app), "120000.000000", "the text keeps its value until a field update");
-    crate::entities::field::update_fields(&mut app.tabs[i].scene.document, 32, None);
+    crate::entities::field::update_fields(&mut app.tabs[i].scene.session.document, 32, None);
     assert_eq!(shown(&app), "150000.000000");
 }
 
@@ -79,16 +80,16 @@ fn print_all_writes_one_pdf_per_sheet_when_asked() {
     let dir = temp_dir("printall");
     let mut app = fresh_app();
     let i = app.active_tab;
-    app.tabs[i].scene.document.add_layout("Piano terra").unwrap();
-    app.tabs[i].scene.document.add_layout("Prospetto nord").unwrap();
-    app.plot_dialog.background_publish = false;
+    app.tabs[i].scene.session.document.add_layout("Piano terra").unwrap();
+    app.tabs[i].scene.session.document.add_layout("Prospetto nord").unwrap();
+    app.plot_ui.plot_dialog.background_publish = false;
 
-    send(&mut app, Message::PrintAllOpen);
-    let offered: Vec<String> = app.print_all_layouts.iter().map(|(name, _)| name.clone()).collect();
+    send(&mut app, Message::Print(crate::ui::window::print_all::PrintMsg::AllOpen));
+    let offered: Vec<String> = app.print_all.print_all_layouts.iter().map(|(name, _)| name.clone()).collect();
     assert!(offered.contains(&"Piano terra".to_string()), "{offered:?}");
-    send(&mut app, Message::PrintAllPerSheet(true));
+    send(&mut app, Message::Print(crate::ui::window::print_all::PrintMsg::AllPerSheet(true)));
     assert!(app.print_all_per_sheet);
-    send(&mut app, Message::PrintAllPdfPath(Some(dir.join("tavole.pdf"))));
+    send(&mut app, Message::Print(crate::ui::window::print_all::PrintMsg::AllPdfPath(Some(dir.join("tavole.pdf")))));
 
     let mut files: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
@@ -106,11 +107,11 @@ fn print_all_without_the_option_writes_a_single_pdf() {
     let dir = temp_dir("printall-one");
     let mut app = fresh_app();
     let i = app.active_tab;
-    app.tabs[i].scene.document.add_layout("Piano terra").unwrap();
-    app.plot_dialog.background_publish = false;
+    app.tabs[i].scene.session.document.add_layout("Piano terra").unwrap();
+    app.plot_ui.plot_dialog.background_publish = false;
 
-    send(&mut app, Message::PrintAllOpen);
-    send(&mut app, Message::PrintAllPdfPath(Some(dir.join("tavole.pdf"))));
+    send(&mut app, Message::Print(crate::ui::window::print_all::PrintMsg::AllOpen));
+    send(&mut app, Message::Print(crate::ui::window::print_all::PrintMsg::AllPdfPath(Some(dir.join("tavole.pdf")))));
 
     let files: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
@@ -141,6 +142,7 @@ fn attsync_gives_a_new_attribute_the_definitions_place_and_height() {
 
     let far = app.tabs[i]
         .scene
+        .session
         .document
         .entities()
         .find_map(|entity| match entity {
@@ -161,16 +163,16 @@ fn attsync_gives_a_new_attribute_the_definitions_place_and_height() {
 fn the_missing_fonts_dialog_remembers_the_stand_in_chosen() {
     use crate::font_alt::{self, Substitute};
     let mut app = fresh_app();
-    app.missing_fonts = Some(vec!["zz_flow_font.shx".into(), "zz_flow_other.shx".into()]);
+    app.missing_fonts_ui.missing_fonts = Some(vec!["zz_flow_font.shx".into(), "zz_flow_other.shx".into()]);
     app.active_modal = Some(super::ModalKind::MissingFonts);
 
     send(
         &mut app,
-        Message::MissingFontsPick("zz_flow_font.shx".into(), Substitute::Stroke("romand".into())),
+        Message::MissingFonts(crate::ui::window::missing_fonts::MissingFontsMsg::Pick("zz_flow_font.shx".into(), Substitute::Stroke("romand".into()))),
     );
-    send(&mut app, Message::MissingFontsApply);
+    send(&mut app, Message::MissingFonts(crate::ui::window::missing_fonts::MissingFontsMsg::Apply));
 
-    assert!(app.missing_fonts.is_none());
+    assert!(app.missing_fonts_ui.missing_fonts.is_none());
     assert!(app.active_modal.is_none());
     // The pick is kept, the font left on "Default" is marked as answered, and
     // both are in what gets written to settings.json.

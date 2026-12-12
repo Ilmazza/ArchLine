@@ -525,7 +525,7 @@ mod tests {
         let mut entities = case_a(form, unit);
         entities.extend(extra);
         let mut scene = scene_with(entities, unit.insunits());
-        ensure_layers(&mut scene.document);
+        ensure_layers(&mut scene.session.document);
         scene
     }
 
@@ -543,7 +543,7 @@ mod tests {
         seed: [f64; 2],
         tol: f64,
     ) -> (Handle, Handle) {
-        let walls = wall_set_without_rooms(&scene.document, unit.tolerance());
+        let walls = wall_set_without_rooms(&scene.session.document, unit.tolerance());
         let faces = wall_faces(&walls.sources, tol);
         let found =
             measure_at(&faces, None, &walls.sources, seed, unit, tol).expect("locale chiuso");
@@ -585,13 +585,14 @@ mod tests {
     /// scrive `AL_ALTEZZA S`.
     fn set_height(scene: &mut Scene, handle: Handle, height: f64) {
         for (part_handle, room, part) in
-            room_height_edits(&scene.document, &[handle], Some(height), TOL)
+            room_height_edits(&scene.session.document, &[handle], Some(height), TOL)
         {
             let mut record = ExtendedDataRecord::new(APP_LOCALE);
             for value in encode(&room, part) {
                 record.add_value(value);
             }
             scene
+                .session
                 .document
                 .get_entity_mut(part_handle)
                 .expect("parte del locale")
@@ -609,7 +610,7 @@ mod tests {
 
     /// Una zona demolita «muro tra due punti» sull'asse `p1`-`p2`.
     fn demolish(scene: &mut Scene, p1: [f64; 2], p2: [f64; 2]) {
-        let walls = wall_set_without_rooms(&scene.document, TOL);
+        let walls = wall_set_without_rooms(&scene.session.document, TOL);
         let rect = rect_from_axis(&walls.sources, p1, p2, MAX_WALL_THICKNESS_M, TOL)
             .expect("muro sull'asse");
         let zone = Zone {
@@ -683,6 +684,7 @@ mod tests {
     /// polilinea del muro ovest.
     fn west_wall_of_a(scene: &Scene) -> Handle {
         scene
+            .session
             .document
             .entities()
             .find(|entity| match entity {
@@ -703,7 +705,7 @@ mod tests {
     /// `case_a_with_corner_gap` dei test dell'estrazione).
     fn open_corner_of_a(scene: &mut Scene) {
         let west = west_wall_of_a(scene);
-        match scene.document.get_entity_mut(west) {
+        match scene.session.document.get_entity_mut(west) {
             Some(EntityType::Line(line)) => line.end = Vector3::new(0.0, 0.002, 0.0),
             other => panic!("faccia ovest del caso a linee: {other:?}"),
         }
@@ -740,7 +742,7 @@ mod tests {
                 let mut scene = scene_of(form, extra);
                 write_room(&mut scene, "A", [2.0, 1.5]);
                 write_room(&mut scene, "B", [6.0, 1.5]);
-                let (rows, notices) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
+                let (rows, notices) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
                 assert!(notices.is_empty(), "{what}: {notices:?}");
                 let [a, b] = &rows[..] else {
                     panic!("{what}: {rows:?}")
@@ -780,7 +782,7 @@ mod tests {
             let mut scene = scene_in(form, cm, Vec::new());
             write_room_in(&mut scene, cm, "A", [200.0, 150.0], cm.tolerance());
             write_room_in(&mut scene, cm, "B", [600.0, 150.0], cm.tolerance());
-            let (rows, notices) = fatto_room_rows(&scene.document, cm, cm.tolerance(), Some(270.0));
+            let (rows, notices) = fatto_room_rows(&scene.session.document, cm, cm.tolerance(), Some(270.0));
             assert!(notices.is_empty(), "{form:?}: {notices:?}");
             let [a, b] = &rows[..] else {
                 panic!("{form:?}: {rows:?}")
@@ -805,7 +807,7 @@ mod tests {
             let (outline, _) = write_room(&mut scene, "A", [2.0, 1.5]);
             write_room(&mut scene, "B", [6.0, 1.5]);
             set_height(&mut scene, outline, 3.0);
-            let (rows, _) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
+            let (rows, _) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
             let [a, b] = &rows[..] else {
                 panic!("{form:?}: {rows:?}")
             };
@@ -814,7 +816,7 @@ mod tests {
             approx(a.volume_m3, 36.0, &format!("{form:?}"));
             assert_eq!(b.height.state, HeightState::Ereditata, "{form:?}");
 
-            let (rows, _) = fatto_room_rows(&scene.document, M, TOL, None);
+            let (rows, _) = fatto_room_rows(&scene.session.document, M, TOL, None);
             let [a, b] = &rows[..] else {
                 panic!("{form:?}: {rows:?}")
             };
@@ -836,7 +838,7 @@ mod tests {
             write_room(&mut scene, "B", [6.0, 1.5]);
             let west = west_wall_of_a(&scene);
             scene.erase_entities(&[west]);
-            let (rows, notices) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
+            let (rows, notices) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
             assert_eq!(
                 notices,
                 [Notice::LocaleNonChiuso { name: "A".into() }],
@@ -869,7 +871,7 @@ mod tests {
             write_room(&mut scene, "A", [2.0, 1.5]);
             write_room(&mut scene, "Cucina", [3.0, 1.0]);
             write_room(&mut scene, "B", [6.0, 1.5]);
-            let (rows, notices) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
+            let (rows, notices) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
             let [Notice::LocaleFuso { names, area_m2 }] = &notices[..] else {
                 panic!("{form:?}: {notices:?}")
             };
@@ -900,15 +902,16 @@ mod tests {
         write_room(&mut scene, "A", [2.0, 1.5]);
         write_room(&mut scene, "B", [6.0, 1.5]);
         let tramezzo = scene
+            .session
             .document
             .entities()
             .find(|entity| is_tramezzo(entity))
             .map(|entity| entity.common().handle)
             .expect("tramezzo");
-        if let Some(EntityType::LwPolyline(polyline)) = scene.document.get_entity_mut(tramezzo) {
+        if let Some(EntityType::LwPolyline(polyline)) = scene.session.document.get_entity_mut(tramezzo) {
             open_tramezzo(polyline);
         }
-        let (rows, notices) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
+        let (rows, notices) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
         let [Notice::LocaleFuso { names, area_m2 }] = &notices[..] else {
             panic!("{notices:?}")
         };
@@ -926,7 +929,7 @@ mod tests {
         for form in FORMS {
             let mut scene = scene_of(form, vec![pilastro(M)]);
             write_room(&mut scene, "A", [2.0, 1.5]);
-            let (rows, notices) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
+            let (rows, notices) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
             assert_eq!(
                 notices,
                 [Notice::Isole {
@@ -959,8 +962,8 @@ mod tests {
             demolish_tramezzo(&mut scene);
             set_height(&mut scene, b_text, 3.0);
 
-            let (fatto, _) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
-            let (rows, notices) = project_room_rows(&scene.document, M, TOL, TOL, DEFAULT, &fatto);
+            let (fatto, _) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
+            let (rows, notices) = project_room_rows(&scene.session.document, M, TOL, TOL, DEFAULT, &fatto);
             let [merged] = &rows[..] else {
                 panic!("{form:?}: {rows:?}")
             };
@@ -994,8 +997,8 @@ mod tests {
             );
 
             set_height(&mut scene, a_outline, 3.0);
-            let (fatto, _) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
-            let (rows, notices) = project_room_rows(&scene.document, M, TOL, TOL, DEFAULT, &fatto);
+            let (fatto, _) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
+            let (rows, notices) = project_room_rows(&scene.session.document, M, TOL, TOL, DEFAULT, &fatto);
             let [merged] = &rows[..] else {
                 panic!("{form:?}: {rows:?}")
             };
@@ -1029,8 +1032,8 @@ mod tests {
             write_room(&mut scene, "B", [6.0, 1.5]);
             set_height(&mut scene, a_outline, 3.0);
             let rows_now = |scene: &Scene| {
-                let (fatto, _) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
-                project_room_rows(&scene.document, M, TOL, TOL, DEFAULT, &fatto)
+                let (fatto, _) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
+                project_room_rows(&scene.session.document, M, TOL, TOL, DEFAULT, &fatto)
             };
 
             let (rows, notices) = rows_now(&scene);
@@ -1117,7 +1120,7 @@ mod tests {
         write_room_in(&mut scene, M, "A", [2.0, 1.5], GAP);
         write_room_in(&mut scene, M, "B", [6.0, 1.5], GAP);
 
-        let (rows, notices) = fatto_room_rows(&scene.document, M, GAP, DEFAULT);
+        let (rows, notices) = fatto_room_rows(&scene.session.document, M, GAP, DEFAULT);
         assert_eq!(
             notices,
             [Notice::ChiusoPerTolleranza { name: "A".into() }],
@@ -1142,12 +1145,12 @@ mod tests {
         assert!(!b.approximate);
         assert_eq!(b.note, None);
 
-        let (rows, notices) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
+        let (rows, notices) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
         assert_eq!(rows[0].area_m2, None, "alla tolleranza di base");
         assert_eq!(notices, [Notice::LocaleNonChiuso { name: "A".into() }]);
 
-        let (fatto, _) = fatto_room_rows(&scene.document, M, GAP, DEFAULT);
-        let (rows, _) = project_room_rows(&scene.document, M, TOL, GAP, DEFAULT, &fatto);
+        let (fatto, _) = fatto_room_rows(&scene.session.document, M, GAP, DEFAULT);
+        let (rows, _) = project_room_rows(&scene.session.document, M, TOL, GAP, DEFAULT, &fatto);
         let [a, b] = &rows[..] else {
             panic!("{rows:?}")
         };
@@ -1186,15 +1189,15 @@ mod tests {
         for polyline in [false, true] {
             let what = if polyline { "bulge" } else { "ARC" };
             let mut scene = scene_with(apse(polyline), 6);
-            ensure_layers(&mut scene.document);
+            ensure_layers(&mut scene.session.document);
             write_room(&mut scene, "Abside", [2.0, 1.5]);
-            let (fatto, notices) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
+            let (fatto, notices) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
             assert!(notices.is_empty(), "{what}: {notices:?}");
             let [row] = &fatto[..] else {
                 panic!("{what}: {fatto:?}")
             };
             check(row, area, perimeter, &format!("{what}: fatto"));
-            let (rows, _) = project_room_rows(&scene.document, M, TOL, TOL, DEFAULT, &fatto);
+            let (rows, _) = project_room_rows(&scene.session.document, M, TOL, TOL, DEFAULT, &fatto);
             let [row] = &rows[..] else {
                 panic!("{what}: {rows:?}")
             };
@@ -1215,10 +1218,10 @@ mod tests {
             write_room(&mut scene, "B", [6.0, 1.5]);
             demolish(&mut scene, [1.0, -0.15], [2.0, -0.15]);
             write_seed(&mut scene, "Giardino", [10.0, 1.5]);
-            let (fatto, _) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
+            let (fatto, _) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
             approx(fatto[0].area_m2, 12.0, &format!("{form:?}: A di fatto"));
 
-            let (rows, notices) = project_room_rows(&scene.document, M, TOL, TOL, DEFAULT, &fatto);
+            let (rows, notices) = project_room_rows(&scene.session.document, M, TOL, TOL, DEFAULT, &fatto);
             let [b, a, garden] = &rows[..] else {
                 panic!("{form:?}: {rows:?}")
             };
@@ -1291,8 +1294,8 @@ mod tests {
             scene.add_entity(zone_hatch(&zone, &[rect.ring()]));
             write_seed(&mut scene, "Studio", [5.0, 1.5]);
 
-            let (fatto, _) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
-            let (rows, _) = project_room_rows(&scene.document, M, TOL, TOL, DEFAULT, &fatto);
+            let (fatto, _) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
+            let (rows, _) = project_room_rows(&scene.session.document, M, TOL, TOL, DEFAULT, &fatto);
             let by_name = |name: &str| {
                 rows.iter()
                     .find(|row| row.row.name == name)
@@ -1307,7 +1310,7 @@ mod tests {
             approx(studio.row.area_m2, 5.52, &format!("{form:?}: Studio"));
             approx(studio.row.height.value_m, 3.0, &format!("{form:?}: Studio"));
 
-            let abaco = compute_abaco(&scene.document, &OPTS);
+            let abaco = compute_abaco(&scene.session.document, &OPTS);
             let [fatto_line, first, second] = &abaco.locali[..] else {
                 panic!("{form:?}: {:?}", abaco.locali)
             };
@@ -1352,14 +1355,14 @@ mod tests {
                 &mut scene,
                 vec![[4.0, 0.0], [4.1, 0.0], [4.1, 3.0], [4.0, 3.0]],
             );
-            let (rows, notices) = project_room_rows(&scene.document, M, TOL, TOL, DEFAULT, &[]);
+            let (rows, notices) = project_room_rows(&scene.session.document, M, TOL, TOL, DEFAULT, &[]);
             assert!(rows.is_empty(), "{form:?}: {rows:?}");
             assert_eq!(borders(&notices), 1, "{form:?}: {notices:?}");
 
             write_room(&mut scene, "A", [2.0, 1.5]);
             write_room(&mut scene, "B", [6.0, 1.5]);
-            let (fatto, _) = fatto_room_rows(&scene.document, M, TOL, DEFAULT);
-            let (rows, notices) = project_room_rows(&scene.document, M, TOL, TOL, DEFAULT, &fatto);
+            let (fatto, _) = fatto_room_rows(&scene.session.document, M, TOL, DEFAULT);
+            let (rows, notices) = project_room_rows(&scene.session.document, M, TOL, TOL, DEFAULT, &fatto);
             assert_eq!(borders(&notices), 1, "{form:?}: {notices:?}");
             let [a, b] = &rows[..] else {
                 panic!("{form:?}: {rows:?}")
@@ -1378,8 +1381,8 @@ mod tests {
             let mut scene = scene_of(form, Vec::new());
             write_room(&mut scene, "A", [2.0, 1.5]);
             write_room(&mut scene, "B", [6.0, 1.5]);
-            let (fatto, _) = fatto_room_rows(&scene.document, M, TOL, None);
-            let (rows, notices) = project_room_rows(&scene.document, M, TOL, TOL, None, &fatto);
+            let (fatto, _) = fatto_room_rows(&scene.session.document, M, TOL, None);
+            let (rows, notices) = project_room_rows(&scene.session.document, M, TOL, TOL, None, &fatto);
             assert!(notices.is_empty(), "{form:?}: {notices:?}");
             assert_eq!(rows.len(), 2, "{form:?}");
             for row in &rows {
@@ -1455,11 +1458,11 @@ mod tests {
     fn no_rooms_no_rows() {
         let scene = scene_of(Form::Continua, Vec::new());
         assert_eq!(
-            fatto_room_rows(&scene.document, M, TOL, DEFAULT),
+            fatto_room_rows(&scene.session.document, M, TOL, DEFAULT),
             (Vec::new(), Vec::new())
         );
         assert_eq!(
-            project_room_rows(&scene.document, M, TOL, TOL, DEFAULT, &[]),
+            project_room_rows(&scene.session.document, M, TOL, TOL, DEFAULT, &[]),
             (Vec::new(), Vec::new())
         );
     }

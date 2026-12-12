@@ -804,8 +804,8 @@ mod tests {
                 case_a_with_door(form, DrawingUnit::Metri),
                 DrawingUnit::Metri.insunits(),
             );
-            ensure_layer(&mut scene.document);
-            let sources = wall_set_without_rooms(&scene.document, TOL).sources;
+            ensure_layer(&mut scene.session.document);
+            let sources = wall_set_without_rooms(&scene.session.document, TOL).sources;
             let open = area_at(&sources, [2.0, 1.5]).expect("regione aperta");
             // Aperto: A e B sono una regione sola (nella forma a linee anche con la
             // massa dei muri, che il vano senza spallette lascia aperta).
@@ -819,7 +819,7 @@ mod tests {
                 };
                 let handle = scene.add_entity(aperture_polyline(&a).unwrap());
                 let mut closed = sources.clone();
-                add_fatto_thresholds(&scene.document, &mut closed, TOL);
+                add_fatto_thresholds(&scene.session.document, &mut closed, TOL);
                 let area = area_at(&closed, [2.0, 1.5]).expect("regione");
                 if closes {
                     assert!((area - 12.0).abs() < 0.01, "{form:?}: A = {area}");

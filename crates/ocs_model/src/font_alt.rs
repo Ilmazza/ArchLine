@@ -10,7 +10,9 @@
 //! (`font_substitutions`). The dialog is `ui/window/missing_fonts.rs`.
 
 use std::collections::BTreeMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::OnceLock;
+#[cfg(not(any(test, feature = "test-hooks")))]
+use std::sync::RwLock;
 
 use crate::text::{lff, sysfont};
 

@@ -46,7 +46,7 @@ mod tests {
     #[test]
     fn a_new_recent_file_gets_its_date_requested_and_a_loaded_one_is_not_read_again() {
         let mut app = OpenCADStudio::new_for_test();
-        app.recent_files = vec!["C:/x/a.dwg".into(), "C:/x/b.dwg".into()];
+        app.recent.recent_files = vec!["C:/x/a.dwg".into(), "C:/x/b.dwg".into()];
         app.start_ui.dates.insert("C:/x/a.dwg".into(), None);
         let missing = app.recent_files_without_date();
         assert_eq!(missing, vec![std::path::PathBuf::from("C:/x/b.dwg")]);

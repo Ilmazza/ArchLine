@@ -29,6 +29,8 @@ use iced::Task;
 use ocs_plugin_api::process::PluginProcess;
 
 use super::{Message, OpenCADStudio};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ui::messages::PluginMsg;
 
 /// How often a running command is looked at without a wake: its deadline
 /// is checked then.
@@ -85,9 +87,9 @@ impl OpenCADStudio {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if !frame_drawn
-                || self.plugin_frame_pass
-                || self.main_window.is_none()
-                || self.plugin_run.is_some()
+                || self.plugins.plugin_frame_pass
+                || self.windows.main_window.is_none()
+                || self.plugins.plugin_run.is_some()
                 || line.trim_start().starts_with('(')
             {
                 return None;
@@ -112,7 +114,7 @@ impl OpenCADStudio {
                 // waiting dispatch handles and reports it.
                 Ok(None) | Err(_) => return None,
             }
-            self.plugin_run = Some(PluginRun {
+            self.plugins.plugin_run = Some(PluginRun {
                 label: verb(line).to_ascii_uppercase(),
                 line: line.to_string(),
                 plugin_id: process.id().to_string(),
@@ -124,23 +126,23 @@ impl OpenCADStudio {
                 interactive: None,
                 then: None,
             });
-            Some(Task::run(wakes, |()| Message::PluginRunWake))
+            Some(Task::run(wakes, |()| Message::Plugin(PluginMsg::RunWake)))
         }
     }
 
     /// Whether a plugin command runs beside the window.
     pub(crate) fn plugin_running(&self) -> bool {
-        self.plugin_run.is_some()
+        self.plugins.plugin_run.is_some()
     }
 
     /// A user command while a plugin command runs: refused, with a word on
     /// why. Requests of the running plugin itself (served in `plugin_serving`)
     /// and navigation that runs transparently pass.
     pub(super) fn plugin_run_refuses(&mut self, line: &str) -> bool {
-        let Some(run) = self.plugin_run.as_ref() else {
+        let Some(run) = self.plugins.plugin_run.as_ref() else {
             return false;
         };
-        if self.plugin_serving {
+        if self.plugins.plugin_serving {
             return false;
         }
         let word = verb(line).to_ascii_uppercase();
@@ -163,7 +165,7 @@ impl OpenCADStudio {
     /// it is not closed meanwhile (said once on the command line).
     pub(super) fn plugin_run_holds_tab(&mut self, tab_id: u64) -> bool {
         if self
-            .plugin_run
+            .plugins.plugin_run
             .as_ref()
             .is_none_or(|run| run.tab_id != tab_id)
         {
@@ -175,14 +177,14 @@ impl OpenCADStudio {
     /// The lines of a plugin script after the command that started running:
     /// they run once it ends.
     pub(super) fn plugin_run_then(&mut self, lines: VecDeque<String>, restricted: bool) {
-        if let Some(run) = self.plugin_run.as_mut() {
+        if let Some(run) = self.plugins.plugin_run.as_mut() {
             run.then = Some((lines, restricted));
         }
     }
 
     /// Ask the running plugin command to stop (cancel button, Esc).
     pub(crate) fn cancel_plugin_run(&mut self) {
-        let Some(run) = self.plugin_run.as_mut() else {
+        let Some(run) = self.plugins.plugin_run.as_mut() else {
             return;
         };
         if run.cancel_requested {
@@ -210,7 +212,7 @@ impl OpenCADStudio {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let Some(run) = self.plugin_run.as_mut() else {
+            let Some(run) = self.plugins.plugin_run.as_mut() else {
                 return Task::none();
             };
             if let Some(status) = crate::plugin::v4_support::take_command_status(&run.plugin_id) {
@@ -233,16 +235,22 @@ impl OpenCADStudio {
             let mut interactive = None;
             // Served like the requests of a waiting dispatch: commands they
             // run go to the end where they are, and are not refused.
-            let pass = std::mem::replace(&mut self.plugin_frame_pass, true);
-            let serving = std::mem::replace(&mut self.plugin_serving, true);
-            let answer = {
+            let pass = std::mem::replace(&mut self.plugins.plugin_frame_pass, true);
+            let serving = std::mem::replace(&mut self.plugins.plugin_serving, true);
+            let (answer, tab) = {
                 let mut host = crate::plugin::host::HostSession::new(self, tab);
-                process.poll_dispatch(&mut host, &mut |id| interactive = Some(id))
+                let answer = process.poll_dispatch(&mut host, &mut |id| interactive = Some(id));
+                (answer, host.tab_index())
             };
-            self.plugin_frame_pass = pass;
-            self.plugin_serving = serving;
-            if let (Some(id), Some(run)) = (interactive, self.plugin_run.as_mut()) {
-                run.interactive = Some(id);
+            self.plugins.plugin_frame_pass = pass;
+            self.plugins.plugin_serving = serving;
+            // A request may have moved the run to another drawing
+            // (`DrawingOpen`): its next requests act there.
+            if let Some(run) = self.plugins.plugin_run.as_mut() {
+                run.tab_id = self.tabs[tab].id;
+                if let Some(id) = interactive {
+                    run.interactive = Some(id);
+                }
             }
             match answer {
                 Ok(None) => Task::none(),
@@ -260,7 +268,7 @@ impl OpenCADStudio {
     /// waiting dispatch does after it returns, then what waited for it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn finish_plugin_run(&mut self, tab: usize, handled: Option<bool>) -> Task<Message> {
-        let Some(run) = self.plugin_run.take() else {
+        let Some(run) = self.plugins.plugin_run.take() else {
             return Task::none();
         };
         if let (Some(command_id), Some(process)) = (run.interactive, run.process.as_ref()) {
@@ -284,9 +292,9 @@ impl OpenCADStudio {
             // Not the plugin's after all: the built-in way, as a waiting
             // dispatch that went unhandled falls through to it.
             Some(false) => {
-                let suppress = std::mem::replace(&mut self.suppress_plugin_dispatch, true);
+                let suppress = std::mem::replace(&mut self.plugin_ui.suppress_plugin_dispatch, true);
                 let task = self.run_command_line(&run.line);
-                self.suppress_plugin_dispatch = suppress;
+                self.plugin_ui.suppress_plugin_dispatch = suppress;
                 task
             }
             None => Task::none(),
@@ -320,13 +328,14 @@ impl PluginRun {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::messages::TabMsg;
     use super::*;
 
     fn app_running(line: &str) -> OpenCADStudio {
         let mut app = OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
         let tab_id = app.tabs[app.active_tab].id;
-        app.plugin_run = Some(PluginRun::for_test(line, tab_id));
+        app.plugins.plugin_run = Some(PluginRun::for_test(line, tab_id));
         app
     }
 
@@ -343,11 +352,11 @@ mod tests {
     #[test]
     fn new_commands_are_refused_while_a_plugin_command_runs() {
         let mut app = app_running("EX_RUN ALL");
-        let entities = app.tabs[app.active_tab].scene.document.entities().count();
+        let entities = app.tabs[app.active_tab].scene.session.document.entities().count();
         let _ = app.run_command_line("CIRCLE 0,0 5");
         assert!(last_error(&app).contains("EX_RUN"), "{}", last_error(&app));
         assert_eq!(
-            app.tabs[app.active_tab].scene.document.entities().count(),
+            app.tabs[app.active_tab].scene.session.document.entities().count(),
             entities,
             "the refused command drew nothing"
         );
@@ -355,7 +364,7 @@ mod tests {
         assert!(app.tabs[app.active_tab].active_cmd.is_none());
         // Navigation passes, and so do the running plugin's own requests.
         assert!(!app.plugin_run_refuses("'ZOOM E"));
-        app.plugin_serving = true;
+        app.plugins.plugin_serving = true;
         assert!(!app.plugin_run_refuses("LINE"));
     }
 
@@ -364,7 +373,7 @@ mod tests {
         let mut app = app_running("EX_RUN");
         let tabs = app.tabs.len();
         let id = app.tabs[app.active_tab].id;
-        let _ = app.update(Message::TabClose(id));
+        let _ = app.update(Message::Tab(TabMsg::Close(id)));
         assert_eq!(app.tabs.len(), tabs);
         assert!(app.tabs.iter().any(|t| t.id == id));
         assert!(last_error(&app).contains("EX_RUN"));
@@ -376,7 +385,7 @@ mod tests {
         assert!(app.script_busy(), "a script waits for the command");
         let _ = app.on_command_escape();
         let run = app
-            .plugin_run
+            .plugins.plugin_run
             .as_ref()
             .expect("still running until it answers");
         assert!(run.cancel_requested);
@@ -389,13 +398,13 @@ mod tests {
     fn the_lines_after_the_command_run_once_it_ends() {
         let mut app = app_running("EX_RUN");
         app.plugin_run_then(VecDeque::from(["CIRCLE 0,0 5".to_string()]), false);
-        let before = app.tabs[app.active_tab].scene.document.entities().count();
+        let before = app.tabs[app.active_tab].scene.session.document.entities().count();
         let tab = app.active_tab;
         let _ = app.finish_plugin_run(tab, Some(true));
         assert!(!app.plugin_running());
         assert!(!app.script_busy());
         assert_eq!(
-            app.tabs[app.active_tab].scene.document.entities().count(),
+            app.tabs[app.active_tab].scene.session.document.entities().count(),
             before + 1,
             "the waiting line ran"
         );
@@ -420,7 +429,7 @@ mod tests {
             app.begin_plugin_run(tab, "EX_RUN", true).is_none(),
             "no window"
         );
-        app.main_window = Some(iced::window::Id::unique());
+        app.windows.main_window = Some(iced::window::Id::unique());
         assert!(
             app.begin_plugin_run(tab, "EX_RUN", true).is_none(),
             "no plugin advertises it"

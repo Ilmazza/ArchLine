@@ -3,8 +3,8 @@ use super::super::util::*;
 
 impl OpenCADStudio {
     pub(in crate::app) fn on_command_submit(&mut self) -> Task<Message> {
-        if self.table_cell_editor.is_some() {
-            if self.field_dialog.is_some() && self.tabs[self.active_tab].active_cmd.is_some() {
+        if self.table_edit_ui.table_cell_editor.is_some() {
+            if self.field_dialogs.field_dialog.is_some() && self.tabs[self.active_tab].active_cmd.is_some() {
                 return self.feed_command(crate::command::StepInput::Enter);
             }
             return self.table_editor_step(1, 0, false);
@@ -39,7 +39,7 @@ impl OpenCADStudio {
         // grip edit is alive. Do not let a stale Radius / Lengthen /
         // Arc Length prompt consume Enter or coordinates from a later
         // drawing command.
-        let stale_interactive_grip_prompt = self.grip_pending.as_ref().is_some_and(|pending| {
+        let stale_interactive_grip_prompt = self.grip_edit.grip_pending.as_ref().is_some_and(|pending| {
             let expected_mode = match pending.action {
                 crate::scene::model::object::GripMenuAction::Lengthen => {
                     Some(GripEditMode::Lengthen)
@@ -71,9 +71,9 @@ impl OpenCADStudio {
             })
         });
         if stale_interactive_grip_prompt {
-            self.grip_pending = None;
+            self.grip_edit.grip_pending = None;
         }
-        if let Some(pending) = self.grip_pending.take() {
+        if let Some(pending) = self.grip_edit.grip_pending.take() {
             let i = self.active_tab;
             if self.reject_locked_edit(i, pending.handle) {
                 self.cancel_active_grip_edit();
@@ -93,7 +93,7 @@ impl OpenCADStudio {
                 self.command_line.push_error(
                     crate::tf!("{}: expected a number, got \"{raw}\"", pending.label).as_ref(),
                 );
-                self.grip_pending = Some(pending);
+                self.grip_edit.grip_pending = Some(pending);
                 return self.focus_cmd_input();
             };
             let interactive_value_grip = self.tabs[i].active_grip.as_ref().is_some_and(|grip| {
@@ -126,7 +126,7 @@ impl OpenCADStudio {
             }
             use crate::entities::traits::EntityTypeOps;
             self.push_undo_snapshot(i, pending.label);
-            if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(pending.handle) {
+            if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(pending.handle) {
                 entity.apply_grip_menu_value(pending.grip_id, pending.action, v);
             }
             // A typed grip-menu value reshapes dimensions too — drop a
@@ -169,7 +169,7 @@ impl OpenCADStudio {
                     return self.focus_cmd_input();
                 }
             }
-            let point_override = self.grip_point_override.take();
+            let point_override = self.grip_edit.grip_point_override.take();
 
             if let Some(grip) = self.tabs[i]
                 .active_grip
@@ -249,7 +249,7 @@ impl OpenCADStudio {
                             // A typed `<angle` runs from the grip. If the
                             // cursor is following OTRACK or Extension,
                             // preserve the existing reference-ray behaviour.
-                            if let Some(dir) = self.angle_override {
+                            if let Some(dir) = self.keys.angle_override {
                                 grip.origin_world + dir * dist
                             } else if let Some((base, dir)) = self.active_distance_ray(i) {
                                 base + dir * dist
@@ -275,7 +275,7 @@ impl OpenCADStudio {
                         // invalidated by the normal grip-finalization path.
                         //
                         // Seed the same bookkeeping here before modifying the entities.
-                        if self.grip_preview_handles.is_empty() {
+                        if self.grip_edit.grip_preview_handles.is_empty() {
                             let mut seen_handles = rustc_hash::FxHashSet::default();
 
                             let edited_handles: Vec<_> = grip
@@ -285,17 +285,17 @@ impl OpenCADStudio {
                                 .filter(|handle| seen_handles.insert(*handle))
                                 .collect();
 
-                            if self.grip_dirty_before.is_none() {
-                                self.grip_dirty_before = Some(self.tabs[i].dirty);
+                            if self.grip_edit.grip_dirty_before.is_none() {
+                                self.grip_edit.grip_dirty_before = Some(self.tabs[i].dirty);
                             }
 
-                            if self.grip_originals.is_empty() {
-                                self.grip_originals = edited_handles
+                            if self.grip_edit.grip_originals.is_empty() {
+                                self.grip_edit.grip_originals = edited_handles
                                     .iter()
                                     .filter_map(|&handle| {
                                         self.tabs[i]
                                             .scene
-                                            .document
+                                            .session.document
                                             .get_entity(handle)
                                             .cloned()
                                             .map(|entity| (handle, entity))
@@ -305,8 +305,11 @@ impl OpenCADStudio {
 
                             self.capture_grip_history_originals(i, &edited_handles);
 
-                            self.grip_preview_handles = edited_handles;
+                            self.grip_edit.grip_preview_handles = edited_handles;
                         }
+                        // A deferred group drag first catches the document up
+                        // with the grip, so the typed delta lands on it.
+                        self.flush_rigid_grip_drag();
                         let delta = target - grip.last_world;
 
                         let actions: Vec<_> = if let Some((opposite, width_axis, height_axis)) =
@@ -380,9 +383,9 @@ impl OpenCADStudio {
                             field.buffer = None;
                         }
                         self.tabs[i].dyn_active = 0;
-                        self.dyn_user_reshaped = false;
-                        self.dyn_coord_absolute = self.dyn_pointer_absolute;
-                        self.dyn_coord_wcs = false;
+                        self.dyn_ui.dyn_user_reshaped = false;
+                        self.dyn_ui.dyn_coord_absolute = self.prefs.dyn_pointer_absolute;
+                        self.dyn_ui.dyn_coord_wcs = false;
 
                         self.tabs[i].dirty = true;
 
@@ -406,8 +409,8 @@ impl OpenCADStudio {
         }
         // Interactive VPORTS: the entry after a bare `VPORTS` is the
         // tiled configuration. Empty input defaults to SINGLE.
-        if self.awaiting_vports {
-            self.awaiting_vports = false;
+        if self.pending.awaiting_vports {
+            self.pending.awaiting_vports = false;
             let cfg = self.command_line.input.trim().to_string();
             self.command_line.input.clear();
             let cfg = if cfg.is_empty() {
@@ -420,7 +423,7 @@ impl OpenCADStudio {
         // Interactive system-variable value: after a bare `MIRRTEXT`
         // (etc.) the next entry is the new value; empty Enter keeps the
         // current setting.
-        if let Some(name) = self.pending_setvar.take() {
+        if let Some(name) = self.pending.pending_setvar.take() {
             let val = self.command_line.input.trim().to_string();
             self.command_line.input.clear();
             if val.is_empty() {
@@ -556,7 +559,7 @@ impl OpenCADStudio {
             // consume the token before any other interpretation (#426).
             // A typed window waiting for its opposite corner reads this
             // entry first, Enter included.
-            if self.typed_window_corner.is_some() {
+            if self.point_input.typed_window_corner.is_some() {
                 if let Some(task) = self.typed_object_pick(&text) {
                     return task;
                 }
@@ -566,7 +569,7 @@ impl OpenCADStudio {
             }
             // Under a typed `<angle` a bare number is the distance along it,
             // before the step reads it as a value of its own.
-            if self.angle_override.is_some() {
+            if self.keys.angle_override.is_some() {
                 if let Some(task) = self.try_direct_distance_entry(&text) {
                     return task;
                 }
@@ -642,10 +645,10 @@ impl OpenCADStudio {
                 if !self.record_accepted_snap(i, snapped, None, wcs_pt) {
                     return Task::none();
                 }
-                self.last_point = Some(wcs_pt);
-                self.dyn_user_reshaped = false;
-                self.dyn_coord_absolute = self.dyn_pointer_absolute;
-                self.dyn_coord_wcs = false;
+                self.point_input.last_point = Some(wcs_pt);
+                self.dyn_ui.dyn_user_reshaped = false;
+                self.dyn_ui.dyn_coord_absolute = self.prefs.dyn_pointer_absolute;
+                self.dyn_ui.dyn_coord_wcs = false;
                 self.sync_dyn_fields();
                 self.reset_tracking_after_point();
                 self.snapper.clear_override();

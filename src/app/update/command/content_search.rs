@@ -21,7 +21,7 @@ impl OpenCADStudio {
             Vec::new()
         } else {
             let scene = &self.tabs[i].scene;
-            let document = &scene.document;
+            let document = &scene.session.document;
             let layers = document
                 .layers
                 .iter()
@@ -111,7 +111,7 @@ impl OpenCADStudio {
             ContentKind::TextStyle => {
                 let i = self.active_tab;
                 self.push_undo_snapshot(i, "TEXTSTYLE");
-                let _ = self.on_ribbon_style_changed(StyleKey::TextStyle, name.clone());
+                let _ = self.apply_ribbon_style_changed(StyleKey::TextStyle, name.clone());
                 self.tabs[i].dirty = true;
                 let line = crate::tr!("text-style", "now-current", name = name);
                 self.command_line.push_output(&crate::i18n::plain(line));
@@ -140,7 +140,7 @@ impl OpenCADStudio {
         {
             Some(style) => style.mode,
             None => {
-                let document = &self.tabs[self.active_tab].scene.document;
+                let document = &self.tabs[self.active_tab].scene.session.document;
                 crate::io::visual_styles::offered(document)
                     .into_iter()
                     .find(|(offered, _)| offered == name)

@@ -500,26 +500,26 @@ mod tests {
     #[test]
     fn refresh_rooms_edits_only_what_changes() {
         let mut scene = scene_of(case_a(Form::Continua, M));
-        assert!(!has_fatto_rooms(&scene.document));
+        assert!(!has_fatto_rooms(&scene.session.document));
         assert_eq!(
-            refresh_rooms(&scene.document, M, TOL),
+            refresh_rooms(&scene.session.document, M, TOL),
             RoomsRefresh::default()
         );
         let (outline, text) = write_room(&mut scene, "A", [2.0, 1.5]);
-        assert!(has_fatto_rooms(&scene.document));
+        assert!(has_fatto_rooms(&scene.session.document));
         assert_eq!(
-            refresh_rooms(&scene.document, M, TOL),
+            refresh_rooms(&scene.session.document, M, TOL),
             RoomsRefresh::default(),
             "niente da cambiare"
         );
 
         // Il tramezzo da x = 4,00 a x = 3,90.
-        let east = line_handle(&scene.document, [4.0, 0.0], [4.0, 3.0]);
-        if let Some(EntityType::Line(line)) = scene.document.get_entity_mut(east) {
+        let east = line_handle(&scene.session.document, [4.0, 0.0], [4.0, 3.0]);
+        if let Some(EntityType::Line(line)) = scene.session.document.get_entity_mut(east) {
             line.start.x = 3.9;
             line.end.x = 3.9;
         }
-        let refresh = refresh_rooms(&scene.document, M, TOL);
+        let refresh = refresh_rooms(&scene.session.document, M, TOL);
         assert!(refresh.notices.is_empty(), "{:?}", refresh.notices);
         let [change] = &refresh.changed[..] else {
             panic!("{:?}", refresh.changed)
@@ -548,17 +548,17 @@ mod tests {
         );
         // Applicate, non resta niente.
         for (handle, edit) in edits {
-            edit.apply_to(scene.document.get_entity_mut(*handle).unwrap());
+            edit.apply_to(scene.session.document.get_entity_mut(*handle).unwrap());
         }
         assert_eq!(
-            refresh_rooms(&scene.document, M, TOL),
+            refresh_rooms(&scene.session.document, M, TOL),
             RoomsRefresh::default()
         );
 
         // Senza la faccia sud di A il locale non è più chiuso: niente cambia.
-        let south = line_handle(&scene.document, [0.0, 0.0], [4.0, 0.0]);
+        let south = line_handle(&scene.session.document, [0.0, 0.0], [4.0, 0.0]);
         scene.erase_entities(&[south]);
-        let refresh = refresh_rooms(&scene.document, M, TOL);
+        let refresh = refresh_rooms(&scene.session.document, M, TOL);
         assert!(refresh.changed.is_empty(), "{:?}", refresh.changed);
         assert_eq!(
             refresh.notices,
@@ -578,17 +578,17 @@ mod tests {
         let b_text = scene.add_entity(b[1].clone());
         let a_text = scene.add_entity(a[1].clone());
         assert_eq!(
-            refresh_rooms(&scene.document, M, TOL),
+            refresh_rooms(&scene.session.document, M, TOL),
             RoomsRefresh::default(),
             "accoppiati per seme"
         );
 
         // Senza il contorno di A e il testo di B, con il testo di A vecchio.
         scene.erase_entities(&[a_outline, b_text]);
-        if let Some(EntityType::MText(text)) = scene.document.get_entity_mut(a_text) {
+        if let Some(EntityType::MText(text)) = scene.session.document.get_entity_mut(a_text) {
             text.value = "A\\PS = 99,00 m²".into();
         }
-        let refresh = refresh_rooms(&scene.document, M, TOL);
+        let refresh = refresh_rooms(&scene.session.document, M, TOL);
         assert_eq!(
             refresh.notices,
             [
@@ -620,7 +620,7 @@ mod tests {
     fn refresh_rooms_compares_outlines_at_the_base_tolerance() {
         const GAP: f64 = 0.005;
         let mut scene = scene_of(case_a(Form::ChiusaPerMuro, M));
-        let mut c = RoomCommand::new(room_snapshot(&scene.document, M, GAP).0);
+        let mut c = RoomCommand::new(room_snapshot(&scene.session.document, M, GAP).0);
         need(c.on_point(pt(2.0, 1.5)));
         need_text(c.on_text_input("A"));
         let handles: Vec<Handle> = committed(c.on_enter())
@@ -628,22 +628,23 @@ mod tests {
             .map(|entity| scene.add_entity(entity))
             .collect();
         assert_eq!(
-            refresh_rooms(&scene.document, M, GAP),
+            refresh_rooms(&scene.session.document, M, GAP),
             RoomsRefresh::default()
         );
         // Tutto il tramezzo 4 mm più a est.
         let tramezzo = scene
+            .session
             .document
             .entities()
             .find(|entity| is_tramezzo(entity))
             .map(|entity| entity.common().handle)
             .expect("tramezzo");
-        if let Some(EntityType::LwPolyline(polyline)) = scene.document.get_entity_mut(tramezzo) {
+        if let Some(EntityType::LwPolyline(polyline)) = scene.session.document.get_entity_mut(tramezzo) {
             for vertex in &mut polyline.vertices {
                 vertex.location.x += 0.004;
             }
         }
-        let refresh = refresh_rooms(&scene.document, M, GAP);
+        let refresh = refresh_rooms(&scene.session.document, M, GAP);
         let [change] = &refresh.changed[..] else {
             panic!("{:?}", refresh.changed)
         };
@@ -666,19 +667,20 @@ mod tests {
         write_room(&mut scene, "A", [2.0, 1.5]);
         write_room(&mut scene, "B", [6.0, 1.5]);
         assert_eq!(
-            refresh_rooms(&scene.document, M, TOL),
+            refresh_rooms(&scene.session.document, M, TOL),
             RoomsRefresh::default()
         );
         let tramezzo = scene
+            .session
             .document
             .entities()
             .find(|entity| is_tramezzo(entity))
             .map(|entity| entity.common().handle)
             .expect("tramezzo");
-        if let Some(EntityType::LwPolyline(polyline)) = scene.document.get_entity_mut(tramezzo) {
+        if let Some(EntityType::LwPolyline(polyline)) = scene.session.document.get_entity_mut(tramezzo) {
             open_tramezzo(polyline);
         }
-        let refresh = refresh_rooms(&scene.document, M, TOL);
+        let refresh = refresh_rooms(&scene.session.document, M, TOL);
         let [Notice::LocaleFuso { names, area_m2 }, Notice::LocaliFusiLasciati { names: left }] =
             &refresh.notices[..]
         else {
@@ -692,7 +694,7 @@ mod tests {
         // Un secondo A scritto dopo il vuoto, sullo stesso seme: un gruppo
         // solo di tre, un avviso solo, niente cambia.
         write_room(&mut scene, "A", [2.0, 1.5]);
-        let refresh = refresh_rooms(&scene.document, M, TOL);
+        let refresh = refresh_rooms(&scene.session.document, M, TOL);
         let fused: Vec<&Notice> = refresh
             .notices
             .iter()
@@ -786,7 +788,7 @@ mod tests {
                 entities.push(pilastro(M));
                 let mut scene = scene_of(entities);
                 let (_, text) = write_room(&mut scene, "A", [2.0, 1.5]);
-                let Some(EntityType::MText(label)) = scene.document.get_entity(text) else {
+                let Some(EntityType::MText(label)) = scene.session.document.get_entity(text) else {
                     panic!("testo")
                 };
                 assert_eq!(label.value, "A\\PS = 11,91 m²", "{form:?}");
@@ -795,19 +797,20 @@ mod tests {
 
             // Il tramezzo da x = 4,00 a 3,90: 11,91 → 11,61.
             let (mut scene, _) = with_pillar();
-            move_east_face_of_a(&mut scene.document, 3.9);
-            let (line, _) = only_change(&scene.document);
+            move_east_face_of_a(&mut scene.session.document, 3.9);
+            let (line, _) = only_change(&scene.session.document);
             assert_eq!(line, "Locale A: 11,91 → 11,61 m².", "{form:?}");
 
             // Il layer del pilastro spento: l'isola sparisce, 11,91 → 12,00.
             let (mut scene, _) = with_pillar();
             scene
+                .session
                 .document
                 .layers
                 .get_mut(LAYER_PILASTRI)
                 .expect("layer del pilastro")
                 .turn_off();
-            let (line, edits) = only_change(&scene.document);
+            let (line, edits) = only_change(&scene.session.document);
             assert_eq!(line, "Locale A: 11,91 → 12,00 m².", "{form:?}");
             assert!(
                 matches!(&edits[..], [(_, RoomEdit::Testo { .. })]),
@@ -816,17 +819,17 @@ mod tests {
 
             // Un'etichetta che non dice l'area: solo quella nuova.
             let (mut scene, text) = with_pillar();
-            if let Some(EntityType::MText(label)) = scene.document.get_entity_mut(text) {
+            if let Some(EntityType::MText(label)) = scene.session.document.get_entity_mut(text) {
                 label.value = "A".into();
             }
-            move_east_face_of_a(&mut scene.document, 3.9);
-            let (line, _) = only_change(&scene.document);
+            move_east_face_of_a(&mut scene.session.document, 3.9);
+            let (line, _) = only_change(&scene.session.document);
             assert_eq!(line, "Locale A: aggiornato a 11,61 m².", "{form:?}");
 
             // 1 mm: il contorno cambia, l'etichetta no (11,907 → «11,91»).
             let (mut scene, _) = with_pillar();
-            move_east_face_of_a(&mut scene.document, 3.999);
-            let (line, edits) = only_change(&scene.document);
+            move_east_face_of_a(&mut scene.session.document, 3.999);
+            let (line, edits) = only_change(&scene.session.document);
             assert_eq!(
                 line, "Locale A: contorno aggiornato (11,91 m²).",
                 "{form:?}"
@@ -849,16 +852,16 @@ mod tests {
             let mut scene = scene_of(case_a(form, M));
             let (outline, text) = write_room(&mut scene, "A", [2.0, 1.5]);
             for handle in [outline, text] {
-                move_to_layer(&mut scene.document, handle, "LOCALI");
+                move_to_layer(&mut scene.session.document, handle, "LOCALI");
             }
             assert_eq!(
-                refresh_rooms(&scene.document, M, TOL),
+                refresh_rooms(&scene.session.document, M, TOL),
                 RoomsRefresh::default(),
                 "{form:?}: niente da cambiare"
             );
 
-            shift_tramezzo(&mut scene.document, M, 0.2);
-            let refresh = refresh_rooms(&scene.document, M, TOL);
+            shift_tramezzo(&mut scene.session.document, M, 0.2);
+            let refresh = refresh_rooms(&scene.session.document, M, TOL);
             assert!(
                 refresh.notices.is_empty(),
                 "{form:?}: {:?}",
@@ -885,10 +888,10 @@ mod tests {
             // Applicate, non resta niente (il contorno, sempre su LOCALI, ora
             // coincide con le facce).
             for (handle, edit) in &change.edits {
-                edit.apply_to(scene.document.get_entity_mut(*handle).unwrap());
+                edit.apply_to(scene.session.document.get_entity_mut(*handle).unwrap());
             }
             assert_eq!(
-                refresh_rooms(&scene.document, M, TOL),
+                refresh_rooms(&scene.session.document, M, TOL),
                 RoomsRefresh::default(),
                 "{form:?}: dopo"
             );

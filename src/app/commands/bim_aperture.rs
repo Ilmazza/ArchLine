@@ -39,7 +39,7 @@ impl OpenCADStudio {
         // Un rilancio lasciato a metà (AL_UNITA annullato) non vale più.
         self.bim_pending = None;
         self.bim_ensure_aperture_layer(i);
-        let (snap, off_plane) = aperture_snapshot(&self.tabs[i].scene.document, unit);
+        let (snap, off_plane) = aperture_snapshot(&self.tabs[i].scene.session.document, unit);
         if off_plane > 0 {
             self.command_line
                 .push_info(&Notice::FuoriPiano { count: off_plane }.text());
@@ -53,9 +53,9 @@ impl OpenCADStudio {
     /// Il layer `AL-APERTURE` e l'APPID `ARCHLINE_APERTURA`, se mancano, in un
     /// passo di annullamento a sé (come `bim_ensure_layers`, R98).
     fn bim_ensure_aperture_layer(&mut self, i: usize) {
-        if aperture::missing_layer(&self.tabs[i].scene.document) {
+        if aperture::missing_layer(&self.tabs[i].scene.session.document) {
             self.push_undo_snapshot(i, "AL_LAYER");
-            aperture::ensure_layer(&mut self.tabs[i].scene.document);
+            aperture::ensure_layer(&mut self.tabs[i].scene.session.document);
             self.tabs[i].dirty = true;
             self.finish_pending_history(i);
             self.refresh_layer_panel();
@@ -131,7 +131,7 @@ impl OpenCADStudio {
                 let Some(new) = changes.get(&handle) else {
                     return;
                 };
-                let doc = &mut app.tabs[i].scene.document;
+                let doc = &mut app.tabs[i].scene.session.document;
                 if let Some(entity) = doc.get_entity_mut(handle) {
                     aperture::restyle(entity, new);
                 }
@@ -300,7 +300,7 @@ struct DatiPlan {
 }
 
 fn dati_plan(scene: &crate::scene::Scene, change: ApertureChange) -> DatiPlan {
-    let doc = &scene.document;
+    let doc = &scene.session.document;
     let mut plan = DatiPlan::default();
     for (handle, _) in scene.selected_entities() {
         let Some(found) = doc.get_entity(handle).and_then(|e| read_aperture(handle, e)) else {

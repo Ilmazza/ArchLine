@@ -280,6 +280,86 @@ pub fn cell_text_height(
         .or_else(|| set(content.text_height))
 }
 
+/// An inline height that sets the whole text: `\H<n>;...` or
+/// `{\H<n>;...}` at the start, with no other height change after it.
+/// The flag is true for a factor (`\H<n>x;`), false for an absolute height.
+fn whole_text_inline_height_code(text: &str) -> Option<(f64, bool)> {
+    let body = text.strip_prefix('{').unwrap_or(text);
+    let rest = body.strip_prefix("\\H")?;
+    let end = rest.find(';')?;
+    let value = &rest[..end];
+    if rest[end + 1..].contains("\\H") {
+        return None;
+    }
+    let (number, factor) = match value.strip_suffix(['x', 'X']) {
+        Some(number) => (number, true),
+        None => (value, false),
+    };
+    let number = number.trim().parse::<f64>().ok().filter(|h| *h > 1e-6)?;
+    Some((number, factor))
+}
+
+/// An absolute inline height that sets the whole text. A factor
+/// (`\H<n>x;`) is not absolute and gives None.
+#[cfg(test)]
+fn whole_text_inline_height(text: &str) -> Option<f64> {
+    whole_text_inline_height_code(text).and_then(|(height, factor)| (!factor).then_some(height))
+}
+
+/// The text without a whole-text inline height (see above), so a typed
+/// height is not overruled by it.
+fn strip_whole_text_inline_height(text: &str) -> Option<String> {
+    whole_text_inline_height_code(text)?;
+    let braced = text.starts_with('{');
+    let body = if braced { &text[1..] } else { text };
+    let after = &body[body.find(';')? + 1..];
+    if braced {
+        // `{\H2;abc}` -> `abc`; keep the text when the brace closes earlier.
+        if let Some(inner) = after
+            .strip_suffix('}')
+            .filter(|inner| !inner.contains(['{', '}']))
+        {
+            return Some(inner.to_string());
+        }
+        return Some(format!("{{{after}"));
+    }
+    Some(after.to_string())
+}
+
+/// The height a cell's first content is drawn at, as the panel shows it: a
+/// whole-text inline height (an absolute one, or a factor of the height the
+/// style chain gives), else the content's format and the style chain.
+/// `row_height` is the row's cell style height, used when nothing on the
+/// cell sets one.
+pub fn shown_cell_text_height(
+    table: &Table,
+    row: &document::entities::table::TableRow,
+    column: usize,
+    cell: &document::entities::table::TableCell,
+    row_height: Option<f64>,
+) -> Option<f64> {
+    let content = cell.contents.first()?;
+    let base = || cell_text_height(table, row, column, cell, content, row_height);
+    match whole_text_inline_height_code(cell.text_value()) {
+        Some((height, false)) => Some(height),
+        Some((factor, true)) => base().map(|base| base * factor),
+        None => base(),
+    }
+}
+
+/// The text height the Properties panel shows for a cell once the drawing
+/// is known: `document_row_height` is the height of the table style's row
+/// style for the cell's role (title, header or data).
+pub fn panel_cell_text_height(
+    table: &Table,
+    row: &document::entities::table::TableRow,
+    column: usize,
+    cell: &document::entities::table::TableCell,
+    document_row_height: Option<f64>,
+) -> f64 {
+    shown_cell_text_height(table, row, column, cell, document_row_height).unwrap_or(0.18)
+}
+
 /// A cell's text style: the content's own, else the cell, row, column or
 /// table style that sets it (by handle, or by name for a cell override).
 pub fn cell_text_style(
@@ -485,7 +565,7 @@ pub fn data_text_height(table: &Table, document: &document::Document) -> f64 {
     table
         .table_style_handle
         .and_then(|handle| match document.objects.get(&handle) {
-            Some(document::objects::ObjectType::TableStyle(style)) => Some(style),
+            Some(document::objects::ObjectType::TableStyle(style)) => Some(&**style),
             _ => None,
         })
         .map_or(0.18, |style| style.data_row_style.text_height)
@@ -804,191 +884,75 @@ pub fn formula_range_values(table: &Table, first: &str, last: &str) -> Option<Ve
     Some(values)
 }
 
-/// Recursive-descent parser for the arithmetic half of a table formula:
+/// Evaluates the arithmetic half of a table formula using `ocs_expr`:
 /// numbers, cell references, `+ - * / ^`, parentheses and the aggregate
 /// functions. A returned `None` means the body is not a well-formed
 /// expression, so the cell keeps its literal text.
-pub struct FormulaParser<'a> {
-    table: &'a Table,
-    body: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> FormulaParser<'a> {
-    fn parse(table: &'a Table, body: &str) -> Option<f64> {
-        let mut parser = FormulaParser {
-            table,
-            body: body.as_bytes(),
-            pos: 0,
-        };
-        let value = parser.expression()?;
-        parser.skip_space();
-        (parser.pos == parser.body.len()).then_some(value)
+fn evaluate_table_formula_body(table: &Table, body: &str) -> Option<f64> {
+    struct TableFormulaEnv<'a> {
+        table: &'a Table,
     }
 
-    fn skip_space(&mut self) {
-        while self
-            .body
-            .get(self.pos)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            self.pos += 1;
+    impl ocs_expr::ScalarEnv for TableFormulaEnv<'_> {
+        type Error = ();
+
+        fn resolve_ident(&mut self, name: &str, _span: std::ops::Range<usize>) -> Result<f64, ()> {
+            formula_cell_number(self.table, name).ok_or(())
         }
-    }
 
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_space();
-        self.body.get(self.pos).copied()
-    }
-
-    fn eat(&mut self, byte: u8) -> bool {
-        if self.peek() == Some(byte) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expression(&mut self) -> Option<f64> {
-        let mut value = self.term()?;
-        loop {
-            match self.peek() {
-                Some(b'+') => {
-                    self.pos += 1;
-                    value += self.term()?;
+        fn eval_call(
+            &mut self,
+            name: &str,
+            args: &[ocs_expr::Expr],
+            _span: std::ops::Range<usize>,
+        ) -> Result<f64, ()> {
+            let (first, last) = match args {
+                [ocs_expr::Expr {
+                    kind: ocs_expr::ExprKind::Range(first, last),
+                    ..
+                }] => (first.as_str(), last.as_str()),
+                [ocs_expr::Expr {
+                    kind: ocs_expr::ExprKind::Ident(cell),
+                    ..
+                }] => (cell.as_str(), cell.as_str()),
+                _ => return Err(()),
+            };
+            let values = formula_range_values(self.table, first, last).ok_or(())?;
+            match name.to_ascii_uppercase().as_str() {
+                "SUM" => Ok(values.iter().sum()),
+                "AVERAGE" | "AVG" if !values.is_empty() => {
+                    Ok(values.iter().sum::<f64>() / values.len() as f64)
                 }
-                Some(b'-') => {
-                    self.pos += 1;
-                    value -= self.term()?;
+                "COUNT" => Ok(values.len() as f64),
+                "MIN" if !values.is_empty() => {
+                    Ok(values.iter().copied().fold(f64::INFINITY, f64::min))
                 }
-                _ => return Some(value),
-            }
-        }
-    }
-
-    fn term(&mut self) -> Option<f64> {
-        let mut value = self.power()?;
-        loop {
-            match self.peek() {
-                Some(b'*') => {
-                    self.pos += 1;
-                    value *= self.power()?;
+                "MAX" if !values.is_empty() => {
+                    Ok(values.iter().copied().fold(f64::NEG_INFINITY, f64::max))
                 }
-                Some(b'/') => {
-                    self.pos += 1;
-                    value /= self.power()?;
-                }
-                _ => return Some(value),
+                _ => Err(()),
             }
         }
+
+        fn unsupported(&mut self, _expr: &ocs_expr::Expr) {}
     }
 
-    fn power(&mut self) -> Option<f64> {
-        let value = self.unary()?;
-        if self.eat(b'^') {
-            Some(value.powf(self.power()?))
-        } else {
-            Some(value)
-        }
-    }
-
-    fn unary(&mut self) -> Option<f64> {
-        match self.peek() {
-            Some(b'+') => {
-                self.pos += 1;
-                self.unary()
-            }
-            Some(b'-') => {
-                self.pos += 1;
-                self.unary().map(|value| -value)
-            }
-            _ => self.primary(),
-        }
-    }
-
-    fn primary(&mut self) -> Option<f64> {
-        match self.peek()? {
-            b'(' => {
-                self.pos += 1;
-                let value = self.expression()?;
-                self.eat(b')').then_some(value)
-            }
-            b'0'..=b'9' | b'.' => self.number(),
-            byte if byte.is_ascii_alphabetic() => self.name(),
-            _ => None,
-        }
-    }
-
-    fn number(&mut self) -> Option<f64> {
-        let start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9' | b'.')) {
-            self.pos += 1;
-        }
-        std::str::from_utf8(&self.body[start..self.pos])
-            .ok()?
-            .parse::<f64>()
-            .ok()
-    }
-
-    fn name(&mut self) -> Option<f64> {
-        let start = self.pos;
-        while matches!(
-            self.peek(),
-            Some(byte) if byte.is_ascii_alphanumeric() || byte == b'_'
-        ) {
-            self.pos += 1;
-        }
-        let token = std::str::from_utf8(&self.body[start..self.pos]).ok()?;
-        if self.eat(b'(') {
-            self.function(token)
-        } else {
-            formula_cell_number(self.table, token)
-        }
-    }
-
-    fn function(&mut self, name: &str) -> Option<f64> {
-        let start = self.pos;
-        while matches!(
-            self.peek(),
-            Some(byte) if byte.is_ascii_alphanumeric() || byte == b':'
-        ) {
-            self.pos += 1;
-        }
-        let range = std::str::from_utf8(&self.body[start..self.pos]).ok()?;
-        if !self.eat(b')') {
-            return None;
-        }
-        let (first, last) = range.split_once(':').unwrap_or((range, range));
-        let values = formula_range_values(self.table, first, last)?;
-        match name.to_ascii_uppercase().as_str() {
-            "SUM" => Some(values.iter().sum()),
-            "AVERAGE" | "AVG" if !values.is_empty() => {
-                Some(values.iter().sum::<f64>() / values.len() as f64)
-            }
-            "COUNT" => Some(values.len() as f64),
-            "MIN" if !values.is_empty() => {
-                Some(values.iter().copied().fold(f64::INFINITY, f64::min))
-            }
-            "MAX" if !values.is_empty() => Some(
-                values
-                    .iter()
-                    .copied()
-                    .fold(f64::NEG_INFINITY, f64::max),
-            ),
-            _ => None,
-        }
-    }
+    let expr = ocs_expr::parse_expr(body, ocs_expr::ParseOptions::TABLE).ok()?;
+    ocs_expr::eval_scalar(&expr, &mut TableFormulaEnv { table }).ok()
 }
 
 pub fn evaluate_table_formula(table: &Table, expression: &str) -> Option<String> {
     let body = expression.trim().strip_prefix('=')?.trim();
+    // A formula that read a deleted cell shows the error a spreadsheet shows.
+    if body.contains("#REF!") {
+        return Some("#REF!".to_string());
+    }
     if let Some((row, column)) = table_cell_reference(body) {
         return table
             .cell(row, column)
             .map(|cell| cell.text_value().to_string());
     }
-    FormulaParser::parse(table, body).map(|value| value.to_string())
+    evaluate_table_formula_body(table, body).map(|value| value.to_string())
 }
 
 pub fn fallback_content_centers(
@@ -1095,9 +1059,22 @@ pub fn content_display_value(
     content: &document::entities::table::CellContent,
 ) -> String {
     if let Some(handle) = content.field_handle {
+        // A formula that read a deleted cell shows the error a spreadsheet
+        // shows, not "####".
+        let broken = document.fields.values().any(|field| {
+            (field.handle == handle || field.owner == handle)
+                && field.evaluator == "AcExpr"
+                && field.code.contains("#REF!")
+        });
+        if broken {
+            return "#REF!".to_string();
+        }
         if let Some(value) =
             crate::entities::field::cell_text(document, handle, table.common.handle)
         {
+            return value;
+        }
+        if let Some(value) = formula_over_formula_cells(document, table, handle) {
             return value;
         }
         if let Some(document::objects::ObjectType::Field(field)) = document.objects.get(&handle) {
@@ -1114,6 +1091,108 @@ pub fn content_display_value(
     evaluate_table_formula(table, &value).unwrap_or(value)
 }
 
+/// A formula cell the field evaluator cannot resolve (`=Sum(B4:H4)` over
+/// cells that are themselves formulas holding a nested field such as
+/// `CustomDP.Name`: the evaluator reads those cells without a field
+/// context, so the nested field stays unresolved and the whole formula
+/// shows nothing). Here each nested field is replaced by the number it
+/// shows and each field cell by what it shows, then the plain formula
+/// evaluator runs; a blank cell is skipped by the aggregate functions.
+fn formula_over_formula_cells(
+    document: &document::Document,
+    table: &Table,
+    field: document::Handle,
+) -> Option<String> {
+    thread_local! {
+        static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    // ponytail: every level re-evaluates all field cells of the table, so the
+    // cost is (field cells)^depth; two levels cover a Sum over formula cells.
+    // Cache per-cell values if deeper chains are needed.
+    let depth = DEPTH.with(|d| d.get());
+    if depth >= 2 {
+        return None;
+    }
+    let mut def = document.fields.get(&field)?;
+    if def.evaluator == "_text" {
+        def = document
+            .fields
+            .values()
+            .find(|f| f.owner == def.handle && f.evaluator == "AcExpr")?;
+    }
+    if def.evaluator != "AcExpr" {
+        return None;
+    }
+    let mut kids: Vec<_> = document
+        .fields
+        .values()
+        .filter(|f| f.owner == def.handle)
+        .collect();
+    kids.sort_by_key(|f| u64::from(f.handle));
+    let body = def.code.trim().strip_prefix(r"\AcExpr")?;
+    // Replace each `%<…>%` marker by the text its field shows.
+    let mut expression = String::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("%<") {
+        expression.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after.find(">%")?;
+        let inner = after[..end].trim();
+        let shown = if let Some(index) = inner.strip_prefix(r"\_FldIdx ") {
+            let kid = kids.get(index.trim().parse::<usize>().ok()?)?;
+            crate::entities::field::evaluate(document, &kid.code, &[], Some(table.common.handle))?
+        } else {
+            crate::entities::field::evaluate(document, inner, &[], Some(table.common.handle))?
+        };
+        expression.push_str(shown.trim());
+        rest = &after[end + 2..];
+    }
+    expression.push_str(rest);
+    let (expression, number_format) = match expression.split_once(r"\f ") {
+        Some((body, format)) => (body.trim().to_string(), Some(format.trim().to_string())),
+        None => (expression.trim().to_string(), None),
+    };
+    // Field cells show what they show; the plain evaluator reads that.
+    DEPTH.with(|d| d.set(depth + 1));
+    let mut shown_table = table.clone();
+    for (row, cells) in table.rows.iter().enumerate() {
+        for (column, cell) in cells.cells.iter().enumerate() {
+            if cell.contents.first().is_some_and(|c| c.field_handle.is_some()) {
+                let text = shown_cell_text_of(document, table, cell);
+                if let Some(target) = shown_table.cell_mut(row, column) {
+                    target.set_text(&text);
+                }
+            }
+        }
+    }
+    DEPTH.with(|d| d.set(depth));
+    let value = evaluate_table_formula(&shown_table, &format!("={expression}"))?;
+    // The number format kept after the formula (`\f "%lu2%pr1"`) applies to
+    // the total as it does to any other formula cell.
+    Some(match number_format.filter(|format| !format.is_empty()) {
+        Some(format) => crate::entities::field::evaluate(
+            document,
+            &format!(r"\AcExpr ({value}) \f {format}"),
+            &[],
+            Some(table.common.handle),
+        )
+        .unwrap_or(value),
+        None => value,
+    })
+}
+
+fn shown_cell_text_of(
+    document: &document::Document,
+    table: &Table,
+    cell: &document::entities::table::TableCell,
+) -> String {
+    cell.contents
+        .iter()
+        .map(|content| content_display_value(document, table, content))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 /// A formula typed into a cell ("=A1+C1") is plain text, which other
 /// programs keep showing as typed. Turns the cell into a formula field
 /// (`\AcExpr (A1+C1)`), the form a formula cell is stored in, holding the
@@ -1124,6 +1203,19 @@ pub fn typed_formula_to_field(
     table: document::Handle,
     row: usize,
     column: usize,
+) -> bool {
+    typed_formula_to_field_with_format(document, table, row, column, None)
+}
+
+/// `typed_formula_to_field` with a number format kept after the formula
+/// (`\f "%lu2%pr3"`, from `cell_formula_format`): the field shows its
+/// value in that format, as the formula it replaces did.
+pub fn typed_formula_to_field_with_format(
+    document: &mut document::Document,
+    table: document::Handle,
+    row: usize,
+    column: usize,
+    format: Option<&str>,
 ) -> bool {
     let Some(document::EntityType::Table(source)) = document.get_entity(table) else {
         return false;
@@ -1137,6 +1229,7 @@ pub fn typed_formula_to_field(
     if content.field_handle.is_some() {
         return false;
     }
+    let typed = content.clone();
     let raw = format_cell_value(&content.value);
     let Some(body) = raw.trim().strip_prefix('=').map(str::trim) else {
         return false;
@@ -1147,8 +1240,15 @@ pub fn typed_formula_to_field(
     let Some(shown) = evaluate_table_formula(source, &raw) else {
         return false;
     };
-    let code = format!("\\AcExpr ({body})");
-    document
+    let (code, shown) = match format.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(format) => {
+            let code = format!("\\AcExpr ({body}) {format}");
+            let formatted = crate::entities::field::evaluate(document, &code, &[], Some(table));
+            (code, formatted.unwrap_or(shown))
+        }
+        None => (format!("\\AcExpr ({body})"), shown),
+    };
+    if document
         .set_table_cell_field(
             table,
             row,
@@ -1156,23 +1256,162 @@ pub fn typed_formula_to_field(
             "%<\\_FldIdx 0>%",
             vec![document::fields::NewField::new(code, shown)],
         )
-        .is_some()
+        .is_none()
+    {
+        return false;
+    }
+    // The field is a new content; it keeps the format the typed one had.
+    if let Some(document::EntityType::Table(target)) = document.get_entity_mut(table) {
+        if let Some(field) = target
+            .cell_mut(row, column)
+            .and_then(|cell| cell.contents.first_mut())
+        {
+            keep_content_format(&typed, field);
+        }
+    }
+    true
 }
 
-/// The formula a formula-field cell holds, as typed ("=A1+C1"): the cell's
-/// only content is a field whose one child is `\AcExpr (body)`. `None` for
-/// any other cell, a nested or mixed field included.
-pub fn cell_formula_text(
+/// A content that takes another's place (text typed over a field, a typed
+/// formula turned into its field) keeps the format the old one had: text
+/// height and style, colour, rotation, alignment, data type and picture,
+/// with the flags that say which of them the content sets.
+pub fn keep_content_format(
+    from: &document::entities::table::CellContent,
+    to: &mut document::entities::table::CellContent,
+) {
+    to.text_height = from.text_height;
+    to.text_style_handle = from.text_style_handle;
+    to.text_style_name = from.text_style_name.clone();
+    to.color = from.color;
+    to.rotation = from.rotation;
+    to.alignment = from.alignment;
+    to.format_override_flags = from.format_override_flags;
+    to.format_property_flags = from.format_property_flags;
+    to.format_value_data_type = from.format_value_data_type;
+    to.format_value_unit_type = from.format_value_unit_type;
+    to.value_format = from.value_format.clone();
+}
+
+/// A formula cell's formula ("=A1+C1") and the text after it (its number
+/// format, or empty).
+fn cell_formula_parts(
+    document: &document::Document,
+    table: &Table,
+    row: usize,
+    column: usize,
+) -> Option<(String, String)> {
+    cell_formula_parts_with(document, table, row, column, false)
+        .map(|(formula, tail, _)| (formula, tail))
+}
+
+/// A formula cell's formula as the editor shows it, a field inside the
+/// formula (the 455 of `=(B7*455)/1000`, as a saved drawing stores one) written as
+/// its value. `None` for a cell that is not a formula field. Editing such a
+/// text and saving it stores the values, not the fields.
+pub fn cell_formula_shown(
     document: &document::Document,
     table: &Table,
     row: usize,
     column: usize,
 ) -> Option<String> {
+    cell_formula_parts_with(document, table, row, column, true).map(|(formula, ..)| formula)
+}
+
+/// A field inside a shown formula: where its value sits in the formula text
+/// (byte range, the leading `=` counted) and the field's code, with the
+/// objects its object ids refer to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormulaOperand {
+    pub range: std::ops::Range<usize>,
+    pub code: String,
+    pub objects: Vec<document::Handle>,
+}
+
+/// The fields inside the formula `cell_formula_shown` returns, in order.
+pub fn cell_formula_operands(
+    document: &document::Document,
+    table: &Table,
+    row: usize,
+    column: usize,
+) -> Vec<FormulaOperand> {
+    cell_formula_parts_with(document, table, row, column, true)
+        .map(|(.., operands)| operands)
+        .unwrap_or_default()
+}
+
+/// The number format after a formula cell's formula, for a formula holding
+/// fields too (see `cell_formula_shown`).
+pub fn cell_formula_shown_format(
+    document: &document::Document,
+    table: &Table,
+    row: usize,
+    column: usize,
+) -> Option<String> {
+    cell_formula_parts_with(document, table, row, column, true)
+        .map(|(_, format, _)| format)
+        .filter(|format| !format.is_empty())
+}
+
+/// `code` with each `%<field>%` operand replaced by the field's value.
+fn expand_operands(
+    document: &document::Document,
+    table: &Table,
+    code: &str,
+    objects: &[document::Handle],
+    operands: &mut Vec<FormulaOperand>,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = code;
+    while let Some(start) = rest.find("%<") {
+        out.push_str(&rest[..start]);
+        let inner = &rest[start + 2..];
+        // An operand may hold operands of its own.
+        let (mut depth, mut end, mut at) = (1usize, None, 0usize);
+        while at < inner.len() {
+            if inner[at..].starts_with("%<") {
+                depth += 1;
+                at += 2;
+            } else if inner[at..].starts_with(">%") {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(at);
+                    break;
+                }
+                at += 2;
+            } else {
+                at += inner[at..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        let end = end?;
+        let host = Some(table.common.handle);
+        let value = crate::entities::field::evaluate(document, &inner[..end], objects, host)?;
+        // The `=` the formula text starts with is one byte.
+        let from = out.len() + 1;
+        out.push_str(&value);
+        operands.push(FormulaOperand {
+            range: from..out.len() + 1,
+            code: inner[..end].to_string(),
+            objects: objects.to_vec(),
+        });
+        rest = &inner[end + 2..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn cell_formula_parts_with(
+    document: &document::Document,
+    table: &Table,
+    row: usize,
+    column: usize,
+    expand: bool,
+) -> Option<(String, String, Vec<FormulaOperand>)> {
     let [content] = table.cell(row, column)?.contents.as_slice() else {
         return None;
     };
     let field = |h| match document.objects.get(&h) {
-        Some(document::objects::ObjectType::Field(f)) => Some(f),
+        Some(document::objects::ObjectType::Field(f)) => Some(&**f),
         _ => None,
     };
     let mut current = field(content.field_handle?)?;
@@ -1186,18 +1425,80 @@ pub fn cell_formula_text(
         };
         current = field(*child)?;
     }
-    let body = current
-        .code
-        .trim()
-        .strip_prefix("\\AcExpr")?
-        .trim()
-        .strip_prefix('(')?
-        .strip_suffix(')')?
-        .trim();
-    if body.is_empty() || body.contains("%<") || !current.child_fields.is_empty() {
+    let inlined = if expand && !current.child_fields.is_empty() {
+        document::fields::inline_code(document, current.handle)
+    } else {
+        None
+    };
+    if let Some((code, objects)) = inlined {
+        let (body, tail) = split_expression_code(&code)?;
+        let mut operands = Vec::new();
+        let body = expand_operands(document, table, body, &objects, &mut operands)?;
+        if body.is_empty() || !(tail.is_empty() || tail.starts_with("\\f")) {
+            return None;
+        }
+        return Some((format!("={body}"), tail.to_string(), operands));
+    }
+    let (body, tail) = split_expression_code(&current.code)?;
+    // After the formula only a number format may follow (`\f "%lu2%pr3"`,
+    // as the reference and the Field dialog write it).
+    if body.is_empty()
+        || body.contains("%<")
+        || !current.child_fields.is_empty()
+        || !(tail.is_empty() || tail.starts_with("\\f"))
+    {
         return None;
     }
-    Some(format!("={body}"))
+    Some((format!("={body}"), tail.to_string(), Vec::new()))
+}
+
+/// The formula a formula-field cell holds, as typed ("=A1+C1"): the cell's
+/// only content is a field whose one child is `\AcExpr (body)`, a number
+/// format after it allowed. `None` for any other cell, a nested or mixed
+/// field included.
+pub fn cell_formula_text(
+    document: &document::Document,
+    table: &Table,
+    row: usize,
+    column: usize,
+) -> Option<String> {
+    cell_formula_parts(document, table, row, column).map(|(formula, _)| formula)
+}
+
+/// The number format after a formula cell's formula (`\f "%lu2%pr3"`), so
+/// an edit of the formula keeps it. `None` when the cell has none.
+pub fn cell_formula_format(
+    document: &document::Document,
+    table: &Table,
+    row: usize,
+    column: usize,
+) -> Option<String> {
+    cell_formula_parts(document, table, row, column)
+        .map(|(_, format)| format)
+        .filter(|format| !format.is_empty())
+}
+
+/// `\AcExpr (body) tail` split into the body, which may hold parentheses
+/// of its own (`Sum(B4:G4)`), and what follows its closing parenthesis.
+fn split_expression_code(code: &str) -> Option<(&str, &str)> {
+    let rest = code.trim().strip_prefix("\\AcExpr")?.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (offset, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((rest[1..offset].trim(), rest[offset + 1..].trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Rewrite a formula cell's picture text to its computed value: the picture
@@ -1364,7 +1665,7 @@ pub fn block_cell_inserts(
             .objects
             .get(&handle)
             .and_then(|object| match object {
-                document::objects::ObjectType::TableStyle(style) => Some(style),
+                document::objects::ObjectType::TableStyle(style) => Some(&**style),
                 _ => None,
             })
     });
@@ -1533,7 +1834,7 @@ pub fn block_cell_inserts(
                     table,
                     table.table_style_handle.and_then(|handle| {
                         match document.objects.get(&handle) {
-                            Some(document::objects::ObjectType::TableStyle(style)) => Some(style),
+                            Some(document::objects::ObjectType::TableStyle(style)) => Some(&**style),
                             _ => None,
                         }
                     }),
@@ -1821,7 +2122,7 @@ impl RenderConvertible for Table {
         let table_style: Option<&document::objects::TableStyle> =
             self.table_style_handle.and_then(|h| {
                 document.objects.get(&h).and_then(|obj| match obj {
-                    document::objects::ObjectType::TableStyle(ts) => Some(ts),
+                    document::objects::ObjectType::TableStyle(ts) => Some(&**ts),
                     _ => None,
                 })
             });
@@ -2065,6 +2366,8 @@ pub fn tessellate_table(
     // annotative table renders at the current annotation scale. 1.0 for a
     // non-annotative table (its geometry is already at model size).
     anno_scale: f32,
+    // FIELDDISPLAY: fields show on a gray box.
+    field_display: bool,
 ) -> Vec<crate::display::wire_model::WireModel> {
     use crate::display::tess_util::aci_to_rgba;
     use crate::display::wire_model::WireModel;
@@ -2108,7 +2411,7 @@ pub fn tessellate_table(
     let table_style: Option<&document::objects::TableStyle> =
         tab.table_style_handle.and_then(|h| {
             document.objects.get(&h).and_then(|obj| match obj {
-                document::objects::ObjectType::TableStyle(ts) => Some(ts),
+                document::objects::ObjectType::TableStyle(ts) => Some(&**ts),
                 _ => None,
             })
         });
@@ -2152,6 +2455,7 @@ pub fn tessellate_table(
     // SDF cell text: glyph quads (per-vertex coloured) collected across all
     // cells; emitted as one text-carrying wire at the end.
     let mut text_verts: Vec<crate::display::text_vertex::TextVertex> = Vec::new();
+    let mut text_by_layer: Vec<std::ops::Range<usize>> = Vec::new();
     let mut searchable: Vec<crate::display::wire_model::SearchableTextRun> = Vec::new();
     #[allow(clippy::type_complexity)]
     let mut borders: HashMap<([u8; 4], u32, u64), ([f32; 4], f32, Vec<[f32; 3]>)> =
@@ -2695,9 +2999,12 @@ pub fn tessellate_table(
                     };
                     // FIELDDISPLAY boxes come from this same layout's cells.
                     let field_boxes =
-                        content.field_handle.is_some() && crate::entities::field::display();
+                        content.field_handle.is_some() && field_display;
                     let layout = layout_mtext(&MTextRenderOpts {
-                        layer_color: None,
+                        layer_color: crate::entities::text_support::layer_inline_color(
+                            &tab.common.layer,
+                            document,
+                        ),
                         columns: Default::default(),
                         value: text,
                         insertion: [to.x as f64, to.y as f64, to.z as f64],
@@ -2772,6 +3079,11 @@ pub fn tessellate_table(
                             let Some(run) = &stroke.run else {
                                 continue;
                             };
+                            // An inline `\C` / `\c` colour wins over the cell's.
+                            let tcol = match stroke.color {
+                                Some([r, g, b]) if !selected => [r, g, b, tcol[3]],
+                                _ => tcol,
+                            };
                             if crate::text::web_font::requires_shaping(&run.text) {
                                 if !stroke.fill_tris.is_empty() {
                                     let entry = fills
@@ -2819,6 +3131,7 @@ pub fn tessellate_table(
                                     run.bold,
                                     &run.text,
                                 );
+                            let first_vertex = text_verts.len();
                             crate::display::text_vertex::push_glyph_vertices(
                                 &mut text_verts,
                                 &quads,
@@ -2827,6 +3140,9 @@ pub fn tessellate_table(
                                 tcol,
                                 0.0,
                             );
+                            if stroke.by_layer && !selected && text_verts.len() > first_vertex {
+                                text_by_layer.push(first_vertex..text_verts.len());
+                            }
                             {
                                 use crate::display::wire_model::{
                                     clean_searchable_text, SearchableTextRun,
@@ -2868,7 +3184,7 @@ pub fn tessellate_table(
                 solid_normal: None,
                 render_instance: None,
                 dash_from_start: false,
-                name: name.clone(),
+                name: name.clone().into(),
                 color,
                 selected,
                 pattern_length: 0.0,
@@ -2945,6 +3261,7 @@ pub fn tessellate_table(
         let mut w = mk(entity_color, vec![], vec![], line_weight_px);
         w.aabb = [nx as f32, ny as f32, xx as f32, xy as f32];
         w.text_verts = text_verts;
+        w.text_by_layer = text_by_layer;
         w.searchable_text = searchable;
         out.push(w);
     }
@@ -3104,6 +3421,89 @@ impl Grippable for Table {
     }
 }
 
+/// The cells a picked range holds, each merged block once (by its top left
+/// cell), as (row, column).
+fn range_owner_cells(table: &Table, range: (usize, usize, usize, usize)) -> Vec<(usize, usize)> {
+    if table.rows.is_empty() || table.columns.is_empty() {
+        return Vec::new();
+    }
+    let (r0, c0, r1, c1) = widen_to_merged(table, range);
+    let (r1, c1) = (
+        r1.min(table.rows.len() - 1),
+        c1.min(table.columns.len() - 1),
+    );
+    let mut owners = Vec::new();
+    for row in r0..=r1 {
+        for column in c0..=c1 {
+            let (o0, oc, _, _) = widen_to_merged(table, (row, column, row, column));
+            if (o0, oc) == (row, column) {
+                owners.push((row, column));
+            }
+        }
+    }
+    owners
+}
+
+/// A row's value when the picked cells disagree on it.
+fn varies_value(value: &PropValue) -> PropValue {
+    const VARIES: &str = crate::entities::common::VARIES_LABEL;
+    match value {
+        PropValue::EditText(_) => PropValue::EditText(VARIES.into()),
+        PropValue::PlainText(_) => PropValue::PlainText(VARIES.into()),
+        PropValue::ReadOnly(_) => PropValue::ReadOnly(VARIES.into()),
+        PropValue::Choice { options, .. } => PropValue::Choice {
+            selected: VARIES.into(),
+            options: options.clone(),
+        },
+        PropValue::ColorChoice(_) => PropValue::ColorVaries,
+        PropValue::FieldLwChoice { field, .. } => PropValue::FieldLwVaries { field },
+        PropValue::BoolToggle { .. } => PropValue::ReadOnly(VARIES.into()),
+        other => other.clone(),
+    }
+}
+
+/// The panel rows of a picked range of two or more cells: each cell's own
+/// rows, a row kept as is where all agree, else *VARIES*. None for a single
+/// cell (a merged block counts as one) or no range.
+fn range_cell_properties(table: &Table, text_style_names: &[String]) -> Option<Vec<PropSection>> {
+    let range = prop_cell_range()?;
+    let owners = range_owner_cells(table, range);
+    if owners.len() < 2 {
+        return None;
+    }
+    let columns = table.columns.len();
+    let saved_cell = prop_current_cell();
+    let mut merged: Option<Vec<PropSection>> = None;
+    for (row, column) in owners {
+        set_prop_cell_range(Some((row, column, row, column)));
+        set_prop_current_cell(row * columns + column);
+        let sections = table.geometry_properties(text_style_names);
+        match merged.as_mut() {
+            None => merged = Some(sections),
+            Some(acc) => {
+                for section in acc.iter_mut() {
+                    let Some(other) = sections.iter().find(|s| s.title == section.title) else {
+                        continue;
+                    };
+                    for prop in section.props.iter_mut() {
+                        let differs = other
+                            .props
+                            .iter()
+                            .find(|o| o.field == prop.field)
+                            .is_some_and(|o| o.value != prop.value);
+                        if differs {
+                            prop.value = varies_value(&prop.value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    set_prop_cell_range(Some(range));
+    set_prop_current_cell(saved_cell);
+    merged
+}
+
 /// Height of the first piece of a broken table: the rows that fit in the
 /// break height (at least one). None when the table is whole.
 pub fn first_piece_height(table: &Table) -> Option<f64> {
@@ -3165,6 +3565,12 @@ pub fn column_grip_offset(table: &Table) -> f64 {
 
 impl PropertyEditable for Table {
     fn geometry_properties(&self, text_style_names: &[String]) -> Vec<PropSection> {
+        // Several picked cells: each row lists its value when every picked
+        // cell has the same one, else *VARIES* (one cell's values used to
+        // stand for all, and width/height showed the whole span).
+        if let Some(merged) = range_cell_properties(self, text_style_names) {
+            return merged;
+        }
         use crate::entities::common::edit_prop as edit;
         use document::entities::table::{BreakOptionFlags, CellStateFlags, CellStylePropertyFlags};
         let bool_text = |value: bool| if value { t!("Yes") } else { t!("No") }.into_owned();
@@ -3271,6 +3677,12 @@ impl PropertyEditable for Table {
                 cell.and_then(|cell| style_for_property(self, row, cell_column, cell, property))
             })
         };
+        // The height the cell's text is drawn at (content format, inline
+        // whole-text height, then the style chain), not just the style's.
+        let shown_text_height = table_row
+            .zip(cell)
+            .and_then(|(row, cell)| shown_cell_text_height(self, row, cell_column, cell, None))
+            .unwrap_or(0.18);
         let alignment_style = style_for(CellStylePropertyFlags::ALIGNMENT);
         let alignment = match alignment_style.map(|style| style.alignment).unwrap_or(5) {
             1 => "Top Left",
@@ -3565,9 +3977,7 @@ impl PropertyEditable for Table {
                         number(
                             t!("Text height").as_ref(),
                             "tbl_cell_text_height",
-                            style_for(CellStylePropertyFlags::TEXT_HEIGHT)
-                                .map(|style| style.text_height)
-                                .unwrap_or(0.18),
+                            shown_text_height,
                             format_editable,
                         ),
                         choice(
@@ -3772,9 +4182,7 @@ impl PropertyEditable for Table {
                     number(
                         t!("Text height").as_ref(),
                         "tbl_cell_text_height",
-                        style_for(CellStylePropertyFlags::TEXT_HEIGHT)
-                            .map(|style| style.text_height)
-                            .unwrap_or(0.18),
+                        shown_text_height,
                         format_editable,
                     ),
                     color(
@@ -4017,6 +4425,7 @@ impl PropertyEditable for Table {
                 (prop_cell_range(), parse_f64(value).filter(|n| *n > 0.0))
             {
                 let (r0, c0, r1, c1) = widen_to_merged(self, range);
+                let several = range_owner_cells(self, range).len() >= 2;
                 let sizes: Vec<&mut f64> = if field == "tbl_cell_width" {
                     self.columns[c0..=c1]
                         .iter_mut()
@@ -4028,6 +4437,15 @@ impl PropertyEditable for Table {
                         .map(|r| &mut r.height)
                         .collect()
                 };
+                // Two or more picked cells: each column (row) takes the value,
+                // as the reference does; scaling the span to it squeezed the
+                // rows of a picked block to a fraction of what was typed.
+                if several {
+                    for size in sizes {
+                        *size = number;
+                    }
+                    return;
+                }
                 let span: f64 = sizes.iter().map(|size| **size).sum();
                 if span > 1e-12 {
                     for size in sizes {
@@ -4612,6 +5030,27 @@ impl PropertyEditable for Table {
                         style
                             .property_flags
                             .insert(document::entities::table::CellStylePropertyFlags::TEXT_HEIGHT);
+                        // The content's own height and a whole-text inline
+                        // height outrank the cell style: the typed height
+                        // used to be stored but never drawn.
+                        for content in cell.contents.iter_mut() {
+                            if content.sets(
+                                document::entities::table::CellStylePropertyFlags::TEXT_HEIGHT,
+                            ) {
+                                content.text_height = number;
+                            }
+                        }
+                        let plain = cell
+                            .contents
+                            .first()
+                            .is_some_and(|c| c.field_handle.is_none());
+                        if plain {
+                            if let Some(stripped) =
+                                strip_whole_text_inline_height(cell.text_value())
+                            {
+                                cell.set_text(&stripped);
+                            }
+                        }
                     }
                 }
             }
@@ -4842,7 +5281,7 @@ pub fn table_indicator(
     let table_style: Option<&document::objects::TableStyle> =
         tab.table_style_handle
             .and_then(|h| match document.objects.get(&h)? {
-                document::objects::ObjectType::TableStyle(ts) => Some(ts),
+                document::objects::ObjectType::TableStyle(ts) => Some(&**ts),
                 _ => None,
             });
     let (h, down) = table_axes(tab);
@@ -5257,7 +5696,7 @@ mod tests {
         let handle = document.allocate_handle();
         document
             .objects
-            .insert(handle, document::objects::ObjectType::TableStyle(style));
+            .insert(handle, document::objects::ObjectType::TableStyle(Box::new(style)));
         let mut table = Table::new(Vector3::ZERO, 3, 1);
         table.table_style_handle = Some(handle);
         table.columns[0].width = 60.0;
@@ -5270,7 +5709,7 @@ mod tests {
         let drawn = |row: usize| {
             let mut table = table.clone();
             table.set_cell_text(row, 0, "H");
-            let wires = tessellate_table(&table, &document, false, [1.0; 4], 1.0, 1.0);
+            let wires = tessellate_table(&table, &document, false, [1.0; 4], 1.0, 1.0, true);
             let text = wires
                 .iter()
                 .find(|wire| !wire.text_verts.is_empty())
@@ -5303,7 +5742,7 @@ mod tests {
             let handle = document.allocate_handle();
             document
                 .objects
-                .insert(handle, document::objects::ObjectType::TableStyle(style));
+                .insert(handle, document::objects::ObjectType::TableStyle(Box::new(style)));
             let mut table = Table::new(Vector3::ZERO, rows, 1);
             table.table_style_handle = Some(handle);
             // Cells large enough for the text, so the band is not shrunk to fit them.
@@ -5340,7 +5779,7 @@ mod tests {
         let margin = standard.vertical_margin;
         document
             .objects
-            .insert(style, document::objects::ObjectType::TableStyle(standard));
+            .insert(style, document::objects::ObjectType::TableStyle(Box::new(standard)));
         let mut table = Table::new(Vector3::ZERO, 1, 1);
         table.table_style_handle = Some(style);
         table.columns[0].width = 12.27;
@@ -5382,7 +5821,7 @@ mod tests {
             .get_or_insert_with(Default::default);
         style.alignment = 4;
         style.property_flags.insert(P::ALIGNMENT);
-        let wires = tessellate_table(&table, &document, false, [1.0; 4], 1.0, 1.0);
+        let wires = tessellate_table(&table, &document, false, [1.0; 4], 1.0, 1.0, true);
         let text = wires
             .iter()
             .find(|wire| !wire.text_verts.is_empty())
@@ -5408,7 +5847,7 @@ mod tests {
         table.rows[0].height = 0.1;
         table.set_cell_text(0, 0, &"l ".repeat(40));
         assert!(settle_table(&mut table, &document));
-        let wires = tessellate_table(&table, &document, false, [1.0; 4], 1.0, 1.0);
+        let wires = tessellate_table(&table, &document, false, [1.0; 4], 1.0, 1.0, true);
         let text = wires
             .iter()
             .find(|wire| !wire.text_verts.is_empty())
@@ -5607,6 +6046,200 @@ mod tests {
         table
     }
 
+    /// One clicked cell, as the viewport sets it: a one-cell range.
+    fn pick_cell(row: usize, column: usize) {
+        set_prop_cell_range(Some((row, column, row, column)));
+        set_prop_current_cell(row * 2 + column);
+    }
+
+    /// The panel row `field` as debug text (any value kind).
+    fn panel_value(table: &Table, field: &str) -> String {
+        table
+            .geometry_properties(&[])
+            .iter()
+            .flat_map(|section| section.props.iter())
+            .find(|prop| prop.field == field)
+            .map(|prop| format!("{:?}", prop.value))
+            .unwrap_or_else(|| panic!("no panel row {field}"))
+    }
+
+    /// Cell size and margins are typed into the same input rows as the text
+    /// height, not shown as read-only text.
+    #[test]
+    fn cell_size_and_margin_rows_are_editable_inputs() {
+        let table = sample_table();
+        pick_cell(1, 1);
+        for field in [
+            "tbl_cell_width",
+            "tbl_cell_height",
+            "tbl_cell_hmargin",
+            "tbl_cell_vmargin",
+            "tbl_cell_text_height",
+        ] {
+            assert!(
+                panel_value(&table, field).starts_with("EditText"),
+                "{field}: {}",
+                panel_value(&table, field)
+            );
+        }
+        set_prop_cell_range(None);
+    }
+
+    /// Several picked cells: a row whose values differ shows *VARIES*, one
+    /// whose values agree keeps it; the first cell no longer stands for all.
+    #[test]
+    fn picked_cells_show_varies_where_they_differ() {
+        let table = sample_table();
+        set_prop_cell_range(Some((0, 0, 1, 1)));
+        set_prop_current_cell(0);
+        let contents = panel_value(&table, "tbl_cell_text");
+        let width = panel_value(&table, "tbl_cell_width");
+        set_prop_cell_range(None);
+        assert!(
+            contents.contains(crate::entities::common::VARIES_LABEL),
+            "{contents}"
+        );
+        assert!(
+            !width.contains(crate::entities::common::VARIES_LABEL),
+            "{width}"
+        );
+        // A single cell still shows its own value.
+        pick_cell(1, 1);
+        assert!(panel_value(&table, "tbl_cell_text").contains("40"));
+        set_prop_cell_range(None);
+    }
+
+    /// A height typed for a picked column of cells goes to each row, as the
+    /// reference does; it used to scale the span to the typed total.
+    #[test]
+    fn picked_cells_height_sets_each_row() {
+        let mut table = sample_table();
+        for row in table.rows.iter_mut() {
+            row.height = 4.5;
+        }
+        set_prop_cell_range(Some((0, 0, 1, 0)));
+        set_prop_current_cell(0);
+        table.apply_geom_prop("tbl_cell_height", "0.8");
+        set_prop_cell_range(None);
+        let heights: Vec<f64> = table.rows.iter().map(|row| row.height).collect();
+        assert_eq!(heights, vec![0.8, 0.8]);
+    }
+
+    /// The panel's text height is the drawn one: a whole-text inline height
+    /// or the content's own format outrank the style chain. Typing a height
+    /// replaces both, so the typed value is what gets drawn.
+    #[test]
+    fn panel_text_height_is_the_drawn_height() {
+        use document::entities::table::CellStylePropertyFlags as P;
+        let mut table = sample_table();
+        table.set_cell_text(0, 0, "{\\H2.5;Invertor}");
+        pick_cell(0, 0);
+        assert!(panel_value(&table, "tbl_cell_text_height").contains("2.5"));
+        table.apply_geom_prop("tbl_cell_text_height", "0.3");
+        assert_eq!(table.cell(0, 0).unwrap().text_value(), "Invertor");
+        assert!(panel_value(&table, "tbl_cell_text_height").contains("0.3"));
+
+        let content = &mut table.cell_mut(0, 1).unwrap().contents[0];
+        content.format_property_flags |= P::TEXT_HEIGHT.bits() as i32;
+        content.text_height = 1.25;
+        pick_cell(0, 1);
+        assert!(panel_value(&table, "tbl_cell_text_height").contains("1.25"));
+        table.apply_geom_prop("tbl_cell_text_height", "0.4");
+        assert_eq!(table.cell(0, 1).unwrap().contents[0].text_height, 0.4);
+        set_prop_cell_range(None);
+        set_prop_current_cell(0);
+    }
+
+    /// A text height set on the cell content (what the reference stores when
+    /// the cell's Text height is edited) is drawn, so the panel with a
+    /// drawing's row style shows it, not the row style's height.
+    #[test]
+    fn the_panel_with_a_row_style_shows_the_content_text_height() {
+        use document::entities::table::CellStylePropertyFlags as P;
+        let mut table = sample_table();
+        {
+            let content = &mut table.cell_mut(0, 0).unwrap().contents[0];
+            content.text_height = 0.3;
+            content.format_override_flags = P::TEXT_HEIGHT.bits() as i32;
+        }
+        let shown = |table: &Table, row: usize, column: usize| {
+            panel_cell_text_height(
+                table,
+                &table.rows[row],
+                column,
+                table.cell(row, column).unwrap(),
+                Some(0.110186),
+            )
+        };
+        assert_eq!(shown(&table, 0, 0), 0.3);
+        // A cell without an override still shows the row style's height.
+        assert_eq!(shown(&table, 0, 1), 0.110186);
+        // An inline factor scales the height the style gives; an absolute
+        // inline height is the height.
+        table.set_cell_text(0, 1, "\\H0.5x;abc");
+        assert!((shown(&table, 0, 1) - 0.055093).abs() < 1e-9);
+        table.set_cell_text(1, 1, "{\\H0.25;abc}");
+        assert_eq!(shown(&table, 1, 1), 0.25);
+    }
+
+    #[test]
+    fn whole_text_inline_height_only_reads_absolute_whole_text() {
+        assert_eq!(whole_text_inline_height("\\H2;abc"), Some(2.0));
+        assert_eq!(whole_text_inline_height("{\\H0.25;abc}"), Some(0.25));
+        assert_eq!(whole_text_inline_height("\\H2x;abc"), None);
+        assert_eq!(whole_text_inline_height("\\H2;a\\H3;b"), None);
+        assert_eq!(whole_text_inline_height("abc"), None);
+        assert_eq!(
+            strip_whole_text_inline_height("{\\H2;abc}").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            strip_whole_text_inline_height("\\H2;abc").as_deref(),
+            Some("abc")
+        );
+    }
+
+    /// A colour picked in a cell's editor wraps the value as `{\C1;2}`; the
+    /// data type check reads the value `2`, not the formatting codes.
+    #[test]
+    fn the_data_type_check_ignores_formatting_codes() {
+        use document::entities::table::{CellStyle, CellStylePropertyFlags as P};
+        let document = document::Document::new();
+        let mut table = sample_table();
+        let mut style = CellStyle::default();
+        style.property_flags.insert(P::DATA_TYPE);
+        style.value_data_type = 2;
+        table.cell_mut(0, 0).unwrap().style = Some(style);
+        assert!(typed_text_fits(&document, &table, 0, 0, "2"));
+        assert!(typed_text_fits(&document, &table, 0, 0, "{\\C1;2}"));
+        assert!(typed_text_fits(&document, &table, 0, 0, "\\H0.3;\\C3;4.5"));
+        assert!(!typed_text_fits(&document, &table, 0, 0, "{\\C1;word}"));
+        assert_eq!(strip_inline_format_codes("{\\C1;2}"), "2");
+        assert_eq!(strip_inline_format_codes("a\\\\b\\{c"), "a\\b{c");
+        // The value typed into a General cell is typed by its plain text.
+        assert_eq!(entered_value_type("{\\C1;2}"), entered_value_type("2"));
+    }
+
+    /// A formula fits a cell of any data type: it is stored as a formula
+    /// field, and the type is for the value it shows. One colour over the
+    /// whole formula is the cell's text colour; a code inside the formula,
+    /// or text that is not a formula, has to read as the type.
+    #[test]
+    fn a_formula_fits_a_cell_of_any_data_type() {
+        use document::entities::table::{CellStyle, CellStylePropertyFlags as P};
+        let document = document::Document::new();
+        let mut table = sample_table();
+        let mut style = CellStyle::default();
+        style.property_flags.insert(P::DATA_TYPE);
+        style.value_data_type = 2;
+        table.cell_mut(0, 0).unwrap().style = Some(style);
+        assert!(typed_text_fits(&document, &table, 0, 0, "=B1*2"));
+        assert!(typed_text_fits(&document, &table, 0, 0, "=B1"));
+        assert!(typed_text_fits(&document, &table, 0, 0, "{\\C1;=B1*2}"));
+        assert!(!typed_text_fits(&document, &table, 0, 0, "=B1{\\C1;*2}"));
+        assert!(!typed_text_fits(&document, &table, 0, 0, "=B1*"));
+    }
+
     /// Delimiters located independently (`find('(')` forward, `rfind(')')`
     /// backward) must not produce a reversed slice: `=)(` used to build
     /// `&body[2..0]` — `slice index starts at 2 but ends at 0` — killing the
@@ -5739,6 +6372,92 @@ mod tests {
         assert_eq!(column_letters(26), "AA");
         assert_eq!(column_letters(701), "ZZ");
         assert_eq!(column_letters(702), "AAA");
+    }
+
+    /// A row or column inserted or deleted moves the references of the
+    /// table's formulas as a spreadsheet does: a reference follows its cell,
+    /// a range follows the rows inside it, a deleted cell becomes #REF!.
+    #[test]
+    fn a_formula_keeps_its_cells_across_an_inserted_or_deleted_row_or_column() {
+        use TableLineEdit::*;
+        let remap = remap_formula_references;
+        // D5 is row 4, column 3.
+        let above = InsertRows { at: 4, count: 1 };
+        assert_eq!(remap("=(D5*515)/1000", above), "=(D6*515)/1000");
+        assert_eq!(
+            remap("=(D5*515)/1000", InsertRows { at: 5, count: 2 }),
+            "=(D5*515)/1000"
+        );
+        assert_eq!(remap("=D5+D3", InsertRows { at: 3, count: 2 }), "=D7+D3");
+        assert_eq!(remap("=D5*2", DeleteRows { first: 4, last: 4 }), "=#REF!*2");
+        assert_eq!(remap("=D5*2", DeleteRows { first: 1, last: 2 }), "=D3*2");
+        // A range grows with a row inserted inside it, moves with one above
+        // it and shrinks to the cells that are left.
+        assert_eq!(
+            remap("=SUM(A2:A5)", InsertRows { at: 2, count: 1 }),
+            "=SUM(A2:A6)"
+        );
+        assert_eq!(
+            remap("=SUM(A2:A5)", InsertRows { at: 1, count: 1 }),
+            "=SUM(A3:A6)"
+        );
+        assert_eq!(
+            remap("=SUM(A2:A5)", DeleteRows { first: 1, last: 2 }),
+            "=SUM(A2:A3)"
+        );
+        assert_eq!(
+            remap("=SUM(A2:A5)", DeleteRows { first: 0, last: 1 }),
+            "=SUM(A1:A3)"
+        );
+        assert_eq!(
+            remap("=SUM(A2:A5)", DeleteRows { first: 3, last: 5 }),
+            "=SUM(A2:A3)"
+        );
+        assert_eq!(
+            remap("=SUM(A2:A3)+1", DeleteRows { first: 1, last: 2 }),
+            "=SUM(#REF!)+1"
+        );
+        // Columns.
+        assert_eq!(remap("=B1+C1", InsertColumns { at: 1, count: 1 }), "=C1+D1");
+        assert_eq!(
+            remap("=B1+C1", DeleteColumns { first: 2, last: 2 }),
+            "=B1+#REF!"
+        );
+        assert_eq!(
+            remap("=AVERAGE(A1:C1)", DeleteColumns { first: 0, last: 0 }),
+            "=AVERAGE(A1:B1)"
+        );
+        // A row edit leaves the columns alone, and function names stay.
+        assert_eq!(
+            remap("=ATAN2(A1,B1)", InsertColumns { at: 0, count: 1 }),
+            "=ATAN2(B1,C1)"
+        );
+        assert_eq!(
+            remap("=SUM(B1:B2)", InsertRows { at: 5, count: 1 }),
+            "=SUM(B1:B2)"
+        );
+        // A field's code: only the expression moves, not its format.
+        assert_eq!(
+            remap_expression_code(r#"\AcExpr (D5*515/1000) \f "%lu2%pr2""#, above).as_deref(),
+            Some(r#"\AcExpr (D6*515/1000) \f "%lu2%pr2""#)
+        );
+        assert_eq!(remap_expression_code(r"\AcVar Date", above), None);
+        // A field nested in the formula stays a field; only the cell moves.
+        assert_eq!(
+            remap_expression_code(
+                r"\AcExpr ((B5*%<\_FldIdx 0>%)/1000)",
+                InsertColumns { at: 1, count: 1 }
+            )
+            .as_deref(),
+            Some(r"\AcExpr ((C5*%<\_FldIdx 0>%)/1000)")
+        );
+        assert_eq!(
+            remap(
+                r"=(B5*%<\AcVar CustomDP.P_W1>%)/1000",
+                InsertColumns { at: 1, count: 1 }
+            ),
+            r"=(C5*%<\AcVar CustomDP.P_W1>%)/1000"
+        );
     }
 
     #[test]
@@ -6056,6 +6775,65 @@ pub fn apply_fill_grip(
     Some(pairs)
 }
 
+/// Gives a filled cell's content the format of the content it was filled
+/// from: text height, text style, colour, alignment, data type and number
+/// format, as Properties reads them.
+fn copy_content_format(
+    from: &document::entities::table::CellContent,
+    to: &mut document::entities::table::CellContent,
+) {
+    to.text_height = from.text_height;
+    to.text_style_handle = from.text_style_handle;
+    to.text_style_name = from.text_style_name.clone();
+    to.color = from.color;
+    to.alignment = from.alignment;
+    to.format_override_flags = from.format_override_flags;
+    to.format_property_flags = from.format_property_flags;
+    to.format_value_data_type = from.format_value_data_type;
+    to.format_value_unit_type = from.format_value_unit_type;
+    to.value_format = from.value_format.clone();
+}
+
+/// After a filled cell became a field again (which gives it a new content),
+/// it takes back the source content's format and value type, unless its
+/// format is locked.
+fn restore_filled_format(
+    document: &mut document::Document,
+    handle: document::Handle,
+    (source_row, source_column): (usize, usize),
+    (row, column): (usize, usize),
+) {
+    use document::entities::table::CellStateFlags;
+    let Some(document::EntityType::Table(table)) = document.get_entity_mut(handle) else {
+        return;
+    };
+    let Some(from) = table
+        .cell(source_row, source_column)
+        .and_then(|cell| cell.contents.first())
+        .cloned()
+    else {
+        return;
+    };
+    let Some(target) = table.cell_mut(row, column) else {
+        return;
+    };
+    if target
+        .state
+        .intersects(CellStateFlags::FORMAT_LOCKED | CellStateFlags::FORMAT_READ_ONLY)
+    {
+        return;
+    }
+    let Some(to) = target.contents.first_mut() else {
+        return;
+    };
+    copy_content_format(&from, to);
+    to.value.value_type = from.value.value_type;
+    to.value.raw_type_code = from.value.raw_type_code;
+    to.value.unit_type = from.value.unit_type;
+    to.value.raw_unit_type_code = from.value.raw_unit_type_code;
+    to.value.format = from.value.format.clone();
+}
+
 /// Makes the cells a committed fill copied from field cells fields again:
 /// a formula ("=SUM(A6:C6)", already moved) becomes a formula field, as a
 /// typed one does; any other field is copied as it is. Returns whether a
@@ -6075,7 +6853,15 @@ pub fn commit_fill_fields(
             .cell(row, column)
             .is_some_and(|cell| cell.text_value().trim_start().starts_with('='));
         if typed_formula {
-            changed |= typed_formula_to_field(document, handle, row, column);
+            // A filled formula keeps the number format of the cell it came from.
+            let format = cell_formula_format(document, table, source_row, source_column);
+            changed |= typed_formula_to_field_with_format(
+                document,
+                handle,
+                row,
+                column,
+                format.as_deref(),
+            );
             continue;
         }
         let Some(container) = table
@@ -6085,8 +6871,29 @@ pub fn commit_fill_fields(
         else {
             continue;
         };
+        // A formula holding a field of its own (`(B7*%<\AcVar CustomDP.X>%)/1000`)
+        // is copied with its cell references moved.
+        if let Some(code) = moved_nested_formula_code(
+            document,
+            table,
+            container,
+            (row as isize - source_row as isize, column as isize - source_column as isize),
+        ) {
+            let shown = crate::entities::field::evaluate(document, &code, &[], Some(handle))
+                .unwrap_or_default();
+            changed |= document
+                .set_table_cell_field(
+                    handle,
+                    row,
+                    column,
+                    "%<\\_FldIdx 0>%",
+                    vec![document::fields::NewField::new(code, shown)],
+                )
+                .is_some();
+            continue;
+        }
         let field = |handle| match document.objects.get(&handle) {
-            Some(ObjectType::Field(field)) => Some(field),
+            Some(ObjectType::Field(field)) => Some(&**field),
             _ => None,
         };
         let Some(container) = field(container) else {
@@ -6123,7 +6930,83 @@ pub fn commit_fill_fields(
             .set_table_cell_field(handle, row, column, &template, children)
             .is_some();
     }
+    if changed {
+        for &(source, target) in pairs {
+            restore_filled_format(document, handle, source, target);
+        }
+    }
     changed
+}
+
+/// The code of a formula cell whose expression holds fields of its own
+/// (`\AcExpr ((B7*%<\AcVar CustomDP.Name>%)/1000)`, the fields stored as
+/// operands of the expression), written with them inline and every cell
+/// reference outside the fields moved by `(rows, columns)`. `None` for any
+/// other field, or when a reference would leave the table's top left.
+fn moved_nested_formula_code(
+    document: &document::Document,
+    table: &Table,
+    container: document::Handle,
+    (rows, columns): (isize, isize),
+) -> Option<String> {
+    use document::objects::ObjectType;
+    let _ = table;
+    let field = |h| match document.objects.get(&h) {
+        Some(ObjectType::Field(f)) => Some(&**f),
+        _ => None,
+    };
+    let container = field(container)?;
+    if container.evaluator_id != "_text" || container.code.trim() != "%<\\_FldIdx 0>%" {
+        return None;
+    }
+    let [child] = container.child_fields.as_slice() else {
+        return None;
+    };
+    let expression = field(*child)?;
+    if expression.child_fields.is_empty() {
+        return None;
+    }
+    // The operands go back inline where the expression names them.
+    let mut inline = String::new();
+    let mut rest = expression.code.as_str();
+    while let Some(start) = rest.find("%<") {
+        inline.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after.find(">%")?;
+        let inner = after[..end].trim();
+        match inner.strip_prefix("\\_FldIdx ") {
+            Some(index) => {
+                let operand = field(*expression.child_fields.get(index.trim().parse::<usize>().ok()?)?)?;
+                if !operand.child_fields.is_empty() {
+                    return None;
+                }
+                inline.push_str(&format!("%<{}>%", operand.code.trim()));
+            }
+            None => inline.push_str(&rest[start..start + 2 + end + 2]),
+        }
+        rest = &after[end + 2..];
+    }
+    inline.push_str(rest);
+    let (body, tail) = split_expression_code(&inline)?;
+    if !(tail.is_empty() || tail.starts_with("\\f")) {
+        return None;
+    }
+    // Move the references between the fields, leave the fields alone.
+    let mut moved = String::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("%<") {
+        let after = &rest[start + 2..];
+        let end = after.find(">%")?;
+        moved.push_str(&shift_formula_references(&format!("={}", &rest[..start]), rows, columns)?[1..]);
+        moved.push_str(&rest[start..start + 2 + end + 2]);
+        rest = &after[end + 2..];
+    }
+    moved.push_str(&shift_formula_references(&format!("={rest}"), rows, columns)?[1..]);
+    Some(if tail.is_empty() {
+        format!("\\AcExpr ({moved})")
+    } else {
+        format!("\\AcExpr ({moved}) {tail}")
+    })
 }
 
 /// A formula filled `rows` down and `columns` right: each cell reference
@@ -6183,6 +7066,260 @@ fn column_letters(mut column: usize) -> String {
         column = column / 26 - 1;
     }
     letters.iter().rev().collect()
+}
+
+/// A row or column insert or delete, as the references in a table's
+/// formulas see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableLineEdit {
+    InsertRows { at: usize, count: usize },
+    DeleteRows { first: usize, last: usize },
+    InsertColumns { at: usize, count: usize },
+    DeleteColumns { first: usize, last: usize },
+}
+
+impl TableLineEdit {
+    fn is_rows(self) -> bool {
+        matches!(self, Self::InsertRows { .. } | Self::DeleteRows { .. })
+    }
+
+    /// Where row or column `index` (whichever the edit is about) is after
+    /// the edit: `None` when it was deleted.
+    fn map(self, index: usize) -> Option<usize> {
+        match self {
+            Self::InsertRows { at, count } | Self::InsertColumns { at, count } => {
+                Some(if index >= at { index + count } else { index })
+            }
+            Self::DeleteRows { first, last } | Self::DeleteColumns { first, last } => {
+                if index < first {
+                    Some(index)
+                } else if index <= last {
+                    None
+                } else {
+                    Some(index - (last - first + 1))
+                }
+            }
+        }
+    }
+
+    /// The span `lo..=hi` of a range after the edit: deleted rows or columns
+    /// drop out of it, and `None` when all of them were deleted.
+    fn map_span(self, lo: usize, hi: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::DeleteRows { first, last } | Self::DeleteColumns { first, last } => {
+                let gone = last - first + 1;
+                let start = if lo < first {
+                    lo
+                } else if lo <= last {
+                    first
+                } else {
+                    lo - gone
+                };
+                if hi < first {
+                    Some((start, hi))
+                } else if hi > last {
+                    Some((start, hi - gone))
+                } else if lo < first {
+                    Some((start, first - 1))
+                } else {
+                    None
+                }
+            }
+            _ => Some((self.map(lo)?, self.map(hi)?)),
+        }
+    }
+}
+
+/// A formula after a row or column insert or delete, as a spreadsheet keeps
+/// it: each cell reference follows its cell, a range grows or shrinks with
+/// the rows or columns inside it, and a reference to a deleted cell (a
+/// range all of whose cells were deleted) becomes `#REF!`.
+pub fn remap_formula_references(formula: &str, edit: TableLineEdit) -> String {
+    let chars: Vec<char> = formula.chars().collect();
+    // A cell reference starting at `start`: where it ends and its cell.
+    let reference_at = |start: usize| -> Option<(usize, (usize, usize))> {
+        if !chars.get(start)?.is_ascii_alphabetic() {
+            return None;
+        }
+        if start > 0 {
+            let before = chars[start - 1];
+            if before.is_ascii_alphanumeric() || before == '_' || before == '.' {
+                return None;
+            }
+        }
+        let mut end = start;
+        while end < chars.len() && chars[end].is_ascii_alphanumeric() {
+            end += 1;
+        }
+        let word: String = chars[start..end].iter().collect();
+        let letters = word.chars().take_while(char::is_ascii_alphabetic).count();
+        let is_reference = letters <= 3
+            && letters < word.len()
+            && word[letters..].chars().all(|ch| ch.is_ascii_digit())
+            // a function name such as LOG10( is not a cell
+            && chars.get(end) != Some(&'(');
+        is_reference
+            .then(|| table_cell_reference(&word))
+            .flatten()
+            .map(|cell| (end, cell))
+    };
+    let cell_text =
+        |(row, column): (usize, usize)| format!("{}{}", column_letters(column), row + 1);
+    let mut out = String::with_capacity(formula.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let Some((end, first)) = reference_at(index) else {
+            // A word that is no reference is copied whole, so that its tail
+            // ("SUM2X") is not read as one.
+            let mut next = index + 1;
+            if chars[index].is_ascii_alphanumeric() || chars[index] == '_' {
+                while next < chars.len()
+                    && (chars[next].is_ascii_alphanumeric() || chars[next] == '_')
+                {
+                    next += 1;
+                }
+            }
+            out.extend(&chars[index..next]);
+            index = next;
+            continue;
+        };
+        let range = (chars.get(end) == Some(&':'))
+            .then(|| reference_at(end + 1))
+            .flatten();
+        match range {
+            Some((range_end, last)) => {
+                let (rows, columns) = (
+                    (first.0.min(last.0), first.0.max(last.0)),
+                    (first.1.min(last.1), first.1.max(last.1)),
+                );
+                let moved = if edit.is_rows() {
+                    edit.map_span(rows.0, rows.1).map(|rows| (rows, columns))
+                } else {
+                    edit.map_span(columns.0, columns.1)
+                        .map(|columns| (rows, columns))
+                };
+                match moved {
+                    Some((rows, columns)) => {
+                        out.push_str(&cell_text((rows.0, columns.0)));
+                        out.push(':');
+                        out.push_str(&cell_text((rows.1, columns.1)));
+                    }
+                    None => out.push_str("#REF!"),
+                }
+                index = range_end;
+            }
+            None => {
+                let (row, column) = first;
+                let moved = if edit.is_rows() {
+                    edit.map(row).map(|row| (row, column))
+                } else {
+                    edit.map(column).map(|column| (row, column))
+                };
+                match moved {
+                    Some(cell) => out.push_str(&cell_text(cell)),
+                    None => out.push_str("#REF!"),
+                }
+                index = end;
+            }
+        }
+    }
+    out
+}
+
+/// A formula field's code (`\AcExpr (D5*515/1000)`, possibly followed by a
+/// format) with the references of its expression remapped; `None` when the
+/// code holds no expression.
+fn remap_expression_code(code: &str, edit: TableLineEdit) -> Option<String> {
+    let start = code.find("\\AcExpr")? + "\\AcExpr".len();
+    let open = start + code[start..].find('(')?;
+    let mut depth = 0usize;
+    let mut close = None;
+    for (offset, ch) in code[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    Some(format!(
+        "{}{}{}",
+        &code[..=open],
+        remap_formula_references(&code[open + 1..close], edit),
+        &code[close..]
+    ))
+}
+
+/// After a row or column insert or delete made to table `table`: every
+/// formula of the table (a formula field or a typed "=A1+B1") reads the same
+/// cells it read before, and a formula that read a deleted cell reads
+/// `#REF!`, as in a spreadsheet. Returns whether a formula changed.
+pub fn remap_table_formulas(
+    document: &mut document::Document,
+    table: document::Handle,
+    edit: TableLineEdit,
+) -> bool {
+    use document::objects::ObjectType;
+    let Some(document::EntityType::Table(source)) = document.get_entity(table) else {
+        return false;
+    };
+    let containers: std::collections::HashSet<document::Handle> = source
+        .rows
+        .iter()
+        .flat_map(|row| &row.cells)
+        .flat_map(|cell| &cell.contents)
+        .filter_map(|content| content.field_handle)
+        .collect();
+    let expressions: Vec<(document::Handle, String)> = document
+        .fields
+        .values()
+        .filter(|field| {
+            field.evaluator == "AcExpr"
+                && (containers.contains(&field.owner) || containers.contains(&field.handle))
+        })
+        .filter_map(|field| {
+            let code = remap_expression_code(&field.code, edit)?;
+            (code != field.code).then(|| (field.handle, code))
+        })
+        .collect();
+    let mut changed = !expressions.is_empty();
+    // The field is in both stores: the one fields are evaluated from and the
+    // object that is saved.
+    for (handle, code) in expressions {
+        if let Some(field) = document.fields.get_mut(&handle) {
+            field.code = code.clone();
+        }
+        if let Some(ObjectType::Field(field)) = document.objects.get_mut(&handle) {
+            field.code = code;
+        }
+    }
+    if let Some(document::EntityType::Table(target)) = document.get_entity_mut(table) {
+        for content in target
+            .rows
+            .iter_mut()
+            .flat_map(|row| &mut row.cells)
+            .flat_map(|cell| &mut cell.contents)
+            .filter(|content| content.field_handle.is_none())
+        {
+            let raw = format_cell_value(&content.value);
+            if !raw.trim_start().starts_with('=') {
+                continue;
+            }
+            let moved = remap_formula_references(&raw, edit);
+            if moved != raw {
+                content.value.text = moved.clone();
+                content.value.formatted_value = moved;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 fn apply_cell_grip_with(
@@ -6433,13 +7570,22 @@ fn fill_series(
         {
             continue;
         }
-        if !target
+        let format_locked = target
             .state
-            .intersects(CellStateFlags::FORMAT_LOCKED | CellStateFlags::FORMAT_READ_ONLY)
-        {
+            .intersects(CellStateFlags::FORMAT_LOCKED | CellStateFlags::FORMAT_READ_ONLY);
+        if !format_locked {
             target.style = source.style.clone();
         }
         target.set_text(&text);
+        // The content's own format (text height, text style, colour,
+        // alignment, number format) goes along with the cell style.
+        if let (false, Some(from), Some(to)) = (
+            format_locked,
+            source.contents.first(),
+            target.contents.first_mut(),
+        ) {
+            copy_content_format(from, to);
+        }
         if has_field(source) {
             pairs.push((origin, (row, column)));
         }
@@ -6697,9 +7843,46 @@ fn parse_cell_point(text: &str) -> Option<[f64; 3]> {
     }
 }
 
+/// The plain value of text typed into a cell's editor: the formatting codes
+/// of the rich text (`{\C1;2}` for a colour, `\H0.3;`, `\L`, braces) are not
+/// part of the value, so a data type check reads `2`. The cell keeps the
+/// original text, formatting included.
+pub fn strip_inline_format_codes(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '}' => {}
+            '\\' => match chars.next() {
+                // Codes with an argument up to `;`: colour, height, width,
+                // tracking, oblique angle, font, alignment.
+                Some('C' | 'c' | 'H' | 'W' | 'T' | 'Q' | 'F' | 'f' | 'A') => {
+                    for next in chars.by_ref() {
+                        if next == ';' {
+                            break;
+                        }
+                    }
+                }
+                // Switches without an argument: underline, overline, strike.
+                Some('L' | 'l' | 'O' | 'o' | 'K' | 'k') => {}
+                Some('~') => plain.push(' '),
+                Some(escaped @ ('\\' | '{' | '}')) => plain.push(escaped),
+                Some(other) => {
+                    plain.push('\\');
+                    plain.push(other);
+                }
+                None => plain.push('\\'),
+            },
+            _ => plain.push(c),
+        }
+    }
+    plain
+}
+
 /// Whether text typed into a cell reads as the cell's data type: any text
 /// fits a cell without one (General, Text); otherwise the text has to read
-/// as the type, as the cell's editor checks it before it is put in.
+/// as the type, as the cell's editor checks it before it is put in. The
+/// formatting codes of rich text are not part of the value.
 pub fn typed_text_fits(
     document: &document::Document,
     table: &Table,
@@ -6707,10 +7890,21 @@ pub fn typed_text_fits(
     column: usize,
     text: &str,
 ) -> bool {
+    let typed = text;
+    let text = strip_inline_format_codes(text);
+    let text = text.as_str();
     let Some((kind, picture)) = cell_data_kind(table, row, column) else {
         return true;
     };
     if matches!(kind, 4 | 7) || text.trim().is_empty() {
+        return true;
+    }
+    // A formula is stored as a formula field whatever the cell's type; the
+    // type and picture are for the value it shows. One colour over the whole
+    // formula is the cell's text colour; any other code makes it plain text,
+    // which has to read as the type.
+    let formula = whole_text_formula_color(typed).map_or(typed, |(formula, _)| formula);
+    if evaluate_table_formula(table, formula).is_some() {
         return true;
     }
     // Numbers apart by commas are a point, never a number.
@@ -6747,6 +7941,7 @@ fn unit_sign(text: &str) -> (&str, i32, &'static str) {
 /// Decimal `%lu2%pr2%ps[,%]`), two or three numbers apart by commas a 3D
 /// point, a date Date, else Text.
 pub fn entered_value_type(text: &str) -> (i32, i32, String) {
+    let text = strip_inline_format_codes(text);
     let text = text.trim();
     let number = |part: &str| {
         let part = part.trim();
@@ -6780,6 +7975,37 @@ pub fn entered_value_type(text: &str) -> (i32, i32, String) {
     (data_type, unit_type, picture.to_string())
 }
 
+/// A formula with one colour over its whole text, as the cell editor writes
+/// it when a colour is picked for all of it: `{\C1;=A1*2}`, `\C1;=A1*2` or
+/// the true-colour `\c<rgb>;` form. Returns the formula and the colour; a
+/// colour on part of the text, or any other code, gives None.
+pub fn whole_text_formula_color(text: &str) -> Option<(&str, document::types::Color)> {
+    let body = match text.strip_prefix('{') {
+        Some(inner) => inner.strip_suffix('}')?,
+        None => text,
+    };
+    let rest = body.strip_prefix('\\')?;
+    let true_color = rest.starts_with('c');
+    let rest = rest.strip_prefix(['C', 'c'])?;
+    let end = rest.find(';')?;
+    let value: u32 = rest[..end].trim().parse().ok()?;
+    let formula = &rest[end + 1..];
+    if !formula.trim_start().starts_with('=') || formula.contains(['{', '}', '\\']) {
+        return None;
+    }
+    let color = if true_color {
+        // The editor writes `\c` red in the low byte (r | g << 8 | b << 16).
+        document::types::Color::Rgb {
+            r: (value & 0xFF) as u8,
+            g: (value >> 8 & 0xFF) as u8,
+            b: (value >> 16 & 0xFF) as u8,
+        }
+    } else {
+        document::types::Color::from_index(i16::try_from(value).ok().filter(|i| *i <= 257)?)
+    };
+    Some((formula, color))
+}
+
 /// The data type and picture a cell takes when text is typed into it
 /// (measured): a General cell takes the typed value's own (`12` Whole,
 /// `abc` Text); a Currency, Decimal, Percentage or Whole cell without a
@@ -6793,6 +8019,8 @@ pub fn typed_entry_type(
     column: usize,
     text: &str,
 ) -> Option<(i32, i32, String)> {
+    let text = strip_inline_format_codes(text);
+    let text = text.as_str();
     if text.trim().is_empty() {
         return None;
     }
@@ -7045,7 +8273,7 @@ fn cell_text_extents(
         table
             .table_style_handle
             .and_then(|handle| match document.objects.get(&handle) {
-                Some(document::objects::ObjectType::TableStyle(style)) => Some(style),
+                Some(document::objects::ObjectType::TableStyle(style)) => Some(&**style),
                 _ => None,
             });
     let title_suppressed = resolved_title_suppressed(table, table_style);
@@ -7227,9 +8455,9 @@ pub fn store_cell_geometry(
                 Some(document::objects::ObjectType::TableStyle(style)) => Some(style.clone()),
                 _ => None,
             });
-    let (h_margin, v_margin) = resolved_table_margins(table, table_style.as_ref());
-    let title_suppressed = resolved_title_suppressed(table, table_style.as_ref());
-    let header_suppressed = resolved_header_suppressed(table, table_style.as_ref());
+    let (h_margin, v_margin) = resolved_table_margins(table, (table_style.as_ref()).map(|b| &**b));
+    let title_suppressed = resolved_title_suppressed(table, (table_style.as_ref()).map(|b| &**b));
+    let header_suppressed = resolved_header_suppressed(table, (table_style.as_ref()).map(|b| &**b));
     let mut placed = Vec::new();
     for extent in cell_text_extents(table, document, false) {
         let row = &table.rows[extent.row];
@@ -7329,5 +8557,323 @@ impl TableCellHit {
     /// Flat cell index, matching the Properties palette ordering.
     pub fn index(&self, table: &document::entities::Table) -> usize {
         self.row * table.column_count() + self.column
+    }
+}
+
+#[cfg(test)]
+mod sum_over_formula_cells_tests {
+    use super::*;
+    use document::entities::EntityType;
+
+    /// Row 0 holds the source number; row 1 holds `count` formula cells
+    /// (`formula` is the AcExpr body; column `skip` stays empty); row 2 holds
+    /// the Sum over the formula row. Returns what the Sum cell shows.
+    fn shown_total(formula: &str, property: Option<&str>, skip: Option<usize>) -> String {
+        let mut document = document::Document::new();
+        if let Some(value) = property {
+            document.summary_info.custom_properties = vec![("Panou_Putere".into(), value.into())];
+        }
+        let mut table = Table::new(document::types::Vector3::new(0.0, 0.0, 0.0), 3, 4);
+        table.set_cell_text(0, 0, "100");
+        let handle = document
+            .add_entity(EntityType::Table(Box::new(table)))
+            .expect("table");
+        for column in 0..4 {
+            if skip == Some(column) {
+                continue;
+            }
+            document
+                .set_table_cell_field(
+                    handle,
+                    1,
+                    column,
+                    r"%<\_FldIdx 0>%",
+                    vec![document::fields::NewField::new(
+                        format!(r"\AcExpr ({formula})"),
+                        "",
+                    )],
+                )
+                .expect("formula cell");
+        }
+        document
+            .set_table_cell_field(
+                handle,
+                2,
+                0,
+                r"%<\_FldIdx 0>%",
+                vec![document::fields::NewField::new(
+                    r"\AcExpr (Sum(A2:D2))",
+                    "",
+                )],
+            )
+            .expect("total cell");
+        let Some(EntityType::Table(table)) = document.get_entity(handle) else {
+            panic!("table");
+        };
+        shown_cell_text(&document, table, 2, 0)
+    }
+
+    #[test]
+    fn sum_over_formula_cells_gives_the_sum() {
+        assert_eq!(shown_total("A1*2", None, None), "800");
+    }
+
+    #[test]
+    fn sum_over_formula_cells_skips_an_empty_cell() {
+        assert_eq!(shown_total("A1*2", None, Some(2)), "600");
+    }
+
+    #[test]
+    fn sum_over_formula_cells_with_a_custom_property_field() {
+        assert_eq!(
+            shown_total(r"(A1*%<\AcVar CustomDP.Panou_Putere>%)/1000", Some("455"), None),
+            "182"
+        );
+        assert_eq!(
+            shown_total(r"(A1*%<\AcVar CustomDP.Panou_Putere>%)/1000", Some("455"), Some(1)),
+            "136.5"
+        );
+    }
+
+    /// The total keeps the number format its formula carries after the
+    /// expression (`\f "%lu2%pr2"`), over cells that carry one too.
+    #[test]
+    fn sum_over_formula_cells_keeps_its_number_format() {
+        let mut document = document::Document::new();
+        document.summary_info.custom_properties = vec![("Panou_Putere".into(), "455".into())];
+        let mut table = Table::new(document::types::Vector3::new(0.0, 0.0, 0.0), 3, 4);
+        table.set_cell_text(0, 0, "100");
+        let handle = document
+            .add_entity(EntityType::Table(Box::new(table)))
+            .expect("table");
+        for column in 0..4 {
+            document
+                .set_table_cell_field(
+                    handle,
+                    1,
+                    column,
+                    r"%<\_FldIdx 0>%",
+                    vec![document::fields::NewField::new(
+                        r#"\AcExpr ((A1*%<\AcVar CustomDP.Panou_Putere>%)/1000) \f "%lu2%pr1""#,
+                        "",
+                    )],
+                )
+                .expect("formula cell");
+        }
+        document
+            .set_table_cell_field(
+                handle,
+                2,
+                0,
+                r"%<\_FldIdx 0>%",
+                vec![document::fields::NewField::new(
+                    r#"\AcExpr (Sum(A2:D2)) \f "%lu2%pr2""#,
+                    "",
+                )],
+            )
+            .expect("total cell");
+        let Some(EntityType::Table(table)) = document.get_entity(handle) else {
+            panic!("table");
+        };
+        assert_eq!(shown_cell_text(&document, table, 1, 0), "45.5");
+        assert_eq!(shown_cell_text(&document, table, 2, 0), "182.00");
+    }
+}
+
+#[cfg(test)]
+mod fill_nested_field_formula_tests {
+    use super::*;
+    use document::entities::EntityType;
+
+    /// A cell whose content format overrides the text height (0.3 against the
+    /// style's 0.11) hands that height, and its text style and colour, to the
+    /// cells a fill makes.
+    #[test]
+    fn a_fill_copies_the_content_format_overrides() {
+        use document::entities::table::CellStylePropertyFlags as P;
+        let mut table = Table::new(document::types::Vector3::new(0.0, 0.0, 0.0), 2, 4);
+        table.set_cell_text(0, 0, "5");
+        {
+            let content = &mut table.cell_mut(0, 0).unwrap().contents[0];
+            content.text_height = 0.3;
+            content.format_override_flags = P::TEXT_HEIGHT.bits() as i32;
+            content.color = document::types::Color::from_index(1);
+            content.alignment = 7;
+        }
+        let (origin, horizontal, down) = grip_frame(&table);
+        let x: f64 = table.columns.iter().take(3).map(|c| c.width).sum::<f64>()
+            + table.columns[3].width / 2.0;
+        let point = origin + horizontal * x + down * (table.rows[0].height / 2.0);
+        apply_cell_grip(&mut table, (0, 0, 0, 0), CELL_GRIP_FILL, point);
+        for column in 1..4 {
+            let row = &table.rows[0];
+            let cell = table.cell(0, column).unwrap();
+            let content = &cell.contents[0];
+            assert_eq!(
+                cell_text_height(&table, row, column, cell, content, Some(0.11)),
+                Some(0.3),
+                "column {column}"
+            );
+            assert_eq!(content.color, document::types::Color::from_index(1));
+            assert_eq!(content.alignment, 7);
+        }
+    }
+
+    /// A formula whose body holds a field (`(B1*%<\AcVar CustomDP.Name>%)/1000`,
+    /// as a saved drawing stores it) filled to the right moves its
+    /// cell references like any formula and keeps the field, each target
+    /// showing its own result.
+    #[test]
+    fn a_filled_formula_with_a_custom_property_field_moves_its_references() {
+        let mut document = document::Document::new();
+        document.summary_info.custom_properties = vec![("Panou_Putere".into(), "455".into())];
+        let mut table = Table::new(document::types::Vector3::new(0.0, 0.0, 0.0), 3, 4);
+        for (column, value) in ["100", "200", "300"].iter().enumerate() {
+            table.set_cell_text(0, column + 1, value);
+        }
+        let centre = {
+            let (origin, horizontal, down) = grip_frame(&table);
+            let x: f64 = table.columns.iter().take(3).map(|c| c.width).sum::<f64>()
+                + table.columns[3].width / 2.0;
+            let y: f64 = table.rows[0].height + table.rows[1].height / 2.0;
+            origin + horizontal * x + down * y
+        };
+        let handle = document
+            .add_entity(EntityType::Table(Box::new(table)))
+            .expect("table");
+        document
+            .set_table_cell_field(
+                handle,
+                1,
+                1,
+                r"%<\_FldIdx 0>%",
+                vec![document::fields::NewField::new(
+                    r#"\AcExpr ((B1*%<\AcVar CustomDP.Panou_Putere>%)/1000) \f "%lu2%pr1""#,
+                    "45.5",
+                )],
+            )
+            .expect("formula cell");
+        set_prop_cell_range(Some((1, 1, 1, 1)));
+        let pairs = apply_fill_grip(&mut document, handle, GripApply::Absolute(centre));
+        set_prop_cell_range(None);
+        let pairs = pairs.expect("fill pairs");
+        assert!(commit_fill_fields(&mut document, handle, &pairs));
+        let shown = |document: &document::Document, column: usize| {
+            let Some(EntityType::Table(table)) = document.get_entity(handle) else {
+                panic!("table");
+            };
+            shown_cell_text(document, table, 1, column)
+        };
+        assert_eq!(shown(&document, 1), "45.5");
+        assert_eq!(shown(&document, 2), "91.0");
+        assert_eq!(shown(&document, 3), "136.5");
+        let Some(EntityType::Table(table)) = document.get_entity(handle) else {
+            panic!("table");
+        };
+        let code = |column: usize| {
+            let content = &table.cell(1, column).unwrap().contents[0];
+            let Some(document::objects::ObjectType::Field(container)) =
+                document.objects.get(&content.field_handle?)
+            else {
+                return None;
+            };
+            let Some(document::objects::ObjectType::Field(child)) =
+                document.objects.get(container.child_fields.first()?)
+            else {
+                return None;
+            };
+            Some(child.code.clone())
+        };
+        assert!(code(3).unwrap().starts_with(r"\AcExpr ((D1*"), "{:?}", code(3));
+        // A source cell keeps its own references.
+        assert!(code(1).unwrap().starts_with(r"\AcExpr ((B1*"), "{:?}", code(1));
+        // The target follows the cell it refers to.
+        let Some(EntityType::Table(table)) = document.get_entity_mut(handle) else {
+            panic!("table");
+        };
+        table.set_cell_text(0, 3, "1000");
+        assert_eq!(shown(&document, 3), "455.0");
+    }
+
+    /// A formula cell drawn at its own 0.3 height (against the row style's
+    /// 0.11), a decimal number, fills to the right: once each filled formula
+    /// is a formula field again, it still has the source's height, number
+    /// format and data type.
+    #[test]
+    fn a_filled_formula_keeps_the_source_cells_format_after_it_becomes_a_field() {
+        use document::entities::table::{CellStylePropertyFlags as P, CellValueType};
+        let mut document = document::Document::new();
+        let mut table = Table::new(document::types::Vector3::new(0.0, 0.0, 0.0), 3, 4);
+        for (column, value) in ["100", "200", "300"].iter().enumerate() {
+            table.set_cell_text(0, column + 1, value);
+        }
+        let centre = {
+            let (origin, horizontal, down) = grip_frame(&table);
+            let x: f64 = table.columns.iter().take(3).map(|c| c.width).sum::<f64>()
+                + table.columns[3].width / 2.0;
+            let y: f64 = table.rows[0].height + table.rows[1].height / 2.0;
+            origin + horizontal * x + down * y
+        };
+        let handle = document
+            .add_entity(EntityType::Table(Box::new(table)))
+            .expect("table");
+        document
+            .set_table_cell_field(
+                handle,
+                1,
+                1,
+                r"%<\_FldIdx 0>%",
+                vec![document::fields::NewField::new(
+                    r#"\AcExpr (B1*455/1000) \f "%lu2%pr3""#,
+                    "45.500",
+                )],
+            )
+            .expect("formula cell");
+        {
+            let Some(EntityType::Table(table)) = document.get_entity_mut(handle) else {
+                panic!("table");
+            };
+            let content = &mut table.cell_mut(1, 1).unwrap().contents[0];
+            content.text_height = 0.3;
+            content.format_override_flags = P::TEXT_HEIGHT.bits() as i32;
+            content.value.value_type = CellValueType::Double;
+            content.value.numeric_value = 45.5;
+        }
+        set_prop_cell_range(Some((1, 1, 1, 1)));
+        let pairs = apply_fill_grip(&mut document, handle, GripApply::Absolute(centre));
+        set_prop_cell_range(None);
+        assert!(commit_fill_fields(
+            &mut document,
+            handle,
+            &pairs.expect("fill pairs")
+        ));
+        let Some(EntityType::Table(table)) = document.get_entity(handle) else {
+            panic!("table");
+        };
+        assert_eq!(shown_cell_text(&document, table, 1, 2), "91.000");
+        for column in 2..4 {
+            let row = &table.rows[1];
+            let cell = table.cell(1, column).unwrap();
+            let content = &cell.contents[0];
+            assert!(
+                content.field_handle.is_some(),
+                "column {column} is a formula field"
+            );
+            assert_eq!(
+                cell_text_height(table, row, column, cell, content, Some(0.11)),
+                Some(0.3),
+                "column {column} height"
+            );
+            assert_eq!(
+                content.value.value_type,
+                CellValueType::Double,
+                "column {column} type"
+            );
+            assert_eq!(
+                cell_value_picture(row, column, table, cell),
+                cell_value_picture(row, 1, table, table.cell(1, 1).unwrap()),
+                "column {column} format"
+            );
+        }
     }
 }

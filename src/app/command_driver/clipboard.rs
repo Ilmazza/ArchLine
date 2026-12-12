@@ -25,7 +25,7 @@ impl OpenCADStudio {
         if !self.tabs[i]
             .active_cmd
             .as_ref()
-            .is_some_and(|command| command.entity_pick_highlights_hover())
+            .is_some_and(|command| command.entity_pick_options().is_some_and(|c| c.entity_pick_highlights_hover()))
         {
             self.tabs[i].scene.set_hover_highlight(None);
         }
@@ -50,9 +50,7 @@ impl OpenCADStudio {
         // of copies the array will add.
         let delta_safe = self.delta_copy_safe(i, &handles);
         let pending = self.begin_undo(i, label.clone(), handles.len() * count, delta_safe);
-        for t in &transforms {
-            self.tabs[i].scene.copy_entities(&handles, t);
-        }
+        self.tabs[i].scene.copy_entities_at_transforms(&handles, &transforms);
         self.tabs[i].dirty = true;
         self.tabs[i].scene.clear_preview_wire();
         self.tabs[i].active_cmd = None;
@@ -61,7 +59,7 @@ impl OpenCADStudio {
         let noun = if count == 1 { "copy" } else { "copies" };
         self.command_line
             .push_output(crate::tf!("{label}: {count} {noun} created.").as_ref());
-        self.refresh_properties();
+        self.queue_properties_refresh(i);
         if let Some(pd) = pending {
             self.commit_undo_delta(i, pd);
         }
@@ -89,7 +87,7 @@ impl OpenCADStudio {
         // A named base point wins; the bounding-box corner is only a fallback.
         let source_point = base_point.unwrap_or_else(|| {
             crate::app::helpers::entities_lower_left_by_bbox(
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
                 &handles,
             )
         });
@@ -101,7 +99,7 @@ impl OpenCADStudio {
             &spec,
         ) {
             Ok(array) => {
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 self.tabs[i].scene.select_entity(array, false);
                 self.command_line
                     .push_output(crate::tf!("{label}: associative array created.").as_ref());
@@ -134,7 +132,7 @@ impl OpenCADStudio {
         let table_cell = self.tabs[i]
             .active_cmd
             .as_ref()
-            .and_then(|c| c.table_cell());
+            .and_then(|c| c.host_display().and_then(|c| c.table_cell()));
         self.push_undo_snapshot(i, label);
         for (handle, entities) in replacements {
             self.replace_command_entity(i, handle, entities);
@@ -142,7 +140,7 @@ impl OpenCADStudio {
         // A formula typed on the command line is stored as a formula field,
         // as the cell editor does.
         if let Some((table, row, column)) = table_cell {
-            let document = &mut self.tabs[i].scene.document;
+            let document = &mut self.tabs[i].scene.session.document;
             if crate::entities::table::typed_formula_to_field(document, table, row, column) {
                 if let Some(document::EntityType::Table(target)) = document.get_entity_mut(table) {
                     target.block_record_handle = None;
@@ -152,9 +150,7 @@ impl OpenCADStudio {
                     .bump_entities(&[(table, crate::scene::ChangeKind::Modified)]);
             }
         }
-        for entity in additions {
-            self.tabs[i].scene.add_entity(entity);
-        }
+        self.tabs[i].scene.add_entities(additions);
         self.tabs[i].dirty = true;
         self.tabs[i].scene.clear_preview_wire();
         self.tabs[i].active_cmd = None;
@@ -187,7 +183,9 @@ impl OpenCADStudio {
             replaced_handles.push((handle, new_handles));
         }
         if let Some(command) = self.tabs[i].active_cmd.as_mut() {
-            command.on_entities_replaced(&replaced_handles);
+            if let Some(feedback) = command.document_feedback_mut() {
+                feedback.on_entities_replaced(&replaced_handles);
+            }
         }
         self.tabs[i].dirty = true;
         self.tabs[i].scene.clear_preview_wire();
@@ -220,7 +218,7 @@ impl OpenCADStudio {
                     let label = self.history_label_from_active_cmd(i, "SPLINEDIT");
                     self.push_undo_snapshot(i, label);
                     crate::modules::draw::modify::splinedit::apply_spline_op(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         handle,
                         &op,
                     );
@@ -238,7 +236,7 @@ impl OpenCADStudio {
             .as_ref()
             .is_some_and(|cmd| cmd.name() == "TRIM")
             && matches!(
-                self.tabs[i].scene.document.get_entity(handle),
+                self.tabs[i].scene.session.document.get_entity(handle),
                 Some(document::EntityType::Hatch(hatch)) if hatch.is_associative
             )
             && new_entities.iter().any(|entity| {
@@ -258,15 +256,15 @@ impl OpenCADStudio {
         {
             new_handles
                 .iter()
-                .filter_map(|new| self.tabs[i].scene.document.get_entity(*new).cloned())
+                .filter_map(|new| self.tabs[i].scene.session.document.get_entity(*new).cloned())
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
         if let Some(cmd) = &mut self.tabs[i].active_cmd {
-            cmd.on_entity_replaced(handle, &new_handles);
+            if let Some(c) = cmd.document_feedback_mut() { c.on_entity_replaced(handle, &new_handles) }
             for entity in pedit_entities {
-                cmd.inject_picked_entity(entity);
+                if let Some(c) = cmd.pick_injection_mut() { c.inject_picked_entity(entity) }
             }
         }
         self.tabs[i].dirty = true;
@@ -287,13 +285,13 @@ impl OpenCADStudio {
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
         self.tabs[i].scene.clear_preview_wire();
-        if self.clipboard.is_empty() {
+        if self.copied.clipboard.is_empty() {
             self.command_line
                 .push_error(crate::t!("Clipboard is empty.").as_ref());
         } else {
-            let delta = base_pt - self.clipboard_base;
+            let delta = base_pt - self.copied.clipboard_base;
             let translate = crate::command::EntityTransform::Translate(delta);
-            let count = self.clipboard.len();
+            let count = self.copied.clipboard.len();
             let pending = if self.paste_clipboard_delta_safe(i) {
                 self.begin_undo(i, "PASTECLIP", count, true)
             } else {
@@ -301,7 +299,7 @@ impl OpenCADStudio {
                 None
             };
             let by_index = self.finalize_paste(i, Some(translate));
-            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.session.deselect_all();
             for h in by_index.iter().copied().filter(|h| !h.is_null()) {
                 self.tabs[i].scene.select_entity(h, false);
             }
@@ -323,12 +321,12 @@ impl OpenCADStudio {
     /// can create their own objects or block definitions use structural undo.
     fn paste_clipboard_delta_safe(&self, i: usize) -> bool {
         let tab = &self.tabs[i];
-        let document = &tab.scene.document;
-        let deps = &self.clipboard_deps;
+        let document = &tab.scene.session.document;
+        let deps = &self.copied.clipboard_deps;
         let clipboard_handles = std::cell::OnceCell::<rustc_hash::FxHashSet<Handle>>::new();
-        self.clipboard_source_tab == Some(tab.id)
+        self.copied.clipboard_source_tab == Some(tab.id)
             && tab.active_block_edit.is_none()
-            && tab.scene.block_edit_block.is_none()
+            && tab.scene.block_edit.block_edit_block.is_none()
             && deps.ext_objects.is_empty()
             && deps.groups.is_empty()
             && deps.dim_blocks.is_empty()
@@ -342,7 +340,7 @@ impl OpenCADStudio {
             && deps.text_styles.iter().all(|record| document.text_styles.contains(&record.name))
             && deps.app_ids.iter().all(|record| document.app_ids.contains(&record.name))
             && deps.blocks.iter().all(|record| document.block_records.contains(&record.name))
-            && self.clipboard.iter().all(|entity| {
+            && self.copied.clipboard.iter().all(|entity| {
                 use document::EntityType::*;
                 entity.common().xdictionary_handle.is_none()
                     && self.delta_add_safe(i, entity)
@@ -359,13 +357,13 @@ impl OpenCADStudio {
                         _ => false,
                     }
             })
-            && !tab.scene.parametric_constraints.iter().any(|set| {
+            && !tab.scene.session.parametric_constraints.iter().any(|set| {
                 set.constraints.iter().any(|constraint| {
                     constraint.enabled
                         && constraint.refs.iter().all(|reference| {
                             clipboard_handles
                                 .get_or_init(|| {
-                                    self.clipboard.iter().map(|entity| entity.common().handle).collect()
+                                    self.copied.clipboard.iter().map(|entity| entity.common().handle).collect()
                                 })
                                 .contains(&reference.entity)
                         })
@@ -374,7 +372,7 @@ impl OpenCADStudio {
     }
 
     pub(crate) fn merge_clipboard_deps(&mut self, i: usize) {
-        let deps = self.clipboard_deps.clone();
+        let deps = self.copied.clipboard_deps.clone();
         self.merge_dependencies(i, &deps);
     }
 
@@ -388,8 +386,8 @@ impl OpenCADStudio {
         &mut self,
         i: usize,
     ) -> std::collections::HashMap<Handle, Handle> {
-        let deps = &self.clipboard_deps;
-        let document = &mut self.tabs[i].scene.document;
+        let deps = &self.copied.clipboard_deps;
+        let document = &mut self.tabs[i].scene.session.document;
         let first_new_handle = document.next_handle();
         merge_app_ids(document, deps);
         let apps = eed_app_map(document, deps);
@@ -402,7 +400,7 @@ impl OpenCADStudio {
         if created > 0 {
             let mut new_blocks: Vec<Handle> = Vec::new();
             let mut changes: Vec<(Handle, crate::scene::ChangeKind)> = Vec::new();
-            for record in self.tabs[i].scene.document.block_records.iter() {
+            for record in self.tabs[i].scene.session.document.block_records.iter() {
                 if record.handle.value() >= first_new_handle {
                     new_blocks.push(record.handle);
                     for &member in &record.entity_handles {
@@ -456,29 +454,29 @@ impl OpenCADStudio {
         //   duplicate_parametric_constraints_for … CALLER-SIDE (Scene-owned
         //     constraint sets; no Document equivalent exists)
         //   populate_missing_meshes_from_document / bumps … CALLER-SIDE
-        let clipboard = &self.clipboard;
-        let deps = &self.clipboard_deps;
+        let clipboard = &self.copied.clipboard;
+        let deps = &self.copied.clipboard_deps;
         // Into the space new entities go: the edited block, the layout's
         // paper space (no viewport active), or model space.
         let scene = &self.tabs[i].scene;
-        let layout = scene.current_layout.clone();
-        let space = match scene.block_edit_block {
+        let layout = scene.session.current_layout.clone();
+        let space = match scene.block_edit.block_edit_block {
             Some(block) => PasteSpace::Block(block),
-            None if layout != "Model" && scene.active_viewport.is_none() => {
+            None if layout != "Model" && scene.session.active_viewport.is_none() => {
                 PasteSpace::Layout(&layout)
             }
             None => PasteSpace::Model,
         };
-        let first_new_handle = self.tabs[i].scene.document.next_handle();
-        let block_records_before = self.tabs[i].scene.document.block_records.len();
+        let first_new_handle = self.tabs[i].scene.session.document.next_handle();
+        let block_records_before = self.tabs[i].scene.session.document.block_records.len();
         let (by_index, handle_map) = paste_entities_kernel(
-            &mut self.tabs[i].scene.document,
+            &mut self.tabs[i].scene.session.document,
             clipboard,
             deps,
             translate.as_ref(),
             space,
         );
-        if self.tabs[i].scene.is_recording_undo() {
+        if self.tabs[i].scene.session.is_recording_undo() {
             for &handle in by_index.iter().filter(|h| !h.is_null()) {
                 self.tabs[i].scene.record_undo_before(handle, None);
             }
@@ -494,12 +492,12 @@ impl OpenCADStudio {
         // Pasted back into its own drawing, a copied associative array gets
         // its own blocks and action, as COPY gives it; elsewhere the source
         // handles mean nothing and it stays a plain reference.
-        if self.clipboard_source_tab == Some(self.tabs[i].id) {
+        if self.copied.clipboard_source_tab == Some(self.tabs[i].id) {
             let arrays: Vec<(Handle, Handle)> = handle_map
                 .iter()
                 .filter(|(source, _)| {
                     crate::scene::assoc_array::array_of_insert(
-                        &self.tabs[i].scene.document,
+                        &self.tabs[i].scene.session.document,
                         **source,
                     )
                     .is_some()
@@ -533,12 +531,12 @@ impl OpenCADStudio {
         i: usize,
     ) -> std::collections::HashMap<usize, Handle> {
         let mut out = std::collections::HashMap::new();
-        if self.clipboard_deps.ext_objects.is_empty() {
+        if self.copied.clipboard_deps.ext_objects.is_empty() {
             return out;
         }
-        let captures = self.clipboard_deps.ext_objects.clone();
-        let doc = &mut self.tabs[i].scene.document;
-        let records = block_record_map(doc, &self.clipboard_deps.blocks);
+        let captures = self.copied.clipboard_deps.ext_objects.clone();
+        let doc = &mut self.tabs[i].scene.session.document;
+        let records = block_record_map(doc, &self.copied.clipboard_deps.blocks);
         for cap in &captures {
             if cap.attribute_index.is_some() {
                 continue;
@@ -1078,19 +1076,19 @@ mod paste_entities_kernel_tests {
                 ),
             ));
         let (source_definition, source_reactor) =
-            assert_pasted_image_reactor(&app.tabs[source_tab].scene.document, source);
+            assert_pasted_image_reactor(&app.tabs[source_tab].scene.session.document, source);
         let (entities, deps) =
-            copy_to_clipboard_kernel(&app.tabs[source_tab].scene.document, &[source]);
-        app.clipboard = entities;
-        app.clipboard_deps = deps;
+            copy_to_clipboard_kernel(&app.tabs[source_tab].scene.session.document, &[source]);
+        app.copied.clipboard = entities;
+        app.copied.clipboard_deps = deps;
         let target = if cross_drawing {
             app.tabs
                 .push(crate::app::tab_document::DocumentTab::new_drawing(100));
             let target = app.tabs.len() - 1;
             // Handles are document-local; separate their numeric ranges so a
             // reused source reactor link cannot accidentally pass this test.
-            while app.tabs[target].scene.document.next_handle() <= source_reactor.value() {
-                app.tabs[target].scene.document.allocate_handle();
+            while app.tabs[target].scene.session.document.next_handle() <= source_reactor.value() {
+                app.tabs[target].scene.session.document.allocate_handle();
             }
             target
         } else {
@@ -1107,39 +1105,39 @@ mod paste_entities_kernel_tests {
         assert_eq!(handles.len(), 1);
         let pasted = handles[0];
         let (definition, reactor) =
-            assert_pasted_image_reactor(&app.tabs[target].scene.document, pasted);
+            assert_pasted_image_reactor(&app.tabs[target].scene.session.document, pasted);
         assert_ne!(reactor, source_reactor);
         if !cross_drawing {
             assert_ne!(pasted, source);
             assert_eq!(definition, source_definition);
         }
         assert_eq!(
-            assert_pasted_image_reactor(&app.tabs[source_tab].scene.document, source),
+            assert_pasted_image_reactor(&app.tabs[source_tab].scene.session.document, source),
             (source_definition, source_reactor),
         );
 
         app.undo_active_tab();
-        assert!(app.tabs[target].scene.document.get_entity(pasted).is_none());
+        assert!(app.tabs[target].scene.session.document.get_entity(pasted).is_none());
         assert!(!app.tabs[target]
             .scene
-            .document
+            .session.document
             .objects
             .contains_key(&reactor));
         if cross_drawing {
             assert!(!app.tabs[target]
                 .scene
-                .document
+                .session.document
                 .objects
                 .contains_key(&definition));
         } else {
             assert_eq!(
-                assert_pasted_image_reactor(&app.tabs[target].scene.document, source),
+                assert_pasted_image_reactor(&app.tabs[target].scene.session.document, source),
                 (source_definition, source_reactor),
             );
         }
         app.redo_active_tab();
         assert_eq!(
-            assert_pasted_image_reactor(&app.tabs[target].scene.document, pasted),
+            assert_pasted_image_reactor(&app.tabs[target].scene.session.document, pasted),
             (definition, reactor),
         );
     }
@@ -1176,16 +1174,16 @@ mod paste_entities_kernel_tests {
                 "PART",
                 Vector3::ZERO,
             )));
-        let (entities, deps) = copy_to_clipboard_kernel(&app.tabs[tab].scene.document, &[source]);
+        let (entities, deps) = copy_to_clipboard_kernel(&app.tabs[tab].scene.session.document, &[source]);
         assert!(
             !deps.blocks.is_empty(),
             "the clipboard carries the block it uses"
         );
-        app.clipboard = entities;
-        app.clipboard_deps = deps;
+        app.copied.clipboard = entities;
+        app.copied.clipboard_deps = deps;
         app.active_tab = tab;
-        let epoch_before = app.tabs[tab].scene.geometry_epoch;
-        let records_before = app.tabs[tab].scene.document.block_records.len();
+        let epoch_before = app.tabs[tab].scene.epochs.geometry_epoch;
+        let records_before = app.tabs[tab].scene.session.document.block_records.len();
         let handles = app.finalize_paste(
             tab,
             Some(crate::command::EntityTransform::Translate(
@@ -1194,7 +1192,7 @@ mod paste_entities_kernel_tests {
         );
         assert_eq!(handles.len(), 1);
         assert_eq!(
-            app.tabs[tab].scene.document.block_records.len(),
+            app.tabs[tab].scene.session.document.block_records.len(),
             records_before
         );
         let changes = app.tabs[tab]
@@ -1229,7 +1227,7 @@ mod paste_entities_kernel_tests {
         );
         let attdef = app.tabs[source_tab]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PART")
             .expect("the definition was created")
@@ -1238,7 +1236,7 @@ mod paste_entities_kernel_tests {
             .copied()
             .find(|handle| {
                 matches!(
-                    app.tabs[source_tab].scene.document.get_entity(*handle),
+                    app.tabs[source_tab].scene.session.document.get_entity(*handle),
                     Some(EntityType::AttributeDefinition(_))
                 )
             })
@@ -1249,7 +1247,7 @@ mod paste_entities_kernel_tests {
         insert.attributes.push(attribute);
         let source = app.tabs[source_tab]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Insert(insert))
             .expect("the seeded reference");
 
@@ -1259,13 +1257,13 @@ mod paste_entities_kernel_tests {
         let target = app.tabs.len() - 1;
         // Give the target a handle history of its own, so a source handle that
         // leaks into the copy cannot pass for one of the target's.
-        while app.tabs[target].scene.document.next_handle() <= attdef.value() {
-            app.tabs[target].scene.document.allocate_handle();
+        while app.tabs[target].scene.session.document.next_handle() <= attdef.value() {
+            app.tabs[target].scene.session.document.allocate_handle();
         }
         app.active_tab = target;
         app.handle_paste_clipboard(glam::DVec3::new(50.0, 0.0, 0.0));
 
-        let doc = &app.tabs[target].scene.document;
+        let doc = &app.tabs[target].scene.session.document;
         let record = doc
             .block_records
             .get("PART")
@@ -1330,7 +1328,7 @@ mod paste_entities_kernel_tests {
             .insert(xdict, ObjectType::Dictionary(dictionary));
         seed.objects.insert(record, ObjectType::XRecord(roundtrip));
         seed.objects
-            .insert(content, ObjectType::TableContent(table_content));
+            .insert(content, ObjectType::TableContent(Box::new(table_content)));
         if let Some(entity) = seed.get_entity_mut(table) {
             entity.common_mut().xdictionary_handle = Some(xdict);
         }
@@ -1449,7 +1447,7 @@ mod paste_entities_kernel_tests {
         unresolved.attribute_definition_handle = Some(Handle::new(0xFFFFFF));
         m.block_attributes.push(unresolved);
         seed.objects
-            .insert(style.handle, ObjectType::MultiLeaderStyle(style));
+            .insert(style.handle, ObjectType::MultiLeaderStyle(Box::new(style)));
         let source = seed
             .add_entity(document::EntityType::MultiLeader(Box::new(m)))
             .unwrap();
@@ -1476,7 +1474,7 @@ mod paste_entities_kernel_tests {
         let target_handle = target_style.handle;
         if existing {
             dst.objects
-                .insert(target_handle, ObjectType::MultiLeaderStyle(target_style));
+                .insert(target_handle, ObjectType::MultiLeaderStyle(Box::new(target_style)));
         }
         let (handles, _) = paste_entities_kernel(
             &mut dst,
@@ -1686,7 +1684,7 @@ mod paste_entities_kernel_tests {
         // The TABLECONTENT copy of the cells follows the same map.
         let mut content = document::entities::Table::new(document::types::Vector3::ZERO, 2, 2);
         content.rows[0].cells[0].contents = vec![document::entities::CellContent::block(block)];
-        let mut object = ObjectType::TableContent(content);
+        let mut object = ObjectType::TableContent(Box::new(content));
         let remap = std::collections::HashMap::from([(block, target)]);
         remap_object(&mut object, Handle::new(0x500), &remap);
         let ObjectType::TableContent(content) = &object else {
@@ -2186,7 +2184,7 @@ mod define_block_raw_doc_anonymous_tests {
     fn scene_define_block_raw_flags_star_name_anonymous() {
         let mut scene = crate::scene::Scene::new();
         scene.define_block_raw("*U9", document::types::Vector3::ZERO, vec![]);
-        let record = scene.document.block_records.get("*U9").expect("defined");
+        let record = scene.session.document.block_records.get("*U9").expect("defined");
         assert!(record.flags.anonymous);
     }
 }
@@ -2283,9 +2281,9 @@ mod paste_assoc_array_tests {
         );
         let source = scene.add_entity(EntityType::Insert(Insert::new("PART", Vector3::ZERO)));
         let mut att = AttributeEntity::new("NO".into(), "1".into());
-        att.common.handle = scene.document.allocate_handle();
+        att.common.handle = scene.session.document.allocate_handle();
         att.common.owner_handle = source;
-        if let Some(EntityType::Insert(insert)) = scene.document.get_entity_mut(source) {
+        if let Some(EntityType::Insert(insert)) = scene.session.document.get_entity_mut(source) {
             insert.attributes.push(att);
         }
         let spec = AssocArraySpec::Rectangular {
@@ -2308,7 +2306,7 @@ mod paste_assoc_array_tests {
         app.copy_entities_to_clipboard(i, &[array], glam::DVec3::ZERO);
         app.handle_paste_clipboard(glam::DVec3::new(200.0, 0.0, 0.0));
 
-        let document = &app.tabs[i].scene.document;
+        let document = &app.tabs[i].scene.session.document;
         let pasted: Vec<document::Handle> = app.tabs[i].scene.selected_handles_in_order();
         assert_eq!(pasted.len(), 1);
         let original = array_of_insert(document, array).unwrap();
@@ -2318,8 +2316,8 @@ mod paste_assoc_array_tests {
         assert_ne!(copied.array_block, original.array_block);
 
         app.undo_active_tab();
-        assert!(app.tabs[i].scene.document.get_entity(pasted[0]).is_none());
-        assert!(array_of_insert(&app.tabs[i].scene.document, array).is_some());
+        assert!(app.tabs[i].scene.session.document.get_entity(pasted[0]).is_none());
+        assert!(array_of_insert(&app.tabs[i].scene.session.document, array).is_some());
     }
 
     /// In another drawing the source's handles name nothing of the
@@ -2339,13 +2337,13 @@ mod paste_assoc_array_tests {
         // Same handle numbers in the target as in the source: an array there
         // under the source's handles must not be mistaken for the copied one.
         let _ = attributed_array(&mut app, target);
-        let actions_before = app.tabs[target].scene.document.objects.len();
+        let actions_before = app.tabs[target].scene.session.document.objects.len();
         app.handle_paste_clipboard(glam::DVec3::new(200.0, 0.0, 0.0));
         let pasted: Vec<document::Handle> = app.tabs[target].scene.selected_handles_in_order();
         assert_eq!(pasted.len(), 1);
-        assert!(array_of_insert(&app.tabs[target].scene.document, pasted[0]).is_none());
+        assert!(array_of_insert(&app.tabs[target].scene.session.document, pasted[0]).is_none());
         assert_eq!(
-            app.tabs[target].scene.document.objects.len(),
+            app.tabs[target].scene.session.document.objects.len(),
             actions_before,
             "no array cloned"
         );
@@ -2396,7 +2394,7 @@ mod paste_assoc_array_tests {
         d_coll.owner = att_mgr;
         d_coll.add_entry("*A1", att_leaf);
 
-        let leaf = ObjectType::ObjectContextData(ObjectContextData {
+        let leaf = ObjectType::ObjectContextData(Box::new(ObjectContextData {
             handle: att_leaf,
             owner_handle: att_coll,
             reactors: vec![att_coll],
@@ -2414,7 +2412,7 @@ mod paste_assoc_array_tests {
                 enable_context: false,
                 context: None,
             }),
-        });
+        }));
 
         src_doc
             .objects

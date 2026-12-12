@@ -759,7 +759,7 @@ mod tests {
             let mut scene = scene_of(form);
             set_default_height(&mut scene, 2.7);
             demolish(&mut scene, [4.05, 0.0], [4.05, 3.0]);
-            let abaco = compute_abaco(&scene.document, &OPTS);
+            let abaco = compute_abaco(&scene.session.document, &OPTS);
             assert_eq!(abaco.demolizioni.len(), 1, "{form:?}");
             assert!(
                 abaco.varchi.is_empty() && abaco.nuove.is_empty() && abaco.locali.is_empty(),
@@ -817,7 +817,7 @@ mod tests {
         for form in FORMS {
             let mut scene = scene_of(form);
             demolish(&mut scene, [4.05, 0.0], [4.05, 3.0]);
-            let abaco = compute_abaco(&scene.document, &OPTS);
+            let abaco = compute_abaco(&scene.session.document, &OPTS);
             assert_eq!(
                 incomplete(&abaco),
                 [("D1".to_string(), "altezza n.d.".to_string())],
@@ -894,7 +894,7 @@ mod tests {
             true,
             rect(30.0, 1.0, 30.1, 1.9),
         );
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         assert_eq!((abaco.demolizioni.len(), abaco.varchi.len()), (2, 2));
         let reasons = incomplete(&abaco);
         let [(code, reason)] = &reasons[..] else {
@@ -981,7 +981,7 @@ mod tests {
             false,
             rect(0.0, 5.0, 2.0, 5.08),
         );
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         assert_eq!(abaco.nuove.len(), 4);
         assert!(abaco.nuove.iter().all(|row| row.kind == ZoneKind::Nuova));
         assert_eq!(
@@ -1072,7 +1072,7 @@ mod tests {
                 false,
                 rect(0.0, 0.0, 0.1, 3.0),
             );
-            let abaco = compute_abaco(&scene.document, &OPTS);
+            let abaco = compute_abaco(&scene.session.document, &OPTS);
             let [a, b] = &abaco.locali[..] else {
                 panic!("{form:?}: {:?}", abaco.locali)
             };
@@ -1143,7 +1143,7 @@ mod tests {
             write_room(&mut scene, "A", [2.0, 1.5]);
             write_room(&mut scene, "B", [6.0, 1.5]);
             demolish(&mut scene, [4.05, 0.0], [4.05, 3.0]);
-            let abaco = compute_abaco(&scene.document, &OPTS);
+            let abaco = compute_abaco(&scene.session.document, &OPTS);
             let [a, b, merged] = &abaco.locali[..] else {
                 panic!("{form:?}: {:?}", abaco.locali)
             };
@@ -1200,7 +1200,7 @@ mod tests {
             let mut scene = scene_of(form);
             write_room(&mut scene, "A", [2.0, 1.5]);
             write_room(&mut scene, "B", [6.0, 1.5]);
-            let abaco = compute_abaco(&scene.document, &OPTS);
+            let abaco = compute_abaco(&scene.session.document, &OPTS);
             assert!(incomplete(&abaco).is_empty(), "{form:?}: {:?}", abaco.notices);
             assert_eq!(abaco.locali.len(), 2, "{form:?}: {:?}", abaco.locali);
             for line in &abaco.locali {
@@ -1245,7 +1245,7 @@ mod tests {
         set_default_height(&mut scene, 2.7);
         write_room(&mut scene, "A", [2.0, 1.5]);
         write_room(&mut scene, "B", [6.0, 1.5]);
-        let mut abaco = compute_abaco(&scene.document, &OPTS);
+        let mut abaco = compute_abaco(&scene.session.document, &OPTS);
         let progetto = abaco.locali[0].progetto.as_mut().expect("accoppiato");
         progetto.height = Height::missing(None);
         progetto.volume_m3 = None;
@@ -1279,6 +1279,7 @@ mod tests {
         write_room(&mut scene, "A", [2.0, 1.5]);
         write_room(&mut scene, "B", [6.0, 1.5]);
         let west = scene
+            .session
             .document
             .entities()
             .find(|entity| match entity {
@@ -1300,7 +1301,7 @@ mod tests {
         raised.common.layer = LAYER_MURI.to_string();
         scene.add_entity(EntityType::Line(raised));
 
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         let off_plane = abaco
             .notices
             .iter()
@@ -1348,7 +1349,7 @@ mod tests {
         set_default_height(&mut scene, 2.7);
         write_room(&mut scene, "A", [2.0, 1.5]);
         demolish(&mut scene, [4.05, 0.0], [4.05, 3.0]);
-        let mut abaco = compute_abaco(&scene.document, &OPTS);
+        let mut abaco = compute_abaco(&scene.session.document, &OPTS);
         abaco.demolizioni[0].approximate = true;
         let mut fatto_line = abaco.locali[0].clone();
         assert!(fatto_line.fatto.is_some(), "{fatto_line:?}");
@@ -1390,7 +1391,7 @@ mod tests {
             let ring = rect(x, 0.0, x + 0.1, 3.0);
             add_zone(&mut scene, ZoneState::Demolito, None, None, false, ring);
         }
-        let tables = render_tables(&compute_abaco(&scene.document, &OPTS));
+        let tables = render_tables(&compute_abaco(&scene.session.document, &OPTS));
         let t = table_of(&tables, TableKind::Demolizioni);
         let total = &t.totals[0];
         assert_eq!(cell(t, total, "Volume").text, "1,62");
@@ -1405,7 +1406,7 @@ mod tests {
             let mut scene = scene_of(form);
             write_room(&mut scene, "A", [2.0, 1.5]);
             write_room(&mut scene, "B", [6.0, 1.5]);
-            let tables = render_tables(&compute_abaco(&scene.document, &OPTS));
+            let tables = render_tables(&compute_abaco(&scene.session.document, &OPTS));
             let t = table_of(&tables, TableKind::Locali);
             let [fatto, progetto] = &t.totals[..] else {
                 panic!("{form:?}: {:?}", t.totals)
@@ -1424,6 +1425,7 @@ mod tests {
         set_default_height(&mut scene, 2.7);
         write_room(&mut scene, "A", [2.0, 1.5]);
         let west = scene
+            .session
             .document
             .entities()
             .find(|entity| match entity {
@@ -1438,7 +1440,7 @@ mod tests {
             .map(|entity| entity.common().handle)
             .expect("faccia ovest di A");
         scene.erase_entities(&[west]);
-        let tables = render_tables(&compute_abaco(&scene.document, &OPTS));
+        let tables = render_tables(&compute_abaco(&scene.session.document, &OPTS));
         let t = table_of(&tables, TableKind::Locali);
         let [fatto, progetto] = &t.totals[..] else {
             panic!("{:?}", t.totals)
@@ -1458,7 +1460,7 @@ mod tests {
             scene_of(Form::Continua),
             scene_of(Form::ChiusaPerMuro),
         ] {
-            let abaco = compute_abaco(&scene.document, &OPTS);
+            let abaco = compute_abaco(&scene.session.document, &OPTS);
             assert_eq!(
                 abaco,
                 Abaco {

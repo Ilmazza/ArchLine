@@ -31,6 +31,12 @@ use std::sync::{Mutex, OnceLock};
 use crate::text::font_face::Face;
 use crate::text::lff::Glyph;
 
+static NEXT_ATLAS_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_revision() -> u64 {
+    NEXT_ATLAS_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Process-wide glyph atlas, shared by the text collector (which bakes glyphs
 /// while building draw data) and the GPU upload (which reads the texels).
 /// Mirrors the existing global font-glyph caches (see `ttf_glyph`).
@@ -61,8 +67,10 @@ fn bump_generation() {
     ATLAS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// TEXTFILL system variable — `true` fills TrueType glyphs (default), `false`
-/// draws them hollow (outline only). Global, like the AutoCAD system variable.
+/// Whether the shared glyph atlas bakes TrueType glyphs filled (default) or
+/// hollow (outline only). The application keeps TEXTFILL in its settings and
+/// tells the atlas through [`set_textfill`]; the atlas, shared by every
+/// drawing, keeps its own copy for the glyphs it bakes.
 static TEXTFILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn textfill() -> bool {
@@ -208,8 +216,10 @@ pub struct GlyphAtlas {
     /// the SDF shader fills it solid — used to draw decoration lines
     /// (underline / overline / strikethrough) through the glyph pipeline.
     solid_uv: [f32; 2],
-    /// Set when `data` changed since the last upload; the GPU side clears it.
-    dirty: bool,
+    /// Monotonically increasing revision bumped whenever `data` changes or the
+    /// atlas resets; pipelines compare against their own uploaded revision so
+    /// multiple viewports and offscreen workers stay synchronized.
+    revision: u64,
 }
 
 /// A freshly baked, not-yet-packed glyph tile.
@@ -250,7 +260,7 @@ impl GlyphAtlas {
                 (solid as f32 * 0.5) / width as f32,
                 (solid as f32 * 0.5) / MAX_ATLAS_PX as f32,
             ],
-            dirty: true,
+            revision: next_revision(),
         }
     }
 
@@ -270,11 +280,19 @@ impl GlyphAtlas {
     pub fn data(&self) -> &[u8] {
         &self.data
     }
-    pub fn is_dirty(&self) -> bool {
-        self.dirty
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
-    pub fn clear_dirty(&mut self) {
-        self.dirty = false;
+
+    /// First row of the shelf being filled: packing only ever writes from
+    /// here down, so rows above it never change again (until a reset).
+    pub fn shelf_top(&self) -> u32 {
+        self.cursor_y
+    }
+
+    /// Rows holding packed tiles: everything below is still zero.
+    pub fn packed_rows(&self) -> u32 {
+        (self.cursor_y + self.shelf_h).min(self.height)
     }
 
     /// Drop every cached glyph and re-init the texture, so glyphs re-bake on
@@ -377,7 +395,7 @@ impl GlyphAtlas {
         let new_h = (self.height * 2).min(MAX_ATLAS_PX);
         self.data.resize((self.width * new_h) as usize, 0);
         self.height = new_h;
-        self.dirty = true;
+        self.revision = next_revision();
         // V is baked against `MAX_ATLAS_PX` and the text shaders scale it by
         // the texture's height, so quads already laid out stay valid: no
         // generation bump, and no second layout of every text (#2761).
@@ -411,7 +429,7 @@ impl GlyphAtlas {
         }
         self.cursor_x += tile.w;
         self.shelf_h = self.shelf_h.max(tile.h);
-        self.dirty = true;
+        self.revision = next_revision();
 
         // V against the largest height, so growing never moves a tile.
         let (fw, fh) = (self.width as f32, MAX_ATLAS_PX as f32);
@@ -434,7 +452,188 @@ impl GlyphAtlas {
 // ── Baking ─────────────────────────────────────────────────────────────────
 
 /// Rasterize a glyph into an SDF tile. `None` if the glyph has no ink.
+///
+/// Same output as the brute-force [`bake_glyph_ref`], but each pixel only
+/// visits the stroke segments / fill triangles that can affect it. Distances
+/// at or beyond the clamp radius all saturate to the same byte, so segments
+/// whose bounding box is farther than that radius from a grid cell are skipped
+/// for the cell.
 fn bake_glyph(g: &Glyph, pen_half: f32) -> Option<BakedTile> {
+    let filled = textfill() && !g.fill_tris.is_empty();
+
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut acc = |x: f32, y: f32| {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    };
+    for s in &g.strokes {
+        for &[x, y] in s {
+            acc(x, y);
+        }
+    }
+    for &[x, y] in &g.fill_tris {
+        acc(x, y);
+    }
+    if !min_x.is_finite() || max_x < min_x || max_y < min_y {
+        return None;
+    }
+
+    let plane_min = [min_x - SPREAD_UNITS, min_y - SPREAD_UNITS];
+    let plane_max = [max_x + SPREAD_UNITS, max_y + SPREAD_UNITS];
+
+    let w = (((plane_max[0] - plane_min[0]) * PX_PER_UNIT).ceil() as u32).clamp(1, MAX_TILE_PX);
+    let h = (((plane_max[1] - plane_min[1]) * PX_PER_UNIT).ceil() as u32).clamp(1, MAX_TILE_PX);
+    let inv = 1.0 / PX_PER_UNIT;
+
+    // Distance beyond which the output byte saturates (0 or 255), plus a
+    // generous margin so float rounding can never change a culled result.
+    let sat = if filled { SPREAD_UNITS } else { pen_half + SPREAD_UNITS };
+    let reach = sat * 1.05 + 2.0 * inv;
+
+    // Grid of square cells over the tile, in pixels.
+    const CELL: u32 = 8;
+    let cw = w.div_ceil(CELL);
+    let ch = h.div_ceil(CELL);
+    let ncell = (cw * ch) as usize;
+    // Cell (cx, cy) covers glyph-space x in [x0, x1], y in [y0, y1] (pixel centres).
+    let cell_rect = |cx: u32, cy: u32| -> (f32, f32, f32, f32) {
+        let px0 = cx * CELL;
+        let px1 = ((cx + 1) * CELL).min(w) - 1;
+        let py0 = cy * CELL;
+        let py1 = ((cy + 1) * CELL).min(h) - 1;
+        let x0 = plane_min[0] + (px0 as f32 + 0.5) * inv;
+        let x1 = plane_min[0] + (px1 as f32 + 0.5) * inv;
+        let y1 = plane_max[1] - (py0 as f32 + 0.5) * inv;
+        let y0 = plane_max[1] - (py1 as f32 + 0.5) * inv;
+        (x0, x1, y0, y1)
+    };
+    // Range of cells whose rect intersects [bx0,bx1]x[by0,by1].
+    let cells_for = |bx0: f32, bx1: f32, by0: f32, by1: f32| -> (u32, u32, u32, u32) {
+        let fx0 = ((bx0 - plane_min[0]) * PX_PER_UNIT - 1.0).floor().max(0.0) as u32 / CELL;
+        let fx1 = (((bx1 - plane_min[0]) * PX_PER_UNIT + 1.0).ceil().max(0.0) as u32 / CELL).min(cw - 1);
+        let fy0 = ((plane_max[1] - by1) * PX_PER_UNIT - 1.0).floor().max(0.0) as u32 / CELL;
+        let fy1 = (((plane_max[1] - by0) * PX_PER_UNIT + 1.0).ceil().max(0.0) as u32 / CELL).min(ch - 1);
+        (fx0.min(cw - 1), fx1, fy0.min(ch - 1), fy1)
+    };
+
+    // Segment list: (a, b). Single-point polylines become zero-length segments,
+    // which `dist_point_seg` measures exactly as `dist` to the point (t = 0).
+    let mut segs: Vec<([f32; 2], [f32; 2])> = Vec::new();
+    let mut seg_cells: Vec<Vec<u32>> = vec![Vec::new(); ncell];
+    let mut point_only: Vec<[f32; 2]> = Vec::new();
+    for s in &g.strokes {
+        if s.len() == 1 {
+            point_only.push(s[0]);
+            continue;
+        }
+        for wv in s.windows(2) {
+            segs.push((wv[0], wv[1]));
+        }
+    }
+    // Points use `dist` in the reference; keep them exact by testing them on
+    // every pixel of the cells they can reach (separate list).
+    let mut pt_cells: Vec<Vec<u32>> = vec![Vec::new(); ncell];
+    let add = |lists: &mut Vec<Vec<u32>>, idx: u32, bx0: f32, bx1: f32, by0: f32, by1: f32| {
+        let (ex0, ex1, ey0, ey1) = (bx0 - reach, bx1 + reach, by0 - reach, by1 + reach);
+        let (fx0, fx1, fy0, fy1) = cells_for(ex0, ex1, ey0, ey1);
+        for cy in fy0..=fy1 {
+            for cx in fx0..=fx1 {
+                let (x0, x1, y0, y1) = cell_rect(cx, cy);
+                if ex1 < x0 || ex0 > x1 || ey1 < y0 || ey0 > y1 {
+                    continue;
+                }
+                lists[(cy * cw + cx) as usize].push(idx);
+            }
+        }
+    };
+    for (i, (a, b)) in segs.iter().enumerate() {
+        add(&mut seg_cells, i as u32, a[0].min(b[0]), a[0].max(b[0]), a[1].min(b[1]), a[1].max(b[1]));
+    }
+    for (i, p) in point_only.iter().enumerate() {
+        add(&mut pt_cells, i as u32, p[0], p[0], p[1], p[1]);
+    }
+
+    // Fill triangles: bucket by bounding box (+ a small margin). Triangles
+    // with zero signed area can test "inside" far outside their box, so they
+    // are checked for every pixel, exactly like the reference.
+    let mut tri_cells: Vec<Vec<u32>> = vec![Vec::new(); ncell];
+    let mut tri_always: Vec<u32> = Vec::new();
+    let mut tris: Vec<[[f32; 2]; 3]> = Vec::new();
+    if filled {
+        let margin = 2.0 * inv;
+        for t in g.fill_tris.chunks_exact(3) {
+            let idx = tris.len() as u32;
+            tris.push([t[0], t[1], t[2]]);
+            let area2 = edge_sign(t[2][0], t[2][1], t[0], t[1]);
+            if area2 == 0.0 || !area2.is_finite() {
+                tri_always.push(idx);
+                continue;
+            }
+            let bx0 = t[0][0].min(t[1][0]).min(t[2][0]) - margin;
+            let bx1 = t[0][0].max(t[1][0]).max(t[2][0]) + margin;
+            let by0 = t[0][1].min(t[1][1]).min(t[2][1]) - margin;
+            let by1 = t[0][1].max(t[1][1]).max(t[2][1]) + margin;
+            let (fx0, fx1, fy0, fy1) = cells_for(bx0, bx1, by0, by1);
+            for cy in fy0..=fy1 {
+                for cx in fx0..=fx1 {
+                    let (x0, x1, y0, y1) = cell_rect(cx, cy);
+                    if bx1 < x0 || bx0 > x1 || by1 < y0 || by0 > y1 {
+                        continue;
+                    }
+                    tri_cells[(cy * cw + cx) as usize].push(idx);
+                }
+            }
+        }
+    }
+
+    let mut data = vec![0u8; (w * h) as usize];
+    for py in 0..h {
+        let gy = plane_max[1] - (py as f32 + 0.5) * inv;
+        let cy = py / CELL;
+        for px in 0..w {
+            let gx = plane_min[0] + (px as f32 + 0.5) * inv;
+            let cell = (cy * cw + px / CELL) as usize;
+            let mut d = f32::INFINITY;
+            for &i in &seg_cells[cell] {
+                let (a, b) = segs[i as usize];
+                d = d.min(dist_point_seg(gx, gy, a, b));
+            }
+            for &i in &pt_cells[cell] {
+                let p = point_only[i as usize];
+                d = d.min(dist(gx, gy, p[0], p[1]));
+            }
+            let sd = if filled {
+                let inside = tri_always.iter().chain(tri_cells[cell].iter()).any(|&i| {
+                    let t = &tris[i as usize];
+                    point_in_tri(gx, gy, t[0], t[1], t[2])
+                });
+                if inside { d } else { -d }
+            } else {
+                pen_half - d
+            };
+            let t = (0.5 + sd / (2.0 * SPREAD_UNITS)).clamp(0.0, 1.0);
+            data[(py * w + px) as usize] = (t * 255.0).round() as u8;
+        }
+    }
+
+    Some(BakedTile {
+        w,
+        h,
+        data,
+        plane_min,
+        plane_max,
+        advance: g.advance,
+        pen: if filled { 0.0 } else { pen_half },
+    })
+}
+
+/// Brute-force reference for [`bake_glyph`]: every pixel against every
+/// segment / triangle. Kept for the equivalence test.
+#[cfg(test)]
+fn bake_glyph_ref(g: &Glyph, pen_half: f32) -> Option<BakedTile> {
     // TEXTFILL 0 renders TrueType glyphs hollow: bake them as a stroke field
     // (outline) instead of a signed fill field. Stroke fonts (no fill tris) are
     // unaffected.
@@ -505,6 +704,7 @@ fn bake_glyph(g: &Glyph, pen_half: f32) -> Option<BakedTile> {
 
 /// Minimum distance from `(x, y)` to any segment of any polyline. Treats a
 /// single-point polyline as a point. Returns `+inf` if there is no geometry.
+#[cfg(test)]
 fn min_dist_to_strokes(x: f32, y: f32, strokes: &[Vec<[f32; 2]>]) -> f32 {
     let mut best = f32::INFINITY;
     for s in strokes {
@@ -521,6 +721,7 @@ fn min_dist_to_strokes(x: f32, y: f32, strokes: &[Vec<[f32; 2]>]) -> f32 {
 
 /// True if `(x, y)` lies in any triangle of a flat triangle-vertex list
 /// (3 vertices per triangle).
+#[cfg(test)]
 fn point_in_fill(x: f32, y: f32, tris: &[[f32; 2]]) -> bool {
     for t in tris.chunks_exact(3) {
         if point_in_tri(x, y, t[0], t[1], t[2]) {
@@ -645,13 +846,14 @@ mod tests {
     #[test]
     fn packing_places_tiles_without_overlap() {
         let mut atlas = GlyphAtlas::new(256, 256);
+        let initial_rev = atlas.revision();
         let a = atlas
             .pack(bake_glyph(&filled_square(), PEN_HALF_UNITS).unwrap())
             .unwrap();
         let b = atlas
             .pack(bake_glyph(&diagonal_stroke(), PEN_HALF_UNITS).unwrap())
             .unwrap();
-        assert!(atlas.is_dirty());
+        assert!(atlas.revision() > initial_rev);
         // UVs are within the atlas.
         for e in [&a, &b] {
             assert!(e.uv_min[0] >= 0.0 && e.uv_max[0] <= 1.0);
@@ -719,10 +921,20 @@ mod tests {
     #[test]
     fn real_lff_glyph_bakes_and_packs() {
         let mut atlas = GlyphAtlas::new(512, 512);
-        let e = atlas
+        let initial_rev = atlas.revision();
+        let _ = atlas
             .get_or_insert("txt", 'A', false)
             .expect("LFF 'A' bakes");
-        assert!(atlas.is_dirty());
+        let after_pack = atlas.revision();
+        assert!(after_pack > initial_rev);
+        atlas.reset();
+        assert!(
+            atlas.revision() > after_pack,
+            "reset must advance revision monotonically across pipelines"
+        );
+        let e = atlas
+            .get_or_insert("txt", 'A', false)
+            .expect("LFF 'A' bakes after reset");
         assert!(
             e.plane_max[0] > e.plane_min[0] && e.plane_max[1] > e.plane_min[1],
             "tile covers a positive-area glyph rect"
@@ -791,6 +1003,67 @@ mod tests {
             + decl.len();
         let end = start + source[start..].find(';').expect("the declaration ends");
         source[start..end].trim().parse().expect("a float literal")
+    }
+
+    // The culled bake must be byte-identical to the brute-force reference,
+    // for stroke fonts, filled TrueType outlines and bold pens alike.
+    #[test]
+    fn culled_bake_matches_brute_force_reference() {
+        let mut glyphs = vec![filled_square(), diagonal_stroke()];
+        let font = Face::resolve("standard");
+        for ch in ['A', 'g', '8', '@', '中', '水', '管', '線'] {
+            if let Some(g) = font.glyph(ch) {
+                glyphs.push((*g).clone());
+            }
+        }
+        // A dense star: many long crossing segments plus single points.
+        let mut star = Vec::new();
+        for k in 0..24 {
+            let a = k as f32 * 0.2618;
+            star.push(vec![[5.0, 5.0], [5.0 + 6.0 * a.cos(), 5.0 + 6.0 * a.sin()]]);
+        }
+        star.push(vec![[0.3, 9.7]]);
+        glyphs.push(Glyph { strokes: star, advance: 10.0, fill_tris: vec![] });
+        for g in &glyphs {
+            for pen in [PEN_HALF_UNITS, stroke_pen_half_units(true)] {
+                let fast = bake_glyph(g, pen).map(|t| (t.w, t.h, t.data));
+                let slow = bake_glyph_ref(g, pen).map(|t| (t.w, t.h, t.data));
+                assert_eq!(fast, slow);
+            }
+        }
+    }
+
+    // Same equivalence over thousands of real CJK / Latin glyphs from the
+    // installed TrueType fonts (filled) and the bundled stroke fonts.
+    // Slow in debug; run with `--release -- --ignored`.
+    #[test]
+    #[ignore]
+    fn culled_bake_matches_reference_on_system_fonts() {
+        let mut checked = 0usize;
+        let mut families = vec!["standard", "unicode"];
+        for fam in ["DFKai-SB", "標楷體", "MingLiU", "PMingLiU", "Microsoft JhengHei", "Arial"] {
+            if crate::text::sysfont::has_family(fam) {
+                families.push(fam);
+            }
+        }
+        let chars: Vec<char> = (0x21u32..0x7f)
+            .chain(0x4e00..0x4e00 + 2500)
+            .filter_map(char::from_u32)
+            .collect();
+        for fam in &families {
+            let face = Face::resolve(fam);
+            for &ch in &chars {
+                let Some(g) = face.glyph(ch) else { continue };
+                for pen in [PEN_HALF_UNITS, stroke_pen_half_units(true)] {
+                    let fast = bake_glyph(&g, pen).map(|t| (t.w, t.h, t.data));
+                    let slow = bake_glyph_ref(&g, pen).map(|t| (t.w, t.h, t.data));
+                    assert!(fast == slow, "{fam} U+{:04X} pen {pen} differs", ch as u32);
+                    checked += 1;
+                }
+            }
+        }
+        eprintln!("checked {checked} bakes over {families:?}");
+        assert!(checked > 1000);
     }
 
     // Zoomed in, the text shaders draw a stroke glyph as its centreline read

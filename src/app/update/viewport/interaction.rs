@@ -1,32 +1,47 @@
 use super::*;
 use super::super::util::*;
+use crate::ui::messages::ViewportMsg;
+use crate::ui::messages::PaneMsg;
+use crate::ui::messages::FramePulseMsg;
+use crate::ui::messages::BackgroundMsg;
 
 impl OpenCADStudio {
     pub(in crate::app) fn on_tick(&mut self, t: Instant) -> Task<Message> {
         let i = self.active_tab;
-        self.tabs[i].scene.update(t - self.start);
+        let perf_started = crate::perf::enabled().then(Instant::now);
+        self.tabs[i].scene.update(t - self.lifecycle.start);
+        let update_ms = crate::perf::elapsed_ms(perf_started);
         // Dynamic dimensions keep their screen size across zoom bands. The
         // rewrite edits entities (a full geometry bump), so it waits until
         // the view settles; `is_settling` keeps ticks coming until then.
         if !self.tabs[i].scene.navigating_lod() {
             self.tabs[i].scene.refresh_dynamic_dimension_scales(false);
+            self.tabs[i].scene.refresh_reduced_surfaces();
         }
+        let dimensions_ms = crate::perf::elapsed_ms(perf_started);
         // Underlays are rasterised again for the zoom once it settles, on a
         // worker; the old rasters stay on screen until it ends.
         self.tabs[i].scene.refresh_underlay_resolution(t);
         let reseed = self.start_underlay_reseed(i);
+        let underlays_ms = crate::perf::elapsed_ms(perf_started);
+        if underlays_ms >= 10.0 {
+            crate::perf_record!(
+                "[perf] tick-detail scene={update_ms:.1}ms dimensions={dimensions_ms:.1}ms underlays={underlays_ms:.1}ms"
+            );
+        }
 
         // If the camera moved since we last synced, write it back to
         // the document and mark the file dirty.
-        let gen = self.tabs[i].scene.camera_generation;
+        let gen = self.tabs[i].scene.epochs.camera_generation;
         if gen != self.tabs[i].last_synced_camera_gen {
             self.tabs[i].last_synced_camera_gen = gen;
+            self.traverse_rescaled(i);
             if self.tabs[i].active_block_edit.is_some() {
-                let camera = self.tabs[i].scene.camera.borrow().clone();
+                let camera = self.tabs[i].scene.view_state.camera.borrow().clone();
                 if let Some(session) = self.tabs[i].active_block_edit_session_mut() {
                     session.editor_camera = camera;
                 }
-            } else if self.tabs[i].scene.active_viewport.is_some() {
+            } else if self.tabs[i].scene.session.active_viewport.is_some() {
                 // Floating-viewport navigation writes its camera straight to
                 // the viewport entity. Syncing the separate main camera here
                 // can overwrite the saved Model/Paper view with a camera that
@@ -58,7 +73,7 @@ impl OpenCADStudio {
         crate::app::update::background_task(
             "Underlay raster",
             move || job.render(),
-            move |done| Message::UnderlayRastersDrawn(tab_id, generation, Box::new(done)),
+            move |done| Message::Background(BackgroundMsg::UnderlayRastersDrawn(tab_id, generation, Box::new(done))),
         )
     }
 
@@ -97,7 +112,7 @@ impl OpenCADStudio {
         // In a paper layout with an active (double-clicked)
         // viewport, the picker drives that viewport entity's own
         // render mode; the model-layout tab style is untouched.
-        if self.tabs[i].scene.set_active_viewport_render_mode(mode) {
+        if self.tabs[i].scene.session.set_active_viewport_render_mode(mode) {
             self.tabs[i].scene.set_active_visual_style_named(
                 crate::modules::view::visual_style::style_name_for(mode),
             );
@@ -149,7 +164,7 @@ impl OpenCADStudio {
         p: Point,
         expected_viewport: Option<document::Handle>,
     ) -> Task<Message> {
-        if self.color_picker.is_some() {
+        if self.colors.color_picker.is_some() {
             return Task::none();
         }
 
@@ -159,15 +174,15 @@ impl OpenCADStudio {
         // the full canvas in model space, or of the active
         // viewport's screen rectangle in a paper layout.
         let i = self.active_tab;
-        if self.tabs[i].scene.active_viewport != expected_viewport
-            || (expected_viewport.is_none() && self.tabs[i].scene.current_layout != "Model")
+        if self.tabs[i].scene.session.active_viewport != expected_viewport
+            || (expected_viewport.is_none() && self.tabs[i].scene.session.current_layout != "Model")
         {
             return Task::none();
         }
         let (vw, vh) = self.tabs[i].scene.selection.borrow().view.vp_size;
         let (ox, oy) = match self.tabs[i]
             .scene
-            .active_viewport
+            .session.active_viewport
             .and_then(|h| self.tabs[i].scene.viewport_screen_rect(h, (vw, vh)))
         {
             Some(rect) => (
@@ -195,7 +210,7 @@ impl OpenCADStudio {
         // since that's where the cube is actually drawn.
         let tile = match self.tabs[i]
             .scene
-            .active_viewport
+            .session.active_viewport
             .and_then(|h| self.tabs[i].scene.viewport_screen_rect(h, (vw, vh)))
         {
             Some(rect) => rect,
@@ -210,13 +225,13 @@ impl OpenCADStudio {
             cam_rot,
             VIEWCUBE_PX,
         );
-        self.tabs[i].scene.viewcube_hover.set(hover);
-        self.tabs[i].scene.viewcube_opacity.set(
+        self.tabs[i].scene.view_state.viewcube_hover.set(hover);
+        self.tabs[i].scene.view_state.viewcube_opacity.set(
             crate::scene::pipeline::viewcube::viewcube_opacity(
                 self.cursor_pos.x - tile.x,
                 self.cursor_pos.y - tile.y,
                 tile.width,
-                self.navvcube_opacity,
+                self.prefs.navvcube_opacity,
             ),
         );
         Task::none()
@@ -260,7 +275,7 @@ impl OpenCADStudio {
     /// then overwritten before any frame drew it.
     ///
     /// A withheld position is not lost, and nothing reads a cursor it did not
-    /// write. [`Message::MoveCoalesceTick`] answers it once the gap has
+    /// write. [`Message::FramePulse(FramePulseMsg::MoveCoalesceTick)`] answers it once the gap has
     /// passed; a newer move supersedes it, which only ever drops a position no
     /// frame showed; a press that carries its own position supersedes it in
     /// `set_cursor_for_press`; and anything else is preceded by
@@ -269,7 +284,7 @@ impl OpenCADStudio {
     pub(in crate::app) fn defer_pointer_move(&mut self, p: Point) -> bool {
         // `None` until a pass expensive enough to need coalescing: on a
         // drawing where the pass fits inside a frame, no move is ever withheld.
-        let Some(due) = self.move_pass_due else {
+        let Some(due) = self.pointer_pulses.move_pass_due else {
             return false;
         };
         if Instant::now() >= due {
@@ -283,12 +298,12 @@ impl OpenCADStudio {
             || self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|command| command.samples_motion())
+                .is_some_and(|command| command.pointer_path().is_some_and(|c| c.samples_motion()))
         {
             return false;
         }
-        self.move_owed = Some((p, i));
-        self.move_withheld = self.move_withheld.saturating_add(1);
+        self.pointer_pulses.move_owed = Some((p, i));
+        self.pointer_pulses.move_withheld = self.pointer_pulses.move_withheld.saturating_add(1);
         true
     }
 
@@ -298,18 +313,18 @@ impl OpenCADStudio {
     /// A move and its own tick are exempt: the first supersedes the withheld
     /// position and the second is what finally answers it.
     pub(in crate::app) fn flush_owed_pointer_move(&mut self, msg: &Message) -> Task<Message> {
-        if self.move_owed.is_none()
+        if self.pointer_pulses.move_owed.is_none()
             || matches!(
                 msg,
-                Message::ViewportMove(_)
-                    | Message::PaneMove(..)
-                    | Message::MoveCoalesceTick
-                    | Message::BoxPreviewTick
+                Message::Viewport(ViewportMsg::Move(_))
+                    | Message::Pane(PaneMsg::Move(..))
+                    | Message::FramePulse(FramePulseMsg::MoveCoalesceTick)
+                    | Message::FramePulse(FramePulseMsg::BoxPreviewTick)
             )
         {
             return Task::none();
         }
-        let Some((p, tab)) = self.move_owed.take() else {
+        let Some((p, tab)) = self.pointer_pulses.move_owed.take() else {
             return Task::none();
         };
         if tab >= self.tabs.len() || tab != self.active_tab {
@@ -320,16 +335,16 @@ impl OpenCADStudio {
 
     /// Answer the position a coalesced move withheld.
     pub(in crate::app) fn on_move_coalesce_tick(&mut self) -> Task<Message> {
-        let Some((p, tab)) = self.move_owed else {
+        let Some((p, tab)) = self.pointer_pulses.move_owed else {
             return Task::none();
         };
         if tab >= self.tabs.len() || tab != self.active_tab {
-            self.move_owed = None;
+            self.pointer_pulses.move_owed = None;
             return Task::none();
         }
         // Still resting. The subscription brings another frame, and the
         // position stays owed until one of them is past the gap.
-        if self.move_pass_due.is_some_and(|due| Instant::now() < due) {
+        if self.pointer_pulses.move_pass_due.is_some_and(|due| Instant::now() < due) {
             return Task::none();
         }
         self.on_viewport_move(p)
@@ -339,7 +354,7 @@ impl OpenCADStudio {
         // While a cell is typed in the cursor moves (and pans) as usual but
         // takes no snaps.
         let typing =
-            self.table_cell_editor.is_some() && self.tabs[self.active_tab].active_cmd.is_none();
+            self.table_edit_ui.table_cell_editor.is_some() && self.tabs[self.active_tab].active_cmd.is_none();
         let started = Instant::now();
         self.snapper.keep_cycle_near(p);
         let task = self.on_viewport_move_inner(p);
@@ -350,21 +365,21 @@ impl OpenCADStudio {
         // instead of growing, and the one that outlives the gap is the only
         // position the cursor is actually at. A pass under the threshold
         // leaves the gate shut: it is already keeping up.
-        self.move_pass_due = (cost.as_millis() as u64 >= crate::app::MOVE_COALESCE_FROM_MS)
+        self.pointer_pulses.move_pass_due = (cost.as_millis() as u64 >= crate::app::MOVE_COALESCE_FROM_MS)
             .then(|| Instant::now() + cost);
         if crate::perf::enabled() {
             crate::perf_record!(
                 "[perf] move-pass {:>7.2}ms withheld={} gate={}",
                 cost.as_secs_f64() * 1000.0,
-                self.move_withheld,
-                self.move_pass_due.is_some(),
+                self.pointer_pulses.move_withheld,
+                self.pointer_pulses.move_pass_due.is_some(),
             );
         }
-        self.move_withheld = 0;
-        self.move_owed = None;
+        self.pointer_pulses.move_withheld = 0;
+        self.pointer_pulses.move_owed = None;
         if typing {
             self.tabs[self.active_tab].snap_result = None;
-            self.snap_dwell = None;
+            self.snap_ui.snap_dwell = None;
         }
         Task::batch([task, index])
     }
@@ -397,20 +412,20 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn set_selection_cycling(&mut self, mode: i16) {
-        if self.selection_cycling != mode {
-            self.selection_cycling = mode;
-            self.cycle_candidates = None;
-            self.cycle_badge = None;
+        if self.selection_ui.selection_cycling != mode {
+            self.selection_ui.selection_cycling = mode;
+            self.selection_ui.cycle_candidates = None;
+            self.status_ui.cycle_badge = None;
             self.tabs[self.active_tab].scene.set_hover_highlight(None);
         }
     }
 
     pub(in crate::app) fn toggle_selection_cycling(&mut self, enabled: bool) {
-        if enabled != (self.selection_cycling > 0) {
-            let mode = if enabled && self.selection_cycling == 0 {
+        if enabled != (self.selection_ui.selection_cycling > 0) {
+            let mode = if enabled && self.selection_ui.selection_cycling == 0 {
                 2
             } else {
-                -self.selection_cycling
+                -self.selection_ui.selection_cycling
             };
             self.set_selection_cycling(mode);
         }
@@ -427,33 +442,33 @@ impl OpenCADStudio {
         if tab
             .active_cmd
             .as_ref()
-            .is_some_and(|cmd| cmd.selection_rejects_locked_layers())
+            .is_some_and(|cmd| cmd.selection_options().is_some_and(|c| c.selection_rejects_locked_layers()))
             && tab.scene.is_layer_locked(handle)
         {
             self.command_line.push_info("1 was on a locked layer.");
             return false;
         }
-        let add = self.pick_add
+        let add = self.prefs.pick_add
             || tab
                 .active_cmd
                 .as_ref()
-                .is_some_and(|cmd| cmd.selection_forces_add());
-        let selected = tab.scene.selected.contains(&handle);
+                .is_some_and(|cmd| cmd.selection_options().is_some_and(|c| c.selection_forces_add()));
+        let selected = tab.scene.session.selection_set.selected.contains(&handle);
         let remove = remove || (shift && (add || selected));
         let replace = !add && !shift && !remove;
         if tab
             .active_cmd
             .as_ref()
-            .is_some_and(|cmd| cmd.is_selection_gathering())
+            .is_some_and(|cmd| cmd.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()))
         {
-            self.last_pick = Some((vec![handle], remove));
+            self.point_input.last_pick = Some((vec![handle], remove));
         }
         if remove {
             tab.scene.deselect_entity(handle);
         } else {
             if replace {
                 if let Some(command) = tab.active_cmd.as_mut() {
-                    command.clear_selection_markers();
+                    if let Some(c) = command.selection_markers_mut() { c.clear_selection_markers() }
                 }
                 tab.last_crossing_window = None;
             }
@@ -473,25 +488,25 @@ impl OpenCADStudio {
         gathering: bool,
     ) {
         let scene = &mut self.tabs[i].scene;
-        if !self.select_remove_mode && self.shift_down && !add {
+        if !self.selection_ui.select_remove_mode && self.keys.shift_down && !add {
             let grouped = scene.handles_expanded_for_selectable_groups(handles);
             let (removed, added): (Vec<_>, Vec<_>) = grouped
                 .into_iter()
-                .partition(|handle| scene.selected.contains(handle));
+                .partition(|handle| scene.session.selection_set.selected.contains(handle));
             scene.deselect_entities(&removed);
             scene.select_entities(&added);
-            self.last_pick = None;
+            self.point_input.last_pick = None;
             return;
         }
-        let remove = self.select_remove_mode || (self.shift_down && add);
+        let remove = self.selection_ui.select_remove_mode || (self.keys.shift_down && add);
         if gathering {
-            self.last_pick = Some((handles.to_vec(), remove));
+            self.point_input.last_pick = Some((handles.to_vec(), remove));
         }
         if remove {
             scene.deselect_entities(handles);
         } else {
             if !add && (!handles.is_empty() || marker_hit) {
-                scene.deselect_all();
+                scene.session.deselect_all();
             }
             scene.select_entities(handles);
             scene.expand_selection_for_groups(handles);
@@ -499,18 +514,18 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn set_pick_first(&mut self, enabled: bool) {
-        self.pick_first = enabled;
+        self.prefs.pick_first = enabled;
         if !enabled {
             for tab in self.tabs.iter_mut().filter(|tab| tab.active_cmd.is_none()) {
                 tab.scene
                     .selection
                     .borrow_mut()
                     .clear_left_selection_gesture();
-                tab.scene.deselect_all();
+                tab.scene.session.deselect_all();
                 tab.scene.set_hover_highlight(None);
             }
-            self.cycle_candidates = None;
-            self.cycle_badge = None;
+            self.selection_ui.cycle_candidates = None;
+            self.status_ui.cycle_badge = None;
             self.refresh_properties();
         }
     }
@@ -601,24 +616,24 @@ impl OpenCADStudio {
             .input
             .left_press_time
             .map_or(u128::MAX, |time| time.elapsed().as_millis());
-        let lasso = self.pick_auto & 4 != 0;
+        let lasso = self.prefs.pick_auto & 4 != 0;
         // A click may also arm a click-click window (PICKDRAG 0 or 2).
-        let click_window = self.pick_auto & 1 != 0 && self.pick_drag_mode != 1;
+        let click_window = self.prefs.pick_auto & 1 != 0 && self.pick_drag_mode != 1;
         if !selection_drag_should_start(press, cursor, held_ms, click_window, lasso) {
             return;
         }
         let active_cmd = tab.active_cmd.as_ref();
         let idle = active_cmd.is_none();
-        let over_object = idle && self.pick_auto & 2 != 0;
-        let implied_window = self.pick_auto & 1 != 0;
-        let command_drag = active_cmd.is_some_and(|cmd| cmd.accepts_drag_selection());
+        let over_object = idle && self.prefs.pick_auto & 2 != 0;
+        let implied_window = self.prefs.pick_auto & 1 != 0;
+        let command_drag = active_cmd.is_some_and(|cmd| cmd.drag_selection().is_some_and(|c| c.accepts_drag_selection()));
         let enabled = if idle {
-            self.pick_first
+            self.prefs.pick_first
         } else {
-            command_drag || active_cmd.is_some_and(|cmd| cmd.is_selection_gathering())
+            command_drag || active_cmd.is_some_and(|cmd| cmd.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()))
         };
         if !enabled
-            || self.drag_move.is_some()
+            || self.point_input.drag_move.is_some()
             || (!command_drag
                 && (self.pick_drag_mode == 0 || !(lasso || implied_window || over_object)))
         {

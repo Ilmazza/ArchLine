@@ -6,6 +6,10 @@
 
 use crate::app::OpenCADStudio;
 use serde_json::{json, Value};
+use crate::ui::window::wblock::WblockMsg;
+use crate::ui::properties::PropMsg;
+use crate::command::result::DocumentEdit;
+use crate::ui::messages::HistoryMsg;
 
 /// Envelope mutation against the active document: fills `{doc}` with the
 /// document_id read from state, like every external client must.
@@ -70,7 +74,7 @@ fn close_op_guards_dirty_documents_and_discards() {
     assert_eq!(r["ok"], true, "{}", r["error"]);
     assert_eq!(r["result"]["closed"], true);
     assert_eq!(
-        app.tabs[app.active_tab].scene.document.entities().count(),
+        app.tabs[app.active_tab].scene.session.document.entities().count(),
         0
     );
 
@@ -91,7 +95,7 @@ fn sysvar_round_trips_and_refuses_unknowns() {
         r#"{{"protocol":1,"op":"sysvar","request_id":"sv1","document_id":{doc},"set":{{"ltscale":2.5,"mirrtext":0}}}}"#
     ));
     assert_eq!(r["ok"], true, "{}", r["error"]);
-    let header = &app.tabs[app.active_tab].scene.document.header;
+    let header = &app.tabs[app.active_tab].scene.session.document.header;
     assert!((header.linetype_scale - 2.5).abs() < 1e-9);
     assert!(!header.mirror_text);
 
@@ -113,7 +117,7 @@ fn sysvar_round_trips_and_refuses_unknowns() {
     assert_eq!(
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .header
             .current_layer_name,
         "Walls"
@@ -155,7 +159,7 @@ fn sysvar_reads_the_active_spaces_constraint_status() {
     let i = app.active_tab;
     let line = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .next()
         .expect("one line")
@@ -209,7 +213,7 @@ fn sysvar_reads_a_block_definitions_constraint_status_while_editing_it() {
     let i = app.active_tab;
     let line = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .next()
         .expect("one line")
@@ -222,12 +226,12 @@ fn sysvar_reads_a_block_definitions_constraint_status_while_editing_it() {
     assert_eq!(defined["ok"], true, "{defined}");
     let definition = app.tabs[i]
         .scene
-        .document
+        .session.document
         .block_records
         .get("STATUS_DEF")
         .expect("new definition")
         .handle;
-    app.tabs[i].scene.block_edit_block = Some(definition);
+    app.tabs[i].scene.block_edit.block_edit_block = Some(definition);
     {
         let set = app.tabs[i]
             .scene
@@ -251,7 +255,7 @@ fn sysvar_reads_a_block_definitions_constraint_status_while_editing_it() {
     assert_eq!(status["dof"], 2);
 
     // Leaving the editor reads model space, whose own set is untouched.
-    app.tabs[i].scene.block_edit_block = None;
+    app.tabs[i].scene.block_edit.block_edit_block = None;
     let r = app.automation_op(&format!(
         r#"{{"protocol":1,"op":"sysvar","request_id":"csb1","document_id":{doc},"get":["constraintstatus"]}}"#
     ));
@@ -281,10 +285,10 @@ fn sysvar_batches_validate_atomically_and_undo_as_one_step() {
     ));
     assert_eq!(r["ok"], true, "{}", r["error"]);
     assert_eq!(
-        app.tabs[i].scene.document.header.current_layer_name,
+        app.tabs[i].scene.session.document.header.current_layer_name,
         "Walls"
     );
-    assert_eq!(app.tabs[i].scene.document.header.linetype_scale, 2.5);
+    assert_eq!(app.tabs[i].scene.session.document.header.linetype_scale, 2.5);
     assert_eq!(app.tabs[i].active_layer, "Walls");
     assert_eq!(app.tabs[i].layers.current_layer, "Walls");
     assert_eq!(app.ribbon.active_layer, "Walls");
@@ -297,17 +301,17 @@ fn sysvar_batches_validate_atomically_and_undo_as_one_step() {
     ));
     assert_eq!(r["ok"], false);
     assert_eq!(r["code"], "invalid_sysvar_value");
-    assert_eq!(app.tabs[i].scene.document.header.linetype_scale, 2.5);
+    assert_eq!(app.tabs[i].scene.session.document.header.linetype_scale, 2.5);
     assert_eq!(
-        app.tabs[i].scene.document.header.current_layer_name,
+        app.tabs[i].scene.session.document.header.current_layer_name,
         "Walls"
     );
     assert_eq!(app.tabs[i].history.undo_stack.len(), history_before + 1);
 
     // One undo restores both header variables and all current-layer mirrors.
     app.automation_op(r#"{"op":"undo"}"#);
-    assert_eq!(app.tabs[i].scene.document.header.linetype_scale, 1.0);
-    assert_eq!(app.tabs[i].scene.document.header.current_layer_name, "0");
+    assert_eq!(app.tabs[i].scene.session.document.header.linetype_scale, 1.0);
+    assert_eq!(app.tabs[i].scene.session.document.header.current_layer_name, "0");
     assert_eq!(app.tabs[i].active_layer, "0");
     assert_eq!(app.tabs[i].layers.current_layer, "0");
     assert_eq!(app.ribbon.active_layer, "0");
@@ -345,7 +349,7 @@ fn layout_create_and_page_setup_configure_sheets() {
     assert_eq!(r["ok"], true, "{}", r["error"]);
     let ps = app.tabs[app.active_tab]
         .scene
-        .plot_settings_for("PLAN")
+        .session.plot_settings_for("PLAN")
         .expect("stored page setup");
     assert!(ps.paper_size.contains("ISO_A4"));
     assert!(ps.flags.plot_centered);
@@ -390,7 +394,7 @@ fn layout_create_and_page_setup_configure_sheets() {
     // Orientation is effective orientation, not just the rotation code: a
     // natively landscape medium needs no quarter turn for landscape output.
     let i = app.active_tab;
-    let mut native_landscape = app.tabs[i].scene.plot_settings_for("PLAN").unwrap();
+    let mut native_landscape = app.tabs[i].scene.session.plot_settings_for("PLAN").unwrap();
     native_landscape.paper_width = 297.0;
     native_landscape.paper_height = 210.0;
     native_landscape.rotation = document::objects::PlotRotation::None;
@@ -449,10 +453,10 @@ fn layout_lifecycle_is_case_insensitive_undoable_and_passive() {
         r#"{"protocol":1,"op":"layout_create","request_id":"life-create","document_id":{doc},"name":"PLAN"}"#,
     );
     assert_eq!(created["ok"], true, "{}", created["error"]);
-    assert_eq!(app.tabs[i].scene.current_layout, "Model");
+    assert_eq!(app.tabs[i].scene.session.current_layout, "Model");
 
     app.tabs[i].dirty = false;
-    let before_doc = app.tabs[i].scene.document.clone();
+    let before_doc = app.tabs[i].scene.session.document.clone();
     let before_undo = app.tabs[i].history.undo_stack.len();
     let before_revision = app.tabs[i].edit_revision;
     let listing = app.automation_op(r#"{"protocol":1,"op":"layouts"}"#);
@@ -466,11 +470,11 @@ fn layout_lifecycle_is_case_insensitive_undoable_and_passive() {
         .unwrap()
         .iter()
         .any(|layout| layout["name"] == "Model" && layout["model"] == true));
-    assert_eq!(app.tabs[i].scene.document, before_doc);
+    assert_eq!(app.tabs[i].scene.session.document, before_doc);
     assert_eq!(app.tabs[i].history.undo_stack.len(), before_undo);
     assert_eq!(app.tabs[i].edit_revision, before_revision);
     let setup_before_activation = app.automation_op(r#"{"op":"page_setup_get","layout":"PLAN"}"#);
-    let entities_before_activation = app.tabs[i].scene.document.entities().count();
+    let entities_before_activation = app.tabs[i].scene.session.document.entities().count();
     assert!(!app.tabs[i].dirty);
 
     let activated = mutate(
@@ -479,11 +483,11 @@ fn layout_lifecycle_is_case_insensitive_undoable_and_passive() {
     );
     assert_eq!(activated["ok"], true, "{}", activated["error"]);
     assert_eq!(activated["result"]["current"], "PLAN");
-    assert_eq!(app.tabs[i].scene.current_layout, "PLAN");
+    assert_eq!(app.tabs[i].scene.session.current_layout, "PLAN");
     assert_eq!(app.tabs[i].history.undo_stack.len(), before_undo);
     assert!(!app.tabs[i].dirty);
     assert_eq!(
-        app.tabs[i].scene.document.entities().count(),
+        app.tabs[i].scene.session.document.entities().count(),
         entities_before_activation
     );
     assert_eq!(
@@ -495,10 +499,10 @@ fn layout_lifecycle_is_case_insensitive_undoable_and_passive() {
     let renamed = mutate(&mut app, rename);
     assert_eq!(renamed["ok"], true, "{}", renamed["error"]);
     assert_eq!(renamed["result"]["new_name"], "Floor Plan");
-    assert_eq!(app.tabs[i].scene.current_layout, "Floor Plan");
+    assert_eq!(app.tabs[i].scene.session.current_layout, "Floor Plan");
     assert_eq!(app.tabs[i].history.undo_stack.len(), before_undo + 1);
-    let dictionary = app.tabs[i].scene.document.header.acad_layout_dict_handle;
-    let dictionary = match &app.tabs[i].scene.document.objects[&dictionary] {
+    let dictionary = app.tabs[i].scene.session.document.header.acad_layout_dict_handle;
+    let dictionary = match &app.tabs[i].scene.session.document.objects[&dictionary] {
         document::objects::ObjectType::Dictionary(dictionary) => dictionary,
         other => panic!("expected ACAD_LAYOUT dictionary, got {other:?}"),
     };
@@ -516,7 +520,7 @@ fn layout_lifecycle_is_case_insensitive_undoable_and_passive() {
 
     let undone = app.automation_op(r#"{"op":"undo"}"#);
     assert_eq!(undone["ok"], true, "{}", undone["error"]);
-    assert_eq!(app.tabs[i].scene.current_layout, "PLAN");
+    assert_eq!(app.tabs[i].scene.session.current_layout, "PLAN");
     assert!(app.tabs[i]
         .scene
         .layout_names()
@@ -533,7 +537,7 @@ fn layout_lifecycle_is_case_insensitive_undoable_and_passive() {
     assert_eq!(case_renamed["ok"], true, "{}", case_renamed["error"]);
     assert_eq!(case_renamed["result"]["current"], "plan");
     assert!(app.automation_op(r#"{"op":"undo"}"#)["ok"] == true);
-    assert_eq!(app.tabs[i].scene.current_layout, "PLAN");
+    assert_eq!(app.tabs[i].scene.session.current_layout, "PLAN");
 
     let renamed = mutate(
         &mut app,
@@ -548,10 +552,10 @@ fn layout_lifecycle_is_case_insensitive_undoable_and_passive() {
     assert_eq!(deleted["ok"], true, "{}", deleted["error"]);
     assert_eq!(deleted["result"]["deleted"], "Floor Plan");
     assert_eq!(deleted["result"]["current"], "Model");
-    assert_eq!(app.tabs[i].scene.current_layout, "Model");
+    assert_eq!(app.tabs[i].scene.session.current_layout, "Model");
     assert_eq!(app.tabs[i].history.undo_stack.len(), before_delete + 1);
     assert!(app.automation_op(r#"{"op":"undo"}"#)["ok"] == true);
-    assert_eq!(app.tabs[i].scene.current_layout, "Floor Plan");
+    assert_eq!(app.tabs[i].scene.session.current_layout, "Floor Plan");
 
     for (op, request_id, extra) in [
         (
@@ -813,7 +817,7 @@ fn a_copy_to_another_document_undoes_in_the_target_only() {
 
     app.active_tab = 1;
     assert_eq!(count_type(&mut app, "Circle"), 1, "the copy landed");
-    let _ = app.update(crate::app::Message::Undo);
+    let _ = app.update(crate::app::Message::History(HistoryMsg::Undo));
     assert_eq!(
         count_type(&mut app, "Circle"),
         0,
@@ -866,7 +870,7 @@ fn a_copied_block_reference_arrives_with_its_definition() {
     app.active_tab = 1;
     let record = app.tabs[1]
         .scene
-        .document
+        .session.document
         .block_records
         .iter()
         .find(|record| record.name == "COPYME");
@@ -875,7 +879,7 @@ fn a_copied_block_reference_arrives_with_its_definition() {
         "a copied reference must bring its definition: the target holds only {:?}",
         app.tabs[1]
             .scene
-            .document
+            .session.document
             .block_records
             .iter()
             .map(|record| record.name.clone())
@@ -957,7 +961,7 @@ fn a_copied_nested_reference_brings_both_definitions() {
     app.active_tab = 1;
     let names: Vec<String> = app.tabs[1]
         .scene
-        .document
+        .session.document
         .block_records
         .iter()
         .map(|record| record.name.clone())
@@ -968,7 +972,7 @@ fn a_copied_nested_reference_brings_both_definitions() {
     );
     let outer_record = app.tabs[1]
         .scene
-        .document
+        .session.document
         .block_records
         .iter()
         .find(|record| record.name == "OUTER")
@@ -976,7 +980,7 @@ fn a_copied_nested_reference_brings_both_definitions() {
     assert_eq!(outer_record.entity_handles.len(), 1);
     let member = app.tabs[1]
         .scene
-        .document
+        .session.document
         .get_entity(outer_record.entity_handles[0])
         .expect("the outer definition holds its member");
     let document::EntityType::Insert(member) = member else {
@@ -1067,7 +1071,7 @@ fn a_copied_attribute_reference_points_at_the_targets_definition() {
     );
     let source_definition = app.tabs[0]
         .scene
-        .document
+        .session.document
         .block_records
         .get("ATTR_BLOCK")
         .expect("the definition was created")
@@ -1076,7 +1080,7 @@ fn a_copied_attribute_reference_points_at_the_targets_definition() {
         .copied()
         .find(|handle| {
             matches!(
-                app.tabs[0].scene.document.get_entity(*handle),
+                app.tabs[0].scene.session.document.get_entity(*handle),
                 Some(EntityType::AttributeDefinition(_))
             )
         })
@@ -1088,7 +1092,7 @@ fn a_copied_attribute_reference_points_at_the_targets_definition() {
     insert.attributes.push(attribute);
     let source = app.tabs[0]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(insert))
         .expect("the seeded reference");
 
@@ -1098,7 +1102,7 @@ fn a_copied_attribute_reference_points_at_the_targets_definition() {
     // Give the target a handle history of its own, so a source handle that
     // leaks into the copy cannot pass for a target handle by coincidence.
     for _ in 0..6 {
-        app.tabs[1].scene.document.allocate_handle();
+        app.tabs[1].scene.session.document.allocate_handle();
     }
     let r = app.automation_op(&format!(
         r#"{{"protocol":1,"op":"entities_copy_to","request_id":"at1","document_id":{target},"handles":["{:X}"]}}"#,
@@ -1107,7 +1111,7 @@ fn a_copied_attribute_reference_points_at_the_targets_definition() {
     assert_eq!(r["ok"], true, "{}", r["error"]);
     assert_eq!(r["result"]["count"], 1);
 
-    let doc = &app.tabs[1].scene.document;
+    let doc = &app.tabs[1].scene.session.document;
     let record = doc
         .block_records
         .get("ATTR_BLOCK")
@@ -1162,25 +1166,25 @@ fn a_copied_dynamic_reference_stays_dynamic_in_the_target() {
     );
     let reference = app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(Insert::new("DYN", Vector3::ZERO)))
         .expect("the seeded reference");
     let definition = app.tabs[i]
         .scene
-        .document
+        .session.document
         .block_records
         .get("DYN")
         .unwrap()
         .handle;
     let member = app.tabs[i]
         .scene
-        .document
+        .session.document
         .block_records
         .get("DYN")
         .unwrap()
         .entity_handles[0];
     {
-        let doc = &mut app.tabs[i].scene.document;
+        let doc = &mut app.tabs[i].scene.session.document;
         let parameter = block_visibility::create(doc, definition, Vector3::ZERO).unwrap();
         block_visibility::add_state(doc, parameter, "Hidden", 0).unwrap();
         block_visibility::set_visible(doc, parameter, 1, &[member], false);
@@ -1199,7 +1203,7 @@ fn a_copied_dynamic_reference_stays_dynamic_in_the_target() {
     // Give the target a handle history of its own, so the source's record
     // handle cannot pass for the target's by coincidence.
     for _ in 0..6 {
-        app.tabs[1].scene.document.allocate_handle();
+        app.tabs[1].scene.session.document.allocate_handle();
     }
     let r = app.automation_op(&format!(
         r#"{{"protocol":1,"op":"entities_copy_to","request_id":"dy1","document_id":{target},"handles":["{:X}"]}}"#,
@@ -1208,7 +1212,7 @@ fn a_copied_dynamic_reference_stays_dynamic_in_the_target() {
     assert_eq!(r["ok"], true, "{}", r["error"]);
     assert_eq!(r["result"]["count"], 1, "{r}");
 
-    let doc = &app.tabs[1].scene.document;
+    let doc = &app.tabs[1].scene.session.document;
     let pasted = doc
         .entities()
         .find_map(|entity| match entity {
@@ -1275,7 +1279,7 @@ fn a_copied_definition_points_its_nested_attribute_at_its_definition() {
     );
     let child_definition = app.tabs[0]
         .scene
-        .document
+        .session.document
         .block_records
         .get("CHILD")
         .expect("the child definition was created")
@@ -1284,7 +1288,7 @@ fn a_copied_definition_points_its_nested_attribute_at_its_definition() {
         .copied()
         .find(|handle| {
             matches!(
-                app.tabs[0].scene.document.get_entity(*handle),
+                app.tabs[0].scene.session.document.get_entity(*handle),
                 Some(EntityType::AttributeDefinition(_))
             )
         })
@@ -1295,7 +1299,7 @@ fn a_copied_definition_points_its_nested_attribute_at_its_definition() {
     child.attributes.push(attribute);
     let member = app.tabs[0]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(child))
         .expect("the seeded child reference");
     let doc = app.automation_op(r#"{"protocol":1,"op":"state"}"#)["document_id"]
@@ -1321,7 +1325,7 @@ fn a_copied_definition_points_its_nested_attribute_at_its_definition() {
     // Give the target a handle history of its own, so a source handle that
     // leaks into the copy cannot pass for a target handle by coincidence.
     for _ in 0..6 {
-        app.tabs[1].scene.document.allocate_handle();
+        app.tabs[1].scene.session.document.allocate_handle();
     }
     let r = app.automation_op(&format!(
         r#"{{"protocol":1,"op":"entities_copy_to","request_id":"na2","document_id":{target},"handles":["{outer}"]}}"#
@@ -1329,7 +1333,7 @@ fn a_copied_definition_points_its_nested_attribute_at_its_definition() {
     assert_eq!(r["ok"], true, "{}", r["error"]);
     assert_eq!(r["result"]["count"], 1, "{r}");
 
-    let doc = &app.tabs[1].scene.document;
+    let doc = &app.tabs[1].scene.session.document;
     let target_child = doc
         .block_records
         .get("CHILD")
@@ -1376,12 +1380,12 @@ fn a_copied_image_arrives_registered_in_the_target() {
     use document::objects::{ImageDefinition, ObjectType};
     let mut app = OpenCADStudio::new_for_test();
     app.automation_op(r#"{"op":"new"}"#);
-    let definition = app.tabs[0].scene.document.allocate_handle();
+    let definition = app.tabs[0].scene.session.document.allocate_handle();
     let mut image_definition = ImageDefinition::with_dimensions("fx.bmp", 8, 8);
     image_definition.handle = definition;
     app.tabs[0]
         .scene
-        .document
+        .session.document
         .objects
         .insert(definition, ObjectType::ImageDefinition(image_definition));
     let mut image =
@@ -1389,7 +1393,7 @@ fn a_copied_image_arrives_registered_in_the_target() {
     image.definition_handle = Some(definition);
     let source = app.tabs[0]
         .scene
-        .document
+        .session.document
         .add_entity(document::EntityType::RasterImage(image))
         .expect("the seeded image");
 
@@ -1403,7 +1407,7 @@ fn a_copied_image_arrives_registered_in_the_target() {
     assert_eq!(r["ok"], true, "{}", r["error"]);
     assert_eq!(r["result"]["count"], 1);
 
-    let doc = &app.tabs[1].scene.document;
+    let doc = &app.tabs[1].scene.session.document;
     let pasted = doc
         .entities()
         .find(|entity| matches!(entity, document::EntityType::RasterImage(_)))
@@ -1462,7 +1466,7 @@ fn group_create_and_selection_sets() {
         handles.join(",")
     ));
     assert_eq!(r["ok"], true, "{}", r["error"]);
-    let objects = &app.tabs[app.active_tab].scene.document.objects;
+    let objects = &app.tabs[app.active_tab].scene.session.document.objects;
     assert!(objects.values().any(|o| matches!(
         o,
         document::objects::ObjectType::Group(group) if group.name == "FRAME"
@@ -1582,7 +1586,7 @@ fn diagnostic_layer_survives_plain_io_round_trip() {
     assert_eq!(r["result"]["layers_created"], json!(["Walls"]));
 
     // Direct io round trip on a clone of the document.
-    let doc = app.tabs[app.active_tab].scene.document.clone();
+    let doc = app.tabs[app.active_tab].scene.session.document.clone();
     let bytes =
         crate::io::save_to_bytes(&doc, "dxf", document::DxfVersion::AC1032).expect("save to bytes");
     let path = std::env::temp_dir().join(format!("ocs_diag_{}.dxf", std::process::id()));
@@ -1708,7 +1712,7 @@ fn wblock_normalize_shifts_the_export_to_the_origin() {
     let q = app.automation_op(r#"{"op":"query","type":"Line","detail":"full"}"#);
     assert_eq!(q["entities"][0]["start"], json!([0.0, 0.0, 0.0]));
     assert_eq!(q["entities"][0]["end"], json!([10.0, 10.0, 0.0]));
-    let header = &app.tabs[app.active_tab].scene.document.header;
+    let header = &app.tabs[app.active_tab].scene.session.document.header;
     assert_eq!(
         header.model_space_extents_min,
         document::types::Vector3::new(0.0, 0.0, 0.0)
@@ -1744,7 +1748,7 @@ fn wblock_export_carries_the_saved_header_values() {
         app.automation_op(&format!(r#"{{"op":"open","path":"{op}"}}"#))["ok"],
         true
     );
-    let header = &app.tabs[app.active_tab].scene.document.header;
+    let header = &app.tabs[app.active_tab].scene.session.document.header;
     assert_eq!(header.measurement, 1);
     assert_eq!(header.insertion_units, 6);
     assert!(header.create_date_julian > 0.0, "creation stamp");
@@ -2223,11 +2227,11 @@ fn a_fixed_entity_resists_a_move() {
     app.automation_op(&format!(r#"{{"op":"select","handles":["{handle}"]}}"#));
     app.refresh_properties();
     let before = app.command_line.history.len();
-    let _ = app.update(crate::app::Message::PropGeomInput {
+    let _ = app.update(crate::app::Message::Prop(PropMsg::GeomInput {
         field: "start_x",
         value: "5".to_owned(),
-    });
-    let _ = app.update(crate::app::Message::PropGeomCommit("start_x"));
+    }));
+    let _ = app.update(crate::app::Message::Prop(PropMsg::GeomCommit("start_x")));
     let refusal: Vec<_> = app.command_line.history[before..]
         .iter()
         .map(|entry| entry.text.as_str())
@@ -2391,7 +2395,7 @@ fn a_fixed_curve_resists_a_boolean_and_a_choice() {
     ));
     app.refresh_properties();
     let before = app.command_line.history.len();
-    let _ = app.update(crate::app::Message::PropBoolToggle("pl2_closed"));
+    let _ = app.update(crate::app::Message::Prop(PropMsg::BoolToggle("pl2_closed")));
     let said: Vec<_> = app.command_line.history[before..]
         .iter()
         .map(|entry| entry.text.as_str())
@@ -2402,7 +2406,7 @@ fn a_fixed_curve_resists_a_boolean_and_a_choice() {
     );
     match app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .get_entity(polyline_handle)
     {
         Some(document::EntityType::Polyline2D(polyline)) => {
@@ -2417,10 +2421,10 @@ fn a_fixed_curve_resists_a_boolean_and_a_choice() {
     ));
     app.refresh_properties();
     let before = app.command_line.history.len();
-    let _ = app.update(crate::app::Message::PropGeomChoiceChanged {
+    let _ = app.update(crate::app::Message::Prop(PropMsg::GeomChoiceChanged {
         field: "spline_method",
         value: "Control Vertices".to_owned(),
-    });
+    }));
     let said: Vec<_> = app.command_line.history[before..]
         .iter()
         .map(|entry| entry.text.as_str())
@@ -2431,7 +2435,7 @@ fn a_fixed_curve_resists_a_boolean_and_a_choice() {
     );
     match app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .get_entity(spline_handle)
     {
         Some(document::EntityType::Spline(after)) => {
@@ -2499,17 +2503,18 @@ fn a_fixed_entity_resists_a_stretch() {
     assert_eq!(fixed["ok"], json!(true), "{fixed}");
 
     let before = app.command_line.history.len();
-    let task = app.apply_cmd_result(CmdResult::StretchEntities {
+    let task = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::StretchEntities {
         handles: vec![document::Handle::new(
             u64::from_str_radix(&handle, 16).unwrap(),
         )],
-        windows: vec![(
+        whole: Vec::new(),
+        areas: vec![crate::command::StretchArea::box_world(
             glam::DVec3::new(-1.0, -1.0, 0.0),
             glam::DVec3::new(11.0, 1.0, 0.0),
         )],
         excluded_points: Vec::new(),
         delta: glam::DVec3::new(0.0, 5.0, 0.0),
-    });
+    }));
     app.drive_headless_task(task).unwrap();
     let said: Vec<_> = app.command_line.history[before..]
         .iter()
@@ -2568,12 +2573,12 @@ fn a_constraint_command_names_geometry_the_network_moves() {
         );
 
     let before = app.command_line.history.len();
-    let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+    let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddParametricConstraint {
         kind: ConstraintKind::Horizontal,
         refs: vec![ParametricRef::whole(short)],
         driving_param: None,
         label: "Horizontal constraint",
-    });
+    }));
     let said: Vec<String> = app.command_line.history[before..]
         .iter()
         .map(|entry| entry.text.clone())
@@ -2630,12 +2635,12 @@ fn a_horizontal_command_names_geometry_the_network_moves() {
         );
 
     let before = app.command_line.history.len();
-    let _ = app.apply_cmd_result(CmdResult::AddHorizontalConstraint {
+    let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddHorizontalConstraint {
         kind: ConstraintKind::Horizontal,
         selection: HorizontalConstraintSelection::Reference(ParametricRef::whole(slanted)),
         direction: document::types::Vector3::new(1.0, 0.0, 0.0),
         label: "Horizontal",
-    });
+    }));
     let said: Vec<String> = app.command_line.history[before..]
         .iter()
         .map(|entry| entry.text.clone())
@@ -2854,7 +2859,7 @@ fn a_created_dimension_is_a_complete_record_across_a_save() {
         .expect("the drawn line has a handle")
         .to_owned();
     let line = document::Handle::new(u64::from_str_radix(&handle, 16).unwrap());
-    let task = app.apply_cmd_result(CmdResult::AddDimensionalConstraint {
+    let task = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddDimensionalConstraint {
         kind: ConstraintKind::DistanceY,
         first: ParametricRef::point(line, 0),
         second: ParametricRef::point(line, 1),
@@ -2867,7 +2872,7 @@ fn a_created_dimension_is_a_complete_record_across_a_save() {
         expression: "40".to_string(),
         renamed: false,
         label: "Vertical distance constraint",
-    });
+    }));
     app.drive_headless_task(task).unwrap();
 
     let set = app.tabs[i]
@@ -2900,7 +2905,7 @@ fn a_created_dimension_is_a_complete_record_across_a_save() {
             printed.base().common.entity_mode,
         )
     };
-    let (measured, block, mode) = record(&app.tabs[i].scene.document);
+    let (measured, block, mode) = record(&app.tabs[i].scene.session.document);
     assert!(
         (measured - 40.0).abs() < 1e-6,
         "the annotation measures the span the constraint was given: {measured}"
@@ -2916,7 +2921,7 @@ fn a_created_dimension_is_a_complete_record_across_a_save() {
     );
     let live = app.tabs[i]
         .scene
-        .document
+        .session.document
         .block_records
         .get(&block)
         .expect("the live document holds the block the dimension names");
@@ -2978,7 +2983,7 @@ fn a_created_constraint_clamps_the_grip_that_moves_it() {
         .expect("the drawn line has a handle")
         .to_owned();
     let line = document::Handle::new(u64::from_str_radix(&handle, 16).unwrap());
-    let task = app.apply_cmd_result(CmdResult::AddDimensionalConstraint {
+    let task = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddDimensionalConstraint {
         kind: ConstraintKind::DistanceX,
         first: ParametricRef::point(line, 0),
         second: ParametricRef::point(line, 1),
@@ -2991,7 +2996,7 @@ fn a_created_constraint_clamps_the_grip_that_moves_it() {
         expression: "100".to_string(),
         renamed: false,
         label: "Linear constraint",
-    });
+    }));
     app.drive_headless_task(task).unwrap();
     let constraint = app.tabs[i]
         .scene
@@ -3018,7 +3023,7 @@ fn a_created_constraint_clamps_the_grip_that_moves_it() {
         constraint.driving_param
     );
     let span = |app: &OpenCADStudio| {
-        let document = &app.tabs[app.active_tab].scene.document;
+        let document = &app.tabs[app.active_tab].scene.session.document;
         let document::EntityType::Line(entity) = document.get_entity(line).unwrap() else {
             unreachable!("the participant is still a line");
         };
@@ -3069,7 +3074,7 @@ fn a_deleted_constraint_stops_clamping_the_grip_that_moved_it() {
         .expect("the drawn line has a handle")
         .to_owned();
     let line = document::Handle::new(u64::from_str_radix(&handle, 16).unwrap());
-    let task = app.apply_cmd_result(CmdResult::AddDimensionalConstraint {
+    let task = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddDimensionalConstraint {
         kind: ConstraintKind::DistanceX,
         first: ParametricRef::point(line, 0),
         second: ParametricRef::point(line, 1),
@@ -3082,7 +3087,7 @@ fn a_deleted_constraint_stops_clamping_the_grip_that_moved_it() {
         expression: "100".to_string(),
         renamed: false,
         label: "Linear constraint",
-    });
+    }));
     app.drive_headless_task(task).unwrap();
     let id = app.tabs[i]
         .scene
@@ -3094,7 +3099,7 @@ fn a_deleted_constraint_stops_clamping_the_grip_that_moved_it() {
         .expect("the command added a horizontal span")
         .id;
     let span = |app: &OpenCADStudio| {
-        let document = &app.tabs[app.active_tab].scene.document;
+        let document = &app.tabs[app.active_tab].scene.session.document;
         let document::EntityType::Line(entity) = document.get_entity(line).unwrap() else {
             unreachable!("the participant is still a line");
         };
@@ -3152,7 +3157,7 @@ fn the_delete_command_frees_the_grip_it_clamped() {
         .expect("the drawn line has a handle")
         .to_owned();
     let line = document::Handle::new(u64::from_str_radix(&handle, 16).unwrap());
-    let task = app.apply_cmd_result(CmdResult::AddDimensionalConstraint {
+    let task = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddDimensionalConstraint {
         kind: ConstraintKind::DistanceX,
         first: ParametricRef::point(line, 0),
         second: ParametricRef::point(line, 1),
@@ -3165,7 +3170,7 @@ fn the_delete_command_frees_the_grip_it_clamped() {
         expression: "100".to_string(),
         renamed: false,
         label: "Linear constraint",
-    });
+    }));
     app.drive_headless_task(task).unwrap();
     // A second line the selection will not touch, sized by its own constraint: the
     // command's reach is the selection, so this one has to survive.
@@ -3182,7 +3187,7 @@ fn the_delete_command_frees_the_grip_it_clamped() {
             )
         })
         .expect("the second line");
-    let task = app.apply_cmd_result(CmdResult::AddDimensionalConstraint {
+    let task = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddDimensionalConstraint {
         kind: ConstraintKind::DistanceX,
         first: ParametricRef::point(other, 0),
         second: ParametricRef::point(other, 1),
@@ -3195,10 +3200,10 @@ fn the_delete_command_frees_the_grip_it_clamped() {
         expression: "60".to_string(),
         renamed: false,
         label: "Linear constraint",
-    });
+    }));
     app.drive_headless_task(task).unwrap();
     let span = |app: &OpenCADStudio, target: document::Handle| {
-        let document = &app.tabs[app.active_tab].scene.document;
+        let document = &app.tabs[app.active_tab].scene.session.document;
         let document::EntityType::Line(entity) = document.get_entity(target).unwrap() else {
             unreachable!("the participant is still a line");
         };
@@ -3267,7 +3272,7 @@ fn the_delete_command_frees_the_grip_it_clamped() {
     assert!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(surviving_dimension)
             .is_some(),
         "the dimension the untouched constraint draws is not deleted with the other line's"
@@ -3279,7 +3284,7 @@ fn the_delete_command_frees_the_grip_it_clamped() {
     assert!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(deleted_dimension)
             .is_none(),
         "and the deleted constraint's dimension goes with it"
@@ -3332,7 +3337,7 @@ fn erasing_a_constrained_line_takes_its_constraint_and_its_dimension() {
         .expect("the drawn line has a handle")
         .to_owned();
     let line = document::Handle::new(u64::from_str_radix(&handle, 16).unwrap());
-    let task = app.apply_cmd_result(CmdResult::AddDimensionalConstraint {
+    let task = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddDimensionalConstraint {
         kind: ConstraintKind::DistanceX,
         first: ParametricRef::point(line, 0),
         second: ParametricRef::point(line, 1),
@@ -3345,7 +3350,7 @@ fn erasing_a_constrained_line_takes_its_constraint_and_its_dimension() {
         expression: "100".to_string(),
         renamed: false,
         label: "Linear constraint",
-    });
+    }));
     app.drive_headless_task(task).unwrap();
     let dimension = {
         let set = app.tabs[i]
@@ -3362,7 +3367,7 @@ fn erasing_a_constrained_line_takes_its_constraint_and_its_dimension() {
         "and declares a parameter"
     );
     assert!(
-        app.tabs[i].scene.document.get_entity(dimension).is_some(),
+        app.tabs[i].scene.session.document.get_entity(dimension).is_some(),
         "and the dimension it draws is in the drawing"
     );
 
@@ -3370,7 +3375,7 @@ fn erasing_a_constrained_line_takes_its_constraint_and_its_dimension() {
     let _ = app.dispatch_command("ERASE");
 
     assert!(
-        app.tabs[i].scene.document.get_entity(line).is_none(),
+        app.tabs[i].scene.session.document.get_entity(line).is_none(),
         "the line is erased"
     );
     let (left, remembered) = app.tabs[i]
@@ -3383,7 +3388,7 @@ fn erasing_a_constrained_line_takes_its_constraint_and_its_dimension() {
         "and the set stops pointing at the dimension it no longer has"
     );
     assert!(
-        app.tabs[i].scene.document.get_entity(dimension).is_none(),
+        app.tabs[i].scene.session.document.get_entity(dimension).is_none(),
         "and its dimension is not left drawn with no geometry to measure"
     );
     assert!(
@@ -3393,11 +3398,11 @@ fn erasing_a_constrained_line_takes_its_constraint_and_its_dimension() {
 
     app.automation_op(r#"{"op":"undo"}"#);
     assert!(
-        app.tabs[i].scene.document.get_entity(line).is_some(),
+        app.tabs[i].scene.session.document.get_entity(line).is_some(),
         "undo brings the line back"
     );
     assert!(
-        app.tabs[i].scene.document.get_entity(dimension).is_some(),
+        app.tabs[i].scene.session.document.get_entity(dimension).is_some(),
         "with the dimension its constraint drew"
     );
     let (restored, remembered_again) = app.tabs[i]
@@ -3437,7 +3442,7 @@ fn erasing_one_of_two_lines_that_share_a_parameter_keeps_the_parameter() {
         name: &str,
         size: f64,
     ) -> document::Handle {
-        let task = app.apply_cmd_result(CmdResult::AddDimensionalConstraint {
+        let task = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddDimensionalConstraint {
             kind: ConstraintKind::DistanceX,
             first: ParametricRef::point(line, 0),
             second: ParametricRef::point(line, 1),
@@ -3450,7 +3455,7 @@ fn erasing_one_of_two_lines_that_share_a_parameter_keeps_the_parameter() {
             expression: size.to_string(),
             renamed: false,
             label: "Linear constraint",
-        });
+        }));
         app.drive_headless_task(task).unwrap();
         let set = app.tabs[app.active_tab]
             .scene
@@ -3494,7 +3499,7 @@ fn erasing_one_of_two_lines_that_share_a_parameter_keeps_the_parameter() {
     {
         let scene = &mut app.tabs[i].scene;
         let set = scene
-            .parametric_constraints
+            .session.parametric_constraints
             .iter_mut()
             .find(|set| set.scope == ParametricScope::ModelSpace)
             .expect("the model-space set");
@@ -3531,7 +3536,7 @@ fn erasing_one_of_two_lines_that_share_a_parameter_keeps_the_parameter() {
     let _ = app.dispatch_command("ERASE");
 
     assert!(
-        app.tabs[i].scene.document.get_entity(line).is_none(),
+        app.tabs[i].scene.session.document.get_entity(line).is_none(),
         "the selected line is erased"
     );
     assert!(
@@ -3541,7 +3546,7 @@ fn erasing_one_of_two_lines_that_share_a_parameter_keeps_the_parameter() {
     assert!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(deleted_dimension)
             .is_none(),
         "the erased line's dimension goes with it"
@@ -3549,7 +3554,7 @@ fn erasing_one_of_two_lines_that_share_a_parameter_keeps_the_parameter() {
     assert!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(survivor_dimension)
             .is_some(),
         "and the surviving line keeps the dimension it draws"
@@ -3598,7 +3603,7 @@ fn a_locked_layer_does_not_strand_the_dimension_of_an_erased_line() {
         .expect("the drawn line has a handle")
         .to_owned();
     let line = document::Handle::new(u64::from_str_radix(&handle, 16).unwrap());
-    let task = app.apply_cmd_result(CmdResult::AddDimensionalConstraint {
+    let task = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddDimensionalConstraint {
         kind: ConstraintKind::DistanceX,
         first: ParametricRef::point(line, 0),
         second: ParametricRef::point(line, 1),
@@ -3611,7 +3616,7 @@ fn a_locked_layer_does_not_strand_the_dimension_of_an_erased_line() {
         expression: "100".to_string(),
         renamed: false,
         label: "Linear constraint",
-    });
+    }));
     app.drive_headless_task(task).unwrap();
     let dimension = {
         let set = app.tabs[i]
@@ -3625,7 +3630,7 @@ fn a_locked_layer_does_not_strand_the_dimension_of_an_erased_line() {
     };
     let dimension_layer = app.tabs[i]
         .scene
-        .document
+        .session.document
         .get_entity(dimension)
         .map(|entity| entity.common().layer.clone())
         .expect("the dimension is in the drawing");
@@ -3635,7 +3640,7 @@ fn a_locked_layer_does_not_strand_the_dimension_of_an_erased_line() {
     );
     app.tabs[i]
         .scene
-        .document
+        .session.document
         .layers
         .get_mut(DYNAMIC_DIMENSION_LAYER)
         .expect("the constraint's layer exists")
@@ -3643,7 +3648,7 @@ fn a_locked_layer_does_not_strand_the_dimension_of_an_erased_line() {
     assert!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .layers
             .get(DYNAMIC_DIMENSION_LAYER)
             .is_some_and(|layer| layer.is_locked()),
@@ -3654,11 +3659,11 @@ fn a_locked_layer_does_not_strand_the_dimension_of_an_erased_line() {
     let _ = app.dispatch_command("ERASE");
 
     assert!(
-        app.tabs[i].scene.document.get_entity(line).is_none(),
+        app.tabs[i].scene.session.document.get_entity(line).is_none(),
         "the line is erased"
     );
     assert!(
-        app.tabs[i].scene.document.get_entity(dimension).is_none(),
+        app.tabs[i].scene.session.document.get_entity(dimension).is_none(),
         "and its dimension goes too, though its own layer is locked"
     );
 }
@@ -3680,7 +3685,7 @@ fn the_delete_command_keeps_a_parameter_a_surviving_constraint_still_drives() {
         name: &str,
         size: f64,
     ) -> document::Handle {
-        let task = app.apply_cmd_result(CmdResult::AddDimensionalConstraint {
+        let task = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddDimensionalConstraint {
             kind: ConstraintKind::DistanceX,
             first: ParametricRef::point(line, 0),
             second: ParametricRef::point(line, 1),
@@ -3693,7 +3698,7 @@ fn the_delete_command_keeps_a_parameter_a_surviving_constraint_still_drives() {
             expression: size.to_string(),
             renamed: false,
             label: "Linear constraint",
-        });
+        }));
         app.drive_headless_task(task).unwrap();
         let set = app.tabs[app.active_tab]
             .scene
@@ -3740,7 +3745,7 @@ fn the_delete_command_keeps_a_parameter_a_surviving_constraint_still_drives() {
     {
         let scene = &mut app.tabs[i].scene;
         let set = scene
-            .parametric_constraints
+            .session.parametric_constraints
             .iter_mut()
             .find(|set| set.scope == ParametricScope::ModelSpace)
             .expect("the model-space set");
@@ -3783,7 +3788,7 @@ fn the_delete_command_keeps_a_parameter_a_surviving_constraint_still_drives() {
     assert!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(deleted_dimension)
             .is_none(),
         "the deleted constraint's dimension still goes with it"
@@ -3791,7 +3796,7 @@ fn the_delete_command_keeps_a_parameter_a_surviving_constraint_still_drives() {
     assert!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(survivor_dimension)
             .is_some(),
         "and the surviving constraint keeps the dimension it draws"
@@ -3836,7 +3841,7 @@ fn erasing_the_dimension_on_its_own_leaves_the_constraint_set_clean() {
         name: &str,
         expression: &str,
     ) -> document::Handle {
-        let task = app.apply_cmd_result(CmdResult::AddDimensionalConstraint {
+        let task = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddDimensionalConstraint {
             kind: ConstraintKind::DistanceX,
             first: ParametricRef::point(line, 0),
             second: ParametricRef::point(line, 1),
@@ -3849,7 +3854,7 @@ fn erasing_the_dimension_on_its_own_leaves_the_constraint_set_clean() {
             expression: expression.to_string(),
             renamed: false,
             label: "Linear constraint",
-        });
+        }));
         app.drive_headless_task(task).unwrap();
         let set = app.tabs[app.active_tab]
             .scene
@@ -3889,8 +3894,8 @@ fn erasing_the_dimension_on_its_own_leaves_the_constraint_set_clean() {
     let erased = constrained(&mut app, line, 0.0, "d1", "100");
     let kept = constrained(&mut app, other, 20.0, "d2", "60");
     assert!(
-        app.tabs[i].scene.document.get_entity(erased).is_some()
-            && app.tabs[i].scene.document.get_entity(kept).is_some(),
+        app.tabs[i].scene.session.document.get_entity(erased).is_some()
+            && app.tabs[i].scene.session.document.get_entity(kept).is_some(),
         "both dimensions are drawn before one is erased"
     );
 
@@ -3898,12 +3903,12 @@ fn erasing_the_dimension_on_its_own_leaves_the_constraint_set_clean() {
     let _ = app.dispatch_command("ERASE");
 
     assert!(
-        app.tabs[i].scene.document.get_entity(erased).is_none(),
+        app.tabs[i].scene.session.document.get_entity(erased).is_none(),
         "the dimension goes when it is erased on its own"
     );
     assert!(
-        app.tabs[i].scene.document.get_entity(line).is_some()
-            && app.tabs[i].scene.document.get_entity(other).is_some(),
+        app.tabs[i].scene.session.document.get_entity(line).is_some()
+            && app.tabs[i].scene.session.document.get_entity(other).is_some(),
         "the lines it measured stay"
     );
     let (constraints, remembered) = {
@@ -3930,7 +3935,7 @@ fn erasing_the_dimension_on_its_own_leaves_the_constraint_set_clean() {
 
     app.automation_op(r#"{"op":"undo"}"#);
     assert!(
-        app.tabs[i].scene.document.get_entity(erased).is_some(),
+        app.tabs[i].scene.session.document.get_entity(erased).is_some(),
         "undo brings the erased dimension back"
     );
     let restored = {
@@ -3999,9 +4004,9 @@ fn auto_coincident_names_geometry_the_network_moves() {
     );
 
     let before = app.command_line.history.len();
-    let _ = app.apply_cmd_result(CmdResult::AddAutoCoincidentConstraints {
+    let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::AddAutoCoincidentConstraints {
         handles: vec![long, upright],
-    });
+    }));
     let said: Vec<String> = app.command_line.history[before..]
         .iter()
         .map(|entry| entry.text.clone())
@@ -4189,7 +4194,7 @@ fn entities_create_insert_takes_attribute_values_by_tag() {
     let i = app.active_tab;
     let insert = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .find_map(|entity| match entity {
             document::EntityType::Insert(insert) if insert.block_name == "TAGGED" => {
@@ -4267,7 +4272,7 @@ fn ifccad_undo_does_not_reissue_a_saved_linetype_handle() {
     let mut app = OpenCADStudio::new_for_test();
     assert_eq!(request(&mut app, json!({"op":"new"}))["ok"], true);
     let tab = app.active_tab;
-    app.tabs[tab].scene.document = loaded.document;
+    app.tabs[tab].scene.session.document = loaded.document;
     app.tabs[tab].ifccad_session = Some(session.clone());
 
     let cmd = |app: &mut OpenCADStudio, command| {
@@ -4277,7 +4282,7 @@ fn ifccad_undo_does_not_reissue_a_saved_linetype_handle() {
     let saved_pattern_id = |app: &OpenCADStudio, name| {
         let format = ocs_save::external_format("ifccad").unwrap();
         let bytes = ocs_save::write_external_for_edit(
-            &app.tabs[tab].scene.document,
+            &app.tabs[tab].scene.session.document,
             format,
             true,
             Some(&session),
@@ -4297,7 +4302,7 @@ fn ifccad_undo_does_not_reissue_a_saved_linetype_handle() {
     assert_eq!(request(&mut app, json!({"op":"undo"}))["ok"], true);
     assert!(app.tabs[tab]
         .scene
-        .document
+        .session.document
         .line_types
         .get("FIRST")
         .is_none());
@@ -4319,12 +4324,12 @@ fn native_xref_host_source_edit_grip_undo_and_offline_save() {
     let mut app = OpenCADStudio::new_for_test();
     app.automation_op(r#"{"op":"new"}"#);
     let i = app.active_tab;
-    app.tabs[i].scene.document = loaded.document;
-    crate::io::normalize_block_origins(&mut app.tabs[i].scene.document);
+    app.tabs[i].scene.session.document = loaded.document;
+    crate::io::normalize_block_origins(&mut app.tabs[i].scene.session.document);
     app.tabs[i].ifccad_session = Some(session.clone());
     let handle = app.tabs[i]
         .scene
-        .document
+        .session.document
         .model_space_entities()
         .find_map(|e| matches!(e, EntityType::Insert(_)).then_some(e.common().handle))
         .unwrap();
@@ -4345,7 +4350,7 @@ fn native_xref_host_source_edit_grip_undo_and_offline_save() {
             json!({"op":"xref_source_register","source_id":original.external_sources[0].id.0.to_string(),"file_name":"grondplan.dwg","data_base64":data}),
         );
         assert_eq!(reply["ok"], true, "{reply}");
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         let owner = doc.block_records.get("grondplan").unwrap().handle;
         let line = doc
             .entities()
@@ -4423,7 +4428,7 @@ fn ifccad_blocked_mline_survives_studio_edit_save_and_reopen() {
     fn live_mline(app: &OpenCADStudio) -> &MLine {
         let mut mlines = app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| match entity {
                 EntityType::MLine(mline) => Some(mline),
@@ -4436,7 +4441,7 @@ fn ifccad_blocked_mline_survives_studio_edit_save_and_reopen() {
 
     fn check_live_style(app: &OpenCADStudio) {
         let mline = live_mline(app);
-        let document = &app.tabs[app.active_tab].scene.document;
+        let document = &app.tabs[app.active_tab].scene.session.document;
         let Some(ObjectType::MLineStyle(style)) =
             document.objects.get(&mline.style_handle.unwrap())
         else {
@@ -4677,7 +4682,7 @@ fn ifccad_blocked_mline_survives_studio_edit_save_and_reopen() {
         let tab = &app.tabs[app.active_tab];
         assert!(tab
             .scene
-            .document
+            .session.document
             .entities()
             .all(|entity| !matches!(entity, EntityType::MLine(_))));
         let blocked = tab.ifccad_session.as_ref().unwrap().blocked_entities();
@@ -4699,7 +4704,7 @@ fn ifccad_blocked_mline_survives_studio_edit_save_and_reopen() {
     no_live_mline(&reopened);
     let native = reopened.tabs[reopened.active_tab]
         .scene
-        .document
+        .session.document
         .entities()
         .find_map(|entity| match entity {
             EntityType::Line(line) => Some(line.common.handle),
@@ -4736,7 +4741,7 @@ fn ifccad_blocked_mline_survives_studio_edit_save_and_reopen() {
     no_live_mline(&reopened);
     assert!(reopened.tabs[reopened.active_tab]
         .scene
-        .document
+        .session.document
         .entities()
         .any(|entity| {
             matches!(entity, EntityType::Line(line) if line.start == Vector3::new(8.0, 0.0, 0.0))
@@ -4794,13 +4799,13 @@ fn xref_placement_all_owners_refresh_graphics_grips_history_and_offline_save() {
     let mut app = OpenCADStudio::new_for_test();
     app.automation_op(r#"{"op":"new"}"#);
     let i = app.active_tab;
-    app.tabs[i].scene.document = loaded.document;
-    crate::io::normalize_block_origins(&mut app.tabs[i].scene.document);
+    app.tabs[i].scene.session.document = loaded.document;
+    crate::io::normalize_block_origins(&mut app.tabs[i].scene.session.document);
     app.tabs[i].ifccad_session = Some(session.clone());
-    let model = app.tabs[i].scene.document.header.model_space_block_handle;
+    let model = app.tabs[i].scene.session.document.header.model_space_block_handle;
     let papers: Vec<_> = app.tabs[i]
         .scene
-        .document
+        .session.document
         .block_records
         .iter()
         .filter(|b| b.is_paper_space())
@@ -4836,7 +4841,7 @@ fn xref_placement_all_owners_refresh_graphics_grips_history_and_offline_save() {
             json!({"op":"xref_source_register","source_id":"1","file_name":"Detail.dwg","data_base64":data}),
         );
         assert_eq!(reply["ok"], true, "{reply}");
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         let now = drawn(doc, model);
         assert_eq!(now.len(), 3, "two local occurrences plus direct Model");
         for p in &papers {
@@ -4863,7 +4868,7 @@ fn xref_placement_all_owners_refresh_graphics_grips_history_and_offline_save() {
     }
     let handles: Vec<_> = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter_map(|e| match e {
             EntityType::Insert(x)
@@ -4880,7 +4885,7 @@ fn xref_placement_all_owners_refresh_graphics_grips_history_and_offline_save() {
     for handle in handles {
         let owner = app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .unwrap()
             .common()
@@ -4890,11 +4895,11 @@ fn xref_placement_all_owners_refresh_graphics_grips_history_and_offline_save() {
         } else {
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .block_records
                 .iter()
                 .find(|b| b.handle == owner)
-                .and_then(|b| app.tabs[i].scene.document.objects.get(&b.layout))
+                .and_then(|b| app.tabs[i].scene.session.document.objects.get(&b.layout))
                 .and_then(|o| {
                     if let document::objects::ObjectType::Layout(l) = o {
                         Some(l.name.clone())
@@ -4908,31 +4913,31 @@ fn xref_placement_all_owners_refresh_graphics_grips_history_and_offline_save() {
         assert_eq!(reply["ok"], true, "{reply}");
         // Headless tests have no real window to initialize the viewport dimensions.
         app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1600., 800.);
-        let before = drawn(&app.tabs[i].scene.document, owner);
+        let before = drawn(&app.tabs[i].scene.session.document, owner);
         let bounds = |doc: &document::Document| {
             crate::scene::convert::tess::entity_bounds_in(doc, doc.get_entity(handle).unwrap())
         };
-        let before_bounds = bounds(&app.tabs[i].scene.document);
+        let before_bounds = bounds(&app.tabs[i].scene.session.document);
         let reply = control(
             &mut app,
             json!({"op":"grip_drag","handle":handle.to_string(),"grip_id":0,"point":[15,20,30]}),
         );
         assert_eq!(reply["ok"], true, "{reply}");
-        let moved = drawn(&app.tabs[i].scene.document, owner);
+        let moved = drawn(&app.tabs[i].scene.session.document, owner);
         assert_ne!(before, moved);
-        let moved_bounds = bounds(&app.tabs[i].scene.document);
+        let moved_bounds = bounds(&app.tabs[i].scene.session.document);
         assert_ne!(
             before_bounds, moved_bounds,
             "occurrence bounds must move with grips"
         );
         let reply = control(&mut app, json!({"op":"undo"}));
         assert_eq!(reply["ok"], true, "{reply}");
-        assert_eq!(drawn(&app.tabs[i].scene.document, owner), before);
-        assert_eq!(bounds(&app.tabs[i].scene.document), before_bounds);
+        assert_eq!(drawn(&app.tabs[i].scene.session.document, owner), before);
+        assert_eq!(bounds(&app.tabs[i].scene.session.document), before_bounds);
         let reply = control(&mut app, json!({"op":"redo"}));
         assert_eq!(reply["ok"], true, "{reply}");
-        assert_eq!(drawn(&app.tabs[i].scene.document, owner), moved);
-        assert_eq!(bounds(&app.tabs[i].scene.document), moved_bounds);
+        assert_eq!(drawn(&app.tabs[i].scene.session.document, owner), moved);
+        assert_eq!(bounds(&app.tabs[i].scene.session.document), moved_bounds);
     }
     let prepared = app.tabs[i].scene.document_for_save_with(crate::io::xref::strip_resolved_xref_content);
     let bytes = ocs_save::write_external_for_edit(
@@ -4949,7 +4954,7 @@ fn xref_placement_all_owners_refresh_graphics_grips_history_and_offline_save() {
     assert_eq!(saved.blocks.len(), original.blocks.len());
     assert_eq!(saved.model.entities.len(), original.model.entities.len());
     assert_eq!(saved.paper_layouts.len(), 2);
-    let expected_model = drawn(&app.tabs[i].scene.document, model);
+    let expected_model = drawn(&app.tabs[i].scene.session.document, model);
     let name = |doc: &document::Document, handle| {
         let record = doc
             .block_records
@@ -4967,8 +4972,8 @@ fn xref_placement_all_owners_refresh_graphics_grips_history_and_offline_save() {
         .iter()
         .map(|p| {
             (
-                name(&app.tabs[i].scene.document, *p),
-                drawn(&app.tabs[i].scene.document, *p),
+                name(&app.tabs[i].scene.session.document, *p),
+                drawn(&app.tabs[i].scene.session.document, *p),
             )
         })
         .collect();
@@ -4988,15 +4993,15 @@ fn xref_placement_all_owners_refresh_graphics_grips_history_and_offline_save() {
     let mut reopened = OpenCADStudio::new_for_test();
     reopened.automation_op(r#"{"op":"new"}"#);
     let j = reopened.active_tab;
-    reopened.tabs[j].scene.document = offline.document;
-    crate::io::normalize_block_origins(&mut reopened.tabs[j].scene.document);
+    reopened.tabs[j].scene.session.document = offline.document;
+    crate::io::normalize_block_origins(&mut reopened.tabs[j].scene.session.document);
     reopened.tabs[j].ifccad_session = next;
     let reply = control(
         &mut reopened,
         json!({"op":"xref_source_register","source_id":"1","file_name":"Detail.dwg","data_base64":last_source}),
     );
     assert_eq!(reply["ok"], true, "{reply}");
-    let doc = &reopened.tabs[j].scene.document;
+    let doc = &reopened.tabs[j].scene.session.document;
     let compare = |actual: Vec<(Vector3, Vector3)>, expected: &Vec<(Vector3, Vector3)>| {
         assert_eq!(actual.len(), expected.len());
         for ((a, b), (c, d)) in actual.iter().zip(expected) {
@@ -5056,7 +5061,7 @@ fn read_only_blocks_wblock_node_graph_save_and_allows_plot() {
 
     // GUI and command-line write entry points are also blocked under --read-only.
     let err_before = app.command_line.error_revision;
-    let _ = app.update(crate::app::Message::WblockSave("*".to_string()));
+    let _ = app.update(crate::app::Message::Wblock(WblockMsg::Save("*".to_string())));
     assert_ne!(app.command_line.error_revision, err_before);
 
     let err_before = app.command_line.error_revision;
@@ -5067,7 +5072,7 @@ fn read_only_blocks_wblock_node_graph_save_and_allows_plot() {
     let err_before = app.command_line.error_revision;
     let _ = app.dispatch_command("WBLOCK");
     assert_ne!(app.command_line.error_revision, err_before);
-    assert!(app.wblock.is_none());
+    assert!(app.dialogs.wblock.is_none());
 
     let err_before = app.command_line.error_revision;
     let _ = app.on_graph(crate::ui::node_graph::GraphMsg::Save);
@@ -5144,4 +5149,494 @@ fn legacy_automation_op_blocks_mutations_when_disabled() {
 
     let read_resp = app.automation_op(r#"{"op":"layers"}"#);
     assert_eq!(read_resp["ok"], true, "{read_resp}");
+}
+
+#[test]
+fn layout_targeting_isolates_reads_and_writes_without_switching_tabs() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    assert_eq!(
+        app.tabs[app.active_tab].scene.session.current_layout,
+        "Model"
+    );
+
+    // Create overlapping entities in Model and Layout1 without switching active layout.
+    let m_create = mutate(
+        &mut app,
+        r#"{"protocol":1,"op":"entities_create","request_id":"lt-m1","document_id":{doc},"layout":"Model","entities":[{"type":"Circle","center":[10,10],"radius":5},{"type":"Text","position":[10,10],"height":2,"value":"SHARED_TAG"}]}"#,
+    );
+    assert_eq!(m_create["ok"], true, "{m_create}");
+    let p_create = mutate(
+        &mut app,
+        r#"{"protocol":1,"op":"entities_create","request_id":"lt-p1","document_id":{doc},"layout":"Layout1","entities":[{"type":"Circle","center":[10,10],"radius":3},{"type":"Text","position":[10,10],"height":2,"value":"SHARED_TAG"}]}"#,
+    );
+    assert_eq!(p_create["ok"], true, "{p_create}");
+    assert_eq!(
+        app.tabs[app.active_tab].scene.session.current_layout,
+        "Model",
+        "layout-targeted entities_create must not switch the active tab"
+    );
+
+    let p_circle = p_create["result"]["handles"][0].as_str().unwrap().to_string();
+
+    // Query with overlapping bounds + layout returns only Layout1 entities.
+    let q = app.automation_op(
+        r#"{"op":"query","layout":"Layout1","type":"Circle","bounds":[0,0,20,20],"detail":"geometry"}"#,
+    );
+    assert_eq!(q["ok"], true, "{q}");
+    assert_eq!(q["count"], 1, "{q}");
+    assert_eq!(q["entities"][0]["handle"], p_circle);
+
+    // text_search with layout returns only Layout1 text.
+    let ts = app.automation_op(r#"{"op":"text_search","find":"SHARED_TAG","layout":"Layout1"}"#);
+    assert_eq!(ts["ok"], true, "{ts}");
+    assert_eq!(ts["count"], 1, "{ts}");
+    assert_eq!(
+        ts["matches"][0]["handle"],
+        p_create["result"]["handles"][1]
+    );
+
+    // entities_set, entities_transform, and set_properties reject wrong_layout.
+    let bad_set = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"entities_set","request_id":"lt-bs","document_id":{{doc}},"layout":"Model","handles":["{p_circle}"],"color":1}}"#
+        ),
+    );
+    assert_eq!(bad_set["ok"], false, "{bad_set}");
+    assert_eq!(bad_set["code"], "wrong_layout", "{bad_set}");
+
+    let bad_xform = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"entities_transform","request_id":"lt-bx","document_id":{{doc}},"layout":"Model","handles":["{p_circle}"],"action":"move","vector":[5,0]}}"#
+        ),
+    );
+    assert_eq!(bad_xform["ok"], false, "{bad_xform}");
+    assert_eq!(bad_xform["code"], "wrong_layout", "{bad_xform}");
+
+    let bad_props = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"set_properties","request_id":"lt-bp","document_id":{{doc}},"collection":"entities","layout":"Model","handle":"{p_circle}","updates":[{{"path":"/radius","value":4.0}}]}}"#
+        ),
+    );
+    assert_eq!(bad_props["ok"], false, "{bad_props}");
+    assert_eq!(bad_props["code"], "wrong_layout", "{bad_props}");
+
+    // entities_transform copy in Layout1 while Model is active places the copy in Layout1.
+    let copy = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"entities_transform","request_id":"lt-cp","document_id":{{doc}},"layout":"Layout1","handles":["{p_circle}"],"action":"copy","vector":[10,0]}}"#
+        ),
+    );
+    assert_eq!(copy["ok"], true, "{copy}");
+    assert_eq!(
+        app.tabs[app.active_tab].scene.session.current_layout,
+        "Model"
+    );
+    let q_after = app.automation_op(r#"{"op":"query","layout":"Layout1","type":"Circle"}"#);
+    assert_eq!(q_after["count"], 2, "{q_after}");
+}
+
+#[test]
+fn entities_create_loads_entities_from_json_file() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+
+    let dir = std::env::temp_dir().join(format!("ocs-entities-file-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let arr_path = dir.join("entities_arr.json");
+    let obj_path = dir.join("entities_obj.json");
+    std::fs::write(
+        &arr_path,
+        r#"[{"type":"Circle","center":[1,2],"radius":3},{"type":"Line","start":[0,0],"end":[5,0]}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &obj_path,
+        r#"{"entities":[{"type":"Point","location":[9,9]}]}"#,
+    )
+    .unwrap();
+
+    let esc_arr = arr_path.display().to_string().replace('\\', "\\\\");
+    let r1 = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"entities_create","request_id":"ef-1","document_id":{{doc}},"entities_file":"{esc_arr}"}}"#
+        ),
+    );
+    assert_eq!(r1["ok"], true, "{r1}");
+    assert_eq!(r1["result"]["created"], 2, "{r1}");
+
+    let esc_obj = obj_path.display().to_string().replace('\\', "\\\\");
+    let r2 = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"entities_create","request_id":"ef-2","document_id":{{doc}},"layout":"Layout1","entities_file":"{esc_obj}"}}"#
+        ),
+    );
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(r2["result"]["created"], 1, "{r2}");
+
+    // Supplying both entities and entities_file is refused.
+    let both = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"entities_create","request_id":"ef-3","document_id":{{doc}},"entities":[{{"type":"Point","location":[0,0]}}],"entities_file":"{esc_obj}"}}"#
+        ),
+    );
+    assert_eq!(both["ok"], false, "{both}");
+    assert_eq!(both["code"], "invalid_request", "{both}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_properties_accepts_mtext_position_alias_and_viewport_layer_names() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+
+    let created = mutate(
+        &mut app,
+        r#"{"protocol":1,"op":"entities_create","request_id":"sp-mt1","document_id":{doc},"entities":[{"type":"MText","value":"Hi","position":[1,2],"layer":"Clutter"}]}"#,
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    let mt_handle = created["result"]["handles"][0].as_str().unwrap().to_string();
+
+    // Reposition MText via /position/x alias.
+    let moved = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"set_properties","request_id":"sp-mt2","document_id":{{doc}},"collection":"entities","handle":"{mt_handle}","updates":[{{"path":"/position/x","value":42.5}}]}}"#
+        ),
+    );
+    assert_eq!(moved["ok"], true, "{moved}");
+    let q = app.automation_op(&format!(
+        r#"{{"op":"query","handles":["{mt_handle}"],"detail":"geometry"}}"#
+    ));
+    assert_eq!(q["entities"][0]["position"][0], 42.5, "{q}");
+
+    // Add a Viewport on Layout1 and freeze "Clutter" by layer name.
+    let clutter_handle = app.tabs[app.active_tab]
+        .scene
+        .session
+        .document
+        .layers
+        .get("Clutter")
+        .unwrap()
+        .handle;
+    let vp_handle = {
+        let mut vp = document::entities::Viewport::new();
+        vp.id = 2;
+        let h = app.tabs[app.active_tab]
+            .scene
+            .with_transient_layout("Layout1", |scene| {
+                scene.add_entity(document::EntityType::Viewport(Box::new(vp)))
+            });
+        format!("{:X}", h.value())
+    };
+    let freeze = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"set_properties","request_id":"sp-vp1","document_id":{{doc}},"collection":"entities","handle":"{vp_handle}","updates":[{{"path":"/frozen_layers","value":["Clutter"]}}]}}"#
+        ),
+    );
+    assert_eq!(freeze["ok"], true, "{freeze}");
+    let vp_ent = app.tabs[app.active_tab]
+        .scene
+        .session
+        .document
+        .get_entity(document::Handle::new(
+            u64::from_str_radix(&vp_handle, 16).unwrap(),
+        ))
+        .unwrap();
+    match vp_ent {
+        document::EntityType::Viewport(vp) => {
+            assert_eq!(vp.frozen_layers, vec![clutter_handle]);
+        }
+        other => panic!("expected Viewport, got {other:?}"),
+    }
+}
+
+#[test]
+fn plot_ordered_layouts_writes_merged_multipage_pdf() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+
+    let add_l2 = mutate(
+        &mut app,
+        r#"{"protocol":1,"op":"layout_create","request_id":"pl-l2","document_id":{doc},"name":"Layout2"}"#,
+    );
+    assert_eq!(add_l2["ok"], true, "{add_l2}");
+
+    let dir = std::env::temp_dir().join(format!("ocs-plot-layouts-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let out_pdf = dir.join("ordered.pdf");
+    let esc = out_pdf.display().to_string().replace('\\', "\\\\");
+
+    let plotted = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"plot","request_id":"pl-1","document_id":{{doc}},"path":"{esc}","layouts":["Layout2","Layout1"]}}"#
+        ),
+    );
+    assert_eq!(plotted["ok"], true, "{plotted}");
+    assert_eq!(plotted["result"]["pages"], 2, "{plotted}");
+    assert_eq!(
+        plotted["result"]["layouts"],
+        json!(["Layout2", "Layout1"]),
+        "{plotted}"
+    );
+    let bytes = std::fs::read(&out_pdf).expect("merged PDF written");
+    assert!(bytes.starts_with(b"%PDF-"));
+
+    // Supplying both layout and layouts is refused.
+    let both = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"plot","request_id":"pl-2","document_id":{{doc}},"path":"{esc}","layout":"Model","layouts":["Layout1"]}}"#
+        ),
+    );
+    assert_eq!(both["ok"], false, "{both}");
+    assert_eq!(both["code"], "invalid_request", "{both}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn viewport_create_builds_locked_scaled_viewport_with_frozen_layers() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+
+    let _ = mutate(
+        &mut app,
+        r#"{"protocol":1,"op":"entities_create","request_id":"vp-seed","document_id":{doc},"entities":[{"type":"Point","location":[0,0],"layer":"Clutter"}]}"#,
+    );
+
+    let res = mutate(
+        &mut app,
+        r#"{"protocol":1,"op":"viewport_create","request_id":"vp-1","document_id":{doc},"layout":"Layout1","rect":[10,20,210,120],"model_center":[500,300],"scale":"1:100","locked":true,"layer":"VP_FRAME","freeze_layers":["Clutter"]}"#,
+    );
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(
+        app.tabs[app.active_tab].scene.session.current_layout,
+        "Model",
+        "viewport_create must not switch the active tab"
+    );
+    assert_eq!(res["result"]["layout"], "Layout1");
+    assert_eq!(res["result"]["width"], 200.0);
+    assert_eq!(res["result"]["height"], 100.0);
+    assert_eq!(res["result"]["locked"], true);
+    let h = document::Handle::new(
+        u64::from_str_radix(res["result"]["handle"].as_str().unwrap(), 16).unwrap(),
+    );
+    let ent = app.tabs[app.active_tab]
+        .scene
+        .session
+        .document
+        .get_entity(h)
+        .unwrap();
+    match ent {
+        document::EntityType::Viewport(vp) => {
+            assert!((vp.custom_scale - 0.01).abs() < 1e-9);
+            assert!((vp.view_height - 10_000.0).abs() < 1e-6);
+            assert!(vp.status.locked);
+            assert_eq!(vp.frozen_layers.len(), 1);
+            assert_eq!(vp.common.layer, "VP_FRAME");
+        }
+        other => panic!("expected Viewport, got {other:?}"),
+    }
+
+    // Refuses Model space.
+    let bad = mutate(
+        &mut app,
+        r#"{"protocol":1,"op":"viewport_create","request_id":"vp-2","document_id":{doc},"layout":"Model","rect":[0,0,10,10]}"#,
+    );
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert_eq!(bad["code"], "model_space_unsupported", "{bad}");
+}
+
+#[test]
+fn block_import_copies_named_block_definition_from_external_file() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+
+    let created = mutate(
+        &mut app,
+        r#"{"protocol":1,"op":"entities_create","request_id":"bi-c1","document_id":{doc},"entities":[{"type":"Circle","center":[0,0],"radius":5,"layer":"LOGO_L"}]}"#,
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    let ch = created["result"]["handles"][0].as_str().unwrap().to_string();
+    let def = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"block_define","request_id":"bi-d1","document_id":{{doc}},"name":"ALM_LOGO","base":[0,0],"handles":["{ch}"]}}"#
+        ),
+    );
+    assert_eq!(def["ok"], true, "{def}");
+
+    let dir = std::env::temp_dir().join(format!("ocs-block-import-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let lib_path = dir.join("lib.dxf");
+    let esc = lib_path.display().to_string().replace('\\', "\\\\");
+    let saved = mutate(
+        &mut app,
+        &format!(
+            r#"{{"protocol":1,"op":"save","request_id":"bi-s1","document_id":{{doc}},"path":"{esc}","overwrite":true}}"#
+        ),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    // Open a fresh empty drawing and import ALM_LOGO as IMPORTED_LOGO.
+    let mut dst = OpenCADStudio::new_for_test();
+    dst.automation_op(r#"{"op":"new"}"#);
+    let imported = mutate(
+        &mut dst,
+        &format!(
+            r#"{{"protocol":1,"op":"block_import","request_id":"bi-i1","document_id":{{doc}},"source_path":"{esc}","source_block":"ALM_LOGO","target_block":"IMPORTED_LOGO"}}"#
+        ),
+    );
+    assert_eq!(imported["ok"], true, "{imported}");
+    assert_eq!(imported["result"]["target_block"], "IMPORTED_LOGO");
+    assert!(
+        dst.tabs[dst.active_tab]
+            .scene
+            .session
+            .document
+            .block_records
+            .contains("IMPORTED_LOGO"),
+        "IMPORTED_LOGO block definition should exist"
+    );
+    assert_eq!(
+        count_type(&mut dst, "Insert"),
+        0,
+        "block_import must not leave a stray Insert behind"
+    );
+
+    // Importing again without overwrite is refused with block_exists.
+    let dup = mutate(
+        &mut dst,
+        &format!(
+            r#"{{"protocol":1,"op":"block_import","request_id":"bi-i2","document_id":{{doc}},"source_path":"{esc}","source_block":"ALM_LOGO","target_block":"IMPORTED_LOGO"}}"#
+        ),
+    );
+    assert_eq!(dup["ok"], false, "{dup}");
+    assert_eq!(dup["code"], "block_exists", "{dup}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn takeoff_and_check_clearances_return_grouped_metrics_and_overlaps() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+
+    let created = mutate(
+        &mut app,
+        r#"{"protocol":1,"op":"entities_create","request_id":"tk-1","document_id":{doc},"entities":[
+            {"type":"Line","start":[0,0],"end":[10,0],"layer":"WALLS"},
+            {"type":"Line","start":[10,0],"end":[10,5],"layer":"WALLS"},
+            {"type":"Hatch","boundary":[[0,0],[10,0],[10,4],[0,4]],"solid":true,"layer":"ART_4_1"},
+            {"type":"MText","value":"CLASH","position":[5,2],"height":2,"layer":"ANNO"},
+            {"type":"MText","value":"CLEAR","position":[50,50],"height":2,"layer":"ANNO"}
+        ]}"#,
+    );
+    assert_eq!(created["ok"], true, "{created}");
+
+    let to = app.control_request(json!({"op":"takeoff"})).0;
+    assert_eq!(to["ok"], true, "{to}");
+    assert_eq!(to["totals"]["count"], 5, "{to}");
+    assert!((to["totals"]["total_length"].as_f64().unwrap() - 15.0).abs() < 1e-6, "{to}");
+    assert!((to["totals"]["total_area"].as_f64().unwrap() - 40.0).abs() < 1e-6, "{to}");
+
+    let cc = app
+        .control_request(json!({
+            "op":"check_clearances",
+            "target_layers":["ANNO"],
+            "obstacle_layers":["ART_4_1"],
+            "margin":0.5
+        }))
+        .0;
+    assert_eq!(cc["ok"], true, "{cc}");
+    assert_eq!(cc["checked"], 2, "{cc}");
+    assert_eq!(cc["overlap_count"], 1, "{cc}");
+    assert_eq!(cc["overlaps"][0]["target"]["handle"], created["result"]["handles"][3]);
+}
+
+
+#[test]
+fn page_setup_set_roll_width_auto_computes_sheet_length() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+
+    let created = mutate(
+        &mut app,
+        r#"{"protocol":1,"op":"entities_create","request_id":"roll-e1","document_id":{doc},"layout":"Layout1","entities":[{"type":"Line","start":[0,0],"end":[1350,600]}]}"#,
+    );
+    assert_eq!(created["ok"], true, "{created}");
+
+    let ps = mutate(
+        &mut app,
+        r#"{"protocol":1,"op":"page_setup_set","request_id":"roll-ps1","document_id":{doc},"layout":"Layout1","roll_width":900,"roll_margin":25}"#,
+    );
+    assert_eq!(ps["ok"], true, "{ps}");
+    // 1350 + 2*25 = 1400 mm length on a 900 mm roll.
+    assert_eq!(
+        ps["result"]["paper"],
+        "UserDefinedMetric_(900.00_x_1400.00_MM)",
+        "{ps}"
+    );
+}
+
+#[test]
+fn takeoff_exports_csv_and_json_to_output_path() {
+    let mut app = OpenCADStudio::new_for_test();
+    let _ = app.control_request(json!({ "op": "new", "request_id": "to-exp-new" }));
+    let doc_id = app.tabs[app.active_tab].id;
+    let (create, _) = app.control_request(json!({
+        "op": "entities_create",
+        "document_id": doc_id,
+        "request_id": "to-exp-create",
+        "entities": [
+            { "type": "Line", "start": [0.0, 0.0, 0.0], "end": [12.0, 0.0, 0.0], "layer": "WALLS" },
+            { "type": "LwPolyline", "vertices": [[0.0, 0.0], [4.0, 0.0], [4.0, 3.0], [0.0, 3.0]], "closed": true, "layer": "FLOOR_AREA" }
+        ]
+    }));
+    assert_eq!(create["ok"], true, "create failed: {create}");
+
+    let dir = std::env::temp_dir().join(format!("ocs-takeoff-exp-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let csv_path = dir.join("boq.csv");
+    let json_path = dir.join("boq.json");
+
+    let (csv_resp, _) = app.control_request(json!({
+        "op": "takeoff",
+        "output_path": csv_path.to_string_lossy()
+    }));
+    assert_eq!(csv_resp["ok"], true, "csv takeoff failed: {csv_resp}");
+    assert_eq!(csv_resp["exported_format"], "csv");
+    assert_eq!(csv_resp["group_count"], 2);
+    assert!(csv_resp.get("groups").is_none());
+    let csv_text = std::fs::read_to_string(&csv_path).expect("read csv");
+    assert!(csv_text.starts_with("layer,type,block,count,total_length,total_area\n"));
+    assert!(csv_text.contains("FLOOR_AREA,"));
+    assert!(csv_text.contains("WALLS,Line,,1,12.000000,0.000000"));
+
+    let (json_resp, _) = app.control_request(json!({
+        "op": "takeoff",
+        "output_path": json_path.to_string_lossy(),
+        "format": "json"
+    }));
+    assert_eq!(json_resp["ok"], true, "json takeoff failed: {json_resp}");
+    assert_eq!(json_resp["exported_format"], "json");
+    let json_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read json"))
+            .expect("parse json");
+    assert_eq!(json_val["totals"]["count"], 2);
+    assert_eq!(json_val["groups"].as_array().unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

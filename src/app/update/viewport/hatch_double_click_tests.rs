@@ -4,6 +4,8 @@ mod hatch_double_click_tests {
 use crate::app::{Message, OpenCADStudio};
 use document::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
 use document::types::Vector2;
+use crate::ui::messages::ViewportMsg;
+use crate::ui::command_line::CommandLineMsg;
 
 /// A solid hatch over (0,0)–(10,10), and the window point at its centre.
 fn app_with_hatch() -> (OpenCADStudio, document::Handle, iced::Point, iced::Point) {
@@ -26,7 +28,7 @@ fn app_with_hatch() -> (OpenCADStudio, document::Handle, iced::Point, iced::Poin
         .add_entity(document::EntityType::Hatch(Box::new(hatch)));
 
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
-    app.tabs[i].scene.camera.borrow_mut().fit_to_bounds_f64(
+    app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
         glam::DVec3::new(-5.0, -5.0, 0.0),
         glam::DVec3::new(15.0, 15.0, 0.0),
         800.0 / 600.0,
@@ -40,7 +42,7 @@ fn app_with_hatch() -> (OpenCADStudio, document::Handle, iced::Point, iced::Poin
     };
     let inside = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(glam::DVec3::new(5.0, 5.0, 0.0), bounds)
         .unwrap();
@@ -50,9 +52,9 @@ fn app_with_hatch() -> (OpenCADStudio, document::Handle, iced::Point, iced::Poin
 }
 
 fn click(app: &mut OpenCADStudio, cursor: iced::Point) {
-    let _ = app.update(Message::ViewportMove(cursor));
-    let _ = app.update(Message::ViewportLeftPressAt(cursor));
-    let _ = app.update(Message::ViewportLeftRelease);
+    let _ = app.update(Message::Viewport(ViewportMsg::Move(cursor)));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(cursor)));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
 }
 
 /// Double-clicking inside a hatch's fill selects it and starts HATCHEDIT
@@ -63,9 +65,9 @@ fn double_clicking_a_hatch_starts_hatchedit_on_it() {
     let (mut app, handle, cursor, _cursor_local) = app_with_hatch();
     let i = app.active_tab;
     // The first click of the pair, 10 ms ago at the same spot.
-    app.last_vp_click_time =
+    app.point_input.last_vp_click_time =
         Some(std::time::Instant::now() - std::time::Duration::from_millis(10));
-    app.last_vp_click_pos = Some(cursor);
+    app.point_input.last_vp_click_pos = Some(cursor);
     click(&mut app, cursor);
 
     // ArchLine edits a hatch in the Hatch and Gradient window, not at the
@@ -110,5 +112,67 @@ fn hatchedit_picks_a_hatch_by_its_fill() {
 
     click(&mut app, cursor);
     assert_eq!(picking(&app), Some(("HATCHEDIT", false)), "hatch picked");
+}
+
+/// Finding 155 probe: MATCHPROP from one hatch to another by clicking their
+/// fills, as a user does. The target takes the source's pattern settings.
+#[test]
+fn matchprop_by_clicks_copies_a_hatch_pattern_to_another_hatch() {
+    let (mut app, target, target_at, _) = app_with_hatch();
+    let i = app.active_tab;
+    let mut source = Hatch::new();
+    source.is_solid = false;
+    source.pattern_scale = 3.0;
+    source.pattern_angle = 0.7;
+    let mut path = BoundaryPath::new();
+    path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+        [[20.0, 0.0], [30.0, 0.0], [30.0, 10.0], [20.0, 10.0]]
+            .into_iter()
+            .map(|p| Vector2::new(p[0], p[1]))
+            .collect(),
+        true,
+    )));
+    source.paths.push(path);
+    let source = app.tabs[i]
+        .scene
+        .add_entity(document::EntityType::Hatch(Box::new(source)));
+    app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
+        glam::DVec3::new(-5.0, -5.0, 0.0),
+        glam::DVec3::new(35.0, 15.0, 0.0),
+        800.0 / 600.0,
+    );
+    let tile = app.tabs[i].scene.active_model_tile_bounds(800.0, 600.0);
+    let bounds = iced::Rectangle { x: 0.0, y: 0.0, width: tile.width, height: tile.height };
+    let at = |app: &OpenCADStudio, x: f64, y: f64| {
+        let p = app.tabs[i]
+            .scene
+            .view_state
+            .camera
+            .borrow()
+            .project(glam::DVec3::new(x, y, 0.0), bounds)
+            .unwrap();
+        iced::Point::new(tile.x + p.x, tile.y + p.y)
+    };
+    let _ = target_at;
+    let source_at = at(&app, 25.0, 5.0);
+    let target_at = at(&app, 5.0, 5.0);
+    let started = app.automation_op(r#"{"op":"run","cmd":"MATCHPROP"}"#);
+    assert_eq!(started["status"], "waiting_input", "{started}");
+    click(&mut app, source_at);
+    assert_eq!(
+        app.tabs[i].active_cmd.as_ref().map(|c| c.name()),
+        Some("MATCHPROP"),
+        "still matching after the source pick"
+    );
+    click(&mut app, target_at);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
+    let _ = source;
+    let Some(document::EntityType::Hatch(h)) = app.tabs[i].scene.session.document.get_entity(target)
+    else {
+        panic!("target hatch gone");
+    };
+    assert!(!h.is_solid, "target still solid");
+    assert!((h.pattern_scale - 3.0).abs() < 1e-9, "scale {}", h.pattern_scale);
+    assert!((h.pattern_angle - 0.7).abs() < 1e-9, "angle {}", h.pattern_angle);
 }
 }

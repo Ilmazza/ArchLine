@@ -359,13 +359,22 @@ shown only while the selection holds an entity with an XDATA record of
 forward; when the selection stops matching, the ribbon returns to the tab
 that was active before. Only plugins declaring v31 or newer are asked.
 
+The main tab's title is the ribbon module's `title()` for plugins declaring
+v34 or newer, as for the extra tabs; older plugins' main tab carries the
+manifest's `name`.
+
 ### Translations
 
 The host starts every plugin runner with `OCS_LANGUAGE` set to its UI
 language (`de-DE`, `tr-TR`, ...); `ocs_plugin_api::host_language()` reads
 it. A plugin that ships its own `.ftl` files picks its labels from it when
-it builds its manifest, ribbon and dialogs. A language change reaches a
-plugin when it is next started.
+it builds its manifest, ribbon and dialogs; from v34 that includes the main
+tab's title, its ribbon module's `title()`. When the user changes the UI
+language, the host starts every loaded plugin again with the new
+`OCS_LANGUAGE` and rebuilds their ribbon tabs; nothing else is needed from
+the plugin. The restart waits while a plugin command or plugin dialog is
+open. Like a restart of OCS, it clears what the plugin held in memory; a
+panel the plugin registers again keeps its place and stays open.
 
 ### XDATA — domain persistence
 
@@ -1097,8 +1106,8 @@ Done:
 - [x] Spawn and per-call IPC timeouts so a stuck runner cannot freeze the host.
 - [x] External automation (`--mcp` — local stdio MCP/JSON-RPC server for AI
       clients; `--serve` — headless JSON automation server; both drive OCS
-      from a separate process without the GUI, per `src/cli.rs`/`src/mcp.rs`/
-      `app::serve`). This closes the "drive OCS headless from a process" goal
+      from a separate process without the GUI, per `src/cli.rs`/
+      `crates/ocs_mcp/src/mcp.rs`/`app::serve`). This closes the "drive OCS headless from a process" goal
       of issue #29; this line previously and incorrectly listed it as not yet
       started.
 - [x] Batched record walks + dirty regions + deterministic attach (v13).

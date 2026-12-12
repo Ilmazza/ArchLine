@@ -116,7 +116,7 @@ impl OpenCADStudio {
     /// non resta un passo vuoto.
     fn bim_altezza_livello(&mut self, i: usize, value: f64, unit: DrawingUnit) {
         let echo = height_echo(value, unit);
-        if record::read(&self.tabs[i].scene.document).default_height == Some(value) {
+        if record::read(&self.tabs[i].scene.session.document).default_height == Some(value) {
             self.command_line.push_info(&format!(
                 "AL_ALTEZZA: {echo} è già la predefinita del livello."
             ));
@@ -162,7 +162,7 @@ impl OpenCADStudio {
             self.apply_property_op(i, CMD, &handles, |app, handle| {
                 if let Some((app_name, values)) = records.get(&handle) {
                     set_entity_xdata(
-                        &mut app.tabs[i].scene.document,
+                        &mut app.tabs[i].scene.session.document,
                         handle,
                         app_name,
                         Some(values.clone()),
@@ -290,7 +290,7 @@ struct AltezzaPlan {
 /// stesso seme. Si riscrive solo la chiave `altezza` del record esistente
 /// ([`rooms::with_height`]): l'identità del locale resta com'è.
 fn altezza_plan(scene: &Scene, height: Option<f64>, _tol: f64) -> AltezzaPlan {
-    let doc = &scene.document;
+    let doc = &scene.session.document;
     let selected: Vec<Handle> = scene
         .selected_entities()
         .into_iter()

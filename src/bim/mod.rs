@@ -98,3 +98,17 @@ pub const ACI_ROSSO: i16 = 1;
 pub const MAX_WALL_THICKNESS_M: f64 = 1.5;
 /// Tolleranza geometrica di base, in metri (vedi `DrawingUnit::tolerance`).
 pub const BASE_TOLERANCE_M: f64 = 1.0e-6;
+
+/// Install the BIM hooks into the lower crates (`ocs_model::archline_hooks`):
+/// every drawing read has its old BIM records upgraded (`migrate`), and every
+/// copy or paste of a room starts a family of its own
+/// (`rooms::renew_anchors`). Called at start-up and by every test app; only
+/// the first call counts.
+pub fn install_hooks() {
+    ocs_model::archline_hooks::install(
+        |doc| {
+            migrate::migrate_document(doc);
+        },
+        rooms::renew_anchors,
+    );
+}

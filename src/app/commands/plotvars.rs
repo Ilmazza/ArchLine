@@ -12,7 +12,7 @@ use iced::Task;
 
 /// The variables this family answers for, for the command registry and the
 /// `SETVAR ?` listing.
-pub(super) const PLOT_SYSVARS: &[&str] = &[
+pub(crate) const PLOT_SYSVARS: &[&str] = &[
     "PLOTOFFSET",
     "PAPERUPDATE",
     "PLOTROTMODE",
@@ -21,11 +21,6 @@ pub(super) const PLOT_SYSVARS: &[&str] = &[
     "CTAB",
     "TILEMODE",
 ];
-
-/// The `SETVAR ?` line for this family.
-pub(super) fn setvar_listing() -> String {
-    format!("SETVAR (plot): {}", PLOT_SYSVARS.join(" "))
-}
 
 /// What setting a variable did.
 enum Outcome {
@@ -40,7 +35,7 @@ enum Outcome {
 }
 
 impl OpenCADStudio {
-    pub(super) fn dispatch_plotvars(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
+    pub(crate) fn dispatch_plotvars(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
         // PSETUPIN [file [* | name,name…]] — the dash form is the same
         // command; both read the file and report on the command line.
         for name in ["PSETUPIN", "-PSETUPIN"] {
@@ -51,7 +46,7 @@ impl OpenCADStudio {
                 return Some(self.on_psetupin(args));
             }
         }
-        let rest = cmd.strip_prefix("SETVAR ").map(str::trim).unwrap_or(cmd);
+        let rest = cmd.trim();
         let mut parts = rest.splitn(2, char::is_whitespace);
         let name = parts.next().unwrap_or("").to_ascii_uppercase();
         if !PLOT_SYSVARS.contains(&name.as_str()) {
@@ -71,7 +66,7 @@ impl OpenCADStudio {
             Ok(Outcome::Current(current)) => {
                 self.command_line
                     .push_output(crate::tf!("Enter new value for {name} <{current}>:").as_ref());
-                self.pending_setvar = Some(name);
+                self.pending.pending_setvar = Some(name);
                 Task::none()
             }
             Err(error) => {
@@ -95,7 +90,7 @@ impl OpenCADStudio {
                 .filter(|v| *v <= max)
                 .ok_or_else(|| format!("SETVAR: integer from 0 to {max} required."))
         };
-        let d = &mut self.plot_dialog;
+        let d = &mut self.plot_ui.plot_dialog;
         match name {
             "PLOTOFFSET" => Ok(match value {
                 Some(v) => {
@@ -139,7 +134,7 @@ impl OpenCADStudio {
                 })
             }
             "CTAB" => {
-                let current = self.tabs[i].scene.current_layout.clone();
+                let current = self.tabs[i].scene.session.current_layout.clone();
                 let Some(v) = value else {
                     return Ok(Outcome::Current(current));
                 };
@@ -161,7 +156,7 @@ impl OpenCADStudio {
             // 1: model space; 0: the paper layout that was last current (the
             // drawing's own `CTAB`), else the first one.
             "TILEMODE" => {
-                let in_model = self.tabs[i].scene.current_layout == "Model";
+                let in_model = self.tabs[i].scene.session.current_layout == "Model";
                 let Some(v) = value else {
                     return Ok(Outcome::Current((in_model as u8).to_string()));
                 };
@@ -174,7 +169,7 @@ impl OpenCADStudio {
                 } else {
                     let scene = &self.tabs[i].scene;
                     let layouts = scene.layout_names();
-                    crate::io::saved_active_layout(&scene.document)
+                    crate::io::saved_active_layout(&scene.session.document)
                         .filter(|saved| saved != "Model" && layouts.contains(saved))
                         .or_else(|| layouts.into_iter().find(|layout| layout != "Model"))
                         .ok_or_else(|| "TILEMODE: the drawing has no paper layout.".to_string())?
@@ -186,6 +181,11 @@ impl OpenCADStudio {
         }
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 400,
+    dispatch: |app, cmd, i| app.dispatch_plotvars(cmd, i),
+});
 
 #[cfg(test)]
 mod tests {
@@ -209,17 +209,17 @@ mod tests {
     fn plot_preferences_are_typeable_directly_and_through_setvar() {
         let mut app = app();
         let _ = app.run_command_line("PLOTOFFSET 1");
-        assert!(app.plot_dialog.plot_offset_from_edge);
+        assert!(app.plot_ui.plot_dialog.plot_offset_from_edge);
         assert_eq!(last_line(&app), "PLOTOFFSET = 1");
         let _ = app.run_command_line("SETVAR PAPERUPDATE 1");
-        assert_eq!(app.plot_dialog.paper_update, 1);
+        assert_eq!(app.plot_ui.plot_dialog.paper_update, 1);
         let _ = app.run_command_line("PLOTROTMODE 0");
-        assert_eq!(app.plot_dialog.plot_rot_mode, 0);
+        assert_eq!(app.plot_ui.plot_dialog.plot_rot_mode, 0);
         let _ = app.run_command_line("PLOTTRANSPARENCYOVERRIDE 2");
-        assert_eq!(app.plot_dialog.transparency_override, 2);
+        assert_eq!(app.plot_ui.plot_dialog.transparency_override, 2);
         // Out-of-range values are refused and leave the setting alone.
         let _ = app.run_command_line("PLOTROTMODE 3");
-        assert_eq!(app.plot_dialog.plot_rot_mode, 0);
+        assert_eq!(app.plot_ui.plot_dialog.plot_rot_mode, 0);
         assert!(last_line(&app).contains("0 to 2"));
         // The preferences reach the persisted plot config.
         let config = app.current_config();
@@ -231,32 +231,32 @@ mod tests {
     fn backgroundplot_maps_to_the_two_background_switches() {
         let mut app = app();
         let _ = app.run_command_line("BACKGROUNDPLOT 2");
-        assert!(!app.plot_dialog.background);
-        assert!(app.plot_dialog.background_publish);
+        assert!(!app.plot_ui.plot_dialog.background);
+        assert!(app.plot_ui.plot_dialog.background_publish);
         let _ = app.run_command_line("BACKGROUNDPLOT 3");
-        assert!(app.plot_dialog.background && app.plot_dialog.background_publish);
+        assert!(app.plot_ui.plot_dialog.background && app.plot_ui.plot_dialog.background_publish);
         let _ = app.run_command_line("BACKGROUNDPLOT");
-        assert_eq!(app.pending_setvar.as_deref(), Some("BACKGROUNDPLOT"));
+        assert_eq!(app.pending.pending_setvar.as_deref(), Some("BACKGROUNDPLOT"));
         assert!(last_line(&app).contains("<3>"));
     }
 
     #[test]
     fn ctab_and_tilemode_switch_the_current_layout() {
         let mut app = app();
-        assert_eq!(app.tabs[app.active_tab].scene.current_layout, "Model");
+        assert_eq!(app.tabs[app.active_tab].scene.session.current_layout, "Model");
         let _ = app.run_command_line("CTAB layout1");
-        assert_eq!(app.tabs[app.active_tab].scene.current_layout, "Layout1");
+        assert_eq!(app.tabs[app.active_tab].scene.session.current_layout, "Layout1");
         assert_eq!(last_line(&app), "CTAB = Layout1");
         let _ = app.run_command_line("TILEMODE 1");
-        assert_eq!(app.tabs[app.active_tab].scene.current_layout, "Model");
+        assert_eq!(app.tabs[app.active_tab].scene.session.current_layout, "Model");
         // Back to paper space: the layout that was current last.
         let _ = app.run_command_line("SETVAR TILEMODE 0");
-        assert_eq!(app.tabs[app.active_tab].scene.current_layout, "Layout1");
+        assert_eq!(app.tabs[app.active_tab].scene.session.current_layout, "Layout1");
         let _ = app.run_command_line("CTAB Nowhere");
         assert!(last_line(&app).contains("no layout named"));
-        assert_eq!(app.tabs[app.active_tab].scene.current_layout, "Layout1");
+        assert_eq!(app.tabs[app.active_tab].scene.session.current_layout, "Layout1");
         let _ = app.run_command_line("CTAB");
         assert!(last_line(&app).contains("<Layout1>"));
-        assert_eq!(app.pending_setvar.as_deref(), Some("CTAB"));
+        assert_eq!(app.pending.pending_setvar.as_deref(), Some("CTAB"));
     }
 }

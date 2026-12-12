@@ -139,7 +139,7 @@ impl OpenCADStudio {
     /// `cmd` da rilanciare dopo la risposta; se non è supportata lo dice. In
     /// entrambi i casi `None`: il comando non parte.
     pub(super) fn bim_unit_or_ask(&mut self, i: usize, cmd: &str) -> Option<DrawingUnit> {
-        match units::resolve(&self.tabs[i].scene.document) {
+        match units::resolve(&self.tabs[i].scene.session.document) {
             UnitLookup::Known(unit) => Some(unit),
             UnitLookup::Unsupported(code) => {
                 self.command_line.push_error(&format!(
@@ -167,7 +167,7 @@ impl OpenCADStudio {
         // Un rilancio lasciato a metà (AL_UNITA annullato) non vale più.
         self.bim_pending = None;
         self.bim_ensure_layers(i);
-        let (snap, off_plane) = zone_snapshot(&self.tabs[i].scene.document, unit);
+        let (snap, off_plane) = zone_snapshot(&self.tabs[i].scene.session.document, unit);
         if off_plane > 0 {
             self.command_line
                 .push_info(&Notice::FuoriPiano { count: off_plane }.text());
@@ -184,9 +184,9 @@ impl OpenCADStudio {
     /// passo. Va chiamato prima di consegnare entità con l'XDATA dei nostri
     /// APPID.
     fn bim_ensure_layers(&mut self, i: usize) {
-        if zone::missing_layers(&self.tabs[i].scene.document) {
+        if zone::missing_layers(&self.tabs[i].scene.session.document) {
             self.push_undo_snapshot(i, "AL_LAYER");
-            zone::ensure_layers(&mut self.tabs[i].scene.document);
+            zone::ensure_layers(&mut self.tabs[i].scene.session.document);
             self.tabs[i].dirty = true;
             self.finish_pending_history(i);
             self.refresh_layer_panel();
@@ -208,7 +208,7 @@ impl OpenCADStudio {
         self.bim_pending = None;
         // Il contorno e il testo portano l'XDATA `ARCHLINE_LOCALE`.
         self.bim_ensure_layers(i);
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let (snap, off_plane) = room_snapshot(doc, unit, room_tolerance(unit));
         let (_, fallback_height) = room_text_height(doc, unit);
         let textsize = doc.header.text_height;
@@ -248,7 +248,7 @@ impl OpenCADStudio {
         if !self.bim_in_model_space(i, CMD) {
             return Task::none();
         }
-        if !has_fatto_rooms(&self.tabs[i].scene.document) {
+        if !has_fatto_rooms(&self.tabs[i].scene.session.document) {
             // Un rilancio lasciato a metà (AL_UNITA annullato) non vale più.
             self.bim_pending = None;
             self.command_line
@@ -259,7 +259,7 @@ impl OpenCADStudio {
             return self.finish_dispatch(CMD);
         };
         self.bim_pending = None;
-        let refresh = refresh_rooms(&self.tabs[i].scene.document, unit, room_tolerance(unit));
+        let refresh = refresh_rooms(&self.tabs[i].scene.session.document, unit, room_tolerance(unit));
         let scene = &self.tabs[i].scene;
         let (locked, free): (Vec<_>, Vec<_>) = refresh.changed.into_iter().partition(|change| {
             change
@@ -277,7 +277,7 @@ impl OpenCADStudio {
             self.apply_property_op(i, CMD, &handles, |app, handle| {
                 if let (Some(edit), Some(entity)) = (
                     edits.get(&handle),
-                    app.tabs[i].scene.document.get_entity_mut(handle),
+                    app.tabs[i].scene.session.document.get_entity_mut(handle),
                 ) {
                     edit.apply_to(entity);
                 }
@@ -395,7 +395,7 @@ impl OpenCADStudio {
                 let Some(new) = new_zones.get(&handle) else {
                     return;
                 };
-                let doc = &mut app.tabs[i].scene.document;
+                let doc = &mut app.tabs[i].scene.session.document;
                 // Dopo un PURGE l'altro layer `AL-*` può non esserci più: si
                 // ricrea qui, nello stesso passo di annullamento della zona.
                 if zone::missing_layers(doc) {
@@ -443,7 +443,7 @@ impl OpenCADStudio {
     /// cambi di stato non la vogliono. Se non è nota (o non è supportata) lo
     /// dice una riga, senza eco né avviso.
     fn bim_stato_height_echo(&mut self, i: usize, value: f64) {
-        let (what, code) = match units::resolve(&self.tabs[i].scene.document) {
+        let (what, code) = match units::resolve(&self.tabs[i].scene.session.document) {
             UnitLookup::Known(unit) => {
                 self.command_line
                     .push_info(&format!("AL_STATO: {}.", height_echo(value, unit)));
@@ -491,7 +491,7 @@ impl OpenCADStudio {
         // Nessuno sceglie: vale il layer ricordato o proposto, che non si
         // ricorda (estrarre da script non cambia il disegno); senza nessuno dei
         // due, il layer 0, e lo si dice.
-        let layer = proposed_new_walls_layer(&self.tabs[i].scene.document).unwrap_or_else(|| {
+        let layer = proposed_new_walls_layer(&self.tabs[i].scene.session.document).unwrap_or_else(|| {
             self.command_line.push_info(
                 "AL_ESTRAI: nessun layer dei muri nuovi ricordato e nessun muro nel disegno: \
                  i muri nuovi vanno sul layer 0.",
@@ -524,7 +524,7 @@ impl OpenCADStudio {
             return self.finish_dispatch("AL_ESTRAI");
         }
         let tab = &self.tabs[i];
-        let doc = &tab.scene.document;
+        let doc = &tab.scene.session.document;
         let mut layers: Vec<String> = doc
             .layers
             .iter()
@@ -626,7 +626,7 @@ impl OpenCADStudio {
                 .push_error("AL_ESTRAI: il disegno non è più aperto. Niente è stato scritto.");
             return Task::none();
         };
-        if let Some(error) = new_walls_layer_error(&self.tabs[i].scene.document, &elaborati, &layer)
+        if let Some(error) = new_walls_layer_error(&self.tabs[i].scene.session.document, &elaborati, &layer)
         {
             // La finestra resta aperta: si corregge il nome e si riprova.
             self.command_line.push_error(&error);
@@ -691,12 +691,12 @@ impl OpenCADStudio {
             return Err(WriteError::Io(error));
         }
         let layer = layer.trim().to_string();
-        if let Some(error) = new_walls_layer_error(&self.tabs[i].scene.document, &elaborati, &layer)
+        if let Some(error) = new_walls_layer_error(&self.tabs[i].scene.session.document, &elaborati, &layer)
         {
             self.command_line.push_error(&error);
             return Err(WriteError::Io(error));
         }
-        let unit = match units::resolve(&self.tabs[i].scene.document) {
+        let unit = match units::resolve(&self.tabs[i].scene.session.document) {
             UnitLookup::Known(unit) => unit,
             // Chi chiama ha già chiesto l'unità: qui non si inventa.
             UnitLookup::Unsupported(_) | UnitLookup::Unspecified => {
@@ -715,12 +715,12 @@ impl OpenCADStudio {
             // `AL_AGGIORNA`, cioè con `HPGAPTOL`.
             room_tol: room_tolerance(unit),
         };
-        let extracted = extract::extract(&self.tabs[i].scene.document, &opts);
+        let extracted = extract::extract(&self.tabs[i].scene.session.document, &opts);
         let tab = &self.tabs[i];
         let base = base_name(tab.current_path.as_deref(), &tab.tab_title);
         // Un layer dei muri nuovi che il disegno non ha: con che cosa nasce nel
         // progetto (quelli del layer più frequente dei muri, o i predefiniti).
-        let doc = &tab.scene.document;
+        let doc = &tab.scene.session.document;
         let new_layer = (progetto && !doc.layers.contains(&layer)).then(|| {
             match extract::new_walls_layer_template(doc, &layer) {
                 Some(walls) => format!("colore, tipo di linea e spessore del layer {}", walls.name),
@@ -769,7 +769,7 @@ impl OpenCADStudio {
     /// annullamento a sé, solo se è cambiato. Vuoto = nessuno.
     fn bim_remember_new_walls_layer(&mut self, i: usize, layer: &str) {
         let chosen = Some(layer.to_string()).filter(|name| !name.is_empty());
-        if record::read(&self.tabs[i].scene.document).new_walls_layer == chosen {
+        if record::read(&self.tabs[i].scene.session.document).new_walls_layer == chosen {
             return;
         }
         let value = chosen.clone();
@@ -802,7 +802,7 @@ impl OpenCADStudio {
         saved: impl FnOnce(&ProjectRecord) -> bool,
     ) -> bool {
         self.push_undo_snapshot(i, label);
-        let doc = &mut self.tabs[i].scene.document;
+        let doc = &mut self.tabs[i].scene.session.document;
         let mut rec = record::read(doc);
         edit(&mut rec);
         record::write(doc, &rec);
@@ -1111,8 +1111,8 @@ fn stato_plan(scene: &Scene, change: StatoChange) -> StatoPlan {
 /// blocchi il blocco, in un layout senza finestra attiva (PSPACE) il layout,
 /// altrimenti (modello, o finestra attiva in un layout: MSPACE) il modello.
 fn commits_to_model_space(scene: &Scene) -> bool {
-    scene.block_edit_block.is_none()
-        && (scene.current_layout == "Model" || scene.active_viewport.is_some())
+    scene.block_edit.block_edit_block.is_none()
+        && (scene.session.current_layout == "Model" || scene.session.active_viewport.is_some())
 }
 
 /// L'istantanea della geometria per [`ZoneCommand`] e il numero di entità muro
@@ -1400,19 +1400,19 @@ mod tests {
     fn model_space_or_entered_viewport_only() {
         let mut scene = Scene::new();
         assert!(commits_to_model_space(&scene), "modello");
-        scene.current_layout = "Layout1".into();
+        scene.session.current_layout = "Layout1".into();
         assert!(
             !commits_to_model_space(&scene),
             "layout senza finestra attiva (PSPACE)"
         );
-        scene.active_viewport = Some(Handle::new(0x99));
+        scene.session.active_viewport = Some(Handle::new(0x99));
         assert!(
             commits_to_model_space(&scene),
             "finestra attiva in un layout (MSPACE)"
         );
-        scene.current_layout = "Model".into();
-        scene.active_viewport = None;
-        scene.block_edit_block = Some(Handle::new(0x42));
+        scene.session.current_layout = "Model".into();
+        scene.session.active_viewport = None;
+        scene.block_edit.block_edit_block = Some(Handle::new(0x42));
         assert!(!commits_to_model_space(&scene), "editor di blocchi");
     }
 }

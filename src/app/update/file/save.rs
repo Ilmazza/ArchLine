@@ -1,5 +1,12 @@
 use super::*;
 use super::super::util::*;
+use crate::ui::window::wblock::WblockMsg;
+use crate::ui::messages::SaveMsg;
+use crate::ui::messages::WebMsg;
+use crate::ui::messages::TabMsg;
+use crate::ui::messages::FileOpenMsg;
+use crate::ui::messages::ModelExchangeMsg;
+use crate::ui::messages::ThumbnailCaptureMsg;
 
 impl OpenCADStudio {
     /// Write `source` to `path` (WBLOCK and -WBLOCK): an existing block, the
@@ -12,7 +19,7 @@ impl OpenCADStudio {
         path: std::path::PathBuf,
         unit: i16,
     ) -> Task<Message> {
-        if self.read_only {
+        if self.lifecycle.read_only {
             self.command_line.push_error(
                 crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
             );
@@ -42,8 +49,12 @@ impl OpenCADStudio {
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .unwrap_or_default();
-            if let Err(error) = session.check_destination(&self.tabs[i].scene.document, ext) {
-                return Task::done(Message::WblockWriteFinished("*".into(), path, Err(error)));
+            if let Err(error) = session.check_destination(&self.tabs[i].scene.session.document, ext) {
+                return Task::done(Message::Wblock(WblockMsg::WriteFinished(
+                    "*".into(),
+                    path,
+                    Err(error),
+                )));
             }
         }
         let document = self.tabs[i].document_for_save();
@@ -121,7 +132,7 @@ impl OpenCADStudio {
                         ifccad_session.as_ref(),
                     )
                 },
-                move |result| Message::WblockWriteFinished(display, path, result),
+                move |result| Message::Wblock(WblockMsg::WriteFinished(display, path, result)),
             )
         }
         #[cfg(target_arch = "wasm32")]
@@ -149,12 +160,12 @@ impl OpenCADStudio {
                     )
                     .await
                 },
-                move |result| Message::WebWblockSerialized {
+                move |result| Message::Web(WebMsg::WblockSerialized {
                     block_name: display,
                     path,
                     filename,
                     result,
-                },
+                }),
             )
         }
     }
@@ -164,7 +175,7 @@ impl OpenCADStudio {
         block_name: String,
         path: std::path::PathBuf,
     ) -> Task<Message> {
-        if self.read_only {
+        if self.lifecycle.read_only {
             self.command_line.push_error(
                 crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
             );
@@ -179,7 +190,7 @@ impl OpenCADStudio {
         }
         let i = self.active_tab;
         let document = self.tabs[i].document_for_save();
-        let handles: Vec<_> = self.tabs[i].scene.selected.iter().copied().collect();
+        let handles: Vec<_> = self.tabs[i].scene.session.selection_set.selected.iter().copied().collect();
         // Native: extraction and the file write both run on a background
         // thread, unchanged.
         #[cfg(not(target_arch = "wasm32"))]
@@ -200,7 +211,7 @@ impl OpenCADStudio {
                     .map_err(|e| e.to_string())?;
                     crate::io::save(&document, &worker_path).map_err(|e| e.to_string())
                 },
-                move |result| Message::WblockWriteFinished(block_name, path, result),
+                move |result| Message::Wblock(WblockMsg::WriteFinished(block_name, path, result)),
             )
         }
         // Web: extraction is pure document manipulation (it reads the clone
@@ -225,7 +236,11 @@ impl OpenCADStudio {
                 // Same reporting the background path used for a failed
                 // extraction — straight through the existing message.
                 Err(error) => {
-                    return Task::done(Message::WblockWriteFinished(block_name, path, Err(error)))
+                    return Task::done(Message::Wblock(WblockMsg::WriteFinished(
+                        block_name,
+                        path,
+                        Err(error),
+                    )))
                 }
             };
             let ext = path
@@ -242,12 +257,12 @@ impl OpenCADStudio {
                 async move {
                     crate::io::serialize_prepared_document(&prepared, &ext, false, None).await
                 },
-                move |result| Message::WebWblockSerialized {
+                move |result| Message::Web(WebMsg::WblockSerialized {
                     block_name,
                     path,
                     filename,
                     result,
-                },
+                }),
             )
         }
     }
@@ -266,7 +281,7 @@ impl OpenCADStudio {
     /// writer ran.
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn saveall_web(&mut self) -> Task<Message> {
-        if self.read_only {
+        if self.lifecycle.read_only {
             self.command_line.push_error(
                 crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
             );
@@ -287,7 +302,7 @@ impl OpenCADStudio {
                 && self.needs_ifccad_alpha_consent(i, ext))
             .then_some(tab.id)
         }) {
-            self.pending_ifccad_alpha_save =
+            self.pending.pending_ifccad_alpha_save =
                 Some(crate::app::PendingConversionSave::WebSaveAll { tab_id });
             self.active_modal = Some(crate::app::ModalKind::IfccadAlphaWarning);
             return Task::none();
@@ -315,7 +330,7 @@ impl OpenCADStudio {
                 .extension()
                 .map(|ext| ext.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "dwg".to_string());
-            let version = self.tabs[t].scene.document.version;
+            let version = self.tabs[t].scene.session.document.version;
             let filename = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -331,9 +346,9 @@ impl OpenCADStudio {
                 filename,
                 ext,
                 version,
-                geometry_epoch: tab.scene.geometry_epoch,
+                geometry_epoch: tab.scene.epochs.geometry_epoch,
                 edit_revision: tab.edit_revision,
-                camera_generation: tab.scene.camera_generation,
+                camera_generation: tab.scene.epochs.camera_generation,
                 // Placeholder — the serialization future below overwrites
                 // it before the completion message is built.
                 result: Ok(Vec::new()),
@@ -363,7 +378,7 @@ impl OpenCADStudio {
                 }
                 results
             },
-            move |results| Message::WebSaveallSerialized { skipped, results },
+            move |results| Message::Web(WebMsg::SaveallSerialized { skipped, results }),
         )
     }
 
@@ -388,12 +403,12 @@ impl OpenCADStudio {
                     let Some(i) = self.tabs.iter().position(|tab| tab.id == entry.tab_id) else {
                         continue;
                     };
-                    self.tabs[i].scene.document.version = entry.version;
+                    self.tabs[i].scene.session.document.version = entry.version;
                     self.tabs[i].recovery_save_as_required = false;
-                    let snapshot_is_current = self.tabs[i].scene.geometry_epoch
+                    let snapshot_is_current = self.tabs[i].scene.epochs.geometry_epoch
                         == entry.geometry_epoch
                         && self.tabs[i].edit_revision == entry.edit_revision
-                        && self.tabs[i].scene.camera_generation == entry.camera_generation;
+                        && self.tabs[i].scene.epochs.camera_generation == entry.camera_generation;
                     if snapshot_is_current {
                         self.tabs[i].dirty = false;
                         self.tabs[i].scene.note_tables_saved();
@@ -431,12 +446,11 @@ impl OpenCADStudio {
         // STL gets the highest-resolution LOD (slot 0) so the
         // exported geometry isn't downgraded by the view-dependent
         // mesh LOD ladder used for rendering.
-        let meshes: Vec<crate::scene::model::mesh_model::MeshModel> = self.tabs[i]
-            .scene
-            .meshes
-            .values()
-            .filter_map(|s| s.lods.first().cloned())
-            .collect();
+        let meshes: Vec<crate::scene::model::mesh_model::MeshModel> =
+            exported_mesh_handles(&self.tabs[i].scene)
+                .into_iter()
+                .filter_map(|h| self.tabs[i].scene.models.meshes.get(&h)?.lods.first().cloned())
+                .collect();
         let worker_path = path.clone();
         background_task(
             crate::t!("STL export"),
@@ -446,7 +460,7 @@ impl OpenCADStudio {
                     .ok_or_else(|| "no mesh data to export".to_string())?;
                 write_export(&worker_path, &bytes)
             },
-            move |result| Message::StlExportFinished(path, result),
+            move |result| Message::ModelExchange(ModelExchangeMsg::StlExportFinished(path, result)),
         )
     }
 
@@ -457,13 +471,12 @@ impl OpenCADStudio {
         // Every object with a 3D mesh, in handle order: its ACIS data (lifted
         // on the worker) for an exact B-rep, and the full-resolution mesh
         // (LOD 0; see StlExportPath above) to fall back on.
-        let mut handles: Vec<_> = scene.meshes.keys().copied().collect();
-        handles.sort_unstable_by_key(|h| h.value());
+        let handles = exported_mesh_handles(scene);
         let objects: Vec<_> = handles
             .into_iter()
             .filter_map(|handle| {
-                let mesh = scene.meshes.get(&handle)?.lods.first()?.clone();
-                let entity = scene.document.get_entity(handle);
+                let mesh = scene.models.meshes.get(&handle)?.lods.first()?.clone();
+                let entity = scene.session.document.get_entity(handle);
                 let (kind, acis, solid) = match entity {
                     Some(EntityType::Solid3D(e)) => ("Solid", Some(e.acis_data.clone()), true),
                     Some(EntityType::Body(e)) => ("Body", Some(e.acis_data.clone()), true),
@@ -477,7 +490,7 @@ impl OpenCADStudio {
                 Some((acis, solid, mesh, name, layer, [r, g, b].map(f64::from)))
             })
             .collect();
-        let unit_mm = crate::app::properties::insunits_to_mm(scene.document.header.insertion_units)
+        let unit_mm = crate::app::properties::insunits_to_mm(scene.session.document.header.insertion_units)
             .unwrap_or(1.0);
         let schema = self.step_schema;
         let product = self.tabs[i]
@@ -510,20 +523,29 @@ impl OpenCADStudio {
                 let text = crate::io::step::build_step(&items, unit_mm, schema, &product)?;
                 write_export(&worker_path, text.as_bytes())
             },
-            move |result| Message::StepExportFinished(path, result),
+            move |result| Message::ModelExchange(ModelExchangeMsg::StepExportFinished(path, result)),
         )
     }
 
     pub(in crate::app) fn on_fbx_export_path_some(&mut self, path: std::path::PathBuf) -> Task<Message> {
         let i = self.active_tab;
         // Export uses LOD 0 (full resolution); see StlExportPath above.
-        let meshes: Vec<crate::scene::model::mesh_model::MeshModel> = self.tabs[i]
-            .scene
-            .meshes
-            .values()
-            .filter_map(|s| s.lods.first().cloned())
+        // Each mesh is named after its entity handle and grouped under its
+        // layer (#4045).
+        let scene = &self.tabs[i].scene;
+        let meshes: Vec<_> = exported_mesh_handles(scene)
+            .into_iter()
+            .filter_map(|h| {
+                let mesh = scene.models.meshes.get(&h)?.lods.first()?.clone();
+                let layer = scene
+                    .session
+                    .document
+                    .get_entity(h)
+                    .map_or_else(|| "0".to_string(), |e| e.common().layer.clone());
+                Some((mesh, format!("Mesh_{:X}", h.value()), layer))
+            })
             .collect();
-        let header = &self.tabs[i].scene.document.header;
+        let header = &self.tabs[i].scene.session.document.header;
         // Centimetres per drawing unit (INSUNITS); unitless metric drawings
         // are taken as millimetres, imperial ones as inches.
         let unit_cm = match header.insertion_units {
@@ -540,12 +562,19 @@ impl OpenCADStudio {
         background_task(
             crate::t!("FBX export"),
             move || {
-                let mesh_refs: Vec<_> = meshes.iter().collect();
-                let bytes = crate::io::fbx::build_fbx(&mesh_refs, unit_cm)
+                let items: Vec<_> = meshes
+                    .iter()
+                    .map(|(mesh, name, layer)| crate::io::fbx::FbxMesh {
+                        mesh,
+                        name: name.clone(),
+                        layer: layer.clone(),
+                    })
+                    .collect();
+                let bytes = crate::io::fbx::build_fbx(&items, unit_cm)
                     .ok_or_else(|| "no mesh data to export".to_string())?;
                 write_export(&worker_path, &bytes)
             },
-            move |result| Message::FbxExportFinished(path, result),
+            move |result| Message::ModelExchange(ModelExchangeMsg::FbxExportFinished(path, result)),
         )
     }
 
@@ -556,7 +585,7 @@ impl OpenCADStudio {
         let tab_id = self.tabs[self.active_tab].id;
         let worker_path = path.clone();
         let drawing_mm = crate::app::properties::insunits_to_mm(
-            self.tabs[self.active_tab].scene.document.header.insertion_units,
+            self.tabs[self.active_tab].scene.session.document.header.insertion_units,
         );
         background_task(
             crate::t!("OBJ import"),
@@ -566,7 +595,7 @@ impl OpenCADStudio {
                 crate::io::obj::parse_mesh_file(&worker_path, &bytes, dir, drawing_mm)
                     .ok_or_else(|| "no usable geometry in file".to_string())
             },
-            move |result| Message::ObjImportFinished(tab_id, path, result),
+            move |result| Message::ModelExchange(ModelExchangeMsg::ObjImportFinished(tab_id, path, result)),
         )
     }
 
@@ -574,7 +603,7 @@ impl OpenCADStudio {
         self.sync_vport_display(i);
         if self.tabs[i].active_block_edit.is_none() {
             self.tabs[i].scene.sync_camera_to_document();
-            self.tabs[i].last_synced_camera_gen = self.tabs[i].scene.camera_generation;
+            self.tabs[i].last_synced_camera_gen = self.tabs[i].scene.epochs.camera_generation;
             self.tabs[i].scene.sync_active_viewport_to_document();
         }
     }
@@ -592,8 +621,9 @@ impl OpenCADStudio {
     /// so without this a Save As left them naming the file the drawing came
     /// from (and a new drawing stuck on `Drawing1.dwg`). The save event is
     /// re-raised so the displayed text follows the new name.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn adopt_saved_path(&mut self, i: usize, path: &std::path::Path) {
-        self.tabs[i].scene.document.source_path = Some(path.to_string_lossy().into_owned());
+        self.tabs[i].scene.session.document.source_path = Some(path.to_string_lossy().into_owned());
         self.tabs[i].scene.update_fields(2, None);
     }
 
@@ -654,29 +684,29 @@ impl OpenCADStudio {
 
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn on_thumbnail_capture_frame(&mut self) -> Task<Message> {
-        let Some(pending) = self.pending_web_thumbnail_save.take() else {
+        let Some(pending) = self.pending.pending_web_thumbnail_save.take() else {
             return Task::none();
         };
-        Task::done(Message::WebSaveScreenshot {
+        Task::done(Message::Web(WebMsg::SaveScreenshot {
             tab_id: pending.tab_id,
             filename: pending.filename,
             ext: pending.ext,
             version: pending.version,
             bounds: Some(pending.bounds),
             screenshot: crate::sys::capture_canvas(),
-        })
+        }))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn on_thumbnail_capture_frame(&mut self) -> Task<Message> {
-        let Some(pending) = self.pending_native_thumbnail_save.take() else {
+        let Some(pending) = self.pending.pending_native_thumbnail_save.take() else {
             return Task::none();
         };
         let Some(i) = self.tabs.iter().position(|tab| tab.id == pending.tab_id) else {
             self.thumbnail_capture_clean = false;
             return Task::none();
         };
-        self.conversion_loss_allowed = pending.allow_conversion_loss;
+        self.save_warnings.conversion_loss_allowed = pending.allow_conversion_loss;
         self.queue_native_save(
             i,
             pending.path,
@@ -703,20 +733,23 @@ impl OpenCADStudio {
             // The tab closed while its capture was queued: the save is over
             // (no serialization follows), so release the in-flight slot.
             crate::io::fs_access::end_web_save(tab_id);
-            self.conversion_loss_allowed = false;
+            self.save_warnings.conversion_loss_allowed = false;
             return Task::none();
         };
-        let preview = screenshot.as_ref().and_then(|screenshot| {
+        // A canvas showing revealed hidden members is not what the drawing
+        // shows: keep the preview the file already has.
+        let revealing = !self.tabs[i].scene.session.visibility.revealed.is_empty();
+        let preview = screenshot.as_ref().filter(|_| !revealing).and_then(|screenshot| {
             bounds.and_then(|bounds| {
                 crate::io::thumbnail::from_screenshot(
                     screenshot,
                     bounds,
-                    version >= document::DxfVersion::AC1027,
+                    version >= document::DxfVersion::AC1027 && !ext.eq_ignore_ascii_case("dxf"),
                 )
             })
         });
         if let Some(preview) = preview {
-            self.tabs[i].scene.document.preview = Some(preview);
+            self.tabs[i].scene.session.document.preview = Some(preview);
         }
 
         // The name the autosave snapshot for this tab is keyed by — capture it
@@ -725,9 +758,9 @@ impl OpenCADStudio {
         // Race guard (the web counterpart of native's `snapshot_is_current`):
         // completion only clears the dirty flag if the tab did not change
         // while the writer ran off-thread.
-        let geometry_epoch = self.tabs[i].scene.geometry_epoch;
+        let geometry_epoch = self.tabs[i].scene.epochs.geometry_epoch;
         let edit_revision = self.tabs[i].edit_revision;
-        let camera_generation = self.tabs[i].scene.camera_generation;
+        let camera_generation = self.tabs[i].scene.epochs.camera_generation;
         // Prepare the document here (clone + style sync + dimension bake — the
         // app-side half of the pipeline), then hand the DWG/DXF writer pass to
         // the browser worker so the UI thread stays responsive on large
@@ -735,7 +768,7 @@ impl OpenCADStudio {
         // `on_web_save_serialized`.
         let prepared =
             crate::io::prepare_document_for_save(self.tabs[i].document_for_save(), version);
-        let allow_loss = std::mem::take(&mut self.conversion_loss_allowed);
+        let allow_loss = std::mem::take(&mut self.save_warnings.conversion_loss_allowed);
         let ifccad_session = self.tabs[i].ifccad_session.clone();
         Task::perform(
             async move {
@@ -747,7 +780,7 @@ impl OpenCADStudio {
                 )
                 .await
             },
-            move |result| Message::WebSaveSerialized {
+            move |result| Message::Web(WebMsg::SaveSerialized {
                 tab_id,
                 filename,
                 autosave_key,
@@ -756,7 +789,7 @@ impl OpenCADStudio {
                 edit_revision,
                 camera_generation,
                 result,
-            },
+            }),
         )
     }
 
@@ -836,7 +869,7 @@ impl OpenCADStudio {
                     };
                     (result, bytes)
                 },
-                move |(result, bytes)| Message::WebSaveWritten {
+                move |(result, bytes)| Message::Web(WebMsg::SaveWritten {
                     tab_id,
                     filename: picked_name,
                     autosave_key,
@@ -846,7 +879,7 @@ impl OpenCADStudio {
                     camera_generation,
                     result,
                     bytes,
-                },
+                }),
             );
         }
         // The download is the only artifact of the save — fire it even if the
@@ -951,7 +984,7 @@ impl OpenCADStudio {
                         .await
                         .map(|_| path)
                 },
-                Message::WebRecentStored,
+                |v0| Message::Web(WebMsg::RecentStored(v0)),
             )
         };
         let Some(i) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
@@ -963,14 +996,14 @@ impl OpenCADStudio {
                 .map(|name| std::path::PathBuf::from(name.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| std::path::PathBuf::from(filename.clone())),
         );
-        self.tabs[i].scene.document.version = version;
+        self.tabs[i].scene.session.document.version = version;
         self.tabs[i].recovery_save_as_required = false;
         // A save may have renamed the tab (Save As): refresh the remembered
         // session list (web session memory).
         self.persist_web_session();
-        let snapshot_is_current = self.tabs[i].scene.geometry_epoch == geometry_epoch
+        let snapshot_is_current = self.tabs[i].scene.epochs.geometry_epoch == geometry_epoch
             && self.tabs[i].edit_revision == edit_revision
-            && self.tabs[i].scene.camera_generation == camera_generation;
+            && self.tabs[i].scene.epochs.camera_generation == camera_generation;
         if snapshot_is_current && !hold_for_host_ack {
             self.tabs[i].dirty = false;
             self.tabs[i].scene.note_tables_saved();
@@ -987,10 +1020,10 @@ impl OpenCADStudio {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if self.web_autosave_in_flight {
-                self.web_autosave_clear_after.push(autosave_key);
+            if self.web.web_autosave_in_flight {
+                self.web.web_autosave_clear_after.push(autosave_key);
                 if !new_key.is_empty() {
-                    self.web_autosave_clear_after.push(new_key);
+                    self.web.web_autosave_clear_after.push(new_key);
                 }
             } else {
                 recent_task = Task::batch([
@@ -1016,26 +1049,26 @@ impl OpenCADStudio {
     /// succeeded, or re-open the unsaved-changes dialog when it failed.
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn finish_web_save(&mut self, saved: bool) -> Task<Message> {
-        if self.save_dialog_for_unsaved {
+        if self.save_dialog.save_dialog_for_unsaved {
             if saved {
                 // Only a Tab pending is consumed here; a Quit pending must
                 // survive to continue the quit after this save.
                 if let Some(crate::app::PendingClose::Tab(tab_id)) = self
-                    .pending_close
+                    .pending.pending_close
                     .take_if(|pending| matches!(pending, crate::app::PendingClose::Tab(_)))
                 {
-                    let continuation = self.update(Message::TabClose(tab_id));
+                    let continuation = self.update(Message::Tab(TabMsg::Close(tab_id)));
                     let rest = self.continue_tab_close_queue();
                     return Task::batch([continuation, rest]);
                 }
-            } else if matches!(self.pending_close, Some(crate::app::PendingClose::Quit)) {
+            } else if matches!(self.pending.pending_close, Some(crate::app::PendingClose::Quit)) {
                 // Mirror the native Quit continuation: offer to save the
                 // next dirty tab, or finish the quit.
                 if self.tabs.iter().any(|tab| tab.dirty) {
                     return self.open_unsaved_dialog_window();
                 }
                 return Task::batch([self.close_unsaved_dialog_window(), self.exit_app()]);
-            } else if self.pending_close.is_some() {
+            } else if self.pending.pending_close.is_some() {
                 return self.open_unsaved_dialog_window();
             }
         }
@@ -1059,13 +1092,13 @@ impl OpenCADStudio {
         // Every native write funnels here, including the close / quit
         // prompts' Save; a read-only session (possibly opened without the
         // DWG's round-trip data) must not rewrite any file.
-        if self.read_only {
+        if self.lifecycle.read_only {
             self.command_line.push_error(
                 crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
             );
             return Task::none();
         }
-        let allow_conversion_loss = std::mem::take(&mut self.conversion_loss_allowed);
+        let allow_conversion_loss = std::mem::take(&mut self.save_warnings.conversion_loss_allowed);
         if !allow_conversion_loss && purpose != crate::app::SavePurpose::Autosave {
             let ext = path
                 .extension()
@@ -1102,13 +1135,13 @@ impl OpenCADStudio {
                 check_external_change,
                 allow_conversion_loss,
             };
-            self.pending_ifccad_alpha_save = Some(crate::app::PendingConversionSave::Native(save));
+            self.pending.pending_ifccad_alpha_save = Some(crate::app::PendingConversionSave::Native(save));
             self.active_modal = Some(crate::app::ModalKind::IfccadAlphaWarning);
             return Task::none();
         }
         let tab_id = self.tabs[i].id;
         if self
-            .pending_native_thumbnail_save
+            .pending.pending_native_thumbnail_save
             .as_ref()
             .is_some_and(|pending| pending.tab_id == tab_id)
         {
@@ -1119,11 +1152,11 @@ impl OpenCADStudio {
             return Task::none();
         }
         let capture_ready =
-            self.thumbnail_capture_clean && self.pending_native_thumbnail_save.is_none();
-        if self.active_save_jobs.contains_key(&tab_id) {
+            self.thumbnail_capture_clean && self.pending.pending_native_thumbnail_save.is_none();
+        if self.file_jobs.active_save_jobs.contains_key(&tab_id) {
             if purpose != crate::app::SavePurpose::Autosave && self.autosave_is_running(tab_id) {
                 // The autosave writes only the recovery copy.
-                self.saves_after_autosave.insert(
+                self.file_jobs.saves_after_autosave.insert(
                     tab_id,
                     crate::app::PendingNativeThumbnailSave {
                         tab_id,
@@ -1157,7 +1190,7 @@ impl OpenCADStudio {
                 .push_error_once(crate::tr!("recovery", "save-new-file-required").as_ref());
             self.restore_failed_save_continuation(continuation, i);
             self.active_tab = i;
-            self.save_dialog_for_unsaved = continuation != crate::app::SaveContinuation::None;
+            self.save_dialog.save_dialog_for_unsaved = continuation != crate::app::SaveContinuation::None;
             if capture_ready {
                 self.thumbnail_capture_clean = false;
             }
@@ -1177,7 +1210,7 @@ impl OpenCADStudio {
                 )
                 .as_ref(),
             );
-            self.pending_save_failure = Some(crate::app::PendingSaveFailure {
+            self.pending.pending_save_failure = Some(crate::app::PendingSaveFailure {
                 tab_id,
                 path,
                 version,
@@ -1197,11 +1230,11 @@ impl OpenCADStudio {
         if purpose != crate::app::SavePurpose::Autosave
             && i == self.active_tab
             && !self.thumbnail_capture_clean
-            && self.main_window.is_some()
+            && self.windows.main_window.is_some()
             && crate::ui::wrap_bar::dropdown_bounds(crate::app::view::VIEWPORT_CAPTURE_BOUNDS_ID)
                 .is_some()
         {
-            self.pending_native_thumbnail_save = Some(crate::app::PendingNativeThumbnailSave {
+            self.pending.pending_native_thumbnail_save = Some(crate::app::PendingNativeThumbnailSave {
                 tab_id,
                 path,
                 version,
@@ -1218,7 +1251,7 @@ impl OpenCADStudio {
         if set_current_path && !destination_is_current {
             match crate::io::edit_lock::EditLease::acquire(&path) {
                 Ok(lease) => {
-                    self.pending_save_leases.insert(tab_id, lease);
+                    self.pending.pending_save_leases.insert(tab_id, lease);
                 }
                 Err(crate::io::edit_lock::EditLeaseError::Locked(error)) => {
                     self.command_line.push_error_once(
@@ -1230,7 +1263,7 @@ impl OpenCADStudio {
                         )
                         .as_ref(),
                     );
-                    self.pending_save_failure = Some(crate::app::PendingSaveFailure {
+                    self.pending.pending_save_failure = Some(crate::app::PendingSaveFailure {
                         tab_id,
                         path,
                         version,
@@ -1254,11 +1287,13 @@ impl OpenCADStudio {
             }
         }
 
-        let epoch = self.tabs[i].scene.geometry_epoch;
+        let epoch = self.tabs[i].scene.epochs.geometry_epoch;
         let revision = self.tabs[i].edit_revision;
-        let camera_generation = self.tabs[i].scene.camera_generation;
+        let camera_generation = self.tabs[i].scene.epochs.camera_generation;
+        // A DXF's THUMBNAILIMAGE is a bitmap; a DWG from 2013 on stores a PNG.
+        let dxf = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dxf"));
         let thumbnail = (purpose != crate::app::SavePurpose::Autosave && i == self.active_tab)
-            .then_some(version >= document::DxfVersion::AC1027);
+            .then_some(version >= document::DxfVersion::AC1027 && !dxf);
         let capture_bounds = thumbnail.and_then(|_| {
             crate::ui::wrap_bar::dropdown_bounds(crate::app::view::VIEWPORT_CAPTURE_BOUNDS_ID)
         });
@@ -1300,15 +1335,15 @@ impl OpenCADStudio {
             );
         }
 
-        self.save_job_serial = self.save_job_serial.wrapping_add(1);
-        let job_id = self.save_job_serial;
-        self.active_save_jobs.insert(tab_id, job_id);
+        self.save_dialog.save_job_serial = self.save_dialog.save_job_serial.wrapping_add(1);
+        let job_id = self.save_dialog.save_job_serial;
+        self.file_jobs.active_save_jobs.insert(tab_id, job_id);
         if purpose == crate::app::SavePurpose::Autosave {
-            self.autosave_jobs.insert(job_id);
+            self.file_jobs.autosave_jobs.insert(job_id);
         }
         let previous_autosave =
             (purpose != crate::app::SavePurpose::Autosave).then(|| self.autosave_target(i));
-        let backup = purpose != crate::app::SavePurpose::Autosave && self.backup_on_save;
+        let backup = purpose != crate::app::SavePurpose::Autosave && self.prefs.backup_on_save;
         let verification = if check_external_change && purpose != crate::app::SavePurpose::Autosave
         {
             let expected = if destination_is_current {
@@ -1316,10 +1351,10 @@ impl OpenCADStudio {
             } else {
                 None
             };
-            if self.pending_save_leases.contains_key(&tab_id) {
+            if self.pending.pending_save_leases.contains_key(&tab_id) {
                 Self::native_save_verification(
                     &path,
-                    self.pending_save_leases.get_mut(&tab_id),
+                    self.pending.pending_save_leases.get_mut(&tab_id),
                     expected,
                 )
             } else if destination_is_current {
@@ -1355,7 +1390,7 @@ impl OpenCADStudio {
                             result: Err(error),
                         }
                     },
-                    Message::SaveFinished,
+                    |v0| Message::Save(SaveMsg::Finished(v0)),
                 );
             }
         };
@@ -1366,7 +1401,7 @@ impl OpenCADStudio {
         } else {
             path.clone()
         };
-        let capture_window = thumbnail.and(capture_bounds).and(self.main_window);
+        let capture_window = thumbnail.and(capture_bounds).and(self.windows.main_window);
         let ifccad_session = self.tabs[i].ifccad_session.clone();
         let mut work = Some((
             snapshot,
@@ -1448,7 +1483,7 @@ impl OpenCADStudio {
                         result,
                     }
                 },
-                Message::SaveFinished,
+                |v0| Message::Save(SaveMsg::Finished(v0)),
             )
         };
         match capture_window {
@@ -1466,7 +1501,7 @@ impl OpenCADStudio {
                 {
                     match slot.lock().ok().and_then(|mut run| run.take()) {
                         Some(mut run_save) => Task::batch([
-                            Task::done(Message::ThumbnailCaptureFinished),
+                            Task::done(Message::ThumbnailCapture(ThumbnailCaptureMsg::Finished)),
                             run_save(screenshot),
                         ]),
                         None => Task::none(),
@@ -1495,9 +1530,9 @@ impl OpenCADStudio {
     /// Whether the running save job of tab `tab_id` is an autosave.
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn autosave_is_running(&self, tab_id: u64) -> bool {
-        self.active_save_jobs
+        self.file_jobs.active_save_jobs
             .get(&tab_id)
-            .is_some_and(|job| self.autosave_jobs.contains(job))
+            .is_some_and(|job| self.file_jobs.autosave_jobs.contains(job))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1506,7 +1541,7 @@ impl OpenCADStudio {
         outcome: crate::app::SaveOutcome,
     ) -> Task<Message> {
         let tab_id = outcome.tab_id;
-        let autosave = self.autosave_jobs.remove(&outcome.job_id);
+        let autosave = self.file_jobs.autosave_jobs.remove(&outcome.job_id);
         let task = self.apply_save_outcome(outcome);
         if !autosave {
             return task;
@@ -1517,13 +1552,13 @@ impl OpenCADStudio {
     /// Starts the save that waited for the autosave of tab `tab_id`.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_save_after_autosave(&mut self, tab_id: u64) -> Task<Message> {
-        let Some(save) = self.saves_after_autosave.remove(&tab_id) else {
+        let Some(save) = self.file_jobs.saves_after_autosave.remove(&tab_id) else {
             return Task::none();
         };
         let Some(i) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return Task::none();
         };
-        self.conversion_loss_allowed = save.allow_conversion_loss;
+        self.save_warnings.conversion_loss_allowed = save.allow_conversion_loss;
         self.queue_native_save(
             i,
             save.path,
@@ -1537,11 +1572,11 @@ impl OpenCADStudio {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_save_outcome(&mut self, mut outcome: crate::app::SaveOutcome) -> Task<Message> {
-        let latest = self.active_save_jobs.get(&outcome.tab_id).copied() == Some(outcome.job_id);
+        let latest = self.file_jobs.active_save_jobs.get(&outcome.tab_id).copied() == Some(outcome.job_id);
         if latest {
-            self.active_save_jobs.remove(&outcome.tab_id);
+            self.file_jobs.active_save_jobs.remove(&outcome.tab_id);
         }
-        let destination_lease = self.pending_save_leases.remove(&outcome.tab_id);
+        let destination_lease = self.pending.pending_save_leases.remove(&outcome.tab_id);
 
         let Some(i) = self.tabs.iter().position(|tab| tab.id == outcome.tab_id) else {
             if outcome.purpose == crate::app::SavePurpose::Autosave {
@@ -1581,7 +1616,7 @@ impl OpenCADStudio {
                     crate::tf!("Save stopped: \"{file_name}\" changed outside Open CAD Studio.")
                         .as_ref(),
                 );
-                self.pending_external_change = Some(crate::app::PendingExternalChange {
+                self.pending.pending_external_change = Some(crate::app::PendingExternalChange {
                     tab_id: outcome.tab_id,
                     path: outcome.path.clone(),
                     version: outcome.version,
@@ -1605,7 +1640,7 @@ impl OpenCADStudio {
                     )
                     .as_ref(),
                 );
-                self.pending_save_failure = Some(crate::app::PendingSaveFailure {
+                self.pending.pending_save_failure = Some(crate::app::PendingSaveFailure {
                     tab_id: outcome.tab_id,
                     path: outcome.path.clone(),
                     version: outcome.version,
@@ -1616,10 +1651,10 @@ impl OpenCADStudio {
                 });
                 match outcome.continuation {
                     crate::app::SaveContinuation::CloseTab => {
-                        self.pending_close = Some(crate::app::PendingClose::Tab(self.tabs[i].id));
+                        self.pending.pending_close = Some(crate::app::PendingClose::Tab(self.tabs[i].id));
                     }
                     crate::app::SaveContinuation::Quit => {
-                        self.pending_close = Some(crate::app::PendingClose::Quit);
+                        self.pending.pending_close = Some(crate::app::PendingClose::Quit);
                     }
                     crate::app::SaveContinuation::None => {}
                 }
@@ -1630,23 +1665,23 @@ impl OpenCADStudio {
                 .push_error(crate::tf!("Save failed: {error}").as_ref());
             return match outcome.continuation {
                 crate::app::SaveContinuation::CloseTab => {
-                    self.pending_close = Some(crate::app::PendingClose::Tab(self.tabs[i].id));
+                    self.pending.pending_close = Some(crate::app::PendingClose::Tab(self.tabs[i].id));
                     self.open_unsaved_dialog_window()
                 }
                 crate::app::SaveContinuation::Quit => {
-                    self.pending_close = Some(crate::app::PendingClose::Quit);
+                    self.pending.pending_close = Some(crate::app::PendingClose::Quit);
                     self.open_unsaved_dialog_window()
                 }
                 crate::app::SaveContinuation::None => Task::none(),
             };
         }
 
-        let snapshot_is_current = self.tabs[i].scene.geometry_epoch == outcome.epoch
+        let snapshot_is_current = self.tabs[i].scene.epochs.geometry_epoch == outcome.epoch
             && self.tabs[i].edit_revision == outcome.revision
-            && self.tabs[i].scene.camera_generation == outcome.camera_generation;
+            && self.tabs[i].scene.epochs.camera_generation == outcome.camera_generation;
         if snapshot_is_current && outcome.purpose != crate::app::SavePurpose::Autosave {
             if let Some(preview) = outcome.refreshed_preview {
-                self.tabs[i].scene.document.preview = preview;
+                self.tabs[i].scene.session.document.preview = preview;
             }
         }
         let mut tasks = Vec::new();
@@ -1675,13 +1710,13 @@ impl OpenCADStudio {
                     if old_path.is_none() {
                         let pending = std::mem::take(&mut self.tabs[i].xref_relative_on_save);
                         crate::io::xref::make_relative(
-                            &mut self.tabs[i].scene.document,
+                            &mut self.tabs[i].scene.session.document,
                             &pending,
                             &outcome.path,
                         );
                     }
                     self.tabs[i].current_path = Some(outcome.path.clone());
-                    self.tabs[i].scene.document.version = outcome.version;
+                    self.tabs[i].scene.session.document.version = outcome.version;
                     if matches!(
                         outcome.purpose,
                         crate::app::SavePurpose::SaveAs | crate::app::SavePurpose::SaveAsNew
@@ -1698,7 +1733,7 @@ impl OpenCADStudio {
                             if let (Some(old), Some(new)) = (old_base, new_base) {
                                 if old != new {
                                     crate::io::xref::rebase_relative_paths_for_save_as(
-                                        &mut self.tabs[i].scene.document,
+                                        &mut self.tabs[i].scene.session.document,
                                         &old,
                                         &new,
                                     );
@@ -1724,19 +1759,19 @@ impl OpenCADStudio {
         match outcome.continuation {
             crate::app::SaveContinuation::None => {}
             crate::app::SaveContinuation::CloseTab if snapshot_is_current => {
-                self.pending_close = None;
+                self.pending.pending_close = None;
                 tasks.push(self.close_unsaved_dialog_window());
-                tasks.push(self.update(Message::TabClose(self.tabs[i].id)));
+                tasks.push(self.update(Message::Tab(TabMsg::Close(self.tabs[i].id))));
                 tasks.push(self.continue_tab_close_queue());
             }
             crate::app::SaveContinuation::Quit if snapshot_is_current => {
-                self.pending_close = None;
+                self.pending.pending_close = None;
                 if self.file_prompts_on_command_line() {
                     // EXIT on the command line asks about the next drawing.
                     tasks.push(self.close_unsaved_dialog_window());
                     tasks.push(self.exit_from_command_line());
                 } else if self.tabs.iter().any(|tab| tab.dirty) {
-                    self.pending_close = Some(crate::app::PendingClose::Quit);
+                    self.pending.pending_close = Some(crate::app::PendingClose::Quit);
                     tasks.push(self.open_unsaved_dialog_window());
                 } else {
                     tasks.push(self.close_unsaved_dialog_window());
@@ -1744,11 +1779,11 @@ impl OpenCADStudio {
                 }
             }
             crate::app::SaveContinuation::CloseTab => {
-                self.pending_close = Some(crate::app::PendingClose::Tab(self.tabs[i].id));
+                self.pending.pending_close = Some(crate::app::PendingClose::Tab(self.tabs[i].id));
                 tasks.push(self.open_unsaved_dialog_window());
             }
             crate::app::SaveContinuation::Quit => {
-                self.pending_close = Some(crate::app::PendingClose::Quit);
+                self.pending.pending_close = Some(crate::app::PendingClose::Quit);
                 tasks.push(self.open_unsaved_dialog_window());
             }
         }
@@ -1761,7 +1796,7 @@ impl OpenCADStudio {
         continuation: crate::app::SaveContinuation,
         tab_idx: usize,
     ) {
-        self.pending_close = match continuation {
+        self.pending.pending_close = match continuation {
             crate::app::SaveContinuation::None => None,
             crate::app::SaveContinuation::CloseTab => self
                 .tabs
@@ -1773,7 +1808,7 @@ impl OpenCADStudio {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn on_save_file_in_use_retry(&mut self) -> Task<Message> {
-        let Some(mut failure) = self.pending_save_failure.take() else {
+        let Some(mut failure) = self.pending.pending_save_failure.take() else {
             self.close_active_modal();
             return Task::none();
         };
@@ -1785,7 +1820,7 @@ impl OpenCADStudio {
             if let Err(error) = self.retry_native_edit_guard(i, &failure.path) {
                 let continuation = failure.continuation;
                 failure.error = error.clone();
-                self.pending_save_failure = Some(failure);
+                self.pending.pending_save_failure = Some(failure);
                 self.restore_failed_save_continuation(continuation, i);
                 self.command_line
                     .push_error_once(crate::tf!("Unable to acquire edit lock: {error}").as_ref());
@@ -1810,7 +1845,7 @@ impl OpenCADStudio {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn on_save_file_in_use_save_as(&mut self) -> Task<Message> {
-        let Some(failure) = self.pending_save_failure.take() else {
+        let Some(failure) = self.pending.pending_save_failure.take() else {
             self.close_active_modal();
             return Task::none();
         };
@@ -1821,13 +1856,13 @@ impl OpenCADStudio {
         self.close_active_modal();
         self.restore_failed_save_continuation(failure.continuation, i);
         self.active_tab = i;
-        self.save_dialog_for_unsaved = failure.continuation != crate::app::SaveContinuation::None;
+        self.save_dialog.save_dialog_for_unsaved = failure.continuation != crate::app::SaveContinuation::None;
         self.open_save_dialog_window(i)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn on_external_change_overwrite(&mut self) -> Task<Message> {
-        let Some(conflict) = self.pending_external_change.take() else {
+        let Some(conflict) = self.pending.pending_external_change.take() else {
             self.close_active_modal();
             return Task::none();
         };
@@ -1858,7 +1893,7 @@ impl OpenCADStudio {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn on_external_change_save_as(&mut self) -> Task<Message> {
-        let Some(conflict) = self.pending_external_change.take() else {
+        let Some(conflict) = self.pending.pending_external_change.take() else {
             self.close_active_modal();
             return Task::none();
         };
@@ -1869,13 +1904,13 @@ impl OpenCADStudio {
         self.close_active_modal();
         self.restore_failed_save_continuation(conflict.continuation, i);
         self.active_tab = i;
-        self.save_dialog_for_unsaved = conflict.continuation != crate::app::SaveContinuation::None;
+        self.save_dialog.save_dialog_for_unsaved = conflict.continuation != crate::app::SaveContinuation::None;
         self.open_save_dialog_window(i)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn on_external_change_reload(&mut self) -> Task<Message> {
-        let Some(conflict) = self.pending_external_change.take() else {
+        let Some(conflict) = self.pending.pending_external_change.take() else {
             self.close_active_modal();
             return Task::none();
         };
@@ -1893,7 +1928,7 @@ impl OpenCADStudio {
             }
         };
         self.close_active_modal();
-        self.pending_close = None;
+        self.pending.pending_close = None;
         // The drawing on this slot is replaced whole and its identity goes
         // with it, so the positions it remembered go too: the drawing read
         // back from disk is not the one that placed them.
@@ -1903,17 +1938,17 @@ impl OpenCADStudio {
         self.tabs[i] = crate::app::tab_document::DocumentTab::new_drawing(self.tab_counter);
         self.active_tab = i;
         self.apply_display_defaults(i);
-        self.update(Message::OpenPathPicked(Some((
+        self.update(Message::FileOpen(FileOpenMsg::OpenPathPicked(Some((
             conflict.path,
             metadata.len(),
-        ))))
+        )))))
     }
 
     pub(in crate::app) fn on_save_file(&mut self) -> Task<Message> {
         if self.refuse_block_test_save(self.active_tab) {
             return Task::none();
         }
-        if self.read_only {
+        if self.lifecycle.read_only {
             #[cfg(target_arch = "wasm32")]
             if crate::io::host_bridge::is_embed_mode() {
                 crate::io::host_bridge::emit_error(
@@ -1932,7 +1967,7 @@ impl OpenCADStudio {
         if let Some(task) = self.evaluate_extraction_tables(
             i,
             crate::app::commands::extraction_eval::EVENT_SAVE,
-            Some(Message::SaveFile),
+            Some(Message::Save(SaveMsg::File)),
         ) {
             return task;
         }
@@ -1963,7 +1998,7 @@ impl OpenCADStudio {
         if !self.tabs[i].recovery_save_as_required {
             if let Some(path) = self.tabs[i].current_path.clone() {
                 // A direct Save preserves the document's current version.
-                let ver = self.tabs[i].scene.document.version;
+                let ver = self.tabs[i].scene.session.document.version;
                 self.prepare_native_save(i);
                 return self.queue_native_save(
                     i,
@@ -1976,7 +2011,7 @@ impl OpenCADStudio {
                 );
             }
         }
-        self.save_dialog_for_unsaved = false;
+        self.save_dialog.save_dialog_for_unsaved = false;
         self.save_with_default_format(i)
     }
 
@@ -1995,10 +2030,10 @@ impl OpenCADStudio {
         // the dialog modal instead (open_save_dialog_window resets this).
         #[cfg(target_arch = "wasm32")]
         {
-            self.save_plain_reuse_fs_handle = true;
+            self.save_dialog.save_plain_reuse_fs_handle = true;
         }
-        self.save_dialog_format = if self.tabs[tab_idx].recovery_save_as_required {
-            let document = &self.tabs[tab_idx].scene.document;
+        self.save_dialog.save_dialog_format = if self.tabs[tab_idx].recovery_save_as_required {
+            let document = &self.tabs[tab_idx].scene.session.document;
             let is_dxf =
                 crate::io::source_is_dxf(self.tabs[tab_idx].current_path.as_deref(), document);
             let version = if is_dxf {
@@ -2012,24 +2047,24 @@ impl OpenCADStudio {
             // the configured default is for new drawings (#2215).
             format
         } else {
-            self.default_save_format.clone()
+            self.prefs.default_save_format.clone()
         };
-        let (ext, _) = crate::io::parse_save_format(&self.save_dialog_format);
-        self.save_dialog_filename = self.tabs[tab_idx]
+        let (ext, _) = crate::io::parse_save_format(&self.save_dialog.save_dialog_format);
+        self.save_dialog.save_dialog_filename = self.tabs[tab_idx]
             .current_path
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("{}.{ext}", self.tabs[tab_idx].tab_display_name()));
         if self.tabs[tab_idx].recovery_save_as_required {
-            let path = std::path::Path::new(&self.save_dialog_filename);
+            let path = std::path::Path::new(&self.save_dialog.save_dialog_filename);
             let stem = path
                 .file_stem()
                 .map(|value| value.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "drawing".to_string());
-            self.save_dialog_filename = format!("{stem}_recovered.{ext}");
+            self.save_dialog.save_dialog_filename = format!("{stem}_recovered.{ext}");
         }
-        self.aec_drop_acknowledged = false;
+        self.save_warnings.aec_drop_acknowledged = false;
         self.on_save_dialog_confirm()
     }
 
@@ -2044,12 +2079,12 @@ impl OpenCADStudio {
         }
         let is_dxf = ext.eq_ignore_ascii_case("dxf");
         (is_dxf || ext.eq_ignore_ascii_case("dwg")).then(|| {
-            crate::io::format_for_version(self.tabs[tab_idx].scene.document.version, is_dxf)
+            crate::io::format_for_version(self.tabs[tab_idx].scene.session.document.version, is_dxf)
         })
     }
 
     pub(in crate::app) fn on_save_dialog_confirm(&mut self) -> Task<Message> {
-        if self.read_only {
+        if self.lifecycle.read_only {
             self.command_line.push_error(
                 crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
             );
@@ -2062,27 +2097,27 @@ impl OpenCADStudio {
             }
             return self.close_save_dialog_window();
         }
-        let (ext, version) = crate::io::parse_save_format(&self.save_dialog_format);
+        let (ext, version) = crate::io::parse_save_format(&self.save_dialog.save_dialog_format);
         // Warn before a lossy Save-As that would drop unsupported
         // (AEC / application) objects kept only as verbatim
         // source-version bytes — let the user keep them by saving in the
         // source version, or proceed and drop them.
-        if !self.aec_drop_acknowledged && ocs_save::external_format(ext).is_none() {
+        if !self.save_warnings.aec_drop_acknowledged && ocs_save::external_format(ext).is_none() {
             let is_dxf = ext.eq_ignore_ascii_case("dxf");
             let n = crate::io::dropped_on_save_count(
-                &self.tabs[self.active_tab].scene.document,
+                &self.tabs[self.active_tab].scene.session.document,
                 version,
                 is_dxf,
             );
             if n > 0 {
-                self.aec_drop_count = n;
+                self.save_warnings.aec_drop_count = n;
                 self.active_modal = Some(crate::app::ModalKind::AecDropWarning);
                 return Task::none();
             }
         }
         // The user need not type an extension: append the selected
         // format's one when the entered name carries none.
-        let name = self.save_dialog_filename.trim();
+        let name = self.save_dialog.save_dialog_filename.trim();
         let filename = if name.is_empty() {
             format!("drawing.{ext}")
         } else if std::path::Path::new(name).extension().is_none() {
@@ -2090,7 +2125,7 @@ impl OpenCADStudio {
         } else {
             name.to_string()
         };
-        self.save_dialog_filename = filename.clone();
+        self.save_dialog.save_dialog_filename = filename.clone();
         let i = self.active_tab;
 
         // Native: hand the destination choice to the OS save dialog —
@@ -2124,7 +2159,7 @@ impl OpenCADStudio {
             // closes loses the key window and dismisses itself (#3055);
             // attach it to the main window as a sheet instead.
             #[cfg(target_os = "macos")]
-            if let Some(window_id) = self.main_window {
+            if let Some(window_id) = self.windows.main_window {
                 let title = crate::t!("Save Drawing As").to_string();
                 let filter_label = filter_label.to_string();
                 let filter_ext = filter_ext.to_string();
@@ -2141,7 +2176,7 @@ impl OpenCADStudio {
                     crate::config::remember_dialog_dir(&path);
                     Some(path)
                 })
-                .map(Message::SaveDialogPathPicked);
+                .map(|v0| Message::Save(SaveMsg::DialogPathPicked(v0)));
                 return Task::batch([close, pick]);
             }
             let pick = Task::perform(
@@ -2155,7 +2190,7 @@ impl OpenCADStudio {
                     }
                     dlg.save_file().await.map(|h| crate::sys::handle_path(&h))
                 },
-                Message::SaveDialogPathPicked,
+                |v0| Message::Save(SaveMsg::DialogPathPicked(v0)),
             );
             Task::batch([close, pick])
         }
@@ -2184,7 +2219,7 @@ impl OpenCADStudio {
                 crate::io::fs_access::supported()
                     && crate::sys::save_hook().is_none()
                     && !crate::io::host_bridge::is_embed_mode(),
-                self.save_plain_reuse_fs_handle,
+                self.save_dialog.save_plain_reuse_fs_handle,
                 crate::io::fs_access::handle_ext(tab_id).as_deref(),
                 ext,
             );
@@ -2215,13 +2250,13 @@ impl OpenCADStudio {
                                 crate::io::fs_access::pick_save_handle(tab_id, &pick_suggested, ext)
                                     .await
                             },
-                            move |picked| Message::WebSaveHandlePicked {
+                            move |picked| Message::Web(WebMsg::SaveHandlePicked {
                                 tab_id,
                                 filename: suggested,
                                 ext: ext.to_string(),
                                 version,
                                 picked,
-                            },
+                            }),
                         ),
                     ])
                 }
@@ -2247,7 +2282,7 @@ impl OpenCADStudio {
         ext: String,
         version: document::DxfVersion,
     ) -> Task<Message> {
-        if !self.conversion_loss_allowed {
+        if !self.save_warnings.conversion_loss_allowed {
             let tab = self.tabs.iter().position(|tab| tab.id == tab_id);
             if let Some(losses) =
                 tab.and_then(|i| self.conversion_losses_to_confirm(i, &ext, version))
@@ -2263,7 +2298,7 @@ impl OpenCADStudio {
         }
         if let Some(i) = self.tabs.iter().position(|tab| tab.id == tab_id) {
             if self.needs_ifccad_alpha_consent(i, &ext) {
-                self.pending_ifccad_alpha_save = Some(crate::app::PendingConversionSave::Web {
+                self.pending.pending_ifccad_alpha_save = Some(crate::app::PendingConversionSave::Web {
                     tab_id,
                     filename,
                     ext,
@@ -2282,16 +2317,16 @@ impl OpenCADStudio {
         let bounds =
             crate::ui::wrap_bar::dropdown_bounds(crate::app::view::VIEWPORT_CAPTURE_BOUNDS_ID);
         let Some(bounds) = bounds else {
-            return Task::done(Message::WebSaveScreenshot {
+            return Task::done(Message::Web(WebMsg::SaveScreenshot {
                 tab_id,
                 filename,
                 ext,
                 version,
                 bounds: None,
                 screenshot: None,
-            });
+            }));
         };
-        self.pending_web_thumbnail_save = Some(crate::app::PendingWebThumbnailSave {
+        self.pending.pending_web_thumbnail_save = Some(crate::app::PendingWebThumbnailSave {
             tab_id,
             filename,
             ext,
@@ -2328,7 +2363,7 @@ impl OpenCADStudio {
                 // surprise the user with a stray "drawing (1).dwg"). If
                 // this came from the unsaved-changes → save → close flow,
                 // re-show the confirmation so the tab isn't lost.
-                if self.save_dialog_for_unsaved && self.pending_close.is_some() {
+                if self.save_dialog.save_dialog_for_unsaved && self.pending.pending_close.is_some() {
                     return self.open_unsaved_dialog_window();
                 }
                 Task::none()
@@ -2362,16 +2397,16 @@ impl OpenCADStudio {
         let Some(path) = picked else {
             // Cancelled the OS dialog — if this came from the unsaved-changes →
             // save → close flow, re-show the confirmation so the tab isn't lost.
-            if self.save_dialog_for_unsaved && self.pending_close.is_some() {
+            if self.save_dialog.save_dialog_for_unsaved && self.pending.pending_close.is_some() {
                 return self.open_unsaved_dialog_window();
             }
             return Task::none();
         };
-        let (_ext, version) = crate::io::parse_save_format(&self.save_dialog_format);
+        let (_ext, version) = crate::io::parse_save_format(&self.save_dialog.save_dialog_format);
         let i = self.active_tab;
         self.prepare_native_save(i);
-        let continuation = if self.save_dialog_for_unsaved {
-            match self.pending_close {
+        let continuation = if self.save_dialog.save_dialog_for_unsaved {
+            match self.pending.pending_close {
                 Some(crate::app::PendingClose::Tab(_)) => crate::app::SaveContinuation::CloseTab,
                 Some(crate::app::PendingClose::Quit) => crate::app::SaveContinuation::Quit,
                 None => crate::app::SaveContinuation::None,
@@ -2405,7 +2440,7 @@ impl OpenCADStudio {
                 .drawing_properties_loss(i, ext, version)
                 .unwrap_or_default();
             if matches!(ext, "dwg" | "dwt" | "dxf") {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 losses.extend(
                     crate::io::mtext_losses_on_save(doc, version, ext == "dxf")
                         .into_iter()
@@ -2440,8 +2475,8 @@ impl OpenCADStudio {
             _ => return None,
         };
         let lost = crate::io::drawing_properties_lost_on_save(
-            &self.tabs[i].scene.document.summary_info,
-            &self.tabs[i].scene.document.header.hyperlink_base,
+            &self.tabs[i].scene.session.document.summary_info,
+            &self.tabs[i].scene.session.document.header.hyperlink_base,
             version,
             is_dxf,
         );
@@ -2461,10 +2496,10 @@ impl OpenCADStudio {
         losses: Vec<String>,
         pending: crate::app::PendingConversionSave,
     ) -> Task<Message> {
-        self.conversion_losses = losses;
+        self.save_warnings.conversion_losses = losses;
         let ifccad = pending.format_name() == "IFCCAD"
-            && (cfg!(target_arch = "wasm32") || self.main_window.is_some());
-        self.pending_conversion_save = Some(pending);
+            && (cfg!(target_arch = "wasm32") || self.windows.main_window.is_some());
+        self.pending.pending_conversion_save = Some(pending);
         self.active_modal = Some(if ifccad {
             crate::app::ModalKind::IfccadAlphaWarning
         } else {
@@ -2477,31 +2512,31 @@ impl OpenCADStudio {
     /// allowed to lose what the warning listed.
     pub(in crate::app) fn on_conversion_loss_proceed(&mut self) -> Task<Message> {
         self.active_modal = None;
-        self.conversion_losses.clear();
-        let Some(pending) = self.pending_conversion_save.take() else {
+        self.save_warnings.conversion_losses.clear();
+        let Some(pending) = self.pending.pending_conversion_save.take() else {
             return Task::none();
         };
-        self.conversion_loss_allowed = true;
+        self.save_warnings.conversion_loss_allowed = true;
         self.resume_format_save(pending)
     }
 
     pub(in crate::app) fn needs_ifccad_alpha_consent(&self, i: usize, ext: &str) -> bool {
-        (cfg!(target_arch = "wasm32") || self.main_window.is_some())
+        (cfg!(target_arch = "wasm32") || self.windows.main_window.is_some())
             && (ext.eq_ignore_ascii_case("ifccad") || ext.eq_ignore_ascii_case("ifcx"))
             && !self.tabs[i].ifccad_alpha_acknowledged
     }
 
     pub(in crate::app) fn on_ifccad_alpha_proceed(&mut self) -> Task<Message> {
         self.active_modal = None;
-        let accepted_losses = self.pending_conversion_save.is_some();
+        let accepted_losses = self.pending.pending_conversion_save.is_some();
         let pending = self
-            .pending_ifccad_alpha_save
+            .pending.pending_ifccad_alpha_save
             .take()
-            .or_else(|| self.pending_conversion_save.take());
+            .or_else(|| self.pending.pending_conversion_save.take());
         let Some(pending) = pending else {
             return Task::none();
         };
-        self.conversion_losses.clear();
+        self.save_warnings.conversion_losses.clear();
         let tab_id = match &pending {
             #[cfg(not(target_arch = "wasm32"))]
             crate::app::PendingConversionSave::Native(save) => save.tab_id,
@@ -2510,18 +2545,18 @@ impl OpenCADStudio {
             | crate::app::PendingConversionSave::WebSaveAll { tab_id } => *tab_id,
         };
         let Some(i) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
-            self.conversion_loss_allowed = false;
+            self.save_warnings.conversion_loss_allowed = false;
             return Task::none();
         };
         self.tabs[i].ifccad_alpha_acknowledged = true;
         #[cfg(not(target_arch = "wasm32"))]
         {
             let crate::app::PendingConversionSave::Native(save) = &pending;
-            self.conversion_loss_allowed = accepted_losses || save.allow_conversion_loss;
+            self.save_warnings.conversion_loss_allowed = accepted_losses || save.allow_conversion_loss;
         }
         #[cfg(target_arch = "wasm32")]
         if accepted_losses {
-            self.conversion_loss_allowed = true;
+            self.save_warnings.conversion_loss_allowed = true;
         }
         self.resume_format_save(pending)
     }
@@ -2533,7 +2568,7 @@ impl OpenCADStudio {
             #[cfg(not(target_arch = "wasm32"))]
             crate::app::PendingConversionSave::Native(save) => {
                 let Some(i) = self.tabs.iter().position(|tab| tab.id == save.tab_id) else {
-                    self.conversion_loss_allowed = false;
+                    self.save_warnings.conversion_loss_allowed = false;
                     return Task::none();
                 };
                 self.queue_native_save(
@@ -2559,7 +2594,7 @@ impl OpenCADStudio {
     /// AEC-drop warning → "Save anyway": accept the loss and proceed with the
     /// format the user already chose.
     pub(in crate::app) fn on_aec_drop_proceed(&mut self) -> Task<Message> {
-        self.aec_drop_acknowledged = true;
+        self.save_warnings.aec_drop_acknowledged = true;
         self.active_modal = Some(crate::app::ModalKind::SaveDialog);
         self.on_save_dialog_confirm()
     }
@@ -2568,21 +2603,21 @@ impl OpenCADStudio {
     /// document's source type and version, then save.
     pub(in crate::app) fn on_aec_drop_same_version(&mut self) -> Task<Message> {
         let tab = &self.tabs[self.active_tab];
-        let document = &tab.scene.document;
+        let document = &tab.scene.session.document;
         let is_dxf = crate::io::source_is_dxf(tab.current_path.as_deref(), document);
         let src = if is_dxf {
             document.version
         } else {
             document.dwg_source_version.unwrap_or(document.version)
         };
-        self.save_dialog_format = crate::io::format_for_version(src, is_dxf);
+        self.save_dialog.save_dialog_format = crate::io::format_for_version(src, is_dxf);
         // Strip the old extension so the confirm path appends the source type.
-        let stem = std::path::Path::new(&self.save_dialog_filename)
+        let stem = std::path::Path::new(&self.save_dialog.save_dialog_filename)
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.save_dialog_filename.clone());
-        self.save_dialog_filename = stem;
-        self.aec_drop_acknowledged = true;
+            .unwrap_or_else(|| self.save_dialog.save_dialog_filename.clone());
+        self.save_dialog.save_dialog_filename = stem;
+        self.save_warnings.aec_drop_acknowledged = true;
         self.active_modal = Some(crate::app::ModalKind::SaveDialog);
         self.on_save_dialog_confirm()
     }
@@ -2625,4 +2660,23 @@ impl OpenCADStudio {
         ));
     }
 
+}
+
+/// Handles of the 3D meshes the STL / STEP / FBX exports write, in handle
+/// order: only those drawn on screen, so invisible entities (hidden DGN
+/// helpers, #4044) and objects on off or frozen layers stay out.
+fn exported_mesh_handles(scene: &crate::scene::Scene) -> Vec<document::Handle> {
+    let mut handles: Vec<_> = scene
+        .models
+        .meshes
+        .keys()
+        .copied()
+        .filter(|&h| {
+            scene.session.document.get_entity(h).is_none_or(|entity| {
+                scene.entity_visible_for_offscreen(entity, false, None, None, None)
+            })
+        })
+        .collect();
+    handles.sort_unstable_by_key(|h| h.value());
+    handles
 }

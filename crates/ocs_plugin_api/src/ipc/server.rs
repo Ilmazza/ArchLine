@@ -34,6 +34,17 @@ fn addressable_document_snapshot(host: &dyn HostApi) -> document::Document {
         // Attribute entities remain canonical children of INSERT in the host
         // document.  The IPC snapshot also indexes them by handle so plugin
         // document models can address a child exactly like any other entity.
+        //
+        // An attribute never takes a handle that an entity of the snapshot
+        // already owns: attributes of blocks inside an external reference keep
+        // the handles of the referenced drawing, and such a handle can equal
+        // one of the host drawing. Indexed anyway, the attribute shadowed that
+        // entity, so a plugin reading the entity by handle got the attribute
+        // (and none of the entity's XDATA) instead.
+        let handle = attribute.common().handle;
+        if !handle.is_null() && snapshot.get_entity(handle).is_some() {
+            continue;
+        }
         let _ = snapshot.add_entity(attribute);
     }
     snapshot
@@ -418,6 +429,27 @@ pub fn handle_plugin_request(
             PluginResponse::GeoLocationSet(host.set_geo_location(&location))
         }
         RemoveGeoLocation => PluginResponse::GeoLocationRemoved(host.remove_geo_location()),
+        Xrefs => PluginResponse::Xrefs(host.xrefs()),
+        SetRibbonEnabled { tool_id, enabled } => {
+            PluginResponse::RibbonEnabledSet(host.set_ribbon_enabled(&tool_id, enabled))
+        }
+        SetStatusText { slot, text } => {
+            PluginResponse::StatusTextSet(host.set_status_text(&slot, text.as_deref()))
+        }
+        UpdateEntities(entities) => {
+            if entities.len() > MAX_BATCH_ENTITIES {
+                batch_budget_error("update_entities", entities.len(), MAX_BATCH_ENTITIES)
+            } else {
+                PluginResponse::Bools(host.update_entities(entities))
+            }
+        }
+        RemoveEntities { handles } => {
+            if handles.len() > MAX_BATCH_HANDLES {
+                batch_budget_error("remove_entities", handles.len(), MAX_BATCH_HANDLES)
+            } else {
+                PluginResponse::Bools(host.remove_entities(handles))
+            }
+        }
     }
 }
 
@@ -683,6 +715,43 @@ mod tests {
             &mut |_| panic!("unexpected interactive command"),
             true,
         )
+    }
+
+    #[test]
+    fn snapshot_attribute_never_shadows_an_entity_with_the_same_handle() {
+        use crate::host::document::entities::{AttributeEntity, Insert, Line};
+        use crate::host::document::types::Vector3;
+        let mut host = LegacyHost::default();
+        let line = host
+            .document
+            .add_entity(EntityType::Line(Line::from_points(
+                Vector3::ZERO,
+                Vector3::new(1.0, 0.0, 0.0),
+            )))
+            .unwrap();
+        // An attribute of a block in an external reference that carries the
+        // handle of the line (handles of the referenced drawing), and one
+        // with a handle of its own.
+        let mut clash = AttributeEntity::new("TAG".into(), "A".into());
+        clash.common.handle = line;
+        let mut own = AttributeEntity::new("TAG2".into(), "B".into());
+        own.common.handle = Handle::new(line.value() + 1000);
+        let own_handle = own.common.handle;
+        let mut insert = Insert::new("XREF|LAMP", Vector3::ZERO);
+        insert.attributes = vec![clash, own];
+        host.document
+            .add_entity(EntityType::Insert(insert))
+            .unwrap();
+
+        let snapshot = addressable_document_snapshot(&host);
+        assert!(matches!(
+            snapshot.get_entity(line),
+            Some(EntityType::Line(_))
+        ));
+        assert!(matches!(
+            snapshot.get_entity(own_handle),
+            Some(EntityType::AttributeEntity(_))
+        ));
     }
 
     #[test]

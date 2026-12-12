@@ -11,8 +11,8 @@ impl OpenCADStudio {
     /// so the key goes no further.
     #[inline(never)]
     pub(super) fn toolbar_escape(&mut self, msg: &Message) -> bool {
-        let escape = matches!(msg, Message::CommandEscape)
-            || matches!(msg, Message::ShortcutPressed(key) if key.rsplit('+').next() == Some("ESCAPE"));
+        let escape = matches!(msg, Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape))
+            || matches!(msg, Message::Shortcut(crate::ui::window::shortcuts::ShortcutMsg::Pressed(key)) if key.rsplit('+').next() == Some("ESCAPE"));
         if !escape {
             return false;
         }
@@ -116,7 +116,7 @@ impl OpenCADStudio {
             ToolbarMsg::HoldEnd { tool_id, event } => {
                 let opened_flyout = self.tool_hold.take().is_some_and(|h| h.fired);
                 if !opened_flyout {
-                    return self.update(Message::RibbonToolClick { tool_id, event });
+                    return self.update(Message::Ribbon(crate::ui::ribbon::RibbonMsg::ToolClick { tool_id, event }));
                 }
             }
             ToolbarMsg::Toggle(id) => {
@@ -248,7 +248,7 @@ mod tests {
         toolbar(&mut app, ToolbarMsg::Grab(ToolbarId::Draw));
         toolbar(&mut app, ToolbarMsg::DragMove(Point::new(20.0, 100.0)));
         toolbar(&mut app, ToolbarMsg::DragMove(Point::new(800.0, 450.0)));
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         assert!(app.toolbar_drag.is_none());
         toolbar(&mut app, ToolbarMsg::DragRelease);
         assert_eq!(app.toolbars, before);
@@ -351,7 +351,7 @@ mod tests {
         // through to the flyout.
         assert!(app
             .ribbon
-            .dropdown_overlay(&[], &[], (1600.0, 900.0), false, &[], &[], &[])
+            .dropdown_overlay(&[], &[], (1600.0, 900.0), false, &[], &[], 0, &[])
             .is_none());
     }
 
@@ -415,7 +415,7 @@ mod tests {
         toolbar(&mut app, ToolbarMsg::HoldStart(ToolbarId::Draw, tool));
         tick(&mut app, 600);
         assert!(app.ribbon.open_dropdown.is_some());
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         assert!(app.ribbon.open_dropdown.is_none());
         assert!(app.tool_hold.is_none());
     }

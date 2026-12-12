@@ -121,7 +121,7 @@ fn scenario_entity(i: usize, identical: bool) -> EntityType {
 fn sink_of(sections: &[PropSection]) -> (u64, u64) {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut rows = 0u64;
-    let mut mix = |hash: &mut u64, bytes: &[u8]| {
+    let mix = |hash: &mut u64, bytes: &[u8]| {
         for byte in bytes {
             *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
@@ -147,7 +147,7 @@ fn run_scenario(label: &str, n: usize, identical: bool) {
         handles.push(scene.add_entity(scenario_entity(i, identical)));
     }
     let text_style_names: Vec<String> = scene
-        .document
+        .session.document
         .text_styles
         .iter()
         .map(|style| style.name.clone())
@@ -159,7 +159,7 @@ fn run_scenario(label: &str, n: usize, identical: bool) {
         .map(|&handle| {
             (
                 handle,
-                scene.document.get_entity(handle).expect("committed entity"),
+                scene.session.document.get_entity(handle).expect("committed entity"),
             )
         })
         .collect();

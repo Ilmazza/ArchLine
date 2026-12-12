@@ -66,7 +66,7 @@ impl OpenCADStudio {
         let valid = matches!(
             self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(dimension)
                 .and_then(crate::entities::dimension::as_dimension),
             Some(
@@ -90,7 +90,7 @@ impl OpenCADStudio {
                 ]
             });
             crate::scene::view::dispatch::set_entity_xdata(
-                &mut self.tabs[i].scene.document,
+                &mut self.tabs[i].scene.session.document,
                 dimension,
                 "ACAD_DSTYLE_DIMJAG_POSITION",
                 values,
@@ -138,7 +138,7 @@ impl OpenCADStudio {
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
         if in_dim {
-            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.session.deselect_all();
             self.start_dim(i);
         }
     }
@@ -158,7 +158,7 @@ impl OpenCADStudio {
         }
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         self.start_dim(i);
     }
 
@@ -174,7 +174,7 @@ impl OpenCADStudio {
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
         let Some(array) =
-            crate::scene::assoc_array::array_of_insert(&self.tabs[i].scene.document, insert)
+            crate::scene::assoc_array::array_of_insert(&self.tabs[i].scene.session.document, insert)
         else {
             return;
         };
@@ -394,9 +394,9 @@ fn apply_dimbreak(
         .copied()
         .filter(|handle| {
             matches!(
-                scene.document.get_entity(*handle),
+                scene.session.document.get_entity(*handle),
                 Some(document::EntityType::Dimension(_))
-            ) && scene.locked_layer_name(*handle).is_none()
+            ) && scene.session.locked_layer_name(*handle).is_none()
         })
         .collect();
     if dimensions.is_empty() {
@@ -409,7 +409,7 @@ fn apply_dimbreak(
     if matches!(operation, DimensionBreakOperation::Remove) {
         let changed: Vec<_> = dimensions
             .into_iter()
-            .filter(|handle| remove_dimension_break_data(&mut scene.document, *handle))
+            .filter(|handle| remove_dimension_break_data(&mut scene.session.document, *handle))
             .collect();
         return DimBreakResult {
             message: objects_modified(changed.len()),
@@ -421,7 +421,7 @@ fn apply_dimbreak(
         DimensionBreakOperation::Objects(handles) => handles.clone(),
         DimensionBreakOperation::Object(handle) => vec![*handle],
         DimensionBreakOperation::Auto => scene
-            .document
+            .session.document
             .entities()
             .map(|entity| entity.common().handle)
             .filter(|handle| {
@@ -437,9 +437,9 @@ fn apply_dimbreak(
 
     let mut pending = Vec::new();
     for dimension in &dimensions {
-        let half_gap = dimension_break_size(&scene.document, *dimension) * 0.5;
-        let existing: Vec<_> = break_object_handle(&scene.document, *dimension)
-            .and_then(|handle| scene.document.objects.get(&handle))
+        let half_gap = dimension_break_size(&scene.session.document, *dimension) * 0.5;
+        let existing: Vec<_> = break_object_handle(&scene.session.document, *dimension)
+            .and_then(|handle| scene.session.document.objects.get(&handle))
             .and_then(|object| match object {
                 document::objects::ObjectType::DataObject(object) => match &object.data {
                     document::objects::DataObjectData::BreakData(data) => {
@@ -508,7 +508,7 @@ fn apply_dimbreak(
     let changed: Vec<_> = pending
         .into_iter()
         .filter_map(|(dimension, references)| {
-            write_dimension_break_data(&mut scene.document, dimension, reserved, references)
+            write_dimension_break_data(&mut scene.session.document, dimension, reserved, references)
                 .then_some(dimension)
         })
         .collect();
@@ -541,7 +541,7 @@ pub(super) fn overlapping_dimensions(scene: &crate::scene::Scene, new: Handle) -
     let across = |p: [f64; 3]| (p[1] * axis[0] - p[0] * axis[1]) / length;
     let span = |handle: Handle| {
         let dimension = scene
-            .document
+            .session.document
             .get_entity(handle)
             .and_then(crate::entities::dimension::as_dimension)?;
         let (a, b) = match dimension {
@@ -556,19 +556,19 @@ pub(super) fn overlapping_dimensions(scene: &crate::scene::Scene, new: Handle) -
         return Vec::new();
     };
     let owner = scene
-        .document
+        .session.document
         .get_entity(new)
         .map(|e| e.common().owner_handle);
     let line = across(definition);
     let tolerance = (high - low).abs().max(1.0) * 1.0e-9;
     scene
-        .document
+        .session.document
         .entities()
         .map(|entity| entity.common().handle)
         .filter(|&handle| handle != new)
         .filter(|&handle| {
             scene
-                .document
+                .session.document
                 .get_entity(handle)
                 .map(|e| e.common().owner_handle)
                 == owner
@@ -613,7 +613,7 @@ pub(super) fn apply_dim_overlap(
                 };
                 let p = frame.perpendicular;
                 let measured = match scene
-                    .document
+                    .session.document
                     .get_entity(handle)
                     .and_then(crate::entities::dimension::as_dimension)
                 {
@@ -626,7 +626,7 @@ pub(super) fn apply_dim_overlap(
                     + (measured.z - definition[2]) * p[2];
                 let target = frame.coordinate + dimdli * toward.signum();
                 if let Some(document::EntityType::Dimension(dim)) =
-                    scene.document.get_entity_mut(handle)
+                    scene.session.document.get_entity_mut(handle)
                 {
                     let slide = |point: &mut document::types::Vector3| {
                         let moved = ocs_geom::space::move_to_dimension_spacing(
@@ -671,7 +671,7 @@ fn break_up_dimensions(scene: &mut crate::scene::Scene, new: Handle, others: &[H
         return;
     };
     let length = axis[0].hypot(axis[1]);
-    let Some(template) = scene.document.get_entity(new).cloned() else {
+    let Some(template) = scene.session.document.get_entity(new).cloned() else {
         return;
     };
     if length <= 0.0 {
@@ -683,7 +683,7 @@ fn break_up_dimensions(scene: &mut crate::scene::Scene, new: Handle, others: &[H
         .chain(others.iter().copied())
         .filter_map(|handle| {
             match scene
-                .document
+                .session.document
                 .get_entity(handle)
                 .and_then(crate::entities::dimension::as_dimension)?
             {
@@ -744,7 +744,7 @@ fn spacing_axis(
 ) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
     use document::entities::Dimension;
     match scene
-        .document
+        .session.document
         .get_entity(handle)
         .and_then(crate::entities::dimension::as_dimension)?
     {
@@ -844,7 +844,7 @@ fn apply_dim_distribute(
     let mut changes = Vec::new();
     for (handle, target) in targets {
         let target = target + shift;
-        if let Some(document::EntityType::Dimension(dim)) = scene.document.get_entity_mut(handle) {
+        if let Some(document::EntityType::Dimension(dim)) = scene.session.document.get_entity_mut(handle) {
             if !slide_dimension_line(dim, frame, target) {
                 continue;
             }
@@ -891,13 +891,18 @@ fn apply_dimspace(
 ) -> bool {
     use document::entities::Dimension;
     let base = scene
-        .document
+        .session.document
         .get_entity(base_h)
         .and_then(crate::entities::dimension::as_dimension);
+    let measured = match base {
+        Some(Dimension::Linear(d)) => d.first_point,
+        Some(Dimension::Aligned(d)) => d.first_point,
+        _ => return false,
+    };
     let (axis, normal, definition, auto_spacing) = match base {
         Some(dimension @ Dimension::Linear(d)) => {
             let spacing = dimension_auto_spacing(
-                &scene.document,
+                &scene.session.document,
                 dimension,
                 scene.creation_annotation_multiplier(),
             );
@@ -914,7 +919,7 @@ fn apply_dimspace(
         }
         Some(dimension @ Dimension::Aligned(d)) => {
             let spacing = dimension_auto_spacing(
-                &scene.document,
+                &scene.session.document,
                 dimension,
                 scene.creation_annotation_multiplier(),
             );
@@ -940,10 +945,34 @@ fn apply_dimspace(
     };
 
     let effective_spacing = requested_spacing.unwrap_or(auto_spacing);
+    // The dimensions stack away from what the base measures, nearest first.
+    let coordinate = |point: document::types::Vector3| {
+        point.x * frame.perpendicular[0]
+            + point.y * frame.perpendicular[1]
+            + point.z * frame.perpendicular[2]
+    };
+    let side = if frame.coordinate >= coordinate(measured) {
+        1.0
+    } else {
+        -1.0
+    };
+    let mut others: Vec<(Handle, f64)> = others
+        .iter()
+        .map(|&h| {
+            let place = match scene.session.document.get_entity(h) {
+                Some(document::EntityType::Dimension(dim)) => {
+                    side * (coordinate(dim.base().definition_point) - frame.coordinate)
+                }
+                _ => 0.0,
+            };
+            (h, place)
+        })
+        .collect();
+    others.sort_by(|first, second| first.1.total_cmp(&second.1));
     let mut changes = Vec::new();
-    for (idx, &h) in others.iter().enumerate() {
-        let target = frame.coordinate + effective_spacing * (idx + 1) as f64;
-        let changed = match scene.document.get_entity_mut(h) {
+    for (idx, &(h, _)) in others.iter().enumerate() {
+        let target = frame.coordinate + side * effective_spacing * (idx + 1) as f64;
+        let changed = match scene.session.document.get_entity_mut(h) {
             Some(document::EntityType::Dimension(dim)) => slide_dimension_line(dim, frame, target),
             _ => false,
         };
@@ -983,7 +1012,8 @@ fn dimension_auto_spacing(
             } else {
                 annotation_multiplier.max(1.0e-9)
             };
-            (style.dimdli.abs() * scale).max(1.0e-6)
+            // Auto: twice the base dimension's text height.
+            (2.0 * style.dimtxt.abs() * scale).max(1.0e-6)
         })
         .unwrap_or(3.75)
 }

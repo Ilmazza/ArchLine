@@ -45,17 +45,17 @@ impl OpenCADStudio {
             HatchColorSlot::Gradient1 => color1,
             HatchColorSlot::Gradient2 => color2,
         };
-        self.update(Message::OpenColorWindow(ColorPickTarget::Hatch(slot), current))
+        self.update(Message::ColorWindow(crate::ui::messages::ColorWindowMsg::OpenColorWindow(ColorPickTarget::Hatch(slot), current)))
     }
 
     /// Close "Select Color" when the HATCH window opened it; the colour
     /// window of anything else is left alone.
     pub(in crate::app) fn hatch_close_color_window(&mut self) {
         if matches!(
-            self.color_picker.as_ref().map(|picker| &picker.target),
+            self.colors.color_picker.as_ref().map(|picker| &picker.target),
             Some(ColorPickTarget::Hatch(_))
         ) {
-            self.color_picker = None;
+            self.colors.color_picker = None;
         }
     }
 
@@ -75,8 +75,8 @@ impl OpenCADStudio {
     /// and Esc goes on to the window itself (palette, then window).
     #[inline(never)]
     pub(in crate::app) fn hatch_dialog_escape_overlay(&mut self) -> Option<Task<Message>> {
-        if self.color_picker.is_some() {
-            self.color_picker = None;
+        if self.colors.color_picker.is_some() {
+            self.colors.color_picker = None;
             return Some(Task::none());
         }
         let closed = self
@@ -93,7 +93,7 @@ impl OpenCADStudio {
     pub(in crate::app) fn hatch_dialog_enter(&mut self) -> Task<Message> {
         // The colour window confirms its own pending colour (or ignores Enter
         // where there is none to confirm).
-        if self.color_picker.is_some() {
+        if self.colors.color_picker.is_some() {
             return self.update(Message::ColorPicker(crate::ui::color_select::ColorPickerMsg::Ok));
         }
         let closed = self
@@ -110,7 +110,7 @@ impl OpenCADStudio {
     /// means. Not the ribbon's colour, which follows the selection (and HATCH
     /// keeps its preselected boundaries selected until OK).
     pub(in crate::app) fn hatch_current_color(&self, i: usize) -> Color {
-        self.tabs[i].scene.document.header.current_entity_color
+        self.tabs[i].scene.session.document.header.current_entity_color
     }
 
     /// The colour the window draws "Use Current" with: the current colour of
@@ -136,7 +136,7 @@ impl OpenCADStudio {
             HatchColor::UseCurrent => self.hatch_current_color(i),
             HatchColor::Color(color) => color,
         };
-        (color, self.tabs[i].scene.document.current_entity_transparency())
+        (color, self.tabs[i].scene.session.document.current_entity_transparency())
     }
 
     /// The RGBA the preview of a pattern or solid is drawn with in tab `i`:
@@ -196,7 +196,7 @@ mod tests {
     }
 
     fn stops(app: &OpenCADStudio, handle: document::Handle) -> Vec<(f64, Color)> {
-        match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Hatch(h)) => {
                 h.gradient_color.colors.iter().map(|e| (e.value, e.color)).collect()
             }
@@ -207,25 +207,25 @@ mod tests {
     #[test]
     fn the_panel_colour_fields_replace_one_stop() {
         let (mut app, handle) = app_with_gradient(2);
-        let _ = app.update(Message::PropColorFieldChanged {
+        let _ = app.update(Message::Prop(crate::ui::properties::PropMsg::ColorFieldChanged {
             field: "gradient_color_2".into(),
             color: Color::Index(3),
-        });
+        }));
         assert_eq!(stops(&app, handle), vec![(0.0, Color::Index(1)), (1.0, Color::Index(3))]);
-        let _ = app.update(Message::PropColorFieldChanged {
+        let _ = app.update(Message::Prop(crate::ui::properties::PropMsg::ColorFieldChanged {
             field: "gradient_color_1".into(),
             color: Color::Index(2),
-        });
+        }));
         assert_eq!(stops(&app, handle), vec![(0.0, Color::Index(2)), (1.0, Color::Index(3))]);
     }
 
     #[test]
     fn a_gradient_with_no_stops_gets_them_created() {
         let (mut app, handle) = app_with_gradient(0);
-        let _ = app.update(Message::PropColorFieldChanged {
+        let _ = app.update(Message::Prop(crate::ui::properties::PropMsg::ColorFieldChanged {
             field: "gradient_color_2".into(),
             color: Color::Index(3),
-        });
+        }));
         assert_eq!(stops(&app, handle), vec![(0.0, Color::Index(7)), (1.0, Color::Index(3))]);
     }
 
@@ -279,6 +279,7 @@ mod tests {
     fn all_hatches(app: &OpenCADStudio) -> Vec<document::entities::Hatch> {
         app.tabs[app.active_tab]
             .scene
+            .session
             .document
             .entities()
             .filter_map(|entity| match entity {
@@ -296,7 +297,7 @@ mod tests {
 
     /// The scene model of the only hatch in the active tab.
     fn the_model(app: &OpenCADStudio) -> crate::scene::model::hatch_model::HatchModel {
-        let hatches = &app.tabs[app.active_tab].scene.hatches;
+        let hatches = &app.tabs[app.active_tab].scene.models.hatches;
         assert_eq!(hatches.len(), 1, "exactly one hatch model");
         hatches.values().next().unwrap().clone()
     }
@@ -493,7 +494,7 @@ mod tests {
     /// ribbon left on another colour: "Use Current" must read the drawing.
     fn set_current_colour(app: &mut OpenCADStudio, color: Color, ribbon: Color) {
         let i = app.active_tab;
-        app.tabs[i].scene.document.header.current_entity_color = color;
+        app.tabs[i].scene.session.document.header.current_entity_color = color;
         app.ribbon.active_color = ribbon;
     }
 
@@ -502,7 +503,7 @@ mod tests {
         // Default current colour is ByLayer: the entity is ByLayer, as before.
         let mut app = app_with_rectangle();
         let i = app.active_tab;
-        assert_eq!(app.tabs[i].scene.document.header.current_entity_color, Color::ByLayer);
+        assert_eq!(app.tabs[i].scene.session.document.header.current_entity_color, Color::ByLayer);
         open_with(&mut app, "HATCH", &[]);
         ok(&mut app);
         assert_eq!(the_hatch(&app).common.color, Color::ByLayer);
@@ -578,7 +579,7 @@ mod tests {
             ] {
                 let mut app = app_with_selected_rectangle(boundary);
                 let i = app.active_tab;
-                app.tabs[i].scene.document.header.current_entity_color = current;
+                app.tabs[i].scene.session.document.header.current_entity_color = current;
                 // What the app shows with the rectangle selected.
                 assert_eq!(app.ribbon.active_color, boundary, "{case}: the ribbon follows");
                 let _ = app.dispatch_command("HATCH");
@@ -603,7 +604,7 @@ mod tests {
         let mut app = app_with_rectangle();
         let i = app.active_tab;
         let half = document::types::Transparency::Explicit(128);
-        assert!(app.tabs[i].scene.document.set_current_entity_transparency(half));
+        assert!(app.tabs[i].scene.session.document.set_current_entity_transparency(half));
         open_with(&mut app, "HATCH", &[]);
         ok(&mut app);
         let hatch = the_hatch(&app);
@@ -629,16 +630,16 @@ mod tests {
     #[test]
     fn ok_leaves_one_undo_step() {
         let mut app = app_with_rectangle();
-        let entities_before = app.tabs[app.active_tab].scene.document.entities().count();
+        let entities_before = app.tabs[app.active_tab].scene.session.document.entities().count();
         open_with(&mut app, "GRADIENT", &[]);
         let before = app.tabs[app.active_tab].history.undo_stack.len();
         ok(&mut app);
         assert_eq!(app.tabs[app.active_tab].history.undo_stack.len(), before + 1);
         assert_eq!(FillKind::of(&the_hatch(&app)), FillKind::Gradient);
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
         assert!(all_hatches(&app).is_empty(), "one undo removes the gradient");
         assert_eq!(
-            app.tabs[app.active_tab].scene.document.entities().count(),
+            app.tabs[app.active_tab].scene.session.document.entities().count(),
             entities_before,
             "and nothing else"
         );
@@ -651,16 +652,16 @@ mod tests {
         assert!(app.active_modal.is_none() && app.hatch_dialog.is_none());
         let i = app.active_tab;
         assert_eq!(app.tabs[i].active_cmd.as_ref().map(|c| c.name()), Some("GRADIENT"));
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
 
         app.scripted_dispatch = true;
         let _ = app.dispatch_command("GRADIENT");
         app.scripted_dispatch = false;
         assert!(app.active_modal.is_none() && app.hatch_dialog.is_none());
         assert_eq!(app.tabs[i].active_cmd.as_ref().map(|c| c.name()), Some("GRADIENT"));
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
 
-        let _ = app.update(Message::ScriptLine("GRADIENT".into()));
+        let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line("GRADIENT".into())));
         assert!(!app.scripted_dispatch, "the flag is restored afterwards");
         assert!(app.active_modal.is_none() && app.hatch_dialog.is_none());
         assert_eq!(app.tabs[i].active_cmd.as_ref().map(|c| c.name()), Some("GRADIENT"));
@@ -737,7 +738,7 @@ mod tests {
         open_with(&mut app, "GRADIENT", &[Field::GradientShape(4)]);
         let _ = app.update(Message::HatchDialogPreview);
         assert_eq!(app.hatch_last, before, "Preview remembers nothing");
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         let _ = app.update(Message::HatchDialogAdd(AddKind::Points));
         assert_eq!(app.hatch_last.gradient.shape, 4, "Add remembers");
         assert_eq!(app.hatch_last.tab, FillTab::Gradient);
@@ -779,7 +780,7 @@ mod tests {
         let i = app.active_tab;
         let collector = app.tabs[i].active_cmd.as_mut().expect("a collector is running");
         let _ = collector.on_point(glam::DVec3::new(10.0, 5.0, 0.0));
-        let models = collector.hatch_preview_models().expect("it previews the areas");
+        let models = collector.hatch_panel().and_then(|p| p.hatch_preview_models()).expect("it previews the areas");
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].color, [0.15, 0.55, 1.0, 0.75], "the collector's own blue");
     }
@@ -840,7 +841,7 @@ mod tests {
     fn a_gradient_in_a_layout_lies_on_the_default_plane() {
         let mut app = new_app();
         let i = app.active_tab;
-        app.tabs[i].scene.current_layout = "Layout1".to_string();
+        app.tabs[i].scene.session.current_layout = "Layout1".to_string();
         assert!(!app.tabs[i].editing_model_space(), "really in paper space");
         for (a, b, c, d) in [
             (0.0, 0.0, 20.0, 0.0),
@@ -917,16 +918,16 @@ mod tests {
     fn the_style_and_the_preview_colour_are_read_from_the_given_tab() {
         let mut app = new_app();
         let (first, second) = open_second_tab(&mut app);
-        let _ = app.update(Message::TabSwitch(first));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
         assert_eq!(app.active_tab, first);
         // The second drawing: current colour ByLayer, a red layer 0 and its
         // own current transparency. The first (active) one: current colour
         // yellow. The ribbon shows yet another colour.
-        app.tabs[second].scene.document.header.current_entity_color = Color::ByLayer;
-        app.tabs[second].scene.document.layers.get_mut("0").unwrap().color = Color::Index(1);
+        app.tabs[second].scene.session.document.header.current_entity_color = Color::ByLayer;
+        app.tabs[second].scene.session.document.layers.get_mut("0").unwrap().color = Color::Index(1);
         let quarter = document::types::Transparency::Explicit(64);
-        assert!(app.tabs[second].scene.document.set_current_entity_transparency(quarter));
-        app.tabs[first].scene.document.header.current_entity_color = Color::Index(2);
+        assert!(app.tabs[second].scene.session.document.set_current_entity_transparency(quarter));
+        app.tabs[first].scene.session.document.header.current_entity_color = Color::Index(2);
         app.ribbon.active_color = Color::Index(6);
 
         assert_eq!(app.hatch_current_color(second), Color::ByLayer);
@@ -947,7 +948,7 @@ mod tests {
         );
         // "Use Current" follows that drawing's current colour; a chosen one
         // wins over it.
-        app.tabs[second].scene.document.header.current_entity_color = Color::Index(5);
+        app.tabs[second].scene.session.document.header.current_entity_color = Color::Index(5);
         assert_eq!(app.hatch_creation_style(second, HatchColor::UseCurrent).0, Color::Index(5));
         assert_eq!(app.hatch_preview_rgba(second, HatchColor::UseCurrent), [0.0, 0.0, 1.0, 0.75]);
         assert_eq!(
@@ -961,25 +962,25 @@ mod tests {
         for close in [false, true] {
             let mut app = app_with_rectangle();
             let (first, second) = open_second_tab(&mut app);
-            let _ = app.update(Message::TabSwitch(first));
+            let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
             open_with(&mut app, "GRADIENT", &[]);
             let _ = app.update(Message::HatchDialogPreview);
             assert!(app.tabs[first].active_cmd.is_some(), "close={close}: preview runs");
             let first_id = app.tabs[first].id;
             if close {
-                let _ = app.update(Message::TabClose(first_id));
+                let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Close(first_id)));
                 assert!(app.tabs.iter().all(|tab| tab.id != first_id), "owner closed");
             } else {
-                let _ = app.update(Message::TabSwitch(second));
+                let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(second)));
                 assert!(app.tabs[first].active_cmd.is_none(), "owner's preview stopped");
                 // Back on the owner, a late OK finds nothing to apply.
-                let _ = app.update(Message::TabSwitch(first));
+                let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
                 let _ = app.update(Message::HatchDialogOk);
             }
             assert!(app.hatch_dialog.is_none(), "close={close}: state dropped");
             assert!(app.active_modal.is_none(), "close={close}: no window");
             assert!(
-                app.tabs.iter().all(|tab| tab.scene.hatches.is_empty()),
+                app.tabs.iter().all(|tab| tab.scene.models.hatches.is_empty()),
                 "close={close}: nothing was created anywhere"
             );
         }
@@ -1010,12 +1011,12 @@ mod tests {
     fn enter_is_ok_and_escape_creates_nothing_on_the_gradient_tab() {
         let mut app = app_with_rectangle();
         open_with(&mut app, "GRADIENT", &[]);
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         assert!(app.hatch_dialog.is_none() && app.active_modal.is_none());
         assert!(all_hatches(&app).is_empty());
 
         open_with(&mut app, "GRADIENT", &[Field::GradientShape(5)]);
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert!(app.hatch_dialog.is_none());
         let hatch = the_hatch(&app);
         assert_eq!(FillKind::of(&hatch), FillKind::Gradient);
@@ -1031,7 +1032,8 @@ mod tests {
             .active_cmd
             .as_ref()
             .expect("the preview runs")
-            .hatch_preview_models()
+            .hatch_panel()
+            .and_then(|p| p.hatch_preview_models())
             .expect("it has models")
     }
 
@@ -1046,7 +1048,7 @@ mod tests {
         let mut app = app_with_rectangle();
         let i = app.active_tab;
         // A layer colour that is not the preview's old blue nor white.
-        app.tabs[i].scene.document.layers.get_mut("0").unwrap().color = Color::Index(6);
+        app.tabs[i].scene.session.document.layers.get_mut("0").unwrap().color = Color::Index(6);
         open_with(&mut app, "HATCH", &[]); // current colour ByLayer
         let mut layer = app.tabs[i].scene.layer_color(&app.tabs[i].active_layer);
         layer[3] = 0.75;
@@ -1063,8 +1065,8 @@ mod tests {
         ] {
             let mut app = app_with_selected_rectangle(boundary);
             let i = app.active_tab;
-            app.tabs[i].scene.document.layers.get_mut("0").unwrap().color = Color::Index(6);
-            app.tabs[i].scene.document.header.current_entity_color = current;
+            app.tabs[i].scene.session.document.layers.get_mut("0").unwrap().color = Color::Index(6);
+            app.tabs[i].scene.session.document.header.current_entity_color = current;
             assert_eq!(app.ribbon.active_color, boundary, "the ribbon follows the selection");
             let _ = app.dispatch_command("HATCH");
             assert_eq!(app.hatch_dialog.as_ref().unwrap().regions.len(), 1);
@@ -1089,14 +1091,14 @@ mod tests {
             let mut app = app_with_rectangle();
             let i = app.active_tab;
             // Current colour ByLayer on layer 0, colour 7: the default drawing.
-            app.tabs[i].scene.document.layers.get_mut("0").unwrap().color = Color::Index(7);
+            app.tabs[i].scene.session.document.layers.get_mut("0").unwrap().color = Color::Index(7);
             if layout {
-                app.tabs[i].scene.current_layout = "Layout1".to_string();
-                app.tabs[i].scene.paper_bg_color = background;
-                app.tabs[i].scene.bg_color = dark; // must not be the one used
+                app.tabs[i].scene.session.current_layout = "Layout1".to_string();
+                app.tabs[i].scene.view_state.paper_bg_color = background;
+                app.tabs[i].scene.view_state.bg_color = dark; // must not be the one used
             } else {
-                app.tabs[i].scene.bg_color = background;
-                app.tabs[i].scene.paper_bg_color = [1.0; 4];
+                app.tabs[i].scene.view_state.bg_color = background;
+                app.tabs[i].scene.view_state.paper_bg_color = [1.0; 4];
             }
             open_with(&mut app, "HATCH", &[Field::Color(color)]);
             assert_eq!(app.hatch_preview_rgba(i, color), expected, "{case}");
@@ -1108,7 +1110,7 @@ mod tests {
     fn the_gradient_preview_keeps_its_true_colours_on_a_light_background() {
         let mut app = app_with_rectangle();
         let i = app.active_tab;
-        app.tabs[i].scene.bg_color = [0.95, 0.95, 0.95, 1.0];
+        app.tabs[i].scene.view_state.bg_color = [0.95, 0.95, 0.95, 1.0];
         open_with(&mut app, "GRADIENT", &[Field::GradientColor1(Color::Index(7))]);
         assert_eq!(preview_models(&mut app)[0].color, [1.0, 1.0, 1.0, 0.75]);
     }
@@ -1160,14 +1162,14 @@ mod tests {
         };
         assert_eq!(previewed, expected);
         // A different hidden Color 2 previews the same.
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         let _ = app.update(Message::HatchDialogField(Field::GradientColor2(Color::Index(5))));
         match &preview_models(&mut app)[0].pattern {
             HatchPattern::Gradient { color2, .. } => assert_eq!(*color2, previewed),
             other => panic!("a gradient preview, got {other:?}"),
         }
         // And the hatch OK makes shows that same second colour.
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         ok(&mut app);
         match &the_model(&app).pattern {
             HatchPattern::Gradient { color2, .. } => {
@@ -1183,7 +1185,7 @@ mod tests {
     use crate::ui::window::hatch_dialog::HatchColorSlot;
 
     fn target_slot(app: &OpenCADStudio) -> Option<HatchColorSlot> {
-        match app.color_picker.as_ref().map(|picker| &picker.target) {
+        match app.colors.color_picker.as_ref().map(|picker| &picker.target) {
             Some(ColorPickTarget::Hatch(slot)) => Some(*slot),
             _ => None,
         }
@@ -1206,19 +1208,19 @@ mod tests {
             HatchColorSlot::Gradient2,
         ))));
         open_picker(&mut app, HatchColorSlot::Gradient2);
-        assert_eq!(app.color_picker.as_ref().unwrap().pending(), Color::Index(4));
+        assert_eq!(app.colors.color_picker.as_ref().unwrap().pending(), Color::Index(4));
         assert_eq!(app.hatch_dialog.as_ref().unwrap().color_list, None);
         // Each slot shows its own colour.
-        let _ = app.update(Message::CloseColorPicker);
+        let _ = app.update(Message::ColorWindow(crate::ui::messages::ColorWindowMsg::CloseColorPicker));
         let _ = app.update(Message::HatchDialogField(Field::GradientColor1(Color::Index(2))));
         open_picker(&mut app, HatchColorSlot::Gradient1);
-        assert_eq!(app.color_picker.as_ref().unwrap().pending(), Color::Index(2));
-        let _ = app.update(Message::CloseColorPicker);
+        assert_eq!(app.colors.color_picker.as_ref().unwrap().pending(), Color::Index(2));
+        let _ = app.update(Message::ColorWindow(crate::ui::messages::ColorWindowMsg::CloseColorPicker));
         let _ = app.update(Message::HatchDialogField(Field::Color(HatchColor::Color(
             Color::Index(5),
         ))));
         open_picker(&mut app, HatchColorSlot::Fill);
-        assert_eq!(app.color_picker.as_ref().unwrap().pending(), Color::Index(5));
+        assert_eq!(app.colors.color_picker.as_ref().unwrap().pending(), Color::Index(5));
     }
 
     // Controller's decision (replaces the letter of spec §4): "Use Current"
@@ -1233,7 +1235,7 @@ mod tests {
         assert_eq!(app.hatch_dialog.as_ref().unwrap().settings.color, HatchColor::UseCurrent);
         open_picker(&mut app, HatchColorSlot::Fill);
         assert_eq!(
-            app.color_picker.as_ref().unwrap().pending(),
+            app.colors.color_picker.as_ref().unwrap().pending(),
             Color::Index(6),
             "CECOLOR, not the ribbon"
         );
@@ -1267,9 +1269,9 @@ mod tests {
             let mut app = app_with_rectangle();
             open_with(&mut app, "HATCH", &[]);
             open_picker(&mut app, slot);
-            let _ = app.update(Message::ColorWindowPick(Color::Index(3), None));
+            let _ = app.update(Message::ColorWindow(crate::ui::messages::ColorWindowMsg::ColorWindowPick(Color::Index(3), None)));
             assert!(read(&app), "{slot:?}");
-            assert!(app.color_picker.is_none(), "the colour window closed");
+            assert!(app.colors.color_picker.is_none(), "the colour window closed");
             assert!(window_open(&app), "the Hatch window is still there");
         }
     }
@@ -1282,13 +1284,13 @@ mod tests {
                 open_with(&mut app, "GRADIENT", &[]);
                 let before = app.hatch_dialog.as_ref().unwrap().settings.clone();
                 open_picker(&mut app, slot);
-                let _ = app.update(Message::ColorWindowPick(logical, None));
+                let _ = app.update(Message::ColorWindow(crate::ui::messages::ColorWindowMsg::ColorWindowPick(logical, None)));
                 assert_eq!(
                     app.hatch_dialog.as_ref().unwrap().settings,
                     before,
                     "{slot:?} {logical:?}"
                 );
-                assert!(app.color_picker.is_none(), "{slot:?} {logical:?}");
+                assert!(app.colors.color_picker.is_none(), "{slot:?} {logical:?}");
                 assert!(window_open(&app));
             }
         }
@@ -1296,7 +1298,7 @@ mod tests {
         let mut app = app_with_rectangle();
         open_with(&mut app, "HATCH", &[]);
         open_picker(&mut app, HatchColorSlot::Fill);
-        let _ = app.update(Message::ColorWindowPick(Color::ByLayer, None));
+        let _ = app.update(Message::ColorWindow(crate::ui::messages::ColorWindowMsg::ColorWindowPick(Color::ByLayer, None)));
         assert_eq!(
             app.hatch_dialog.as_ref().unwrap().settings.color,
             HatchColor::Color(Color::ByLayer)
@@ -1310,7 +1312,7 @@ mod tests {
         open_picker(&mut app, HatchColorSlot::Fill);
         app.hatch_dialog = None;
         let last = app.hatch_last.clone();
-        let _ = app.update(Message::ColorWindowPick(Color::Index(3), None));
+        let _ = app.update(Message::ColorWindow(crate::ui::messages::ColorWindowMsg::ColorWindowPick(Color::Index(3), None)));
         assert!(app.hatch_dialog.is_none());
         assert_eq!(app.hatch_last, last);
         assert!(all_hatches(&app).is_empty());
@@ -1322,11 +1324,11 @@ mod tests {
         open_with(&mut app, "HATCH", &[]);
         ok(&mut app);
         let i = app.active_tab;
-        let handle = *app.tabs[i].scene.hatches.keys().next().unwrap();
+        let handle = *app.tabs[i].scene.models.hatches.keys().next().unwrap();
         let _ = app.hatch_dialog_open_edit(handle);
         assert!(window_open(&app));
         open_picker(&mut app, HatchColorSlot::Fill);
-        let _ = app.update(Message::ColorWindowPick(Color::Index(3), None));
+        let _ = app.update(Message::ColorWindow(crate::ui::messages::ColorWindowMsg::ColorWindowPick(Color::Index(3), None)));
         assert!(app.hatch_dialog.as_ref().unwrap().can_ok(), "the colour is a change");
         ok(&mut app);
         assert_eq!(the_hatch(&app).common.color, Color::Index(3));
@@ -1341,13 +1343,13 @@ mod tests {
         open_picker(&mut app, HatchColorSlot::Gradient1);
         let _ = app.update(Message::ColorPicker(crate::ui::color_select::ColorPickerMsg::Pick(Color::Index(3))));
         let before = app.hatch_dialog.as_ref().unwrap().settings.clone();
-        let _ = app.update(Message::CommandEscape);
-        assert!(app.color_picker.is_none());
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
+        assert!(app.colors.color_picker.is_none());
         assert!(window_open(&app), "the Hatch window and its state stay");
         assert_eq!(app.hatch_dialog.as_ref().unwrap().settings, before, "nothing picked");
         assert_eq!(app.hatch_dialog.as_ref().unwrap().regions.len(), 1);
         // The next Esc closes the window as it always did.
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         assert!(app.hatch_dialog.is_none() && app.active_modal.is_none());
         assert!(all_hatches(&app).is_empty());
     }
@@ -1357,10 +1359,10 @@ mod tests {
         let mut app = app_with_rectangle();
         open_with(&mut app, "HATCH", &[]);
         open_picker(&mut app, HatchColorSlot::Fill);
-        let _ = app.update(Message::ShortcutPressed("ESCAPE".into()));
-        assert!(app.color_picker.is_none() && window_open(&app));
+        let _ = app.update(Message::Shortcut(crate::ui::window::shortcuts::ShortcutMsg::Pressed("ESCAPE".into())));
+        assert!(app.colors.color_picker.is_none() && window_open(&app));
         let _ = app.update(Message::HatchDialogField(Field::ColorList(Some(HatchColorSlot::Fill))));
-        let _ = app.update(Message::ShortcutPressed("ESCAPE".into()));
+        let _ = app.update(Message::Shortcut(crate::ui::window::shortcuts::ShortcutMsg::Pressed("ESCAPE".into())));
         assert!(window_open(&app));
         assert_eq!(app.hatch_dialog.as_ref().unwrap().color_list, None);
     }
@@ -1370,12 +1372,12 @@ mod tests {
         let mut app = app_with_rectangle();
         open_with(&mut app, "HATCH", &[]);
         let _ = app.update(Message::HatchDialogField(Field::ColorList(Some(HatchColorSlot::Fill))));
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         assert!(window_open(&app));
         assert_eq!(app.hatch_dialog.as_ref().unwrap().color_list, None);
         assert_eq!(app.hatch_dialog.as_ref().unwrap().regions.len(), 1, "state kept");
         // Nothing open: Esc closes the window.
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         assert!(app.hatch_dialog.is_none() && app.active_modal.is_none());
     }
 
@@ -1385,8 +1387,8 @@ mod tests {
         open_with(&mut app, "HATCH", &[]); // a region is collected: OK would make a hatch
         open_picker(&mut app, HatchColorSlot::Fill);
         let _ = app.update(Message::ColorPicker(crate::ui::color_select::ColorPickerMsg::Pick(Color::Index(3))));
-        let _ = app.update(Message::CommandFinalize);
-        assert!(app.color_picker.is_none());
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
+        assert!(app.colors.color_picker.is_none());
         assert_eq!(
             app.hatch_dialog.as_ref().unwrap().settings.color,
             HatchColor::Color(Color::Index(3))
@@ -1396,8 +1398,8 @@ mod tests {
         // And the shortcut form of Enter does the same.
         open_picker(&mut app, HatchColorSlot::Fill);
         let _ = app.update(Message::ColorPicker(crate::ui::color_select::ColorPickerMsg::Pick(Color::Index(5))));
-        let _ = app.update(Message::ShortcutPressed("ENTER".into()));
-        assert!(app.color_picker.is_none());
+        let _ = app.update(Message::Shortcut(crate::ui::window::shortcuts::ShortcutMsg::Pressed("ENTER".into())));
+        assert!(app.colors.color_picker.is_none());
         assert_eq!(
             app.hatch_dialog.as_ref().unwrap().settings.color,
             HatchColor::Color(Color::Index(5))
@@ -1413,7 +1415,7 @@ mod tests {
         let before = app.hatch_dialog.as_ref().unwrap().settings.clone();
         open_picker(&mut app, HatchColorSlot::Gradient2);
         let _ = app.update(Message::ColorPicker(crate::ui::color_select::ColorPickerMsg::Pick(Color::Index(3))));
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         let after = &app.hatch_dialog.as_ref().unwrap().settings;
         assert_eq!(after.gradient.color2, Color::Index(3));
         assert_eq!(after.gradient.color1, before.gradient.color1);
@@ -1427,12 +1429,12 @@ mod tests {
         let mut app = app_with_rectangle();
         open_with(&mut app, "HATCH", &[]);
         let _ = app.update(Message::HatchDialogField(Field::ColorList(Some(HatchColorSlot::Fill))));
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert_eq!(app.hatch_dialog.as_ref().unwrap().color_list, None);
         assert_eq!(all_hatches(&app).len(), 0);
         assert!(window_open(&app));
         // With nothing open Enter is OK again.
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert_eq!(all_hatches(&app).len(), 1);
         assert_eq!(the_hatch(&app).pattern.name, "ANSI31");
     }
@@ -1445,14 +1447,14 @@ mod tests {
         open_with(&mut app, "HATCH", &[]);
         open_picker(&mut app, HatchColorSlot::Fill);
         app.hatch_dialog_cancel();
-        assert!(app.color_picker.is_none() && app.hatch_dialog.is_none());
+        assert!(app.colors.color_picker.is_none() && app.hatch_dialog.is_none());
         assert!(app.active_modal.is_none());
         // The window's Cancel / X path (CloseModal) under the colour window.
         let mut app = app_with_rectangle();
         open_with(&mut app, "HATCH", &[]);
         open_picker(&mut app, HatchColorSlot::Fill);
         let _ = app.update(Message::CloseModal);
-        assert!(app.color_picker.is_none() && app.hatch_dialog.is_none());
+        assert!(app.colors.color_picker.is_none() && app.hatch_dialog.is_none());
         assert!(app.active_modal.is_none());
         assert!(all_hatches(&app).is_empty());
     }
@@ -1465,33 +1467,33 @@ mod tests {
         // The colour window covers OK; a message from elsewhere still lands.
         let _ = app.update(Message::HatchDialogOk);
         assert_eq!(all_hatches(&app).len(), 1);
-        assert!(app.color_picker.is_none(), "no colour window outlives the window");
+        assert!(app.colors.color_picker.is_none(), "no colour window outlives the window");
         // The same on Hatch Edit.
         let i = app.active_tab;
-        let handle = *app.tabs[i].scene.hatches.keys().next().unwrap();
+        let handle = *app.tabs[i].scene.models.hatches.keys().next().unwrap();
         let _ = app.hatch_dialog_open_edit(handle);
         let _ = app.update(Message::HatchDialogField(Field::Scale("2".into())));
         open_picker(&mut app, HatchColorSlot::Fill);
         let _ = app.update(Message::HatchDialogOk);
         assert!(app.hatch_dialog.is_none());
-        assert!(app.color_picker.is_none());
+        assert!(app.colors.color_picker.is_none());
     }
 
     #[test]
     fn switching_tab_with_select_color_open_drops_everything() {
         let mut app = app_with_rectangle();
         let (first, second) = open_second_tab(&mut app);
-        let _ = app.update(Message::TabSwitch(first));
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
         open_with(&mut app, "HATCH", &[]);
         open_picker(&mut app, HatchColorSlot::Fill);
-        let _ = app.update(Message::TabSwitch(second));
-        assert!(app.color_picker.is_none(), "no stray colour window");
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(second)));
+        assert!(app.colors.color_picker.is_none(), "no stray colour window");
         assert!(app.hatch_dialog.is_none() && app.active_modal.is_none());
         // A late pick or Enter finds nothing to act on.
-        let _ = app.update(Message::ColorWindowPick(Color::Index(3), None));
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::ColorWindow(crate::ui::messages::ColorWindowMsg::ColorWindowPick(Color::Index(3), None)));
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert!(app.hatch_dialog.is_none());
-        assert!(app.tabs.iter().all(|tab| tab.scene.hatches.is_empty()));
+        assert!(app.tabs.iter().all(|tab| tab.scene.models.hatches.is_empty()));
     }
 
     #[test]
@@ -1503,22 +1505,22 @@ mod tests {
         ] {
             let mut app = app_with_rectangle();
             let (first, _second) = open_second_tab(&mut app);
-            let _ = app.update(Message::TabSwitch(first));
+            let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
             open_with(&mut app, "HATCH", &[]);
             open_picker(&mut app, HatchColorSlot::Fill);
             app.tabs[first].dirty = dirty;
             let owner_id = app.tabs[first].id;
             if close_all {
-                let _ = app.update(Message::DocTabCloseAll);
-                let _ = app.update(Message::UnsavedDialogDiscard);
+                let _ = app.update(Message::DocTab(crate::ui::messages::DocTabMsg::CloseAll));
+                let _ = app.update(Message::UnsavedDialog(crate::ui::messages::UnsavedDialogMsg::Discard));
                 assert!(app.tabs.iter().all(|tab| tab.id != owner_id), "{case}: discarded");
             } else {
-                let _ = app.update(Message::TabClose(owner_id));
+                let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Close(owner_id)));
             }
-            assert!(app.color_picker.is_none(), "{case}: no stray colour window");
+            assert!(app.colors.color_picker.is_none(), "{case}: no stray colour window");
             assert!(app.hatch_dialog.is_none(), "{case}: state dropped");
             assert_ne!(app.active_modal, Some(ModalKind::Hatch), "{case}");
-            assert!(app.tabs.iter().all(|tab| tab.scene.hatches.is_empty()), "{case}");
+            assert!(app.tabs.iter().all(|tab| tab.scene.models.hatches.is_empty()), "{case}");
         }
     }
 
@@ -1530,7 +1532,7 @@ mod tests {
         let _ = app.update(Message::HatchDialogAdd(AddKind::Points));
         assert!(app.active_modal.is_none(), "the window is hidden");
         let _ = app.update(Message::HatchDialogField(Field::SelectColor(HatchColorSlot::Fill)));
-        assert!(app.color_picker.is_none());
+        assert!(app.colors.color_picker.is_none());
         // Under the pattern palette.
         let mut app = app_with_rectangle();
         open_with(&mut app, "HATCH", &[]);
@@ -1538,7 +1540,7 @@ mod tests {
             crate::ui::window::hatch_palette::PaletteAction::Open,
         ));
         let _ = app.update(Message::HatchDialogField(Field::SelectColor(HatchColorSlot::Fill)));
-        assert!(app.color_picker.is_none());
+        assert!(app.colors.color_picker.is_none());
         assert!(window_open(&app));
     }
 
@@ -1548,7 +1550,7 @@ mod tests {
         open_with(&mut app, "HATCH", &[]);
         open_picker(&mut app, HatchColorSlot::Fill);
         let _ = app.dispatch_command("GRADIENT");
-        assert!(app.color_picker.is_none(), "the old colour window went");
+        assert!(app.colors.color_picker.is_none(), "the old colour window went");
         let state = app.hatch_dialog.as_ref().expect("a window again");
         assert_eq!(state.settings.tab, FillTab::Gradient);
         assert!(state.regions.is_empty(), "a fresh window");
@@ -1558,13 +1560,13 @@ mod tests {
     fn another_windows_colour_picker_is_not_touched_by_the_hatch_rules() {
         // Without a Hatch window, the window's clean-up leaves it alone.
         let mut app = app_with_rectangle();
-        let _ = app.update(Message::OpenColorWindow(ColorPickTarget::Ribbon, Color::Index(1)));
+        let _ = app.update(Message::ColorWindow(crate::ui::messages::ColorWindowMsg::OpenColorWindow(ColorPickTarget::Ribbon, Color::Index(1))));
         app.hatch_dialog_cancel(); // no Hatch window at all
         assert!(matches!(
-            app.color_picker.as_ref().map(|picker| &picker.target),
+            app.colors.color_picker.as_ref().map(|picker| &picker.target),
             Some(ColorPickTarget::Ribbon)
         ));
-        let _ = app.update(Message::ColorWindowPick(Color::Index(3), None));
+        let _ = app.update(Message::ColorWindow(crate::ui::messages::ColorWindowMsg::ColorWindowPick(Color::Index(3), None)));
         assert_eq!(app.ribbon.active_color, Color::Index(3), "its pick goes where it did");
     }
 
@@ -1581,16 +1583,16 @@ mod tests {
         // A preselection moves the ribbon, not the window's current colour.
         let mut app = app_with_selected_rectangle(Color::Index(1));
         let i = app.active_tab;
-        app.tabs[i].scene.document.header.current_entity_color = Color::Index(3);
+        app.tabs[i].scene.session.document.header.current_entity_color = Color::Index(3);
         let _ = app.dispatch_command("HATCH");
         assert_eq!(app.ribbon.active_color, Color::Index(1));
         assert_eq!(app.hatch_dialog_current_color(), Color::Index(3));
         // The owner tab's drawing, whichever tab is active.
         let mut app = app_with_rectangle();
         let (first, second) = open_second_tab(&mut app);
-        let _ = app.update(Message::TabSwitch(first));
-        app.tabs[first].scene.document.header.current_entity_color = Color::Index(4);
-        app.tabs[second].scene.document.header.current_entity_color = Color::Index(5);
+        let _ = app.update(Message::Tab(crate::ui::messages::TabMsg::Switch(first)));
+        app.tabs[first].scene.session.document.header.current_entity_color = Color::Index(4);
+        app.tabs[second].scene.session.document.header.current_entity_color = Color::Index(5);
         open_with(&mut app, "HATCH", &[]);
         app.active_tab = second;
         assert_eq!(app.hatch_dialog_current_color(), Color::Index(4));
@@ -1623,7 +1625,7 @@ mod tests {
             let state = app.hatch_dialog.as_ref().expect("the state stays");
             assert_eq!(state.color_list, None, "{command} {case}: the list does not come back");
             assert!(
-                app.color_picker.is_none(),
+                app.colors.color_picker.is_none(),
                 "{command} {case}: no colour window over the drawing"
             );
         }
@@ -1640,7 +1642,7 @@ mod tests {
         let state = app.hatch_dialog.as_ref().unwrap();
         assert!(state.palette.is_some(), "the palette is open");
         assert_eq!(state.color_list, None, "the list does not wait under it");
-        assert!(app.color_picker.is_none(), "nor the colour window above it");
+        assert!(app.colors.color_picker.is_none(), "nor the colour window above it");
         assert!(window_open(&app));
     }
 }

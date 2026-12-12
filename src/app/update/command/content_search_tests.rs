@@ -5,6 +5,8 @@ use crate::app::{Message, OpenCADStudio};
 use crate::command::StepInput;
 use crate::ui::command_line::ContentKind;
 use glam::DVec3;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::HistoryMsg;
 
 fn fresh_app() -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
@@ -15,14 +17,14 @@ fn fresh_app() -> OpenCADStudio {
 /// Type `text` at the command line and press Enter.
 fn type_and_enter(app: &mut OpenCADStudio, text: &str) {
     let _ = app.update(Message::CommandInput(text.to_string()));
-    let _ = app.update(Message::CommandSubmit);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
 }
 
 fn add_layer(app: &mut OpenCADStudio, name: &str) {
     let i = app.active_tab;
     let mut layer = document::tables::Layer::new(name);
-    layer.handle = app.tabs[i].scene.document.allocate_handle();
-    let _ = app.tabs[i].scene.document.layers.add(layer);
+    layer.handle = app.tabs[i].scene.session.document.allocate_handle();
+    let _ = app.tabs[i].scene.session.document.layers.add(layer);
 }
 
 fn define_block(app: &mut OpenCADStudio, name: &str) {
@@ -53,10 +55,10 @@ fn a_typed_layer_name_shows_under_the_commands_and_enter_makes_it_current() {
     assert_eq!(rows[0].kind, ContentKind::Layer);
     assert_eq!(rows[0].name, "Kitchen walls");
 
-    let _ = app.update(Message::CommandSubmit);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
     let i = app.active_tab;
     assert_eq!(
-        app.tabs[i].scene.document.header.current_layer_name,
+        app.tabs[i].scene.session.document.header.current_layer_name,
         "Kitchen walls"
     );
     assert!(active_command(&app).is_none());
@@ -80,7 +82,7 @@ fn a_typed_block_name_inserts_that_block() {
 
     let inserted: Vec<String> = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter_map(|entity| match entity {
             document::EntityType::Insert(insert) => Some(insert.block_name.clone()),
@@ -98,7 +100,7 @@ fn a_typed_hatch_pattern_starts_hatch_with_that_pattern() {
     let i = app.active_tab;
     let command = app.tabs[i].active_cmd.as_ref().expect("HATCH runs");
     assert_eq!(command.name(), "HATCH");
-    let settings = command.hatch_settings().expect("HATCH has panel settings");
+    let settings = command.hatch_panel().and_then(|c| c.hatch_settings()).expect("HATCH has panel settings");
     assert!(
         matches!(
             &settings.fill,
@@ -117,12 +119,12 @@ fn a_typed_view_name_restores_that_view() {
     view.center = document::types::Vector3::new(500.0, 300.0, 0.0);
     view.height = 40.0;
     view.width = 60.0;
-    app.tabs[i].scene.document.views.add_or_replace(view);
-    let before = app.tabs[i].scene.camera.borrow().target;
+    app.tabs[i].scene.session.document.views.add_or_replace(view);
+    let before = app.tabs[i].scene.view_state.camera.borrow().target;
 
     type_and_enter(&mut app, "porch");
 
-    let after = app.tabs[i].scene.camera.borrow().target;
+    let after = app.tabs[i].scene.view_state.camera.borrow().target;
     assert!(
         (after.x - 500.0).abs() < 1e-6 && (after.y - 300.0).abs() < 1e-6,
         "the camera moved from {before:?} to {after:?}"
@@ -137,7 +139,7 @@ fn a_clicked_block_row_inserts_that_block() {
     let _ = app.update(Message::CommandInput("sink".to_string()));
     let row = app.command_line.content_rows()[0].clone();
 
-    let _ = app.update(Message::ContentSuggestionPick(row));
+    let _ = app.update(Message::CommandLine(CommandLineMsg::ContentSuggestionPick(row)));
     assert_eq!(active_command(&app), Some("-INSERT"));
     assert!(app.command_line.input.is_empty());
 }
@@ -153,10 +155,10 @@ fn a_command_name_still_runs_when_a_layer_has_the_same_name() {
         .content_rows()
         .iter()
         .any(|row| row.kind == ContentKind::Layer && row.name == "LINE"));
-    let _ = app.update(Message::CommandSubmit);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
     assert_eq!(active_command(&app), Some("LINE"));
     let i = app.active_tab;
-    assert_eq!(app.tabs[i].scene.document.header.current_layer_name, "0");
+    assert_eq!(app.tabs[i].scene.session.document.header.current_layer_name, "0");
 }
 
 #[test]
@@ -176,12 +178,12 @@ fn undo_takes_back_a_layer_made_current_from_the_suggestions() {
     type_and_enter(&mut app, "kitchen");
     let i = app.active_tab;
     assert_eq!(
-        app.tabs[i].scene.document.header.current_layer_name,
+        app.tabs[i].scene.session.document.header.current_layer_name,
         "Kitchen walls"
     );
 
-    let _ = app.update(Message::Undo);
-    assert_eq!(app.tabs[i].scene.document.header.current_layer_name, "0");
+    let _ = app.update(Message::History(HistoryMsg::Undo));
+    assert_eq!(app.tabs[i].scene.session.document.header.current_layer_name, "0");
 }
 
 #[test]
@@ -201,27 +203,27 @@ fn a_typed_hatch_pattern_wins_over_the_pattern_of_a_selected_hatch() {
         .add_entity(document::EntityType::LwPolyline(square));
     let _ = app.dispatch_command("-HATCH");
     let command = app.tabs[i].active_cmd.as_mut().expect("HATCH runs");
-    let mut settings = command.hatch_settings().expect("HATCH has panel settings");
+    let mut settings = command.hatch_panel().and_then(|c| c.hatch_settings()).expect("HATCH has panel settings");
     settings.fill = HatchFill::Pattern("ANSI37".to_string());
-    command.set_hatch_settings(settings);
+    command.hatch_panel_mut().map(|c| c.set_hatch_settings(settings));
     let _ = app.feed_command(StepInput::Point(DVec3::new(5.0, 5.0, 0.0)));
     if app.tabs[i].active_cmd.is_some() {
         let _ = app.feed_command(StepInput::Enter);
     }
     let hatch = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .find_map(|entity| match entity {
             document::EntityType::Hatch(hatch) => Some(hatch.common.handle),
             _ => None,
         })
         .expect("a hatch was made");
-    app.tabs[i].scene.selected.insert(hatch);
+    app.tabs[i].scene.session.selection_set.selected.insert(hatch);
 
     type_and_enter(&mut app, "ansi31");
     let command = app.tabs[i].active_cmd.as_ref().expect("HATCH runs");
-    let settings = command.hatch_settings().expect("HATCH has panel settings");
+    let settings = command.hatch_panel().and_then(|c| c.hatch_settings()).expect("HATCH has panel settings");
     assert!(
         matches!(&settings.fill, HatchFill::Pattern(name) if name == "ANSI31"),
         "{:?}",
@@ -234,7 +236,7 @@ fn the_blocks_of_layouts_and_anonymous_blocks_are_not_suggested() {
     let mut app = fresh_app();
     define_block(&mut app, "Sheet unit");
     let i = app.active_tab;
-    let document = &mut app.tabs[i].scene.document;
+    let document = &mut app.tabs[i].scene.session.document;
     let mut layout = document::tables::BlockRecord::new("Sheet A");
     layout.handle = document.allocate_handle();
     layout.layout = document.allocate_handle();
@@ -257,7 +259,7 @@ fn the_blocks_of_layouts_and_anonymous_blocks_are_not_suggested() {
 
 fn add_text_style(app: &mut OpenCADStudio, name: &str, shape_file: bool) {
     let i = app.active_tab;
-    let document = &mut app.tabs[i].scene.document;
+    let document = &mut app.tabs[i].scene.session.document;
     let mut style = document::tables::TextStyle::new(name);
     style.handle = document.allocate_handle();
     style.is_shape_file = shape_file;
@@ -266,7 +268,7 @@ fn add_text_style(app: &mut OpenCADStudio, name: &str, shape_file: bool) {
 
 fn add_dim_style(app: &mut OpenCADStudio, name: &str) -> document::types::Handle {
     let i = app.active_tab;
-    let document = &mut app.tabs[i].scene.document;
+    let document = &mut app.tabs[i].scene.session.document;
     let mut style = document::tables::DimStyle::new(name);
     style.handle = document.allocate_handle();
     let handle = style.handle;
@@ -286,12 +288,12 @@ fn a_typed_text_style_name_makes_that_style_current() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].kind, ContentKind::TextStyle);
 
-    let _ = app.update(Message::CommandSubmit);
-    let header = &app.tabs[i].scene.document.header;
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
+    let header = &app.tabs[i].scene.session.document.header;
     assert_eq!(header.current_text_style_name, "Room labels");
     let handle = app.tabs[i]
         .scene
-        .document
+        .session.document
         .text_styles
         .get("Room labels")
         .map(|style| style.handle);
@@ -320,9 +322,9 @@ fn a_typed_dimension_style_name_makes_that_style_current() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].kind, ContentKind::DimStyle);
 
-    let _ = app.update(Message::CommandSubmit);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
     let i = app.active_tab;
-    let header = &app.tabs[i].scene.document.header;
+    let header = &app.tabs[i].scene.session.document.header;
     assert_eq!(header.current_dimstyle_name, "Site plan 1-100");
     assert_eq!(header.current_dimstyle_handle, handle);
     assert_eq!(app.ribbon.active_dim_style, "Site plan 1-100");
@@ -344,7 +346,7 @@ fn a_typed_visual_style_name_draws_the_drawing_in_that_style() {
         "{rows:?}"
     );
 
-    let task = app.update(Message::CommandSubmit);
+    let task = app.update(Message::CommandLine(CommandLineMsg::Submit));
     app.drive_headless_task(task).unwrap();
     assert_eq!(app.tabs[i].render_mode, ViewportRenderMode::GouraudShaded);
     assert!(active_command(&app).is_none());
@@ -364,7 +366,7 @@ fn a_clicked_visual_style_row_draws_the_drawing_in_that_style() {
         .expect("a visual style row");
     assert_eq!(row.kind, ContentKind::VisualStyle);
 
-    let task = app.update(Message::ContentSuggestionPick(row));
+    let task = app.update(Message::CommandLine(CommandLineMsg::ContentSuggestionPick(row)));
     app.drive_headless_task(task).unwrap();
     let i = app.active_tab;
     assert_eq!(app.tabs[i].render_mode, ViewportRenderMode::FlatShaded);
@@ -376,7 +378,7 @@ fn undo_takes_back_a_text_or_dimension_style_made_current_from_the_suggestions()
     add_text_style(&mut app, "Room labels", false);
     add_dim_style(&mut app, "Site plan 1-100");
     let i = app.active_tab;
-    let header = &app.tabs[i].scene.document.header;
+    let header = &app.tabs[i].scene.session.document.header;
     let (text_before, dim_before) = (
         header.current_text_style_name.clone(),
         header.current_dimstyle_name.clone(),
@@ -384,16 +386,16 @@ fn undo_takes_back_a_text_or_dimension_style_made_current_from_the_suggestions()
 
     type_and_enter(&mut app, "labels");
     type_and_enter(&mut app, "site");
-    let header = &app.tabs[i].scene.document.header;
+    let header = &app.tabs[i].scene.session.document.header;
     assert_eq!(header.current_text_style_name, "Room labels");
     assert_eq!(header.current_dimstyle_name, "Site plan 1-100");
 
-    let _ = app.update(Message::Undo);
-    let header = &app.tabs[i].scene.document.header;
+    let _ = app.update(Message::History(HistoryMsg::Undo));
+    let header = &app.tabs[i].scene.session.document.header;
     assert_eq!(header.current_text_style_name, "Room labels");
     assert_eq!(header.current_dimstyle_name, dim_before);
-    let _ = app.update(Message::Undo);
-    let header = &app.tabs[i].scene.document.header;
+    let _ = app.update(Message::History(HistoryMsg::Undo));
+    let header = &app.tabs[i].scene.session.document.header;
     assert_eq!(header.current_text_style_name, text_before);
 }
 
@@ -412,7 +414,7 @@ fn a_drawing_visual_style_name_draws_the_closest_style() {
         "{rows:?}"
     );
 
-    let task = app.update(Message::CommandSubmit);
+    let task = app.update(Message::CommandLine(CommandLineMsg::Submit));
     app.drive_headless_task(task).unwrap();
     assert_eq!(app.tabs[i].render_mode, ViewportRenderMode::GouraudShaded);
 }
@@ -439,7 +441,7 @@ fn a_visual_style_that_ocs_cannot_draw_is_not_suggested() {
     use document::objects::ObjectType;
     let mut app = fresh_app();
     let i = app.active_tab;
-    let document = &mut app.tabs[i].scene.document;
+    let document = &mut app.tabs[i].scene.session.document;
     let dictionary = document.header.acad_visualstyle_dict_handle;
     let handle = document.allocate_handle();
     let mut style = document::objects::VisualStyle::new();
@@ -454,7 +456,7 @@ fn a_visual_style_that_ocs_cannot_draw_is_not_suggested() {
     };
     entries.add_entry("Blueprint", handle);
     assert!(
-        crate::io::visual_styles::offered(&app.tabs[i].scene.document)
+        crate::io::visual_styles::offered(&app.tabs[i].scene.session.document)
             .iter()
             .any(|(name, _)| name == "Blueprint")
     );

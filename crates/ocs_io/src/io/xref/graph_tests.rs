@@ -3,6 +3,102 @@ use crate::io::test_support::*;
 use document::entities::{Insert, Line};
 
 #[test]
+fn xref_import_keeps_owned_instance_clip_and_inversion_record() {
+    use document::objects::{
+        Dictionary, ObjectType, SpatialFilter, XRecord, XRecordEntry, XRecordValue,
+    };
+    use document::tables::BlockRecord;
+    use document::types::{Vector2, Vector3};
+    let mut child = Document::new();
+    let mut tile = BlockRecord::new("TILE");
+    tile.handle = child.allocate_handle();
+    child.block_records.add(tile).unwrap();
+    let insert = child
+        .add_entity(EntityType::Insert(Insert::new("TILE", Vector3::ZERO)))
+        .unwrap();
+    let root = child.ensure_extension_dictionary(insert);
+    let parent = child.allocate_handle();
+    let spatial = child.allocate_handle();
+    let mut dictionary = Dictionary::new();
+    (dictionary.handle, dictionary.owner) = (parent, root);
+    dictionary.add_entry("SPATIAL", spatial);
+    child
+        .objects
+        .insert(parent, ObjectType::Dictionary(dictionary));
+    let Some(ObjectType::Dictionary(dictionary)) = child.objects.get_mut(&root) else {
+        panic!()
+    };
+    dictionary.add_entry("ACAD_FILTER", parent);
+    let mut filter = SpatialFilter::new();
+    (filter.handle, filter.owner) = (spatial, parent);
+    filter.boundary_points = vec![Vector2::new(0., 0.), Vector2::new(4., 3.)];
+    filter.display_enabled = false;
+    child
+        .objects
+        .insert(spatial, ObjectType::SpatialFilter(Box::new(filter.clone())));
+    let owned = child.ensure_extension_dictionary(spatial);
+    let record = child.allocate_handle();
+    let mut xrecord = XRecord::new();
+    (xrecord.handle, xrecord.owner) = (record, owned);
+    xrecord
+        .entries
+        .push(XRecordEntry::new(10, XRecordValue::Point3D(1., 2., 3.)));
+    let Some(ObjectType::Dictionary(dictionary)) = child.objects.get_mut(&owned) else {
+        panic!()
+    };
+    dictionary.add_entry("ACAD_XREC_ROUNDTRIP", record);
+    child
+        .objects
+        .insert(record, ObjectType::XRecord(xrecord.clone()));
+    let mut host = source(&[("CHILD", false)]).document.clone();
+    let owner = host.block_records.get("CHILD").unwrap().handle;
+    merge_xref_display_block(&mut host, "CHILD", owner, child);
+    let imported = host
+        .entities()
+        .find_map(|e| match e {
+            EntityType::Insert(i) if i.block_name == "CHILD|TILE" => Some(i),
+            _ => None,
+        })
+        .unwrap();
+    let root = imported
+        .common
+        .xdictionary_handle
+        .expect("imported clip root");
+    let Some(ObjectType::Dictionary(root)) = host.objects.get(&root) else {
+        panic!("clip root was not copied")
+    };
+    assert_eq!(root.owner, imported.common.handle);
+    let parent = root
+        .entries
+        .iter()
+        .find(|(k, _)| k == "ACAD_FILTER")
+        .unwrap()
+        .1;
+    let Some(ObjectType::Dictionary(parent)) = host.objects.get(&parent) else {
+        panic!()
+    };
+    let spatial = parent
+        .entries
+        .iter()
+        .find(|(k, _)| k == "SPATIAL")
+        .unwrap()
+        .1;
+    let Some(ObjectType::SpatialFilter(copied)) = host.objects.get(&spatial) else {
+        panic!()
+    };
+    assert_eq!(copied.owner, parent.handle);
+    assert_eq!(copied.boundary_points, filter.boundary_points);
+    assert!(!copied.display_enabled);
+    let record = host
+        .xrecord(spatial, "ACAD_XREC_ROUNDTRIP")
+        .expect("owned inversion record");
+    assert_eq!(record.entries, xrecord.entries);
+    let imported_handle = imported.common.handle;
+    host.remove_entity(imported_handle);
+    assert!(!host.objects.contains_key(&spatial));
+}
+
+#[test]
 fn diamond_and_repeated_placements_are_not_cycles() {
     let root = source(&[("B", false), ("C", false)]);
     let mut access = Access::default();
@@ -710,6 +806,69 @@ fn unused_reference_is_inspectable_without_loading_or_a_cycle() {
     assert_eq!(graph.rows[0].status, "Unreferenced");
 }
 
+/// A reference placed inside an ordinary block counts as placed through every
+/// level of nesting; one whose insert sits only in a block nobody places stays
+/// unreferenced.
+#[test]
+fn a_reference_placed_through_nested_blocks_is_followed() {
+    use document::tables::BlockRecord;
+    use document::types::Vector3;
+    let mut doc = source(&[]).document.clone();
+    let record = |doc: &mut Document, name: &str, xref: bool| {
+        let mut br = BlockRecord::new(name);
+        br.handle = doc.allocate_handle();
+        br.flags.is_xref = xref;
+        if xref {
+            br.xref_path = name.to_string();
+        }
+        let handle = br.handle;
+        doc.block_records.add(br).unwrap();
+        handle
+    };
+    let outer = record(&mut doc, "OUTER", false);
+    let inner = record(&mut doc, "INNER", false);
+    let unused = record(&mut doc, "UNUSED", false);
+    record(&mut doc, "B", true);
+    record(&mut doc, "C", true);
+    let place = |doc: &mut Document, owner: Option<Handle>, name: &str| {
+        let mut insert = EntityType::Insert(Insert::new(name, Vector3::ZERO));
+        if let Some(owner) = owner {
+            insert.common_mut().owner_handle = owner;
+        }
+        doc.add_entity(insert).unwrap();
+    };
+    place(&mut doc, None, "OUTER");
+    place(&mut doc, Some(outer), "INNER");
+    place(&mut doc, Some(inner), "B");
+    place(&mut doc, Some(unused), "C");
+    let root = Arc::new(ParsedXrefSource {
+        document: doc,
+        context: None,
+        content: None,
+        path: PathBuf::from("A.dwg"),
+        unavailable: false,
+    });
+    let mut access = Access::default();
+    access.sources.insert(id("B"), source(&[]));
+    access.sources.insert(id("C"), source(&[]));
+    let graph = prepare_xref_closure(id("A"), root, 10, &[], &mut access).unwrap();
+    let status = |name: &str| {
+        graph
+            .rows
+            .iter()
+            .find(|r| r.name == name)
+            .map(|r| r.status.clone())
+    };
+    assert_eq!(status("B").as_deref(), Some("Loaded"), "{:?}", graph.rows);
+    assert_eq!(
+        status("C").as_deref(),
+        Some("Unreferenced"),
+        "{:?}",
+        graph.rows
+    );
+    assert_eq!(access.reads, 1);
+}
+
 #[test]
 fn direct_self_reference_reports_circular_on_its_own_palette_row() {
     use crate::io::xref_model::RefStatus;
@@ -807,3 +966,37 @@ fn browser_current_drawing_reuse_reports_direct_cycle_and_can_be_replaced() {
     assert!(rows[0].diagnostic.is_none());
 }
 
+/// The reference list keeps what it read of a referenced drawing while the
+/// file stays the same, and reads it again once the file changes.
+#[test]
+fn the_reference_list_reads_a_changed_drawing_again() {
+    use crate::io::xref_model::RefKind;
+    let dir = std::env::temp_dir().join(format!(
+        "ocs_nested_scan_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, doc: &Document| {
+        let bytes = document::Format::write(&document::Dwg, doc).unwrap().0;
+        std::fs::write(dir.join(name), bytes).unwrap();
+    };
+    write("B.dwg", &source(&[]).document);
+    write("A.dwg", &source(&[("B.dwg", false)]).document);
+    let host = source(&[("A.dwg", false)]).document.clone();
+    let nested = |host: &Document| {
+        collect_entries(host, &dir, &Default::default())
+            .into_iter()
+            .filter(|e| e.kind == RefKind::DwgXref && e.parent_key.is_some())
+            .map(|e| e.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(nested(&host), ["B.dwg"]);
+    assert_eq!(nested(&host), ["B.dwg"], "unchanged file, same list");
+    write("A.dwg", &source(&[]).document);
+    assert!(nested(&host).is_empty(), "the changed file is read again");
+    std::fs::remove_dir_all(dir).unwrap();
+}

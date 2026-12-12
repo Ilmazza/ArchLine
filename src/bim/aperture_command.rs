@@ -15,7 +15,7 @@
 //! app: qui niente documento e niente undo. Tutto sul piano XY del mondo, in
 //! unità del disegno.
 
-use document::{EntityType, Handle};
+use document::Handle;
 use glam::DVec3;
 use ocs_geom::geom2d::{distance_to, Curve};
 use rustc_hash::FxHashMap;
@@ -244,7 +244,7 @@ impl ApertureCommand {
     fn finish(&mut self) -> CmdResult {
         self.step = Step::Done;
         match aperture_polyline(&self.draft) {
-            Some(entity) => CmdResult::CommitEntitiesAndExit(vec![entity]),
+            Some(entity) => CmdResult::Edit(crate::command::result::DocumentEdit::CommitEntitiesAndExit(vec![entity])),
             None => CmdResult::ReportError("Apertura non valida.".into()),
         }
     }
@@ -279,13 +279,8 @@ fn round2(value: f64) -> f64 {
 }
 
 impl CadCommand for ApertureCommand {
-    /// L'apertura ha già layer `AL-APERTURE` e colore ACI dello stato.
-    fn preserve_commit_layer(&self) -> bool {
-        true
-    }
-
-    fn preserve_commit_style(&self) -> bool {
-        true
+    fn commit_preferences(&self) -> Option<&dyn crate::command::CommitPreferences> {
+        Some(self)
     }
 
     fn name(&self) -> &'static str {
@@ -407,11 +402,25 @@ impl CadCommand for ApertureCommand {
     }
 }
 
+impl crate::command::CommitPreferences for ApertureCommand {
+    /// L'apertura ha già layer `AL-APERTURE` e colore ACI dello stato.
+    fn preserve_commit_layer(&self) -> bool {
+        true
+    }
+
+    fn preserve_commit_style(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::command::{CommitPreferences, DragSelection, PickInjection};
     use crate::bim::fixtures::{case_a, case_a_with_door, scene_with, Form};
     use crate::bim::walls::wall_set_without_rooms;
+    use document::EntityType;
 
     const M: DrawingUnit = DrawingUnit::Metri;
     const TOL: f64 = 1e-6;
@@ -420,7 +429,7 @@ mod tests {
     fn snapshot(entities: Vec<EntityType>) -> ApertureSnapshot {
         let scene = scene_with(entities, M.insunits());
         ApertureSnapshot {
-            walls: wall_set_without_rooms(&scene.document, TOL).sources,
+            walls: wall_set_without_rooms(&scene.session.document, TOL).sources,
             unit: M,
             tol: TOL,
         }
@@ -436,7 +445,7 @@ mod tests {
     }
 
     fn committed(result: CmdResult) -> Aperture {
-        let CmdResult::CommitEntitiesAndExit(mut entities) = result else {
+        let CmdResult::Edit(crate::command::result::DocumentEdit::CommitEntitiesAndExit(mut entities)) = result else {
             panic!("non consegnata: {:?}", std::mem::discriminant(&result))
         };
         assert_eq!(entities.len(), 1);

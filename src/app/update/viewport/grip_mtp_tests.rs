@@ -3,6 +3,7 @@ use super::*;
 use super::*;
 use crate::app::OpenCADStudio;
 use glam::DVec3;
+use crate::ui::messages::SnapMsg;
 
 /// A selected line (0,0)-(100,0) with its end grip hot (engaging click).
 pub(super) fn hot_line_end() -> (OpenCADStudio, Handle) {
@@ -15,7 +16,7 @@ pub(super) fn hot_line_end() -> (OpenCADStudio, Handle) {
         .scene
         .add_entity(document::EntityType::Line(line));
     let _ = app.run_command_line("ZOOM W -50,-150 350,150");
-    app.tabs[i].scene.selected.insert(handle);
+    app.tabs[i].scene.session.selection_set.selected.insert(handle);
     app.refresh_selected_grips();
     let end = app.tabs[i]
         .selected_grips
@@ -33,7 +34,7 @@ pub(super) fn click(app: &mut OpenCADStudio, world: DVec3) {
     let bounds = iced::Rectangle::with_size(iced::Size::new(800.0, 600.0));
     let p = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(world, bounds)
         .unwrap();
@@ -51,7 +52,7 @@ pub(super) fn submit(app: &mut OpenCADStudio, text: &str) {
 
 pub(super) fn line_end(app: &OpenCADStudio, handle: Handle) -> DVec3 {
     let Some(document::EntityType::Line(line)) =
-        app.tabs[app.active_tab].scene.document.get_entity(handle)
+        app.tabs[app.active_tab].scene.session.document.get_entity(handle)
     else {
         panic!("a line")
     };
@@ -82,7 +83,7 @@ fn clicked_mtp_points_place_a_hot_grip_at_their_midpoint() {
     let i = app.active_tab;
     app.tabs[i].snap_result = None;
     app.snapper.snap_enabled = false;
-    let _ = app.update(crate::app::Message::SnapOverrideMtp);
+    let _ = app.update(crate::app::Message::Snap(SnapMsg::OverrideMtp));
     assert!(
         app.tabs[i].active_cmd.is_some(),
         "the snap menu's MTP starts"

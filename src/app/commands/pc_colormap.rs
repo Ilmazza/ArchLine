@@ -145,7 +145,7 @@ impl OpenCADStudio {
     /// POINTCLOUDCOLORMAP after the prompt: the dialog for `cloud`, or for
     /// the drawing's default schemes.
     pub(in crate::app) fn open_point_cloud_color_map(&mut self, i: usize, cloud: Option<Handle>) {
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let ramps: Vec<MapRamp> = crate::scene::model::point_cloud::schemes(document)
             .into_iter()
             .map(|(id, name, colors)| MapRamp { id, name, colors })
@@ -223,7 +223,7 @@ impl OpenCADStudio {
             naming: None,
         };
         refresh_interval(&mut state);
-        self.point_cloud_color_map = Some(state);
+        self.point_ui.point_cloud_color_map = Some(state);
         self.active_modal = Some(crate::app::ModalKind::PointCloudColorMap);
     }
 
@@ -232,7 +232,7 @@ impl OpenCADStudio {
         message: PdfDialogMsg,
     ) -> Task<Message> {
         let i = self.active_tab;
-        let Some(state) = self.point_cloud_color_map.as_mut() else {
+        let Some(state) = self.point_ui.point_cloud_color_map.as_mut() else {
             return Task::none();
         };
         match message {
@@ -303,7 +303,7 @@ impl OpenCADStudio {
                     self.command_line.push_error(
                         crate::t!("A color scheme with this name already exists.").as_ref(),
                     );
-                    self.point_cloud_color_map
+                    self.point_ui.point_cloud_color_map
                         .as_mut()
                         .map(|s| s.naming = Some((new, name)));
                     return Task::none();
@@ -372,7 +372,7 @@ impl OpenCADStudio {
             }
             PdfDialogMsg::MapOk => {
                 if self.apply_point_cloud_color_map(i) {
-                    self.point_cloud_color_map = None;
+                    self.point_ui.point_cloud_color_map = None;
                     self.active_modal = None;
                 }
             }
@@ -384,7 +384,7 @@ impl OpenCADStudio {
     /// Writes the dialog's schemes and the cloud's colouring as one undo
     /// step; `false` (with a message) when a range value is not a number.
     fn apply_point_cloud_color_map(&mut self, i: usize) -> bool {
-        let Some(state) = self.point_cloud_color_map.as_ref() else {
+        let Some(state) = self.point_ui.point_cloud_color_map.as_ref() else {
             return false;
         };
         let intensity = (
@@ -410,7 +410,7 @@ impl OpenCADStudio {
         let (extents, make_current, elevation_tab) =
             (state.extents, state.make_current, state.elevation_tab);
         self.push_undo_snapshot(i, "POINTCLOUDCOLORMAP");
-        let document = &mut self.tabs[i].scene.document;
+        let document = &mut self.tabs[i].scene.session.document;
         if let Some(handle) = ensure_color_map(document) {
             if let Some(ObjectType::ClassObject(object)) = document.objects.get_mut(&handle) {
                 if let ClassObjectData::PointCloudColorMap(map) = &mut object.data {
@@ -448,7 +448,7 @@ impl OpenCADStudio {
         // Every cloud colours from the schemes: redraw them all.
         let changes: Vec<_> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|entity| crate::scene::is_point_cloud(entity))
             .map(|entity| (entity.common().handle, crate::scene::ChangeKind::Modified))
@@ -489,3 +489,8 @@ fn refresh_interval(state: &mut PointCloudColorMapState) {
         _ => String::new(),
     };
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 230,
+    dispatch: |app, cmd, i| app.dispatch_pc_colormap(cmd, i),
+});

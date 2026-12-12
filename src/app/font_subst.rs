@@ -16,10 +16,10 @@ impl OpenCADStudio {
     /// of every open drawing so the choice shows at once.
     #[inline(never)]
     pub(super) fn on_missing_fonts_apply(&mut self) -> Task<Message> {
-        if self.missing_fonts_downloading {
+        if self.missing_fonts_ui.missing_fonts_downloading {
             return Task::none();
         }
-        let fonts = self.missing_fonts.take().unwrap_or_default();
+        let fonts = self.missing_fonts_ui.missing_fonts.take().unwrap_or_default();
         let mut redraw = false;
         for name in &fonts {
             let pick = self
@@ -37,7 +37,7 @@ impl OpenCADStudio {
             font_alt::choose(name, pick);
         }
         self.missing_font_picks.clear();
-        self.missing_fonts_path = None;
+        self.missing_fonts_ui.missing_fonts_path = None;
         self.close_active_modal();
         self.save_config();
         if redraw {

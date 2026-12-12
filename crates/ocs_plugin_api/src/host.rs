@@ -34,7 +34,7 @@ pub use document::xdata::{ExtendedDataRecord, XDataValue};
 pub use document::{Document, EntityType, Handle};
 
 use crate::ipc::protocol::{PluginRequest, PluginResponse};
-use crate::scene::{PanelScene, PanelSurface, SceneRevision, SurfaceReject, SurfaceRejectCode};
+use crate::scene::{PanelScene, SceneRevision, SurfaceReject, SurfaceRejectCode};
 
 /// Thread-safe handle that can issue host requests from plugin worker threads.
 /// Out-of-process V4 plugins implement this; in-process hosts may return `None`.
@@ -109,6 +109,14 @@ pub enum SolidPrimitive {
         radius: f64,
         height: f64,
         sides: u32,
+    },
+    /// Right circular cone or frustum standing on the plane through
+    /// `center`; `top_radius` 0 gives a cone (API v40).
+    Cone {
+        center: [f64; 3],
+        base_radius: f64,
+        top_radius: f64,
+        height: f64,
     },
 }
 
@@ -327,6 +335,88 @@ pub enum TableOperation {
     /// not listed are kept. Names must be non-empty and distinct. One undo
     /// step; nothing is recorded when every value is already there.
     CustomPropertiesSet { properties: Vec<(String, String)> },
+    /// Per-viewport layer colour, as VPLAYER COLOR writes it, on many layers
+    /// and viewports in one step (API v35). `layers` is a comma-separated list
+    /// of name patterns read as the layer filters read them (`*` any run, `?`
+    /// one character, `#` one digit, ignoring case); at least one layer must
+    /// match. The targets are the floating viewports of `layout` (of every
+    /// paper-space layout when `None`), only those in `viewports` when it is
+    /// not empty, minus `except`. `color` is an index or a true colour. One
+    /// undo step; the result is a null handle.
+    LayerViewportColor {
+        layers: String,
+        layout: Option<String>,
+        viewports: Vec<Handle>,
+        except: Vec<Handle>,
+        color: document::types::Color,
+    },
+    /// Set the insertion units of a block definition (API v38), the INSUNITS
+    /// code an insert of it is scaled from (0 unitless .. 24, as the block
+    /// properties offer them). One undo step; the result is the block's handle.
+    BlockUnitsSet { name: String, units: i16 },
+    /// Set what DWGPROPS edits, in one undo step (API v38). Each `Some`
+    /// standard property is replaced; `custom`, when given, replaces the
+    /// whole custom property list (names non-empty and distinct), so a plugin
+    /// removes, renames or reorders properties with it. Setting the hyperlink
+    /// base sets the drawing's HYPERLINKBASE too, as DWGPROPS does. Nothing is
+    /// recorded when every value is already there; the result is a null handle.
+    DrawingPropertiesSet {
+        title: Option<String>,
+        subject: Option<String>,
+        author: Option<String>,
+        keywords: Option<String>,
+        comments: Option<String>,
+        revision_number: Option<String>,
+        hyperlink_base: Option<String>,
+        custom: Option<Vec<(String, String)>>,
+    },
+    /// Open the drawing at `path` in a tab, or switch to the tab already
+    /// showing it, then make `layout` current when given (API v39). Returns
+    /// once the drawing is the active one; the session then acts on it, and
+    /// `tab_id` names it. The result is the layout's handle, else null.
+    DrawingOpen { path: String, layout: Option<String> },
+    /// Add the linetypes a `.lin` source defines, complex ones with text and
+    /// shapes included (`*NAME,description` then `A,0.5,-0.2,["G",Standard,S=0.1,X=-0.05,Y=-0.05],-0.2`).
+    /// Refused when it defines none or a name the drawing already has. Returns
+    /// the first linetype's handle (API v40).
+    LinetypeLoad { definition: String },
+    /// Show visibility state `state` on the block reference `insert`, as its
+    /// Visibility property does: other references and the definition stay as
+    /// they are. Refused for a block without that state and on a locked layer
+    /// (API v41).
+    BlockVisibilitySet { insert: Handle, state: String },
+    /// Add a named group of the entities `members`, in that order (none is
+    /// allowed: an empty group). Refused for an empty name, a name a group
+    /// already has, or a handle that is not an entity. Returns the group's
+    /// handle (API v43).
+    GroupCreate { name: String, members: Vec<Handle> },
+    /// Append the entities `members` to the group called `name`; those already
+    /// in it are skipped. Refused for an unknown group or a handle that is not
+    /// an entity, with nothing appended. Returns the group's handle (API v43).
+    GroupAppend { name: String, members: Vec<Handle> },
+    /// Save the active drawing to `path`, which then is the drawing's file, as
+    /// SAVEAS does. A `.dxf` path writes DXF; a path without an extension gets
+    /// `.dwg`. An existing file is replaced. Returns a
+    /// null handle (API v43).
+    DrawingSaveAs { path: String },
+    /// Take the entities `members` out of the group called `name`; the group
+    /// stays, even when empty. Refused for an unknown group or a handle that is
+    /// not in it, with nothing removed. Returns the group's handle (API v44).
+    GroupRemove { name: String, members: Vec<Handle> },
+    /// Delete the group called `name`; its entities stay. Refused for an
+    /// unknown group. Returns the deleted group's handle (API v44).
+    GroupDelete { name: String },
+    /// Give the civil point group `object` its point style and point label
+    /// style, or the COGO point `object` its label style, as their properties
+    /// do. The styles are the handles of `AECC_POINT_STYLE` and
+    /// `AECC_LABEL_COLLECTOR_STYLE` objects; `None` keeps a group's style as
+    /// it is. A COGO point takes no point style (its group gives it). One
+    /// undo step; returns `object` (API v46).
+    CivilPointStylesSet {
+        object: Handle,
+        style: Option<Handle>,
+        label_style: Option<Handle>,
+    },
 }
 
 /// The style tables `TableOperation` can rename, delete or make current.
@@ -389,11 +479,6 @@ pub enum SolidOperation {
         layer: Option<String>,
         delete_source: bool,
     },
-    /// Combine two solids into a new one. Both operands are consumed unless
-    /// `keep_operands`; the result goes on `layer` or the first operand's
-    /// layer. The kernel refuses some cases (coincident faces, cuts it has no
-    /// closed form for); a refusal changes nothing. Curved operands can take a
-    /// second or two, and the host thread is busy meanwhile.
     /// Embed a picture file as an OLE frame whose bottom-left corner is at
     /// `origin`, `width` drawing units wide, keeping the picture's aspect.
     /// PNG, JPEG and BMP are stored as read; other formats are re-encoded as
@@ -404,6 +489,11 @@ pub enum SolidOperation {
         width: f64,
         layer: Option<String>,
     },
+    /// Combine two solids into a new one. Both operands are consumed unless
+    /// `keep_operands`; the result goes on `layer` or the first operand's
+    /// layer. The kernel refuses some cases (coincident faces, cuts it has no
+    /// closed form for); a refusal changes nothing. Curved operands can take a
+    /// second or two, and the host thread is busy meanwhile.
     Boolean {
         first: Handle,
         second: Handle,
@@ -411,6 +501,41 @@ pub enum SolidOperation {
         layer: Option<String>,
         keep_operands: bool,
     },
+    /// Sweep a planar profile along a path entity (line, arc, circle,
+    /// polyline, 3D polyline, ellipse or spline), as the SWEEP command does
+    /// with its default options: a solid when the profile is closed, a
+    /// surface when it is open. The result goes on `layer`, or the profile's
+    /// layer when `None`; `delete_profile` erases the profile afterwards. The
+    /// path is kept (API v40).
+    Sweep {
+        profile: Handle,
+        path: Handle,
+        layer: Option<String>,
+        delete_profile: bool,
+    },
+}
+
+/// One reference the drawing attaches, as the External References palette
+/// lists it (API v42).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct XrefInfo {
+    /// The reference's name; a DWG xref's block name.
+    pub name: String,
+    /// `dwg_xref`, `image`, `pdf`, ... as the bridge's `xrefs` read names it.
+    pub kind: String,
+    /// `loaded`, `unloaded`, `not_found`, `failed`, `stale`, ...
+    pub status: String,
+    /// The path the drawing stores.
+    pub saved_path: String,
+    /// Where the host found the file, when it did.
+    pub resolved_path: Option<String>,
+    /// Attached inside another reference rather than to this drawing.
+    pub nested: bool,
+    /// The model-space block references placing a DWG xref.
+    pub inserts: Vec<Handle>,
+    /// The bounds of those references in this drawing's coordinates, while
+    /// the xref is loaded.
+    pub extents: Option<([f64; 3], [f64; 3])>,
 }
 
 /// Value of a host-managed drafting or document setting exposed to plugins.
@@ -1687,7 +1812,9 @@ pub trait HostApi {
     fn read_record(&self, handle: Handle, app_name: &str) -> Option<&ExtendedDataRecord>;
     /// Attach `record` to entity `handle`, replacing any existing record for the
     /// same application and registering the APPID. Returns `false` if the entity
-    /// does not exist.
+    /// does not exist or is on a locked layer, or when the record is larger
+    /// than a DWG keeps for one application (32767 bytes encoded, about 16000
+    /// characters of text), which a save would otherwise drop silently.
     fn write_record(&mut self, handle: Handle, record: ExtendedDataRecord) -> bool;
     /// Remove the XDATA record for `app_name` from entity `handle`. Returns
     /// `true` if a record was removed.
@@ -1821,7 +1948,11 @@ pub trait HostApi {
     /// Names are case-insensitive. Hosts may support only a subset.
     ///
     /// The desktop host reads `CLAYER`, `CTAB`, `CTEXTSTYLE`, `CELTYPE` and
-    /// `SNAPANG`, and the drawing's numeric and point variables (`INSUNITS`,
+    /// `SNAPANG`; the editing context: `TILEMODE` (1 on the Model tab),
+    /// `CVPORT` (1 on a layout's paper, else the `id` of the active
+    /// `Viewport` entity of the current layout), `CANNOSCALE` and
+    /// `CANNOSCALEVALUE` (paper units per drawing unit of the current
+    /// annotation scale); and the drawing's numeric and point variables (`INSUNITS`,
     /// `MEASUREMENT`, `LUNITS`, `LUPREC`, `LTSCALE`, `PDMODE`, `PDSIZE`,
     /// `EXTMIN`, `EXTMAX`, `LIMMIN`, `LIMMAX`, `INSBASE`, ...). A point comes
     /// back as text, `"x,y,z"`.
@@ -2599,6 +2730,47 @@ pub trait HostApi {
         patch: crate::tables::TablePatch,
     ) -> Result<crate::tables::TableRevision, crate::tables::TableReject> {
         self.panel_surface_table_patch(panel_id, patch)
+    }
+
+    /// The references the drawing attaches, a DWG xref with its model-space
+    /// block references and their bounds in this drawing's coordinates
+    /// (API v42).
+    fn xrefs(&mut self) -> Result<Vec<XrefInfo>, String> {
+        Err("this host does not list references".to_owned())
+    }
+
+    /// Grey a ribbon button out (`enabled` false) or enable it again, by its
+    /// tool id: a greyed button cannot be clicked. Returns `false` when no
+    /// ribbon button has that id (API v42).
+    fn set_ribbon_enabled(&mut self, _tool_id: &str, _enabled: bool) -> bool {
+        false
+    }
+
+    /// Show `text` in the status bar under `slot`, replacing what the slot
+    /// showed, or remove the slot with `None`. Slots are shared by all
+    /// plugins, so start the name with your plugin id. Returns `false` when
+    /// the host has no status bar text (API v42).
+    fn set_status_text(&mut self, _slot: &str, _text: Option<&str>) -> bool {
+        false
+    }
+
+    // ---- Batched entity writes (API v45, additive; appended at ABI tail). ----
+
+    /// Replace several existing entities in one host pass, preserving each
+    /// entity's handle and owning block (API v45, additive). Returns one
+    /// outcome per input entity in request order (`false` for unknown handles,
+    /// locked layers, or rejected mutations). Unlike
+    /// [`HostApi::update_entities_transaction`], this does not open its own
+    /// undo step and applies valid items independently.
+    fn update_entities(&mut self, entities: Vec<EntityType>) -> Vec<bool> {
+        entities.into_iter().map(|e| self.update_entity(e)).collect()
+    }
+
+    /// Delete several entities in one host pass (API v45, additive). Returns
+    /// one outcome per input handle in request order (`true` when the entity
+    /// was removed, `false` when absent or on a locked layer).
+    fn remove_entities(&mut self, handles: Vec<Handle>) -> Vec<bool> {
+        handles.into_iter().map(|h| self.remove_entity(h)).collect()
     }
 }
 

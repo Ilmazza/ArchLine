@@ -6,6 +6,7 @@
 
 use ocs_save::is_drawing_name;
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use wasm_bindgen::JsCast;
@@ -15,6 +16,7 @@ use wasm_bindgen_futures::JsFuture;
 /// rejected with a console warning instead of being silently dropped.
 /// Entries are just name+bytes; 32 drawings is a realistic folder drop.
 const QUEUE_CAP: usize = 32;
+const MAX_WEB_DROP_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// One queued open. `restore_key` tags an autosave-restore file so its
 /// snapshot is deleted only when THIS open succeeds — matching by identity,
@@ -23,6 +25,7 @@ pub struct QueuedOpen {
     pub name: String,
     pub bytes: Vec<u8>,
     pub restore_key: Option<String>,
+    pub cache_recent: bool,
 }
 
 static DROPPED: Mutex<VecDeque<QueuedOpen>> = Mutex::new(VecDeque::new());
@@ -70,6 +73,19 @@ pub fn enqueue_open(name: String, bytes: Vec<u8>) -> bool {
         name,
         bytes,
         restore_key: None,
+        cache_recent: true,
+    })
+}
+
+/// Queue drawing bytes without writing to the OPFS recent-files store (used
+/// for cross-origin deep links so external URLs cannot overwrite local files
+/// of the same name).
+pub fn enqueue_open_uncached(name: String, bytes: Vec<u8>) -> bool {
+    push(QueuedOpen {
+        name,
+        bytes,
+        restore_key: None,
+        cache_recent: false,
     })
 }
 
@@ -108,6 +124,7 @@ pub fn enqueue_restore(name: String, bytes: Vec<u8>, restore_key: String) -> boo
         name,
         bytes,
         restore_key: Some(restore_key),
+        cache_recent: true,
     })
 }
 
@@ -120,8 +137,10 @@ pub fn ocs_web_drop_file(name: String, bytes: js_sys::Uint8Array) {
         return;
     }
     let name = super::host_bridge::sanitize_host_filename(&name);
-    if !is_drawing_name(&name) {
-        warn(&format!("ocs: ignoring non-drawing dropped file \"{name}\""));
+    if !is_drawing_name(&name) && !super::xref::ifc_slice::is_ifc(Path::new(&name)) {
+        warn(&format!(
+            "ocs: ignoring unsupported dropped file \"{name}\""
+        ));
         return;
     }
     if (bytes.byte_length() as usize) > super::host_bridge::MAX_HOST_OPEN_BYTES {
@@ -135,6 +154,7 @@ pub fn ocs_web_drop_file(name: String, bytes: js_sys::Uint8Array) {
 pub fn take_dropped() -> Option<QueuedOpen> {
     lock_queue().pop_front()
 }
+
 
 /// Register the document-level `dragenter`/`dragover`/`drop` listeners once.
 /// `dragover` MUST preventDefault or the browser navigates to the dropped file
@@ -184,16 +204,29 @@ pub fn install() {
                     continue;
                 };
                 let name = file.name();
+                let size = file.size();
                 // A drop has no picker filter: accept the formats the web Open
-                // dialog accepts, plus the raster formats the IMAGE command
-                // accepts; anything else is logged, never parsed.
-                if is_drawing_name(&name) {
+                // dialog accepts, IFC reference sources, and the raster
+                // formats the IMAGE command accepts.
+                if is_drawing_name(&name) || super::xref::ifc_slice::is_ifc(Path::new(&name)) {
+                    if size > super::host_bridge::MAX_HOST_OPEN_BYTES as f64 {
+                        warn(&format!(
+                            "ocs: ignoring oversized dropped drawing \"{name}\""
+                        ));
+                        continue;
+                    }
                     reads.push((name, file.array_buffer()));
                 } else if is_image_name(&name) {
+                    if size > MAX_WEB_DROP_IMAGE_BYTES as f64 {
+                        warn(&format!(
+                            "ocs: ignoring oversized dropped image \"{name}\""
+                        ));
+                        continue;
+                    }
                     image_reads.push((name, file.array_buffer()));
                 } else {
                     warn(&format!(
-                        "ocs: ignored dropped file \"{name}\" (not .dwg/.dxf/image)"
+                        "ocs: ignored dropped file \"{name}\" (unsupported drawing, IFC or image format)"
                     ));
                 }
             }
@@ -299,4 +332,103 @@ mod tests {
         assert!(is_image_name("WEBP"));
         assert!(is_image_name("GIF"));
     }
+}
+
+/// One-shot file handoff from the page that opened this tab with
+/// `?handoff=1` (#3896). The app tells its opener `ocs:ready`, takes the
+/// first `ocs:open` the opener sends, asks the user to confirm the sending
+/// origin, and opens the bytes like a dropped file without writing them into
+/// the recent-files store. Nothing else is accepted from the opener.
+pub fn install_handoff() {
+    use wasm_bindgen::prelude::*;
+
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let search = window.location().search().unwrap_or_default();
+    if super::host_bridge::is_embed_mode()
+        || !super::host_bridge::search_has_flag(&search, "handoff", "1")
+    {
+        return;
+    }
+    let opener = match window.opener() {
+        Ok(opener) if opener.is_object() => opener,
+        _ => return,
+    };
+    let opener_win: web_sys::Window = opener.clone().unchecked_into();
+    let message = |kind: &str, fields: &[(&str, JsValue)]| {
+        let obj = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&obj, &"source".into(), &"opencadstudio-embed".into());
+        let _ = js_sys::Reflect::set(&obj, &"type".into(), &kind.into());
+        for (key, value) in fields {
+            let _ = js_sys::Reflect::set(&obj, &(*key).into(), value);
+        }
+        obj
+    };
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let reply_win = opener_win.clone();
+    let closure = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+        move |event: web_sys::MessageEvent| {
+            if done.get() {
+                return;
+            }
+            let src = js_sys::Reflect::get(&event, &"source".into()).unwrap_or(JsValue::NULL);
+            if src != opener {
+                return;
+            }
+            let origin = event.origin();
+            if !super::host_bridge::is_valid_host_origin(&origin) {
+                return;
+            }
+            let data = event.data();
+            let get = |key: &str| js_sys::Reflect::get(&data, &key.into()).ok();
+            if get("source").and_then(|v| v.as_string()).as_deref() != Some("opencadstudio-host")
+                || get("type").and_then(|v| v.as_string()).as_deref() != Some("ocs:open")
+            {
+                return;
+            }
+            done.set(true);
+            let reply = |kind: &str, fields: &[(&str, JsValue)]| {
+                let _ = reply_win.post_message(&message(kind, fields), &origin);
+            };
+            let error = |code: &str| reply("ocs:error", &[("code", JsValue::from_str(code))]);
+            let raw_name = get("name").and_then(|v| v.as_string()).unwrap_or_default();
+            let name = super::host_bridge::sanitize_host_filename(&raw_name);
+            let buf = get("buffer").unwrap_or(JsValue::UNDEFINED);
+            let bytes = if let Some(arr) = buf.dyn_ref::<js_sys::Uint8Array>() {
+                arr.clone()
+            } else if let Some(ab) = buf.dyn_ref::<js_sys::ArrayBuffer>() {
+                js_sys::Uint8Array::new(ab)
+            } else {
+                return error("invalid_open");
+            };
+            if !is_drawing_name(&name) {
+                return error("invalid_open");
+            }
+            if (bytes.byte_length() as usize) > super::host_bridge::MAX_HOST_OPEN_BYTES {
+                return error("file_too_large");
+            }
+            let Some(win) = web_sys::window() else {
+                return;
+            };
+            let prompt = format!("Open \"{name}\" sent by {origin}?");
+            if !win.confirm_with_message(&prompt).unwrap_or(false) {
+                return error("declined");
+            }
+            if enqueue_open_uncached(name.clone(), bytes.to_vec()) {
+                reply("ocs:accepted", &[("name", JsValue::from_str(&name))]);
+            } else {
+                error("queue_full");
+            }
+        },
+    );
+    let _ = window.add_event_listener_with_callback("message", closure.as_ref().unchecked_ref());
+    closure.forget();
+    let ready = message(
+        "ocs:ready",
+        &[("version", JsValue::from_str(ocs_base::APP_VERSION))],
+    );
+    // The opener's origin is not known yet; `ocs:ready` carries only the
+    // version, so any origin may read it.
+    let _ = opener_win.post_message(&ready, "*");
 }

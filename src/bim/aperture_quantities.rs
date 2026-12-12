@@ -434,8 +434,8 @@ mod tests {
 
     fn scene_with_door(form: Form, aperture: Aperture) -> Scene {
         let mut scene = scene_with(case_a_with_door(form, M), M.insunits());
-        ensure_layers(&mut scene.document);
-        ensure_layer(&mut scene.document);
+        ensure_layers(&mut scene.session.document);
+        ensure_layer(&mut scene.session.document);
         scene.add_entity(aperture_polyline(&aperture).unwrap());
         scene
     }
@@ -443,9 +443,9 @@ mod tests {
     /// Il locale di fatto attorno a `seed`, con le soglie delle aperture (come
     /// `AL_LOCALE`).
     fn write_room(scene: &mut Scene, name: &str, seed: [f64; 2]) {
-        let walls = wall_set_without_rooms(&scene.document, TOL);
+        let walls = wall_set_without_rooms(&scene.session.document, TOL);
         let mut sources = walls.sources.clone();
-        crate::bim::aperture::add_fatto_thresholds(&scene.document, &mut sources, TOL);
+        crate::bim::aperture::add_fatto_thresholds(&scene.session.document, &mut sources, TOL);
         let faces = wall_faces(&sources, TOL);
         let found = measure_at(&faces, None, &sources, seed, M, TOL).expect("locale chiuso");
         let computed = Computed {
@@ -464,7 +464,7 @@ mod tests {
     }
 
     fn demolish_tramezzo(scene: &mut Scene) {
-        let walls = wall_set_without_rooms(&scene.document, TOL);
+        let walls = wall_set_without_rooms(&scene.session.document, TOL);
         let rect = rect_from_axis(
             &walls.sources,
             [4.05, 0.0],
@@ -485,7 +485,7 @@ mod tests {
     }
 
     fn compute(scene: &Scene) -> ApertureQuantities {
-        let doc = &scene.document;
+        let doc = &scene.session.document;
         let zones = zones_in(doc);
         let (zrows, _) = zone_rows(&zones, Some(2.7), M, TOL);
         let (fatto, _) = fatto_room_rows(doc, M, TOL, Some(2.7));
@@ -597,11 +597,11 @@ mod tests {
             &zone,
             &[rect(3.90, 0.0, 4.20, 3.0), rect(3.99, 0.99, 4.11, 1.91)],
         ));
-        let zones = zones_in(&scene.document);
+        let zones = zones_in(&scene.session.document);
         assert_eq!(zones[0].rings.len(), 2, "l'isola c'è: {:?}", zones[0].rings);
         let q = compute(&scene);
         assert!(q.demolition_deductions.is_empty(), "{:?}", q.demolition_deductions);
-        let in_project = crate::bim::aperture::present_apertures(&scene.document, Phase::Progetto);
+        let in_project = crate::bim::aperture::present_apertures(&scene.session.document, Phase::Progetto);
         assert_eq!(in_project.len(), 1, "la porta nell'isola resta nel progetto");
 
         // Senza l'isola la stessa porta si detrae e nel progetto non c'è più.
@@ -612,7 +612,7 @@ mod tests {
             panic!("{:?}", q.demolition_deductions)
         };
         near(d.value, 0.189, "detrazione senza isola");
-        assert!(crate::bim::aperture::present_apertures(&scene.document, Phase::Progetto).is_empty());
+        assert!(crate::bim::aperture::present_apertures(&scene.session.document, Phase::Progetto).is_empty());
     }
 
     /// Un'apertura nuova in un muro nuovo: superficie del vano 1,20 × 1,40 =
@@ -620,8 +620,8 @@ mod tests {
     #[test]
     fn a_new_window_in_a_new_wall_deducts_its_surface() {
         let mut scene = scene_with(Vec::new(), M.insunits());
-        ensure_layers(&mut scene.document);
-        ensure_layer(&mut scene.document);
+        ensure_layers(&mut scene.session.document);
+        ensure_layer(&mut scene.session.document);
         let wall = crate::bim::walls::rect_from_axis_thickness([0.0, 0.0], [3.0, 0.0], 0.30).unwrap();
         let zone = Zone {
             state: ZoneState::Nuovo,
@@ -706,8 +706,8 @@ mod tests {
     #[test]
     fn rooms_count_the_apertures_of_their_phase() {
         let mut scene = scene_with(case_a_with_door(Form::Continua, M), M.insunits());
-        ensure_layers(&mut scene.document);
-        ensure_layer(&mut scene.document);
+        ensure_layers(&mut scene.session.document);
+        ensure_layer(&mut scene.session.document);
         scene.add_entity(aperture_polyline(&Aperture { state: ApertureState::Demolita, ..door(Some(2.1)) }).unwrap());
         write_room(&mut scene, "A", [2.0, 1.5]);
         let q = compute(&scene);

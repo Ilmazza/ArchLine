@@ -4,6 +4,7 @@
 
 #![recursion_limit = "512"]
 
+pub mod archline_hooks;
 pub mod calc;
 pub mod catalog;
 pub mod display;
@@ -18,5 +19,5 @@ pub mod text;
 // The foundations, under the paths the model's code names them by.
 #[cfg(not(target_arch = "wasm32"))]
 pub use ocs_base::network;
-pub use ocs_base::{config, i18n, paths, wildcard, xml_depth};
+pub use ocs_base::{config, i18n, paths, sysinfo, wildcard, xml_depth};
 pub use ocs_base::{t, tf, tr};

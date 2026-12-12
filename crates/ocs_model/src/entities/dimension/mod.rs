@@ -60,6 +60,7 @@ pub fn dimension_definition_point(dim: &Dimension) -> document::types::Vector3 {
 mod baked;
 pub mod build;
 pub mod radial_source;
+pub mod source_points;
 mod format;
 mod geometry;
 mod grips;
@@ -70,6 +71,7 @@ mod style_props;
 mod text_layout;
 
 pub use self::baked::*;
+pub use self::grips::keep_dimension_line_with_text;
 pub use self::format::*;
 pub use self::geometry::*;
 pub use self::ocs::*;

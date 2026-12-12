@@ -186,10 +186,10 @@ fn resolve_style(
     // double-byte characters. Resolve it like the primary font (next to the
     // drawing, then the per-user fonts folder) and pair it with the face; an
     // unresolvable big font just leaves those characters to the fallback.
-    if let Some(big) = style
-        .map(|s| s.big_font_file.trim())
-        .filter(|big| !big.is_empty() && big.to_ascii_lowercase().ends_with(".shx"))
+    if let Some(big) =
+        style.and_then(|s| crate::text::font_repo::style_shx_file(&s.big_font_file))
     {
+        let big = big.as_str();
         let base = document
             .source_path
             .as_deref()
@@ -1676,6 +1676,21 @@ fn inline_aci(state: &RunState) -> Option<u8> {
     }
 }
 
+/// The colour of layer `layer`, for an entity's `\C256;` (ByLayer) runs.
+/// `None` when the layer is missing or has no colour of its own.
+pub fn layer_inline_color(layer: &str, document: &Document) -> Option<InlineColor> {
+    let layer = document.layers.get(layer)?;
+    match layer.color {
+        document::types::Color::Index(index) => Some(InlineColor::Aci(index)),
+        document::types::Color::Rgb { r, g, b } => Some(InlineColor::True([
+            r as f32 / 255.0,
+            g as f32 / 255.0,
+            b as f32 / 255.0,
+        ])),
+        _ => None,
+    }
+}
+
 /// `layer` is the entity's layer colour, which `\C256;` asks for; without it
 /// such a run keeps the entity colour.
 pub fn resolve_inline_color(c: &InlineColor, layer: Option<&InlineColor>) -> Option<[f32; 3]> {
@@ -2212,26 +2227,23 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
         cap: f32,
         ascent: f32,
         advance: f32,
-        // Distance from the line top to its baseline for rules that position
-        // the baseline within a slot. Other rules specify the baseline gap.
-        baseline_depth: Option<f32>,
     }
     // A blank paragraph inherits the previous line's cap height.
     let mut last_cap = entity_h;
     let metrics: Vec<LineMetrics> = sub_lines
         .iter()
         .enumerate()
-        .map(|(index, line)| {
+        .map(|(_index, line)| {
             let spacing = line.line_spacing.filter(|mode| match *mode {
                 ParaLineSpacing::Exact(n)
                 | ParaLineSpacing::Multiple(n)
                 | ParaLineSpacing::AtLeast(n) => n > 0.0,
             });
-            // Only the first line's glyph ink places the text below the top;
-            // every other gap follows the character heights, so a line with an
-            // accented capital or a bracket keeps the same pitch as its
-            // neighbours.
-            let measure_ascent = index == 0;
+            // Every line's glyph ink counts: AutoCAD 2022 drops a line whose
+            // ink rises above its capitals (an accented capital, the dot of a
+            // j) by that overshoot, with SHX and TrueType fonts alike
+            // (measured by exploding MTEXT to TEXT).
+            let measure_ascent = true;
             let mut cap = 0.0_f32;
             let mut ascent = 0.0_f32;
             for atom in &line.atoms {
@@ -2265,32 +2277,55 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
             // Symbols and stacked numerators can extend above the nominal cap.
             let ascent = ascent.max(cap);
             let font_spacing = base_font.line_spacing();
-            let (advance, baseline_depth) = match spacing {
-                Some(ParaLineSpacing::Exact(e)) => (
-                    entity_h * e * (5.0 / 3.0) * font_spacing,
-                    Some(e * entity_h),
-                ),
-                Some(ParaLineSpacing::Multiple(m)) => (cap * m * (5.0 / 3.0) * font_spacing, None),
+            let advance = match spacing {
+                Some(ParaLineSpacing::Exact(e)) => entity_h * e * (5.0 / 3.0) * font_spacing,
+                Some(ParaLineSpacing::Multiple(m)) => cap * m * (5.0 / 3.0) * font_spacing,
                 Some(ParaLineSpacing::AtLeast(a)) => {
-                    ((entity_h * a).max(cap) * (5.0 / 3.0) * font_spacing, None)
+                    (entity_h * a).max(cap) * (5.0 / 3.0) * font_spacing
                 }
-                None if opts.exact_line_spacing => (line_h, None),
-                None => {
-                    // The top-to-top pitch is the line's character height plus
-                    // one third of each of the run and entity heights as leading.
-                    let pitch = (cap + (cap + entity_h) / 3.0) * ls_factor * font_spacing;
-                    (pitch, Some(cap))
-                }
+                None if opts.exact_line_spacing => line_h,
+                // The top-to-top pitch is the line's character height plus
+                // one third of each of the run and entity heights as leading.
+                None => (cap + (cap + entity_h) / 3.0) * ls_factor * font_spacing,
             };
             LineMetrics {
                 cap,
                 ascent,
                 advance,
-                baseline_depth,
             }
         })
         .collect();
-    let first_line_ascent = metrics.first().map_or(entity_h, |m| m.ascent);
+    // With exact spacing (the entity's or the first paragraph's) AutoCAD
+    // seats the first line by its character height, not its ink: a 2.5
+    // TrueType "ABC" lands at 2.5000, not at its 2.5336 ink top.
+    let first_exact = opts.exact_line_spacing
+        || matches!(
+            sub_lines.first().and_then(|line| line.line_spacing),
+            Some(ParaLineSpacing::Exact(e)) if e > 0.0
+        );
+    let first_line_ascent = metrics
+        .first()
+        .map_or(entity_h, |m| if first_exact { m.cap } else { m.ascent });
+    // Paragraph "at least" spacing (`\pxsa#;`), measured in AutoCAD 2022:
+    // with M = max(# x H, line height) the line takes 5M/3 and its baseline
+    // sits (4M - height)/3 below the line top; ink only drops the line when
+    // it reaches past that. It overrides the entity factor and spacing style.
+    let at_least_m: Vec<Option<f32>> = sub_lines
+        .iter()
+        .zip(&metrics)
+        .map(|(line, m)| match line.line_spacing {
+            Some(ParaLineSpacing::AtLeast(a)) if a > 0.0 => Some((a * entity_h).max(m.cap)),
+            _ => None,
+        })
+        .collect();
+    let exact_depth: Vec<Option<f32>> = sub_lines
+        .iter()
+        .map(|line| match line.line_spacing {
+            Some(ParaLineSpacing::Exact(e)) if e > 0.0 => Some(e * entity_h),
+            _ => None,
+        })
+        .collect();
+    let font_spacing = base_font.line_spacing();
 
     // Flow lines into the next column when the active column's configured
     // height is exhausted. An explicit `\N` already defines the dynamic flow;
@@ -2375,12 +2410,49 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
                 if started[c] {
                     let above = &metrics[i - 1];
                     let below = &metrics[i];
-                    col_y[c] -= if above.baseline_depth.is_some() || below.baseline_depth.is_some()
-                    {
-                        above.advance - above.baseline_depth.unwrap_or(above.cap)
-                            + below.baseline_depth.unwrap_or(below.cap)
-                    } else {
+                    // AutoCAD 2022 "at least" spacing: the capital top of the
+                    // lower line sits f(4 h_above + H)/3 below the capital top
+                    // of the line above; ink of the lower line that reaches
+                    // above its capitals drops it by that much, unscaled.
+                    let h_prev = above.cap;
+                    let top_next = below.ascent;
+                    let leading_prev = || match sub_lines[i - 1].line_spacing {
+                        Some(ParaLineSpacing::Multiple(m)) if m > 0.0 => {
+                            m * (4.0 * h_prev + entity_h) / 3.0 * font_spacing - h_prev
+                        }
+                        // With the entity factor, the ink of the line above
+                        // that reaches above its capitals adds (f - 1) times
+                        // (measured with factors 1.5 and 0.8).
+                        _ => {
+                            ls_factor * (4.0 * h_prev + entity_h) / 3.0 * font_spacing - h_prev
+                                + (ls_factor - 1.0) * (above.ascent - h_prev)
+                        }
+                    };
+                    col_y[c] -= if at_least_m[i].is_some() || at_least_m[i - 1].is_some() {
+                        let below_prev = if let Some(m) = at_least_m[i - 1] {
+                            5.0 * m / 3.0 * font_spacing - (4.0 * m - h_prev) / 3.0
+                        } else if let Some(depth) = exact_depth[i - 1] {
+                            above.advance - depth
+                        } else if opts.exact_line_spacing {
+                            above.advance - h_prev
+                        } else {
+                            leading_prev()
+                        };
+                        let above_next = if let Some(m) = at_least_m[i] {
+                            ((4.0 * m - below.cap) / 3.0).max(top_next)
+                        } else if let Some(depth) = exact_depth[i] {
+                            depth
+                        } else {
+                            top_next
+                        };
+                        below_prev + above_next
+                    } else if exact_depth[i].is_some() || exact_depth[i - 1].is_some() {
+                        above.advance - exact_depth[i - 1].unwrap_or(h_prev)
+                            + exact_depth[i].unwrap_or(below.cap)
+                    } else if opts.exact_line_spacing {
                         above.advance.max(below.advance)
+                    } else {
+                        leading_prev() + top_next
                     };
                     if s.is_first_in_paragraph {
                         col_y[c] -= s.space_before + pending_after[c];
@@ -2391,10 +2463,12 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
                     // a top margin — that gap is the entity's own `\p…b#;`, not a
                     // heuristic, so the heading sits where the drawing places it.
                     col_y[c] -= s.space_before;
-                    if let Some(ParaLineSpacing::Exact(e)) = s.line_spacing {
-                        if e > 0.0 {
-                            col_y[c] -= e * entity_h - metrics[i].cap;
-                        }
+                    if let Some(depth) = exact_depth[i] {
+                        col_y[c] -= depth - metrics[i].cap;
+                    } else if let Some(m) = at_least_m[i] {
+                        // The first line also drops to (4M - height)/3; ink
+                        // above the capitals has already lowered it here.
+                        col_y[c] -= ((4.0 * m - metrics[i].cap) / 3.0 - metrics[i].ascent).max(0.0);
                     }
                 }
                 pending_after[c] = s.space_after;
@@ -2765,6 +2839,7 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
                             .color
                             .as_ref()
                             .and_then(|c| resolve_inline_color(c, opts.layer_color.as_ref()));
+                        let by_layer = matches!(atom.state.color, Some(InlineColor::ByLayer));
                         let cell = run_h * 1.4;
                         // Word wrap, vertically: a word that would overrun the
                         // column limit moves WHOLE to the next column (the
@@ -2803,6 +2878,7 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
                                 strokes,
                                 origin,
                                 color,
+                                by_layer,
                                 fill_tris,
                                 plane: None,
                                 run: Some(GlyphRun {
@@ -2869,6 +2945,7 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
                         .color
                         .as_ref()
                         .and_then(|c| resolve_inline_color(c, opts.layer_color.as_ref()));
+                    let by_layer = matches!(atom.state.color, Some(InlineColor::ByLayer));
 
                     let lx = cursor_x;
                     let ly = valign_dy;
@@ -2900,6 +2977,7 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
                             strokes,
                             origin: [origin[0] + dx as f64, origin[1] + dy as f64],
                             color,
+                            by_layer,
                             fill_tris,
                             plane: None,
                             run: Some(GlyphRun {
@@ -2941,6 +3019,7 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
                                     strokes: deco[glyph_n..].to_vec(),
                                     origin: [origin[0] + dx as f64, origin[1] + dy as f64],
                                     color,
+                                    by_layer,
                                     fill_tris: vec![],
                                     plane: None,
                                     run: None,
@@ -3074,6 +3153,7 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
                         .color
                         .as_ref()
                         .and_then(|c| resolve_inline_color(c, opts.layer_color.as_ref()));
+                    let by_layer = matches!(atom.state.color, Some(InlineColor::ByLayer));
                     // `\A` moves the text around a stack, not the stack: the
                     // stack is measured whole, so as the line's tallest part
                     // it stays on the baseline.
@@ -3125,6 +3205,7 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
                             strokes,
                             origin,
                             color,
+                            by_layer,
                             fill_tris,
                             plane: None,
                             run: Some(GlyphRun {
@@ -3209,6 +3290,7 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
                                 ins_y + (line_base_y + start[1]) as f64,
                             ],
                             color,
+                            by_layer,
                             fill_tris: Vec::new(),
                             plane: None,
                             run: None,
@@ -3311,6 +3393,7 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
                             .color
                             .as_ref()
                             .and_then(|c| resolve_inline_color(c, opts.layer_color.as_ref()));
+                        let by_layer = matches!(atom.state.color, Some(InlineColor::ByLayer));
                         let lx = cursor_x;
                         let ly = valign_dy;
                         let origin: [f64; 2] = [
@@ -3333,6 +3416,7 @@ pub fn layout_mtext(opts: &MTextRenderOpts) -> MTextLayout {
                                 strokes: deco,
                                 origin,
                                 color,
+                                by_layer,
                                 fill_tris: vec![],
                                 plane: None,
                                 run: None,
@@ -4211,6 +4295,28 @@ mod v_anchor_tests {
         assert_baselines(r"\pxse0.5;AAA\PBBB\PCCC", &[-0.5, -1.333, -2.167]);
         assert_baselines(r"AAA\P\pxse2;BBB\PCCC", &[-1.0, -3.667, -7.0]);
         assert_baselines(r"\pxse2;AAA\P\pxb2;BBB\PCCC", &[-2.0, -7.333, -12.667]);
+    }
+
+    /// `\pxsa#;` lines take 5M/3 with M = max(# x H, line height) and sit
+    /// (4M - height)/3 below their top. AutoCAD 2022, romans.shx, H 2.5,
+    /// `\pxsa2;ABC\PDEF` explodes to baselines -5.8333 and -14.1667.
+    #[test]
+    fn at_least_paragraph_spacing_sets_the_line_slot() {
+        assert_baselines(r"\pxsa2;AAA\PBBB", &[-2.333, -5.667]);
+        // Below the line height the paragraph value changes nothing.
+        assert_baselines(r"\pxsa0.5;AAA\PBBB", &[-1.0, -2.667]);
+    }
+
+    /// A lower line whose ink rises above its capitals (an accented capital)
+    /// drops by that overshoot, as AutoCAD 2022 explodes it: romans.shx
+    /// H 2.5 `ABC\PÁÉÍO` gives -7.1429 against -6.6667 for `ABC\PDEF`.
+    #[test]
+    fn accented_capitals_lower_their_line() {
+        let plain = baselines_in_heights(r"AAA\PBBB", 2.0, false, 1.0);
+        // Flat-bottomed letters only: the lowest stroke is the baseline.
+        let accented = baselines_in_heights("AAA\\P\u{c1}\u{c9}\u{cd}", 2.0, false, 1.0);
+        assert!((plain[0] - accented[0]).abs() < 1e-3, "{plain:?} {accented:?}");
+        assert!(accented[1] < plain[1] - 0.05, "{plain:?} {accented:?}");
     }
 
     #[test]

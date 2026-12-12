@@ -5,11 +5,12 @@
 
 use super::OpenCADStudio;
 use std::path::{Path, PathBuf};
+use crate::ui::messages::RecentMsg;
 
 /// Bounds and default for how many recent files are kept.
 pub(super) const RECENT_MIN: usize = 5;
 pub(super) const RECENT_MAX: usize = 100;
-pub(super) const RECENT_DEFAULT: usize = 20;
+pub(super) use ocs_prefs::config::RECENT_DEFAULT;
 
 impl OpenCADStudio {
     /// Record a freshly opened file at the top of the recents list. Returns
@@ -18,9 +19,9 @@ impl OpenCADStudio {
         self.recent_thumbs.remove(&path);
         // A pinned file keeps its place; any other goes to the top of the
         // unpinned ones.
-        if !self.recent_files[..self.recent_pinned].contains(&path) {
-            self.recent_files.retain(|r| r != &path);
-            self.recent_files.insert(self.recent_pinned, path);
+        if !self.recent.recent_files[..self.recent.recent_pinned].contains(&path) {
+            self.recent.recent_files.retain(|r| r != &path);
+            self.recent.recent_files.insert(self.recent.recent_pinned, path);
         }
         self.evict_recent();
         self.save_config();
@@ -35,7 +36,7 @@ impl OpenCADStudio {
 
     /// Recent files whose modification date has not been looked up yet.
     pub(crate) fn recent_files_without_date(&self) -> Vec<PathBuf> {
-        self.recent_files
+        self.recent.recent_files
             .iter()
             .filter(|p| !self.start_ui.dates.contains_key(*p))
             .cloned()
@@ -73,7 +74,7 @@ impl OpenCADStudio {
 
     /// Decode any not-yet-cached DWG preview thumbnails for the current
     /// recents on a background thread, delivering them via
-    /// [`Message::RecentThumbsLoaded`]. The synchronous version of this ran on
+    /// [`|v0| Message::Recent(RecentMsg::ThumbsLoaded(v0))`]. The synchronous version of this ran on
     /// the boot path and stalled the first frame for as long as it took to
     /// parse every recent DWG's preview — the Start page appeared seconds
     /// late. Cached per path (a `None` result is cached too); safe to call
@@ -84,7 +85,7 @@ impl OpenCADStudio {
             return iced::Task::none();
         }
         let missing: Vec<std::path::PathBuf> = self
-            .recent_files
+            .recent.recent_files
             .iter()
             .filter(|p| !self.recent_thumbs.contains_key(*p))
             .cloned()
@@ -120,7 +121,7 @@ impl OpenCADStudio {
                     }
                     thumbnails
                 },
-                crate::app::Message::RecentThumbsLoaded,
+                |v0| crate::app::Message::Recent(RecentMsg::ThumbsLoaded(v0)),
             );
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -138,17 +139,17 @@ impl OpenCADStudio {
             });
             iced::Task::perform(
                 async move { rx.await.unwrap_or_default() },
-                crate::app::Message::RecentThumbsLoaded,
+                |v0| crate::app::Message::Recent(RecentMsg::ThumbsLoaded(v0)),
             )
         }
     }
 
     /// Drop a path from the recents list (manual removal from the Start page).
     pub(super) fn remove_recent(&mut self, path: &Path) {
-        if let Some(i) = self.recent_files.iter().position(|r| r == path) {
-            self.recent_files.remove(i);
-            if i < self.recent_pinned {
-                self.recent_pinned -= 1;
+        if let Some(i) = self.recent.recent_files.iter().position(|r| r == path) {
+            self.recent.recent_files.remove(i);
+            if i < self.recent.recent_pinned {
+                self.recent.recent_pinned -= 1;
             }
         }
         self.recent_thumbs.remove(path);
@@ -157,10 +158,20 @@ impl OpenCADStudio {
         self.save_config();
     }
 
+    /// Drop every unpinned file from the recents list; pinned ones stay.
+    pub(super) fn clear_unpinned_recent(&mut self) {
+        let cleared = self.recent.recent_files.split_off(self.recent.recent_pinned.min(self.recent.recent_files.len()));
+        for path in &cleared {
+            self.recent_thumbs.remove(path);
+        }
+        remove_cached_copies(cleared);
+        self.save_config();
+    }
+
     /// Set how many recent files are kept, trim the current list to fit, and
     /// persist both.
     pub(super) fn set_recent_limit(&mut self, limit: usize) {
-        self.recent_limit = limit.clamp(RECENT_MIN, RECENT_MAX);
+        self.recent.recent_limit = limit.clamp(RECENT_MIN, RECENT_MAX);
         self.evict_recent();
         self.save_config();
     }
@@ -168,24 +179,24 @@ impl OpenCADStudio {
     /// Pin a recent file (it moves to the bottom of the pinned ones), or
     /// unpin it (it moves to the top of the unpinned ones), and persist.
     pub(super) fn toggle_recent_pin(&mut self, path: &Path) {
-        let Some(i) = self.recent_files.iter().position(|r| r == path) else {
+        let Some(i) = self.recent.recent_files.iter().position(|r| r == path) else {
             return;
         };
-        let file = self.recent_files.remove(i);
-        if i < self.recent_pinned {
-            self.recent_pinned -= 1;
-            self.recent_files.insert(self.recent_pinned, file);
+        let file = self.recent.recent_files.remove(i);
+        if i < self.recent.recent_pinned {
+            self.recent.recent_pinned -= 1;
+            self.recent.recent_files.insert(self.recent.recent_pinned, file);
         } else {
-            self.recent_files.insert(self.recent_pinned, file);
-            self.recent_pinned += 1;
+            self.recent.recent_files.insert(self.recent.recent_pinned, file);
+            self.recent.recent_pinned += 1;
         }
         self.save_config();
     }
 
     /// Drop the unpinned files past the limit; pinned files do not count.
     fn evict_recent(&mut self) {
-        let keep = (self.recent_pinned + self.recent_limit).min(self.recent_files.len());
-        let evicted = self.recent_files.split_off(keep);
+        let keep = (self.recent.recent_pinned + self.recent.recent_limit).min(self.recent.recent_files.len());
+        let evicted = self.recent.recent_files.split_off(keep);
         for path in &evicted {
             self.recent_thumbs.remove(path);
         }

@@ -7,6 +7,10 @@ use crate::app::{
 };
 use iced::futures::StreamExt;
 use std::path::{Path, PathBuf};
+use crate::ui::messages::SaveMsg;
+use crate::ui::messages::ExternalChangeMsg;
+use crate::ui::messages::TabMsg;
+use crate::ui::messages::UnsavedDialogMsg;
 
 struct Scratch(PathBuf);
 
@@ -33,7 +37,7 @@ impl Drop for Scratch {
 /// copies in the `recovery` folder of `scratch`.
 fn app_with_saved_drawing(scratch: &Scratch) -> (OpenCADStudio, PathBuf) {
     let mut app = OpenCADStudio::new_for_test();
-    app.save_file_path = scratch.0.join("recovery").to_string_lossy().into_owned();
+    app.prefs.save_file_path = scratch.0.join("recovery").to_string_lossy().into_owned();
     app.tabs
         .push(crate::app::tab_document::DocumentTab::new_drawing(1));
     app.active_tab = app.tabs.len() - 1;
@@ -52,7 +56,7 @@ fn app_with_saved_drawing(scratch: &Scratch) -> (OpenCADStudio, PathBuf) {
 fn finished(task: iced::Task<Message>) -> SaveOutcome {
     let mut stream = iced_runtime::task::into_stream(task).expect("the save runs a task");
     while let Some(action) = iced::futures::executor::block_on(stream.next()) {
-        if let iced_runtime::Action::Output(Message::SaveFinished(outcome)) = action {
+        if let iced_runtime::Action::Output(Message::Save(SaveMsg::Finished(outcome))) = action {
             return outcome;
         }
     }
@@ -61,7 +65,7 @@ fn finished(task: iced::Task<Message>) -> SaveOutcome {
 
 fn save(app: &mut OpenCADStudio, path: &Path, purpose: SavePurpose) -> SaveOutcome {
     let i = app.active_tab;
-    let version = app.tabs[i].scene.document.version;
+    let version = app.tabs[i].scene.session.document.version;
     finished(app.queue_native_save(
         i,
         path.to_path_buf(),
@@ -114,11 +118,11 @@ fn a_failed_autosave_is_reported_and_the_next_one_writes_the_copy() {
     let (mut app, drawing) = app_with_saved_drawing(&scratch);
     let i = app.active_tab;
     let before = std::fs::read(&drawing).unwrap();
-    let folder = std::mem::take(&mut app.save_file_path);
+    let folder = std::mem::take(&mut app.prefs.save_file_path);
     // The recovery folder is a file: no copy can be written.
     let blocked = scratch.0.join("blocked");
     std::fs::write(&blocked, b"not a folder").unwrap();
-    app.save_file_path = blocked.to_string_lossy().into_owned();
+    app.prefs.save_file_path = blocked.to_string_lossy().into_owned();
 
     let failed = autosave(&mut app);
     assert!(failed.result.is_err());
@@ -129,7 +133,7 @@ fn a_failed_autosave_is_reported_and_the_next_one_writes_the_copy() {
     assert!(app.tabs[i].dirty, "the drawing is still edited");
     assert_eq!(std::fs::read(&drawing).unwrap(), before);
 
-    app.save_file_path = folder;
+    app.prefs.save_file_path = folder;
     let autosaved = autosave(&mut app);
     assert!(autosaved.result.is_ok(), "{:?}", autosaved.result);
     let _ = app.on_save_finished(autosaved);
@@ -142,7 +146,7 @@ fn the_copy_of_an_ended_session_is_moved_aside_and_reported() {
     let folder = scratch.0.join("recovery");
     std::fs::create_dir_all(&folder).unwrap();
     let mut app = OpenCADStudio::new_for_test();
-    app.save_file_path = folder.to_string_lossy().into_owned();
+    app.prefs.save_file_path = folder.to_string_lossy().into_owned();
     // The copy of the ended session is empty: the move does not read it.
     let ended = "OpenCADStudio_Drawing1_ended_3.sv$";
     let running = format!("OpenCADStudio_Drawing1_{}_3.sv$", super::autosave_session());
@@ -175,7 +179,7 @@ fn the_copy_of_an_ended_session_is_moved_aside_and_reported() {
 /// An app with one edited drawing that has no file yet.
 fn app_with_untitled_drawing(scratch: &Scratch) -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
-    app.save_file_path = scratch.0.join("recovery").to_string_lossy().into_owned();
+    app.prefs.save_file_path = scratch.0.join("recovery").to_string_lossy().into_owned();
     app.tabs
         .push(crate::app::tab_document::DocumentTab::new_drawing(1));
     app.active_tab = app.tabs.len() - 1;
@@ -186,7 +190,7 @@ fn app_with_untitled_drawing(scratch: &Scratch) -> OpenCADStudio {
 /// The answer of the system save dialog: the save goes to `folder`, with
 /// the name and format that the app suggested.
 fn save_dialog_answer(app: &mut OpenCADStudio, folder: &Path) -> SaveOutcome {
-    let path = folder.join(&app.save_dialog_filename);
+    let path = folder.join(&app.save_dialog.save_dialog_filename);
     finished(app.on_save_dialog_path_picked(Some(path)))
 }
 
@@ -218,10 +222,10 @@ fn a_failed_save_from_the_close_prompt_keeps_the_drawing_open_and_asks_again() {
     let mut app = app_with_untitled_drawing(&scratch);
     let i = app.active_tab;
     let id = app.tabs[i].id;
-    let _ = app.update(Message::TabClose(id));
+    let _ = app.update(Message::Tab(TabMsg::Close(id)));
     assert_eq!(app.active_modal, Some(ModalKind::Unsaved));
 
-    let _ = app.update(Message::UnsavedDialogSave);
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogMsg::Save));
     assert_ne!(app.active_modal, Some(ModalKind::Unsaved));
     let failed = save_dialog_answer(&mut app, &scratch.0.join("no-such-folder"));
     assert!(failed.result.is_err());
@@ -232,7 +236,7 @@ fn a_failed_save_from_the_close_prompt_keeps_the_drawing_open_and_asks_again() {
     assert!(has_tab(&app, id), "the drawing stays open");
     assert!(app.tabs[i].dirty, "the drawing is still edited");
     assert_eq!(app.tabs[i].current_path, None);
-    assert!(matches!(app.pending_close, Some(PendingClose::Tab(tab)) if tab == id));
+    assert!(matches!(app.pending.pending_close, Some(PendingClose::Tab(tab)) if tab == id));
     assert_eq!(
         app.active_modal,
         Some(ModalKind::Unsaved),
@@ -240,14 +244,14 @@ fn a_failed_save_from_the_close_prompt_keeps_the_drawing_open_and_asks_again() {
     );
 
     // The second answer saves the drawing and closes it.
-    let _ = app.update(Message::UnsavedDialogSave);
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogMsg::Save));
     let saved = save_dialog_answer(&mut app, &scratch.0);
     assert!(saved.result.is_ok(), "{:?}", saved.result);
     let drawing = saved.path.clone();
     let _ = app.on_save_finished(saved);
     assert!(drawing.is_file());
     assert!(!has_tab(&app, id), "the saved drawing closes");
-    assert!(app.pending_close.is_none());
+    assert!(app.pending.pending_close.is_none());
 }
 
 #[test]
@@ -258,16 +262,16 @@ fn a_failed_save_at_quit_keeps_the_app_open_and_asks_again() {
     let _ = app.request_quit_with_block_edits();
     assert_eq!(app.active_modal, Some(ModalKind::Unsaved));
 
-    let _ = app.update(Message::UnsavedDialogSave);
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogMsg::Save));
     let failed = save_dialog_answer(&mut app, &scratch.0.join("no-such-folder"));
     assert!(failed.result.is_err());
     let _ = app.on_save_finished(failed);
 
     let error = app.command_line.last_error.as_deref().unwrap_or_default();
     assert!(error.starts_with("Save failed"), "{error}");
-    assert!(!app.exit_requested, "the app does not quit");
+    assert!(!app.lifecycle.exit_requested, "the app does not quit");
     assert!(app.tabs[i].dirty, "the drawing is still edited");
-    assert!(matches!(app.pending_close, Some(PendingClose::Quit)));
+    assert!(matches!(app.pending.pending_close, Some(PendingClose::Quit)));
     assert_eq!(
         app.active_modal,
         Some(ModalKind::Unsaved),
@@ -275,13 +279,13 @@ fn a_failed_save_at_quit_keeps_the_app_open_and_asks_again() {
     );
 
     // The second answer saves the drawing, and the app quits.
-    let _ = app.update(Message::UnsavedDialogSave);
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogMsg::Save));
     let saved = save_dialog_answer(&mut app, &scratch.0);
     assert!(saved.result.is_ok(), "{:?}", saved.result);
     let drawing = saved.path.clone();
     let _ = app.on_save_finished(saved);
     assert!(drawing.is_file());
-    assert!(app.exit_requested);
+    assert!(app.lifecycle.exit_requested);
 }
 
 #[test]
@@ -298,15 +302,15 @@ fn a_drawing_in_use_at_close_stays_open_until_its_save_succeeds() {
         when_the_lock_is_free(|| crate::io::edit_lock::EditLease::acquire(&drawing).ok());
     app.tabs[i].edit_lock_conflict = true;
 
-    let _ = app.update(Message::TabClose(id));
-    let _ = app.update(Message::UnsavedDialogSave);
+    let _ = app.update(Message::Tab(TabMsg::Close(id)));
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogMsg::Save));
     assert_eq!(app.active_modal, Some(ModalKind::FileInUse));
     let error = app.command_line.last_error.as_deref().unwrap_or_default();
     assert!(error.starts_with("Unable to save"), "{error}");
 
     // Cancel: the drawing stays open and edited, and its file does not
     // change.
-    let _ = app.update(Message::SaveFileInUseCancel);
+    let _ = app.update(Message::Save(SaveMsg::FileInUseCancel));
     assert_eq!(app.active_modal, None);
     assert!(has_tab(&app, id));
     assert!(app.tabs[i].dirty);
@@ -314,13 +318,13 @@ fn a_drawing_in_use_at_close_stays_open_until_its_save_succeeds() {
 
     // The next close asks again. The other editor closes the drawing, and
     // Retry saves it and closes the tab.
-    let _ = app.update(Message::TabClose(id));
-    let _ = app.update(Message::UnsavedDialogSave);
+    let _ = app.update(Message::Tab(TabMsg::Close(id)));
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogMsg::Save));
     assert_eq!(app.active_modal, Some(ModalKind::FileInUse));
     assert!(has_tab(&app, id));
     drop(other_editor);
     let saved = when_the_lock_is_free(|| {
-        let retry = app.update(Message::SaveFileInUseRetry);
+        let retry = app.update(Message::Save(SaveMsg::FileInUseRetry));
         (app.active_modal != Some(ModalKind::FileInUse)).then(|| finished(retry))
     });
     assert!(saved.result.is_ok(), "{:?}", saved.result);
@@ -341,7 +345,7 @@ fn a_drawing_changed_outside_at_quit_is_kept_until_the_user_overwrites_it() {
     std::fs::write(&drawing, outside).unwrap();
 
     let _ = app.request_quit_with_block_edits();
-    let failed = finished(app.update(Message::UnsavedDialogSave));
+    let failed = finished(app.update(Message::UnsavedDialog(UnsavedDialogMsg::Save)));
     assert!(failed.result.is_err());
     let _ = app.on_save_finished(failed);
     assert_eq!(app.active_modal, Some(ModalKind::ExternalChange));
@@ -349,23 +353,23 @@ fn a_drawing_changed_outside_at_quit_is_kept_until_the_user_overwrites_it() {
     assert!(error.starts_with("Save stopped"), "{error}");
 
     // Cancel: the app stays open, and the other program's file stays.
-    let _ = app.update(Message::ExternalChangeCancel);
+    let _ = app.update(Message::ExternalChange(ExternalChangeMsg::Cancel));
     assert_eq!(app.active_modal, None);
-    assert!(!app.exit_requested, "the app does not quit");
+    assert!(!app.lifecycle.exit_requested, "the app does not quit");
     assert!(app.tabs[i].dirty);
     assert_eq!(std::fs::read(&drawing).unwrap(), outside);
 
     // The next quit asks again. Overwrite saves the drawing, and the app
     // quits.
     let _ = app.request_quit_with_block_edits();
-    let failed = finished(app.update(Message::UnsavedDialogSave));
+    let failed = finished(app.update(Message::UnsavedDialog(UnsavedDialogMsg::Save)));
     let _ = app.on_save_finished(failed);
     assert_eq!(app.active_modal, Some(ModalKind::ExternalChange));
-    assert!(!app.exit_requested);
-    let saved = finished(app.update(Message::ExternalChangeOverwrite));
+    assert!(!app.lifecycle.exit_requested);
+    let saved = finished(app.update(Message::ExternalChange(ExternalChangeMsg::Overwrite)));
     assert!(saved.result.is_ok(), "{:?}", saved.result);
     let _ = app.on_save_finished(saved);
-    assert!(app.exit_requested);
+    assert!(app.lifecycle.exit_requested);
     assert_ne!(std::fs::read(&drawing).unwrap(), outside);
 }
 
@@ -373,7 +377,7 @@ fn a_drawing_changed_outside_at_quit_is_kept_until_the_user_overwrites_it() {
 /// yet run: the autosave runs until the task is given to `finished`.
 fn autosave_running(app: &mut OpenCADStudio) -> iced::Task<Message> {
     let task = app.on_autosave();
-    assert!(!app.active_save_jobs.is_empty(), "the autosave runs");
+    assert!(!app.file_jobs.active_save_jobs.is_empty(), "the autosave runs");
     task
 }
 
@@ -391,7 +395,7 @@ fn a_save_during_an_autosave_writes_the_drawing_after_it() {
     let i = app.active_tab;
     let autosave = autosave_running(&mut app);
 
-    let version = app.tabs[i].scene.document.version;
+    let version = app.tabs[i].scene.session.document.version;
     let refused = app.queue_native_save(
         i,
         drawing.clone(),
@@ -417,10 +421,10 @@ fn a_close_prompt_save_during_an_autosave_closes_the_drawing_after_it() {
     let (mut app, drawing) = app_with_saved_drawing(&scratch);
     let id = app.tabs[app.active_tab].id;
     let autosave = autosave_running(&mut app);
-    let _ = app.update(Message::TabClose(id));
+    let _ = app.update(Message::Tab(TabMsg::Close(id)));
     assert_eq!(app.active_modal, Some(ModalKind::Unsaved));
 
-    let _ = app.update(Message::UnsavedDialogSave);
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogMsg::Save));
     assert_ne!(app.active_modal, Some(ModalKind::Unsaved));
 
     let saved = waiting_save(&mut app, autosave);
@@ -438,15 +442,15 @@ fn a_save_at_quit_during_an_autosave_quits_after_it() {
     let _ = app.request_quit_with_block_edits();
     assert_eq!(app.active_modal, Some(ModalKind::Unsaved));
 
-    let _ = app.update(Message::UnsavedDialogSave);
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogMsg::Save));
     assert_ne!(app.active_modal, Some(ModalKind::Unsaved));
-    assert!(!app.exit_requested);
+    assert!(!app.lifecycle.exit_requested);
 
     let saved = waiting_save(&mut app, autosave);
     assert_eq!(saved.path, drawing);
     assert!(saved.result.is_ok(), "{:?}", saved.result);
     let _ = app.on_save_finished(saved);
-    assert!(app.exit_requested);
+    assert!(app.lifecycle.exit_requested);
 }
 
 /// A save that waits for a save of the same drawing has nothing to add:
@@ -456,7 +460,7 @@ fn a_save_during_a_save_of_the_same_drawing_is_refused() {
     let scratch = Scratch::new("save-during-save");
     let (mut app, drawing) = app_with_saved_drawing(&scratch);
     let i = app.active_tab;
-    let version = app.tabs[i].scene.document.version;
+    let version = app.tabs[i].scene.session.document.version;
     let save = |app: &mut OpenCADStudio| {
         app.queue_native_save(
             i,

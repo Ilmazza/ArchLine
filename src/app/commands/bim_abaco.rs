@@ -108,7 +108,7 @@ impl OpenCADStudio {
                 return Task::none();
             }
         };
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         if zones_in(doc).is_empty()
             && rooms_in(doc).is_empty()
             && abaco_table::tables_in(doc).is_empty()
@@ -124,9 +124,9 @@ impl OpenCADStudio {
         };
         self.bim_pending = None;
         let scene = &self.tabs[i].scene;
-        let abaco = compute_abaco(&scene.document, &abaco_options(unit));
+        let abaco = compute_abaco(&scene.session.document, &abaco_options(unit));
         let texts = render_tables(&abaco);
-        let plan = abaco_table::plan(&scene.document, &texts, unit, |handle| {
+        let plan = abaco_table::plan(&scene.session.document, &texts, unit, |handle| {
             scene.is_layer_locked(handle)
         });
         let missing: Vec<&TableText> = plan
@@ -155,7 +155,7 @@ impl OpenCADStudio {
         let mut created = at.map_or_else(Vec::new, |at| abaco_table::stack(&missing, at, unit));
         // Ruling Q: le tabelle nuove con lo stile tabella corrente del
         // disegno (nessuno se non si trova); le riscritte tengono il loro.
-        let style = abaco_table::current_table_style(&self.tabs[i].scene.document);
+        let style = abaco_table::current_table_style(&self.tabs[i].scene.session.document);
         for entity in &mut created {
             if let EntityType::Table(table) = entity {
                 table.table_style_handle = style;
@@ -203,7 +203,7 @@ impl OpenCADStudio {
         // Ruling X: la `TABLE` è provata dal DWG 2004 in poi; in un disegno
         // R2000 il codec la scrive lo stesso, e lo si dice quando se ne scrive
         // una. Una versione sconosciuta non si giudica.
-        let version = self.tabs[i].scene.document.version;
+        let version = self.tabs[i].scene.session.document.version;
         if missing.len() + plan.replace.len() > 0
             && version != DxfVersion::Unknown
             && version < DxfVersion::AC1018
@@ -237,7 +237,7 @@ impl OpenCADStudio {
             self.command_line.push_error(&format!("{CSV_CMD}: {error}"));
             return Task::none();
         }
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         if zones_in(doc).is_empty() && rooms_in(doc).is_empty() {
             // Un rilancio lasciato a metà (AL_UNITA annullato) non vale più.
             self.bim_pending = None;
@@ -249,7 +249,7 @@ impl OpenCADStudio {
             return self.finish_dispatch(CSV_CMD);
         };
         self.bim_pending = None;
-        let abaco = compute_abaco(&self.tabs[i].scene.document, &abaco_options(unit));
+        let abaco = compute_abaco(&self.tabs[i].scene.session.document, &abaco_options(unit));
         let text = to_csv(&abaco);
         let summary = format!(
             "{CSV_CMD}: righe: {}; incomplete escluse: {}.",
@@ -327,9 +327,9 @@ impl OpenCADStudio {
     /// crea una tabella e mancano, poi sostituzioni, creazioni e rimozioni in
     /// un solo passo `AL_ABACO`, nessuno se nulla cambia.
     fn bim_write_abaco(&mut self, i: usize, plan: &AbacoPlan, created: Vec<EntityType>) {
-        if !created.is_empty() && abaco_table::missing_layer(&self.tabs[i].scene.document) {
+        if !created.is_empty() && abaco_table::missing_layer(&self.tabs[i].scene.session.document) {
             self.push_undo_snapshot(i, "AL_LAYER");
-            abaco_table::ensure_layer(&mut self.tabs[i].scene.document);
+            abaco_table::ensure_layer(&mut self.tabs[i].scene.session.document);
             self.tabs[i].dirty = true;
             self.finish_pending_history(i);
             self.refresh_layer_panel();
@@ -344,7 +344,7 @@ impl OpenCADStudio {
             // Una tabella letta da un DWG tiene l'XDATA anche nel blocco
             // grezzo, che al salvataggio prevale sul record: lo scarta.
             set_entity_xdata(
-                &mut scene.document,
+                &mut scene.session.document,
                 *handle,
                 APP_ABACO,
                 Some(abaco_table::encode(*kind)),

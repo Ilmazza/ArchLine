@@ -160,6 +160,10 @@ pub enum HostRequest {
     /// V31 (additive): the plugin's extra ribbon tabs. The runner answers
     /// with [`HostResponse::RibbonTabs`]; sent only to plugins declaring v31.
     GetRibbonTabs,
+    /// V34 (additive): the title of the plugin's main ribbon tab, its ribbon
+    /// module's `CadModule::title`. The runner answers with
+    /// [`HostResponse::Text`]; sent only to plugins declaring v34.
+    GetRibbonTitle,
 }
 
 /// Responses the plugin runner sends back for `HostRequest`.
@@ -472,6 +476,19 @@ pub enum PluginRequest {
         panel_id: String,
         patch: crate::tables::TablePatch,
     },
+    /// V42 (additive): the drawing's references (`HostApi::xrefs`).
+    Xrefs,
+    /// V42 (additive): `HostApi::set_ribbon_enabled`.
+    SetRibbonEnabled { tool_id: String, enabled: bool },
+    /// V42 (additive): `HostApi::set_status_text`.
+    SetStatusText { slot: String, text: Option<String> },
+    /// V45 (additive): update several existing entities in one host pass
+    /// without opening a separate transaction undo step.
+    UpdateEntities(Vec<EntityType>),
+    /// V45 (additive): remove several entities by handle in one host pass.
+    RemoveEntities {
+        handles: Vec<Handle>,
+    },
 }
 
 /// Responses the host sends back for `PluginRequest`.
@@ -590,6 +607,15 @@ pub enum PluginResponse {
     /// after the atomic apply, or the typed refusal; the stored table
     /// never ends up partially patched.
     PanelTablePatchResult(Result<crate::tables::TableRevision, crate::tables::TableReject>),
+    /// V42 (additive): the drawing's references, or why they were not read.
+    Xrefs(Result<Vec<crate::host::XrefInfo>, String>),
+    /// V42 (additive): whether a ribbon button had that tool id.
+    RibbonEnabledSet(bool),
+    /// V42 (additive): whether the host shows status bar text.
+    StatusTextSet(bool),
+    /// V45 (additive): per-item boolean outcomes for batched entity updates or
+    /// removals (`UpdateEntities` / `RemoveEntities`), in request order.
+    Bools(Vec<bool>),
 }
 
 /// Messages sent from the host to the plugin runner.
@@ -934,5 +960,22 @@ mod tests {
             ))),
             52
         );
+    }
+
+    /// API v45 batched entity writes append at the wire tail without shifting
+    /// earlier discriminants: requests 70..=71 and response 58.
+    #[test]
+    fn batch_entity_writes_v45_wire_tails_are_pinned() {
+        assert_eq!(
+            discriminant_of(&PluginRequest::UpdateEntities(Vec::new())),
+            70
+        );
+        assert_eq!(
+            discriminant_of(&PluginRequest::RemoveEntities {
+                handles: Vec::new(),
+            }),
+            71
+        );
+        assert_eq!(discriminant_of(&PluginResponse::Bools(vec![true, false])), 58);
     }
 }

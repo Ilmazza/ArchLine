@@ -23,8 +23,10 @@ use rustc_hash::FxHashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 pub(crate) use crate::command::aliases::{
-    default_alias_rows, default_map, parse_pgp, pgp, DEFAULT_ALIASES_PGP,
+    default_alias_rows, default_map, parse_pgp, pgp,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use crate::command::aliases::DEFAULT_ALIASES_PGP;
 
 /// Path to the user's alias file, `<config>/ocad.pgp`. `None` when the platform
 /// config base can't be resolved (headless, no `HOME`).
@@ -81,7 +83,7 @@ const WEB_ALIAS_KEY: &str = "opencadstudio.aliases";
 /// MLR / MLAL / QL dropped); version 15 TS (TABLESTYLE) and CT (CTABLESTYLE);
 /// version 16 dropped WO (WIPEOUT has no alias); version 17 DDLTYPE
 /// (LINETYPE); version 19 DST, DDIM and DIMSTY (DIMSTYLE).
-const DEFAULT_ALIASES_VERSION: u32 = 19;
+const DEFAULT_ALIASES_VERSION: u32 = 22;
 
 #[cfg(target_arch = "wasm32")]
 const WEB_ALIAS_VERSION_KEY: &str = "opencadstudio.aliases.version";
@@ -121,6 +123,12 @@ fn introduced_at(version: u32) -> &'static [(&'static str, &'static str)] {
         15 => &[("TS", "TABLESTYLE"), ("CT", "CTABLESTYLE")],
         17 => &[("DDLTYPE", "LINETYPE")],
         19 => &[("DST", "DIMSTYLE"), ("DDIM", "DIMSTYLE"), ("DIMSTY", "DIMSTYLE")],
+        // ArchLine: no `-HATCH` alias. In the classic workspace HATCH opens the
+        // Hatch and Gradient window and `-HATCH` is its command line version, as
+        // in AutoCAD (`commands::draw::start_hatch`).
+        20 => &[],
+        21 => &[("-MTEXT", "MTEXT")],
+        22 => &[("-TEXT", "TEXT")],
         _ => &[],
     }
 }
@@ -339,7 +347,7 @@ impl OpenCADStudio {
         let parsed = pgp::parse(&text);
         let known = crate::command::all_registered_command_names();
         let mut rows: FxHashMap<String, String> = self
-            .alias_editor_rows
+            .alias_editor.alias_editor_rows
             .iter()
             .filter(|(a, c)| !a.is_empty() && !c.is_empty())
             .cloned()
@@ -356,13 +364,13 @@ impl OpenCADStudio {
             }
         }
         if imported > 0 {
-            self.alias_editor_rows = rows.into_iter().collect();
-            self.alias_editor_rows.sort_by(|a, b| a.0.cmp(&b.0));
-            self.alias_pending_add = false;
-            self.alias_reset_confirm = false;
-            self.alias_close_confirm = false;
+            self.alias_editor.alias_editor_rows = rows.into_iter().collect();
+            self.alias_editor.alias_editor_rows.sort_by(|a, b| a.0.cmp(&b.0));
+            self.alias_editor.alias_pending_add = false;
+            self.alias_editor.alias_reset_confirm = false;
+            self.alias_editor.alias_close_confirm = false;
         }
-        self.alias_import_report = if imported == 0 && unsupported.is_empty() {
+        self.alias_editor.alias_import_report = if imported == 0 && unsupported.is_empty() {
             crate::t!("PGP: no valid aliases found. The working rows were not changed.")
                 .into_owned()
         } else {
@@ -373,7 +381,7 @@ impl OpenCADStudio {
             )
             .into_owned()
         };
-        self.command_line.push_info(&self.alias_import_report);
+        self.command_line.push_info(&self.alias_editor.alias_import_report);
         // Unsupported AutoCAD/Civil 3D commands are an expected compatibility
         // limitation, not import errors. Keep full diagnostics out of the UI.
         log::info!("PGP import: {imported} aliases; unsupported targets: {unsupported:?}");
@@ -422,7 +430,7 @@ impl OpenCADStudio {
     /// the editor open so the user can keep editing.
     pub(super) fn apply_alias_editor_rows(&mut self) {
         let map: FxHashMap<String, String> = self
-            .alias_editor_rows
+            .alias_editor.alias_editor_rows
             .iter()
             .filter(|(a, c)| !a.trim().is_empty() && !c.trim().is_empty())
             .map(|(a, c)| (a.trim().to_uppercase(), c.trim().to_uppercase()))
@@ -434,15 +442,15 @@ impl OpenCADStudio {
     /// duplicates. Shared by Apply and Apply-and-Exit. Mirrors
     /// `finish_shortcut_editor`.
     pub(super) fn finish_alias_editor(&mut self) {
-        if self.alias_pending_add && !self.alias_editor_rows.is_empty() {
-            self.alias_editor_rows.remove(0);
-            self.alias_pending_add = false;
+        if self.alias_editor.alias_pending_add && !self.alias_editor.alias_editor_rows.is_empty() {
+            self.alias_editor.alias_editor_rows.remove(0);
+            self.alias_editor.alias_pending_add = false;
             self.command_line
                 .push_error(crate::tf!("Incomplete alias row discarded.").as_ref());
         }
         let mut seen = rustc_hash::FxHashSet::default();
         let mut duplicates = Vec::new();
-        for (alias, _) in &self.alias_editor_rows {
+        for (alias, _) in &self.alias_editor.alias_editor_rows {
             let alias = alias.trim().to_uppercase();
             if alias.is_empty() {
                 continue;
@@ -467,9 +475,9 @@ impl OpenCADStudio {
 
     /// Reset the working rows and live table to the shipped defaults.
     pub(super) fn reset_aliases_to_defaults(&mut self) {
-        self.alias_editor_rows = default_alias_rows();
-        self.alias_pending_add = false;
-        self.alias_reset_confirm = false;
+        self.alias_editor.alias_editor_rows = default_alias_rows();
+        self.alias_editor.alias_pending_add = false;
+        self.alias_editor.alias_reset_confirm = false;
         self.apply_alias_editor_rows();
     }
 
@@ -477,7 +485,7 @@ impl OpenCADStudio {
     /// has un-applied changes a close would discard.
     pub(super) fn alias_editor_dirty(&self) -> bool {
         let rows: FxHashMap<String, String> = self
-            .alias_editor_rows
+            .alias_editor.alias_editor_rows
             .iter()
             .filter_map(|(alias, command)| {
                 let alias = alias.trim().to_uppercase();
@@ -492,12 +500,12 @@ impl OpenCADStudio {
     /// and a command; it then becomes a regular row. Called by the draft
     /// row's check button — typing alone never finishes it.
     pub(super) fn finish_pending_alias_add(&mut self) {
-        if !self.alias_pending_add {
+        if !self.alias_editor.alias_pending_add {
             return;
         }
-        if let Some((alias, command)) = self.alias_editor_rows.first() {
+        if let Some((alias, command)) = self.alias_editor.alias_editor_rows.first() {
             if !alias.trim().is_empty() && !command.trim().is_empty() {
-                self.alias_pending_add = false;
+                self.alias_editor.alias_pending_add = false;
             }
         }
     }
@@ -511,7 +519,7 @@ mod tests {
     fn import_merges_supported_aliases_without_activating_them() {
         let mut app = OpenCADStudio::new_for_test();
         let original = app.command_aliases.clone();
-        app.alias_editor_rows = vec![("KEEP".into(), "LINE".into()), ("E".into(), "ERASE".into())];
+        app.alias_editor.alias_editor_rows = vec![("KEEP".into(), "LINE".into()), ("E".into(), "ERASE".into())];
         app.import_alias_pgp(
             concat!(
                 "E,*BORRA\n",
@@ -523,23 +531,23 @@ mod tests {
             .as_bytes(),
         );
         assert!(app
-            .alias_editor_rows
+            .alias_editor.alias_editor_rows
             .contains(&("E".into(), "FILLET".into())));
-        assert!(app.alias_editor_rows.contains(&("SQ".into(), "UCS".into())));
+        assert!(app.alias_editor.alias_editor_rows.contains(&("SQ".into(), "UCS".into())));
         assert!(app
-            .alias_editor_rows
+            .alias_editor.alias_editor_rows
             .contains(&("KEEP".into(), "LINE".into())));
         assert!(!app
-            .alias_editor_rows
+            .alias_editor.alias_editor_rows
             .iter()
             .any(|(a, _)| a == "CIVIL" || a == "NOTEPAD"));
         assert_eq!(
             app.command_aliases, original,
             "import must not activate or persist aliases"
         );
-        let staged = app.alias_editor_rows.clone();
+        let staged = app.alias_editor.alias_editor_rows.clone();
         app.import_alias_pgp(b"; no aliases\n");
-        assert_eq!(app.alias_editor_rows, staged);
+        assert_eq!(app.alias_editor.alias_editor_rows, staged);
     }
 
     fn map(pairs: &[(&str, &str)]) -> FxHashMap<String, String> {

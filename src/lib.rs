@@ -1,6 +1,10 @@
 #![allow(non_snake_case)]
 #![recursion_limit = "512"]
 
+// rfd has no Android backend; its stand-in answers to the same name.
+#[cfg(target_os = "android")]
+extern crate rfd_android as rfd;
+
 // Match the application allocator in opt-in release audit tests.
 #[cfg(all(test, feature = "performance-audit", not(target_arch = "wasm32")))]
 #[global_allocator]
@@ -16,63 +20,39 @@ pub use ocs_model::{impl_entity_basics, impl_entity_basics_with_text_styles};
 pub const BUILD_INFO: ocs_base::BuildInfo = ocs_base::BuildInfo {
     full_version: env!("OCS_FULL_VERSION"),
     revision: env!("OCS_GIT_REV"),
+    commit_date: env!("OCS_COMMIT_DATE"),
+    metadata: env!("OCS_BUILD_METADATA"),
     profile: env!("OCS_BUILD_PROFILE"),
     features: env!("OCS_BUILD_FEATURES"),
 };
 
-/// The Quad display-option message, re-exported at the crate root so every
-/// surface reaches it as `crate::QuadOptionMsg` (see `app/mod.rs`).
-pub(crate) use app::QuadOptionMsg;
 
-/// Tests that build a headless iced renderer take this first: two made in
-/// parallel crash the process, wherever in the crate they run.
 #[cfg(test)]
-pub(crate) fn headless_ui_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Runs a test that lays out or renders a large view (the whole ribbon,
-/// say): one at a time under `headless_ui_lock`, on a thread with the stack
-/// such a view needs.
-#[cfg(test)]
-pub(crate) fn with_headless_ui(test: impl FnOnce() + Send + 'static) {
-    let _guard = headless_ui_lock();
-    std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(test)
-        .expect("spawn UI test")
-        .join()
-        .unwrap_or_else(|error| std::panic::resume_unwind(error));
-}
+pub(crate) use ui::headless_ui_lock;
 pub use ocs_model::calc;
 pub use ocs_model::catalog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
-pub mod command;
+pub use ocs_commands::command;
 pub use ocs_base::config;
 pub mod discussions;
 pub use ocs_model::display;
 pub use ocs_model::entities;
-pub(crate) mod entity_creation;
+pub use ocs_commands::entity_creation;
 pub use ocs_model::filter;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod gpu_backend;
+pub use ocs_render::gpu_backend;
 pub use ocs_base::i18n;
 pub use ocs_base::icon_assets;
 pub use ocs_io::ifc_plan;
-pub(crate) mod input;
-pub mod io;
-pub mod loader;
+pub use ocs_ui::input;
+pub use ocs_io::io;
+pub use ocs_commands::loader;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod mcp;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod mcp_intent;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod mcp_ops;
+pub use ocs_mcp::{mcp, mcp_http, mcp_intent, mcp_ops};
 pub use ocs_model::media;
-pub mod modules;
-pub mod output;
+pub use ocs_commands::modules;
+pub use ocs_commands::output;
 #[cfg(not(target_arch = "wasm32"))]
 pub use ocs_base::network;
 pub use ocs_base::par;
@@ -81,29 +61,26 @@ pub use ocs_model::parametric;
 pub use ocs_base::paths;
 pub mod patreon;
 pub use ocs_model::font_alt;
-pub mod privacy;
-pub mod workspace;
-pub mod workspaces;
+pub use ocs_base::{privacy, workspace};
+pub use ocs_ui::workspaces;
 pub mod perf {
     pub use ocs_base::perf::*;
     #[cfg(all(test, feature = "performance-audit"))]
     pub(crate) mod audit;
 }
 pub mod plugin;
-pub mod plugin_catalog;
+pub use ocs_commands::plugin_catalog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rest;
-pub mod scene;
+pub use ocs_render::scene;
 pub use ocs_base::schema_validation;
-pub mod snap;
-pub mod sys {
-    pub use ocs_base::sys::*;
-    #[cfg(not(target_arch = "wasm32"))]
-    pub mod crash_log;
-}
+pub use ocs_render::snap;
+pub use ocs_render::tiling;
+pub use ocs_base::sys;
 pub use ocs_base::sysinfo;
+pub use ocs_base::text_match;
 pub use ocs_model::text;
-pub mod ui;
+pub use ocs_ui::ui;
 pub mod videos;
 pub use ocs_base::wildcard;
 pub use ocs_base::xml_depth;
@@ -112,6 +89,12 @@ pub use ocs_base::xml_depth;
 mod model_tests;
 #[cfg(test)]
 mod io_tests;
+#[cfg(test)]
+mod scene_tests;
+#[cfg(test)]
+mod commands_tests;
+#[cfg(test)]
+mod ui_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod isolation_tests {

@@ -6,17 +6,7 @@ use super::{Message, OpenCADStudio};
 use document::tables::{Layer as DocLayer, LineType};
 use document::{Document, Handle};
 use iced::Task;
-
-/// What a ticked layer does when the drawing has one of the same name.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OnConflict {
-    #[default]
-    Skip,
-    /// The drawing's layer takes the imported layer's properties.
-    Overwrite,
-    /// The imported layer comes in under a free name: `Walls (2)`.
-    Rename,
-}
+pub use crate::ui::messages::{LayerImportMsg, OnConflict};
 
 #[derive(Clone, Debug)]
 pub struct ImportRow {
@@ -45,25 +35,6 @@ pub struct LayerImportState {
     pub bring_groups: bool,
     /// The source's property filters, brought with the groups.
     pub filters: Vec<super::layer_filter_store::StoredLayerFilter>,
-}
-
-#[derive(Clone, Debug)]
-pub enum LayerImportMsg {
-    Pick,
-    #[cfg(not(target_arch = "wasm32"))]
-    Picked(std::path::PathBuf),
-    /// Web: the picked drawing, already parsed.
-    #[cfg(target_arch = "wasm32")]
-    PickedWeb(Result<Option<(String, Box<Document>)>, String>),
-    Toggle(usize),
-    All(bool),
-    /// Tick only the layers the drawing hasn't got.
-    OnlyNew,
-    BringGroups(bool),
-    Search(String),
-    OnConflict(OnConflict),
-    Import,
-    Close,
 }
 
 /// The layers a drawing offers: its own, not those it borrows from an xref.
@@ -206,12 +177,12 @@ impl OpenCADStudio {
                     .push_error(crate::tf!("Import layers: {why}.").as_ref()),
             },
             LayerImportMsg::Close => {
-                self.layer_import = None;
+                self.layer_manager.layer_import = None;
                 self.reset_modal_geometry();
             }
             LayerImportMsg::Import => self.layer_import_apply(),
             msg => {
-                let Some(state) = self.layer_import.as_mut() else {
+                let Some(state) = self.layer_manager.layer_import.as_mut() else {
                     return Task::none();
                 };
                 match msg {
@@ -246,7 +217,7 @@ impl OpenCADStudio {
 
     fn layer_import_open(&mut self, source: String, document: &Document) {
         let i = self.active_tab;
-        let here = &self.tabs[i].scene.document;
+        let here = &self.tabs[i].scene.session.document;
         let rows: Vec<ImportRow> = offered_layers(document)
             .into_iter()
             .map(|layer| {
@@ -296,7 +267,7 @@ impl OpenCADStudio {
                 .push_error(crate::t!("no layers found in that file").as_ref());
             return;
         }
-        self.layer_import = Some(LayerImportState {
+        self.layer_manager.layer_import = Some(LayerImportState {
             source,
             rows,
             linetypes: document.line_types.iter().cloned().collect(),
@@ -312,7 +283,7 @@ impl OpenCADStudio {
 
     fn layer_import_apply(&mut self) {
         let i = self.active_tab;
-        let Some(state) = self.layer_import.take() else {
+        let Some(state) = self.layer_manager.layer_import.take() else {
             return;
         };
         self.reset_modal_geometry();
@@ -320,10 +291,10 @@ impl OpenCADStudio {
             return;
         }
         self.push_undo_snapshot(i, "LAYER IMPORT");
-        let report = import_layers(&mut self.tabs[i].scene.document, &state);
+        let report = import_layers(&mut self.tabs[i].scene.session.document, &state);
         if state.bring_groups && !state.filters.is_empty() {
             // Filters the drawing has not got, in the same undo step.
-            let document = &mut self.tabs[i].scene.document;
+            let document = &mut self.tabs[i].scene.session.document;
             let mut stored = super::layer_filter_store::stored_layer_filters(document);
             for filter in &state.filters {
                 if !stored
@@ -338,7 +309,7 @@ impl OpenCADStudio {
         if state.bring_groups {
             // Only the layers that came in join their groups, under the name
             // they got here; a skipped one leaves the drawing's layer alone.
-            let document = &mut self.tabs[i].scene.document;
+            let document = &mut self.tabs[i].scene.session.document;
             for (group, names) in &state.groups {
                 let mut members: Vec<Handle> = super::layer_groups::layer_groups(document)
                     .into_iter()
@@ -750,28 +721,17 @@ mod view {
 }
 
 impl OpenCADStudio {
-    /// The import dialog in the shared movable modal frame.
-    pub(super) fn layer_import_overlay<'a>(
+    /// The import dialog's content in its tool window.
+    pub(super) fn layer_import_tool_content<'a>(
         &self,
         state: &'a LayerImportState,
+        extra: iced::Vector,
     ) -> iced::Element<'a, Message> {
-        let measurement = view::content(state, crate::ui::modal::ModalSizing::INTRINSIC);
-        let content = view::content(state, crate::ui::modal::ModalSizing::FILL);
-        let content = crate::ui::modal::intrinsic(
-            measurement,
-            content,
+        crate::ui::modal::intrinsic(
+            view::content(state, crate::ui::modal::ModalSizing::INTRINSIC),
+            view::content(state, crate::ui::modal::ModalSizing::FILL),
             iced::Size::new(720.0, f32::INFINITY),
-            self.modal_resize,
-        );
-        crate::ui::modal::modal(
-            iced::widget::Space::new()
-                .width(iced::Fill)
-                .height(iced::Fill),
-            crate::t!("Import layers"),
-            content,
-            Message::LayerImport(LayerImportMsg::Close),
-            self.modal_offset,
-            crate::ui::modal::ModalOptions::STANDARD,
+            extra,
         )
     }
 }
@@ -872,7 +832,7 @@ mod tests {
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let i = app.active_tab;
         app.layer_import_open("standard.dwg".into(), &source());
-        let state = app.layer_import.as_ref().expect("the dialog opens");
+        let state = app.layer_manager.layer_import.as_ref().expect("the dialog opens");
         assert!(state
             .rows
             .iter()
@@ -886,12 +846,12 @@ mod tests {
         app.finish_pending_history(i);
         let before = app.tabs[i].history.undo_stack.len();
         let _ = app.update(Message::LayerImport(LayerImportMsg::Import));
-        assert!(app.layer_import.is_none());
-        assert!(app.tabs[i].scene.document.layers.contains("Walls"));
-        assert!(app.tabs[i].scene.document.layers.contains("Doors"));
+        assert!(app.layer_manager.layer_import.is_none());
+        assert!(app.tabs[i].scene.session.document.layers.contains("Walls"));
+        assert!(app.tabs[i].scene.session.document.layers.contains("Doors"));
         assert_eq!(app.tabs[i].history.undo_stack.len(), before + 1);
         app.undo_active_tab();
-        assert!(!app.tabs[i].scene.document.layers.contains("Walls"));
+        assert!(!app.tabs[i].scene.session.document.layers.contains("Walls"));
     }
 
     /// #2610 (F1): a same-named layer says what differs; Only new ticks the
@@ -911,26 +871,26 @@ mod tests {
         super::super::layer_groups::store_layer_group(&mut from, "Shell", &[walls]);
         // The drawing has its own, red "Doors".
         let mut doors = DocLayer::with_color("Doors", document::types::Color::Index(1));
-        doors.handle = app.tabs[i].scene.document.allocate_handle();
-        let _ = app.tabs[i].scene.document.layers.add(doors);
+        doors.handle = app.tabs[i].scene.session.document.allocate_handle();
+        let _ = app.tabs[i].scene.session.document.layers.add(doors);
         app.layer_import_open("standard.dwg".into(), &from);
-        let state = app.layer_import.as_ref().unwrap();
+        let state = app.layer_manager.layer_import.as_ref().unwrap();
         let row = state.rows.iter().find(|r| r.layer.name == "Doors").unwrap();
         assert!(row.exists && row.differs.contains(&"color"));
         assert_eq!(state.groups.len(), 1);
         let _ = app.update(Message::LayerImport(LayerImportMsg::All(true)));
         let _ = app.update(Message::LayerImport(LayerImportMsg::OnlyNew));
-        let state = app.layer_import.as_ref().unwrap();
+        let state = app.layer_manager.layer_import.as_ref().unwrap();
         assert!(state.rows.iter().all(|r| r.ticked != r.exists));
         let _ = app.update(Message::LayerImport(LayerImportMsg::Import));
-        let groups = super::super::layer_groups::layer_groups(&app.tabs[i].scene.document);
+        let groups = super::super::layer_groups::layer_groups(&app.tabs[i].scene.session.document);
         let shell = groups
             .iter()
             .find(|g| g.name == "Shell")
             .expect("the group came along");
         let walls_here = app.tabs[i]
             .scene
-            .document
+            .session.document
             .layers
             .iter()
             .find(|l| l.name == "Walls")

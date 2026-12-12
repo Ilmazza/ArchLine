@@ -22,6 +22,14 @@ struct Uniforms {
     _pad_eh:             f32,
     eye_low:             vec3<f32>,
     _pad_el:             f32,
+    _light_position_type: array<vec4<f32>, 4>,
+    _light_direction_intensity: array<vec4<f32>, 4>,
+    _light_color_hotspot: array<vec4<f32>, 4>,
+    _light_attenuation:  array<vec4<f32>, 4>,
+    _lighting:           vec4<f32>,
+    // x = the viewport's face colour mode: 2 paints faces in the background
+    // colour (Hidden, Sketchy), which leaves out solid and gradient fills.
+    visual_style:        vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
@@ -91,6 +99,8 @@ struct VOut {
     @invariant @builtin(position) clip:           vec4<f32>,
     @location(0)       xz:             vec2<f32>,
     @location(1) @interpolate(flat) instance_index: u32,
+    // Clip z and w before the draw order moved them (draw_order.wgsl).
+    @location(2) raw_depth: vec2<f32>,
 }
 
 @vertex fn vs_main(v: VIn) -> VOut {
@@ -125,6 +135,7 @@ struct VOut {
                        local.y + inst.world_origin_low.y + v.translation_low.y - u.eye_low.y,
                        v.z - u.eye_low.z);
     o.clip = u.view_rot * vec4<f32>(hi + lo, 1.0);
+    o.raw_depth = o.clip.zw;
     o.clip = apply_draw_order(o.clip, inst.draw_depth + v.draw_depth);
     o.xz = local;
     o.instance_index = v.instance_index;
@@ -168,6 +179,7 @@ fn check_family(
     let pz = xz.y - oz;
 
     let perp_step = fam.perp_step * scale;
+    if abs(perp_step) <= 1e-12 { return false; }
 
     let perp   = -px * sin_a + pz * cos_a;
     let k      = round(perp / perp_step);
@@ -195,6 +207,7 @@ fn check_family(
 
     let along_step = fam.along_step * scale;
     let period     = fam.period * scale;
+    if abs(period) <= 1e-12 { return d <= half_line; }
     let along      = px * cos_a + pz * sin_a;
     let t          = along - k * along_step;
     let t_mod      = ((t % period) + period) % period;
@@ -216,7 +229,7 @@ fn check_family(
             let owx = -dtv * cos_a + dperp * sin_a;
             let owy = -dtv * sin_a - dperp * cos_a;
             let dot_half = width_px * 0.5;
-            if abs(owx / wpx) <= dot_half && abs(owy / wpy) <= dot_half { return true; }
+            if abs(owx) <= dot_half * wpx && abs(owy) <= dot_half * wpy { return true; }
         }
     }
     return false;
@@ -242,6 +255,9 @@ fn dither_threshold(frag: vec2<f32>) -> f32 {
 // line spacing, times the share of each period the dashes draw (a dot
 // draws one line width). Used once the lines are closer than 2 px.
 fn family_coverage(fam: LineFamily, scale: f32) -> f32 {
+    if u.world_per_pixel <= 1e-12 {
+        return 0.0;
+    }
     let spacing_px = abs(fam.perp_step) * scale / u.world_per_pixel;
     let width_px = select(1.0, display_lineweight(fam.line_width), u.lwdisplay_enable > 0.5);
     var along = 1.0;
@@ -258,9 +274,15 @@ fn family_coverage(fam: LineFamily, scale: f32) -> f32 {
         }
         along = clamp(lit / period, 0.0, 1.0);
     }
-    return clamp(width_px / spacing_px, 0.0, 1.0) * along;
+    return select(1.0, clamp(width_px / spacing_px, 0.0, 1.0), spacing_px > 1e-12) * along;
 }
 
+
+// A visual style that paints faces in the background colour draws no solid
+// or gradient fill: only the lines of pattern hatches remain.
+fn fills_left_out() -> bool {
+    return u32(max(u.visual_style.x, 0.0) + 0.5) == 2u;
+}
 
 // Entity transparency shows only while transparency display is on.
 fn shown(color: vec4<f32>) -> vec4<f32> {
@@ -271,15 +293,22 @@ fn shown(color: vec4<f32>) -> vec4<f32> {
     // Taken here, in uniform control flow — see check_family.
     let ddx_xz = dpdx(v.xz);
     let ddy_xz = dpdy(v.xz);
+    if behind_meshes(v.clip, v.raw_depth) {
+        discard;
+    }
 
     let inst = instances[v.instance_index];
 
+    if inst.mode != 0u && fills_left_out() {
+        discard;
+    }
     // Mode dispatch.
     if inst.mode == 1u {
         return shown(inst.color);
     } else if inst.mode == 2u {
         let proj = v.xz.x * inst.grad_cos + v.xz.y * inst.grad_sin;
-        var t = clamp((proj - inst.grad_min) / inst.grad_range, 0.0, 1.0);
+        let grad_range = select(inst.grad_range, 1.0, abs(inst.grad_range) <= 1e-12);
+        var t = clamp((proj - inst.grad_min) / grad_range, 0.0, 1.0);
         // Shape profile: cylinder mirrors around the middle, curved eases in.
         let k = inst.grad_kind & 15u;
         if k == 1u {
@@ -294,7 +323,8 @@ fn shown(color: vec4<f32>) -> vec4<f32> {
     } else if inst.mode == 3u {
         // Radial gradient: centre is (grad_cos, grad_sin), radius is grad_range.
         let d = length(v.xz - vec2<f32>(inst.grad_cos, inst.grad_sin));
-        var t = clamp(d / inst.grad_range, 0.0, 1.0);
+        let grad_range = select(inst.grad_range, 1.0, abs(inst.grad_range) <= 1e-12);
+        var t = clamp(d / grad_range, 0.0, 1.0);
         // Hemispherical shades faster near the centre (dome profile).
         if (inst.grad_kind & 15u) == 3u {
             t = sqrt(t);

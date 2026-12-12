@@ -637,14 +637,14 @@ pub(crate) mod test_support {
     /// Il caso A nella forma data, in metri, con i layer `AL-*`.
     pub(crate) fn scene_of(form: Form) -> Scene {
         let mut scene = scene_with(case_a(form, M), M.insunits());
-        ensure_layers(&mut scene.document);
+        ensure_layers(&mut scene.session.document);
         scene
     }
 
     /// Un disegno in metri senza rilievo, con i layer `AL-*`.
     pub(crate) fn empty_scene() -> Scene {
         let mut scene = scene_with(Vec::new(), M.insunits());
-        ensure_layers(&mut scene.document);
+        ensure_layers(&mut scene.session.document);
         scene
     }
 
@@ -652,14 +652,14 @@ pub(crate) mod test_support {
     pub(crate) fn set_default_height(scene: &mut Scene, height: f64) {
         let rec = ProjectRecord {
             default_height: Some(height),
-            ..record::read(&scene.document)
+            ..record::read(&scene.session.document)
         };
-        record::write(&mut scene.document, &rec);
+        record::write(&mut scene.session.document, &rec);
     }
 
     /// Una zona demolita «muro tra due punti» sull'asse `p1`-`p2`.
     pub(crate) fn demolish(scene: &mut Scene, p1: [f64; 2], p2: [f64; 2]) {
-        let walls = wall_set_without_rooms(&scene.document, TOL);
+        let walls = wall_set_without_rooms(&scene.session.document, TOL);
         let rect = rect_from_axis(&walls.sources, p1, p2, MAX_WALL_THICKNESS_M, TOL)
             .expect("muro sull'asse");
         let zone = Zone {
@@ -766,8 +766,8 @@ mod tests {
             set_default_height(&mut scene, 2.7);
             write_room(&mut scene, "A", [2.0, 1.5]);
             write_room(&mut scene, "B", [6.0, 1.5]);
-            shift_tramezzo(&mut scene.document, M, 0.2);
-            let doc = &scene.document;
+            shift_tramezzo(&mut scene.session.document, M, 0.2);
+            let doc = &scene.session.document;
             let abaco = compute_abaco(doc, &OPTS);
             let fatto: Vec<&RoomRow> = abaco
                 .locali
@@ -899,7 +899,7 @@ mod tests {
         let mut scene = scene_of(Form::Continua);
         set_default_height(&mut scene, 2.7);
         demolish(&mut scene, [4.05, 0.0], [4.05, 3.0]);
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         let handle = abaco.demolizioni[0].handle;
         let csv = to_csv(&abaco);
         assert_eq!(
@@ -927,7 +927,7 @@ mod tests {
         for form in FORMS {
             let mut scene = scene_of(form);
             demolish(&mut scene, [4.05, 0.0], [4.05, 3.0]);
-            let abaco = compute_abaco(&scene.document, &OPTS);
+            let abaco = compute_abaco(&scene.session.document, &OPTS);
             assert_eq!(incomplete(&abaco).len(), 1, "{form:?}");
             assert_eq!(to_csv(&abaco), CSV_HEADER_LINE, "{form:?}");
             assert_eq!(csv_row_count(&abaco), 0, "{form:?}");
@@ -940,7 +940,7 @@ mod tests {
         add_zone(&mut scene, ZoneState::Demolito, varco, None, true, ring);
         let ring = rect(0.0, 5.0, 2.0, 5.08);
         add_zone(&mut scene, ZoneState::Nuovo, None, None, false, ring);
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         assert_eq!(incomplete(&abaco).len(), 2, "{:?}", abaco.notices);
         assert_eq!(to_csv(&abaco), CSV_HEADER_LINE);
 
@@ -949,7 +949,7 @@ mod tests {
         write_room(&mut scene, "A", [2.0, 1.5]);
         write_room(&mut scene, "Cucina", [3.0, 1.0]);
         write_room(&mut scene, "B", [6.0, 1.5]);
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         let reasons = incomplete(&abaco);
         let codes: Vec<&str> = reasons.iter().map(|(code, _)| code.as_str()).collect();
         assert_eq!(codes, ["LF1", "LF2"], "{reasons:?}");
@@ -1028,7 +1028,7 @@ mod tests {
             let ring = rect(0.0, y, 7.12345, y + 0.08);
             add_zone(&mut scene, ZoneState::Nuovo, axis, height, false, ring);
         }
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         assert!(incomplete(&abaco).is_empty(), "{:?}", abaco.notices);
         // La quantità principale non arrotondata di ogni riga, per codice.
         let mut unrounded: Vec<(String, f64)> = abaco
@@ -1126,7 +1126,7 @@ mod tests {
         set_default_height(&mut scene, 2.7);
         write_room(&mut scene, "A", [2.0, 1.5]);
         write_room(&mut scene, "B", [6.0, 1.5]);
-        let mut abaco = compute_abaco(&scene.document, &OPTS);
+        let mut abaco = compute_abaco(&scene.session.document, &OPTS);
         let name = "Bagno; \"WC\"\nsecondo";
         abaco.locali[0].fatto.as_mut().expect("A di fatto").name = name.into();
         let csv = to_csv(&abaco);
@@ -1152,7 +1152,7 @@ mod tests {
         set_default_height(&mut scene, 2.7);
         let ring = rect(10.0, 0.0, 10.1, 3.0);
         add_zone(&mut scene, ZoneState::Demolito, None, None, false, ring);
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         let handle = abaco.demolizioni[0].handle;
         let records = parse_csv(&to_csv(&abaco));
         assert_eq!(records.len(), 2);
@@ -1186,7 +1186,7 @@ mod tests {
         let mut scene = scene_of(Form::Continua);
         write_room(&mut scene, "A", [2.0, 1.5]);
         write_room(&mut scene, "B", [6.0, 1.5]);
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         assert!(incomplete(&abaco).is_empty(), "{:?}", abaco.notices);
         let records = parse_csv(&to_csv(&abaco));
         let codes: Vec<&str> = records[1..].iter().map(|r| r[1].as_str()).collect();
@@ -1223,6 +1223,7 @@ mod tests {
 
         // A non chiuso: nessuna superficie, nessuna riga di A.
         let west = scene
+            .session
             .document
             .entities()
             .find(|entity| match entity {
@@ -1237,7 +1238,7 @@ mod tests {
             .map(|entity| entity.common().handle)
             .expect("faccia ovest di A");
         scene.erase_entities(&[west]);
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         let reasons = incomplete(&abaco);
         assert!(
             reasons
@@ -1298,14 +1299,14 @@ mod tests {
         set_default_height(&mut scene, 2.7);
         add_new_wall(&mut scene, [0.0, 0.0], [2.0, 0.0], 0.10);
         add_new_wall(&mut scene, [0.0, 0.0], [0.0, 2.0], 0.10);
-        let (_, geometry) = project_room_rows(&scene.document, M, TOL, TOL, Some(2.7), &[]);
+        let (_, geometry) = project_room_rows(&scene.session.document, M, TOL, TOL, Some(2.7), &[]);
         assert!(
             geometry
                 .iter()
                 .any(|n| matches!(n, Notice::NuoveSovrapposte { .. })),
             "la geometria lo vede: {geometry:?}"
         );
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         assert_eq!(abaco.nuove.len(), 2);
         assert!(overlaps(&abaco).is_empty(), "angolo: {:?}", abaco.notices);
 
@@ -1313,7 +1314,7 @@ mod tests {
         set_default_height(&mut scene, 2.7);
         add_new_wall(&mut scene, [0.0, 0.0], [2.0, 0.0], 0.10);
         add_new_wall(&mut scene, [1.0, 0.0], [3.0, 0.0], 0.10);
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         assert_eq!(
             overlaps(&abaco),
             [Notice::ZoneSovrapposteSostanzialmente {
@@ -1346,7 +1347,7 @@ mod tests {
         let mut text = document::entities::MText::with_value("x", document::Vector3::new(4.05, 1.5, 0.0));
         text.common.layer = "TESTI".into();
         scene.add_entity(EntityType::MText(Box::new(text)));
-        let (_, geometry) = project_room_rows(&scene.document, M, TOL, TOL, Some(2.7), &[]);
+        let (_, geometry) = project_room_rows(&scene.session.document, M, TOL, TOL, Some(2.7), &[]);
         for (what, found) in [
             (
                 "giunzione",
@@ -1361,7 +1362,7 @@ mod tests {
         ] {
             assert!(found, "{what}: {geometry:?}");
         }
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         assert!(
             !abaco.notices.iter().any(drawing_only),
             "{:?}",
@@ -1378,7 +1379,7 @@ mod tests {
             false,
             rect(4.0, 0.0, 4.1, 3.0),
         );
-        let abaco = compute_abaco(&scene.document, &OPTS);
+        let abaco = compute_abaco(&scene.session.document, &OPTS);
         assert!(
             abaco
                 .notices

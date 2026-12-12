@@ -67,12 +67,10 @@ pub(in crate::app) fn raster_page_rgba(
     height: u32,
 ) -> Result<image::RgbaImage, String> {
     let svg = crate::output::svg_export::build_svg(page, None)?;
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-    let mut options = resvg::usvg::Options::default();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        options.fontdb = crate::scene::text::sysfont::fontdb_snapshot();
-    }
+    let options = resvg::usvg::Options {
+        fontdb: crate::scene::text::sysfont::fontdb_snapshot(),
+        ..Default::default()
+    };
     let tree = resvg::usvg::Tree::from_str(&svg, &options).map_err(|e| e.to_string())?;
     let mut pixmap =
         resvg::tiny_skia::Pixmap::new(width, height).ok_or("image size out of range")?;
@@ -116,7 +114,7 @@ pub(in crate::app) fn raster_page(
 ///
 /// `context` names the operation for error reporting. A worker panic never
 /// reaches the UI thread: it is caught on the worker and re-surfaced as
-/// [`Message::BackgroundTaskFailed`] so a crashing export or import reports
+/// [`Message::Background(BackgroundMsg::BackgroundTaskFailed)`] so a crashing export or import reports
 /// on the command line instead of killing the application.
 pub(in crate::app) fn background_task<T, F, M>(
     context: impl Into<String>,
@@ -140,14 +138,14 @@ where
             async move {
                 match rx.await {
                     Ok(Ok(value)) => map(value),
-                    Ok(Err(payload)) => Message::BackgroundTaskFailed {
+                    Ok(Err(payload)) => Message::Background(BackgroundMsg::BackgroundTaskFailed {
                         context,
                         detail: panic_detail(payload),
-                    },
-                    Err(_) => Message::BackgroundTaskFailed {
+                    }),
+                    Err(_) => Message::Background(BackgroundMsg::BackgroundTaskFailed {
                         context,
                         detail: "worker stopped without reporting a result".to_string(),
-                    },
+                    }),
                 }
             },
             |message| message,
@@ -186,6 +184,8 @@ pub(crate) use self::open::*;
 pub(crate) use self::save::*;
 pub(crate) use self::autosave::*;
 pub(crate) use self::plot::*;
+use crate::ui::messages::WebMsg;
+use crate::ui::messages::BackgroundMsg;
 
 #[cfg(test)]
 mod plot_owner_aci_tests;
@@ -207,7 +207,7 @@ impl OpenCADStudio {
                 bytes,
                 read_only,
             } => {
-                if self.opening.is_some() {
+                if self.file_jobs.opening.is_some() {
                     host_bridge::requeue_front(HostCommand::Open {
                         name,
                         bytes,
@@ -229,12 +229,12 @@ impl OpenCADStudio {
                 }
                 self.active_tab = 0;
                 host_bridge::clear_pending_saves();
-                self.read_only = read_only;
+                self.lifecycle.read_only = read_only;
                 self.active_modal = None;
-                self.update(Message::WebFileDropped(name, bytes, None))
+                self.update(Message::Web(WebMsg::FileDropped(name, bytes, None, !read_only)))
             }
             HostCommand::RequestSave { format } => {
-                if self.read_only {
+                if self.lifecycle.read_only {
                     host_bridge::emit_error("read_only", "Read-only session: saving is disabled.");
                     return Task::none();
                 }
@@ -257,17 +257,17 @@ impl OpenCADStudio {
                 };
                 let is_dxf = fmt.eq_ignore_ascii_case("dxf");
                 let ext = if is_dxf { "dxf" } else { "dwg" };
-                self.save_plain_reuse_fs_handle = false;
-                self.save_dialog_format =
-                    crate::io::format_for_version(tab.scene.document.version, is_dxf);
+                self.save_dialog.save_plain_reuse_fs_handle = false;
+                self.save_dialog.save_dialog_format =
+                    crate::io::format_for_version(tab.scene.session.document.version, is_dxf);
                 let stem = tab
                     .current_path
                     .as_ref()
                     .and_then(|p| p.file_stem())
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| tab.tab_display_name());
-                self.save_dialog_filename = format!("{stem}.{ext}");
-                self.aec_drop_acknowledged = false;
+                self.save_dialog.save_dialog_filename = format!("{stem}.{ext}");
+                self.save_warnings.aec_drop_acknowledged = false;
                 self.on_save_dialog_confirm()
             }
             HostCommand::SaveAck {
@@ -287,9 +287,9 @@ impl OpenCADStudio {
                             if let Some(ref label) = saved_label {
                                 tab.current_path = Some(std::path::PathBuf::from(label));
                             }
-                            if tab.scene.geometry_epoch == p.geometry_epoch
+                            if tab.scene.epochs.geometry_epoch == p.geometry_epoch
                                 && tab.edit_revision == p.edit_revision
-                                && tab.scene.camera_generation == p.camera_generation
+                                && tab.scene.epochs.camera_generation == p.camera_generation
                             {
                                 tab.dirty = false;
                                 tab.scene.note_tables_saved();
@@ -352,7 +352,7 @@ impl OpenCADStudio {
         let names = unresolved.join(", ");
         self.command_line.push_warning(
             crate::tf!(
-                "XREF  Unresolved external references: {names} — drop the referenced DWG/DXF files on the page to register them, then reopen this drawing or run XRELOAD."
+                "XREF  Unresolved external references: {names} — drop the referenced DWG/DXF/IFC files on the page to register them, then reopen this drawing or run XRELOAD."
             )
             .as_ref(),
         );

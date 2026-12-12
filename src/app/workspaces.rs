@@ -201,7 +201,7 @@ impl OpenCADStudio {
         self.toolbar_drag = None;
         self.tool_hold = None;
         self.ribbon.close_dropdown();
-        self.dock_edge_menu = None;
+        self.dock_ui.dock_edge_menu = None;
         let escape = if self.tabs[self.active_tab].active_cmd.is_some() {
             self.on_command_escape()
         } else {
@@ -331,11 +331,11 @@ mod tests {
     #[test]
     fn switch_works_on_the_start_tab_and_with_clean_screen() {
         let mut app = app();
-        app.clean_screen = true;
+        app.clean_screen_saved.clean_screen = true;
         send(&mut app, W::Switch(OPENCAD_STUDIO.to_string()));
         assert!(!crate::workspace::ribbon_shown(false, true), "clean screen still hides it");
         send(&mut app, W::Switch(AUTOCAD_CLASSIC.to_string()));
-        app.clean_screen = false;
+        app.clean_screen_saved.clean_screen = false;
         // The bars of the classic interface still build.
         let _ = crate::ui::toolbar_dock::frame(
             true,
@@ -385,11 +385,11 @@ mod tests {
         let _ = app.run_command_line("LINE");
         assert!(app.tabs[app.active_tab].active_cmd.is_some(), "LINE is running");
         app.ribbon.open_dropdown = Some("LAYER_COMBO".to_string());
-        app.dock_edge_menu = Some(crate::app::config::DockSide::Right);
+        app.dock_ui.dock_edge_menu = Some(crate::app::config::DockSide::Right);
         send(&mut app, W::Switch(OPENCAD_STUDIO.to_string()));
         assert!(app.tabs[app.active_tab].active_cmd.is_none());
         assert!(app.ribbon.open_dropdown.is_none());
-        assert!(app.dock_edge_menu.is_none());
+        assert!(app.dock_ui.dock_edge_menu.is_none());
     }
 
     #[test]

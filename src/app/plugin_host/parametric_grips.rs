@@ -1,7 +1,7 @@
 // Constraints, parametric chains, grips and quad registration.
 
-use super::validation::validated_symbol_name;
 use super::*;
+use crate::command::result::DocumentEdit;
 
 impl<'a> HostSession<'a> {
     /// Enumerate an entity's built-in grips with viewport parity (API v11):
@@ -87,18 +87,18 @@ impl<'a> HostSession<'a> {
             };
         let result = match constraint {
             ocs_plugin_api::host::PluginConstraint::Coincident { first, second } => {
-                crate::command::CmdResult::AddCoincidentConstraint {
+                crate::command::CmdResult::Edit(DocumentEdit::AddCoincidentConstraint {
                     first: to_pick(&first),
                     second: to_pick(&second),
                     multiple: false,
                     label: "Coincident constraint",
-                }
+                })
             }
             ocs_plugin_api::host::PluginConstraint::Tangent { first, second } => {
                 // Resolve the picks the way the interactive TANGENT command
                 // does, against the live document and the tab's scope.
                 let scope = self.app.tabs[tab].current_parametric_scope();
-                let document = &self.app.tabs[tab].scene.document;
+                let document = &self.app.tabs[tab].scene.session.document;
                 let resolve = |pick: &ocs_plugin_api::host::PluginConstraintPick,
                                exclude: Option<Handle>| {
                     let point =
@@ -128,11 +128,11 @@ impl<'a> HostSession<'a> {
                             .to_owned(),
                     );
                 };
-                crate::command::CmdResult::AddTangentConstraint {
+                crate::command::CmdResult::Edit(DocumentEdit::AddTangentConstraint {
                     first,
                     second,
                     label: "Tangent constraint",
-                }
+                })
             }
         };
         // The driver's success feedback ("Coincident constraint applied") is
@@ -169,13 +169,13 @@ impl<'a> HostSession<'a> {
             // before-image pending-scoped the way set_reference_only does.
             let before = self.app.tabs[self.tab]
                 .scene
-                .reference_only
+                .session.visibility.reference_only
                 .is_marked(*handle);
             self.app
                 .record_reference_designation_before_pending(self.tab, *handle, before);
             self.app.tabs[self.tab]
                 .scene
-                .set_reference_only_membership(*handle, true);
+                .session.set_reference_only_membership(*handle, true);
         }
         self.bump_handles_incremental(&handles);
         self.set_dirty();
@@ -229,7 +229,7 @@ impl<'a> HostSession<'a> {
         plugin_id: &str,
         grips: Vec<ocs_plugin_api::host::PluginGrip>,
     ) -> Result<(), String> {
-        let known = crate::plugin::grip_points::visibility(&self.app.disabled_plugins)(plugin_id);
+        let known = crate::plugin::grip_points::visibility(&self.app.plugin_ui.disabled_plugins)(plugin_id);
         if !known {
             return Err(format!(
                 "plugin {plugin_id:?} is not a loaded, alive plugin; custom grips must be \
@@ -272,7 +272,7 @@ impl<'a> HostSession<'a> {
         plugin_id: &str,
         panels: &[ocs_plugin_api::dialog::QuadPanelDef],
     ) -> Vec<bool> {
-        let known = crate::plugin::grip_points::visibility(&self.app.disabled_plugins)(plugin_id);
+        let known = crate::plugin::grip_points::visibility(&self.app.plugin_ui.disabled_plugins)(plugin_id);
         if !known {
             if plugin_id.is_empty() {
                 // The boot-window registration storm fires before the handshake

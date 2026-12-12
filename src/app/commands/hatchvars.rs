@@ -22,11 +22,6 @@ thread_local! {
     static HPGAPTOL: Cell<f64> = const { Cell::new(0.0) };
 }
 
-/// The `SETVAR ?` line for this family.
-pub(super) fn setvar_listing() -> String {
-    format!("SETVAR (hatch): {}", HATCH_SYSVARS.join(" "))
-}
-
 /// Mirror the app's persisted `hatch_gap_tolerance` (the one HATCH's `Gap`
 /// option and `SETVAR` change) for the code that has no `App` at hand.
 pub(crate) fn set_gap_tolerance(gap: f64) {
@@ -52,7 +47,7 @@ impl OpenCADStudio {
                 match v.replace(',', ".").parse::<f64>().ok().filter(|g| (0.0..=MAX_GAP).contains(g)) {
                     Some(gap) => {
                         set_gap_tolerance(gap);
-                        self.hatch_gap_tolerance = gap;
+                        self.prefs.hatch_gap_tolerance = gap;
                         self.persist_settings_if_changed();
                         self.command_line.push_output(&format!("{name} = {gap}"));
                     }
@@ -62,11 +57,11 @@ impl OpenCADStudio {
                 }
             }
             None => {
-                let current = self.hatch_gap_tolerance;
+                let current = self.prefs.hatch_gap_tolerance;
                 self.command_line.push_output(
                     crate::tf!("Enter new value for {name} <{current}>:").as_ref(),
                 );
-                self.pending_setvar = Some(name);
+                self.pending.pending_setvar = Some(name);
             }
         }
         Some(Task::none())
@@ -90,6 +85,7 @@ mod tests {
     fn hatches(app: &OpenCADStudio) -> usize {
         app.tabs[0]
             .scene
+            .session
             .document
             .entities()
             .filter(|e| matches!(e, document::EntityType::Hatch(_)))
@@ -102,7 +98,7 @@ mod tests {
         app.automation_op(r#"{"op":"new"}"#);
         for line in ["0,0 10,0", "10,0 10,10", "10,10 0,10", "0,10 0,0.5"] {
             app.automation_op(&format!(r#"{{"op":"run","cmd":"LINE {line}"}}"#));
-            let _ = app.update(Message::CommandEscape);
+            let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
         }
         app
     }

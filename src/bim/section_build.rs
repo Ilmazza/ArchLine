@@ -515,18 +515,18 @@ mod tests {
     /// Caso A con la porta esistente, i locali A e B e l'altezza 2,70.
     fn scene() -> Scene {
         let mut scene = scene_with(case_a_with_door(Form::Continua, M), M.insunits());
-        ensure_layers(&mut scene.document);
-        ensure_layer(&mut scene.document);
+        ensure_layers(&mut scene.session.document);
+        ensure_layer(&mut scene.session.document);
         scene.add_entity(aperture_polyline(&door(ApertureState::Esistente)).unwrap());
         let rec = record::ProjectRecord {
             default_height: Some(2.7),
-            ..record::read(&scene.document)
+            ..record::read(&scene.session.document)
         };
-        record::write(&mut scene.document, &rec);
+        record::write(&mut scene.session.document, &rec);
         for (name, seed) in [("A", [2.0, 1.5]), ("B", [6.0, 1.5])] {
-            let walls = wall_set_without_rooms(&scene.document, TOL);
+            let walls = wall_set_without_rooms(&scene.session.document, TOL);
             let mut sources = walls.sources.clone();
-            crate::bim::aperture::add_fatto_thresholds(&scene.document, &mut sources, TOL);
+            crate::bim::aperture::add_fatto_thresholds(&scene.session.document, &mut sources, TOL);
             let all = faces(&sources, TOL);
             let found = measure_at(&all, None, &sources, seed, M, TOL).expect("locale");
             let computed = Computed {
@@ -547,7 +547,7 @@ mod tests {
     }
 
     fn demolish_tramezzo(scene: &mut Scene) {
-        let walls = wall_set_without_rooms(&scene.document, TOL);
+        let walls = wall_set_without_rooms(&scene.session.document, TOL);
         let rect = rect_from_axis(
             &walls.sources,
             [4.05, 0.0],
@@ -598,7 +598,7 @@ mod tests {
     #[test]
     fn a_cut_gives_three_drawings_and_fatto_equals_progetto_without_works() {
         let scene = scene();
-        let build = build_sections(&scene.document, &[cut_east()], &OPTS);
+        let build = build_sections(&scene.session.document, &[cut_east()], &OPTS);
         let phases: Vec<SectionPhase> = build.drawings.iter().map(|d| d.phase).collect();
         assert_eq!(
             phases,
@@ -631,7 +631,7 @@ mod tests {
     fn a_demolished_wall_is_yellow_in_the_comparison_and_gone_in_the_project() {
         let mut scene = scene();
         demolish_tramezzo(&mut scene);
-        let build = build_sections(&scene.document, &[cut_east()], &OPTS);
+        let build = build_sections(&scene.session.document, &[cut_east()], &OPTS);
         let by = |p| build.drawings.iter().find(|d| d.phase == p).unwrap();
         let yellow = document::Color::from_index(2);
         let comparison = hatch_colours(&by(SectionPhase::Comparativa).entities);
@@ -655,9 +655,9 @@ mod tests {
     fn the_view_side_flips_the_section() {
         let scene = scene();
         let mut cut = cut_east();
-        let normal = build_sections(&scene.document, &[cut.clone()], &OPTS);
+        let normal = build_sections(&scene.session.document, &[cut.clone()], &OPTS);
         cut.cut.view = [4.0, 0.0];
-        let flipped = build_sections(&scene.document, &[cut], &OPTS);
+        let flipped = build_sections(&scene.session.document, &[cut], &OPTS);
         let first_x = |b: &SectionBuild| -> f64 {
             b.drawings[0]
                 .entities
@@ -701,15 +701,15 @@ mod tests {
     #[test]
     fn no_cuts_no_sections_and_notices_carry_the_cut_name() {
         let scene = scene();
-        assert!(build_sections(&scene.document, &[], &OPTS).drawings.is_empty());
+        assert!(build_sections(&scene.session.document, &[], &OPTS).drawings.is_empty());
 
         let mut no_height = self::scene();
         let rec = record::ProjectRecord {
             default_height: None,
-            ..record::read(&no_height.document)
+            ..record::read(&no_height.session.document)
         };
-        record::write(&mut no_height.document, &rec);
-        let build = build_sections(&no_height.document, &[cut_east()], &OPTS);
+        record::write(&mut no_height.session.document, &rec);
+        let build = build_sections(&no_height.session.document, &[cut_east()], &OPTS);
         let texts: Vec<String> = build.notices.iter().map(Notice::text).collect();
         assert!(!texts.is_empty());
         assert!(
@@ -736,11 +736,11 @@ mod tests {
             })
             .unwrap(),
         );
-        let found = apertures_in(&scene.document);
+        let found = apertures_in(&scene.session.document);
         let mut mine: Vec<String> = codes_of(&found).into_iter().map(|(_, c)| c).collect();
         mine.sort();
         let abaco = crate::bim::abaco::compute_abaco(
-            &scene.document,
+            &scene.session.document,
             &crate::bim::abaco::AbacoOptions {
                 unit: M,
                 tol: TOL,
@@ -758,7 +758,7 @@ mod tests {
     #[test]
     fn elevations_come_in_three_phases() {
         let mut scene = scene();
-        let south = build_elevations(&scene.document, "Sud", [0.0, -1.0], &OPTS);
+        let south = build_elevations(&scene.session.document, "Sud", [0.0, -1.0], &OPTS);
         let phases: Vec<SectionPhase> = south.drawings.iter().map(|d| d.phase).collect();
         assert_eq!(
             phases,
@@ -779,7 +779,7 @@ mod tests {
             })
             .unwrap(),
         );
-        let with_window = build_elevations(&scene.document, "Sud", [0.0, -1.0], &OPTS);
+        let with_window = build_elevations(&scene.session.document, "Sud", [0.0, -1.0], &OPTS);
         let red = |phase: SectionPhase| -> usize {
             with_window
                 .drawings
@@ -808,11 +808,11 @@ mod tests {
         use crate::bim::section_place::{ensure_layer as ensure_section_layer, place};
 
         let mut scene = scene();
-        ensure_cut_layer(&mut scene.document);
-        ensure_section_layer(&mut scene.document);
+        ensure_cut_layer(&mut scene.session.document);
+        ensure_section_layer(&mut scene.session.document);
         scene.add_entity(cut_line(&cut_east().cut).unwrap());
-        let sections = build_sections(&scene.document, &[cut_east()], &OPTS);
-        let elevations = build_elevations(&scene.document, "Sud", [0.0, -1.0], &OPTS);
+        let sections = build_sections(&scene.session.document, &[cut_east()], &OPTS);
+        let elevations = build_elevations(&scene.session.document, "Sud", [0.0, -1.0], &OPTS);
         let mut counts = std::collections::HashMap::new();
         let all: Vec<SectionDrawing> = sections.drawings.into_iter().chain(elevations.drawings).collect();
         for drawing in &all {
@@ -823,7 +823,7 @@ mod tests {
         }
 
         let ex = extract(
-            &scene.document,
+            &scene.session.document,
             &ExtractOptions {
                 elaborati: vec![
                     Elaborato::StatoDiFatto,

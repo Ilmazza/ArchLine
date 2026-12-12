@@ -14,6 +14,7 @@ use document::types::Vector3;
 use document::{EntityType, Handle, MText};
 use glam::DVec3;
 use iced::widget::text_editor;
+pub use crate::ui::messages::{EditorMenu, MTextFmt, ParaAlign, ParaNumber};
 
 mod entity_options;
 // Lossless index of the raw MTEXT source and the source patches every
@@ -41,67 +42,12 @@ mod raw_style;
 mod style_from;
 pub(in crate::app) use raw_edit::FormatState;
 pub(in crate::app) use raw_field::locates_fields;
+#[cfg(test)]
+pub(in crate::app) use raw_field::operand_ranges;
 pub(in crate::app) use raw_list::ListKind;
 pub(in crate::app) use raw_stack::{FractionPart, Script};
 pub(in crate::app) use raw_style::{sets_whole_text, ValueOrigin};
 pub(in crate::app) use style_from::NEW_STYLE_NAME_ID;
-
-/// Character-level format toggles applied to the current selection by the
-/// toolbar. Each maps to a DXF MTEXT inline code understood by the renderer
-/// in `entities/text_support.rs`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MTextFmt {
-    Bold,
-    Italic,
-    Underline,
-    Overline,
-    Strike,
-    Uppercase,
-    Lowercase,
-}
-
-/// Paragraph alignment written as `\pxq<l|c|r|j>;`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParaAlign {
-    /// Back to the attachment's alignment (`\pq*;`).
-    Default,
-    Left,
-    Center,
-    Right,
-    Justify,
-    /// Letters spread over the whole line, the last one too (`\pqd;`).
-    Distribute,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParaNumber {
-    FirstIndent,
-    LeftIndent,
-    RightIndent,
-    SpaceBefore,
-    SpaceAfter,
-}
-
-/// The second-row toolbar menus. At most one is open at a time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditorMenu {
-    More,
-    Paragraph,
-    Columns,
-    Justify,
-    Symbols,
-    Find,
-    /// The Fraction panel, opened from More formatting.
-    Fraction,
-    /// The background mask.
-    Background,
-    /// The drawing direction.
-    Position,
-    /// The style menu beside the Style list.
-    Style,
-    /// The name of a new style from the selection, opened from the style menu.
-    NewStyle,
-}
 
 /// `pick_list`-friendly wrapper for the 9 attachment points.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,6 +86,7 @@ impl std::fmt::Display for JustifyChoice {
 
 /// Live state of the open MText editor. Absent (`None`) when no editor is up.
 pub struct MTextEditorState {
+    pub(super) suspends_ortho: bool,
     /// Which editor this is: each one opens with a new number, so a file
     /// read for an earlier editor does not go into this one.
     pub(super) opened: u64,
@@ -225,6 +172,9 @@ pub struct MTextEditorState {
     redo: Vec<raw_commit::EditorSnapshot>,
     /// `Some` when editing an existing entity; `None` for a fresh MText.
     pub editing: Option<Handle>,
+    /// The undo run of the command that made `editing` and opened this
+    /// editor as it ended: the text this editor commits joins that run.
+    pub(super) joins_run: Option<u64>,
     /// When true the panel shows the rendered preview; when false the raw
     /// code/text input. Toggled so the two never stack.
     pub show_preview: bool,
@@ -241,6 +191,14 @@ pub struct MTextEditorState {
     /// The native FIELDs of the edited MTEXT, located in its value: the
     /// text around them is edited, their own text is not.
     pub(super) field_host: Option<raw_field::FieldHost>,
+    /// The fields inside a table formula cell's shown formula, as editor
+    /// cell ranges (`None` once an edit touched one), with the text they
+    /// were placed in.
+    pub(super) cell_operands: Vec<(
+        Option<std::ops::Range<usize>>,
+        crate::entities::table::FormulaOperand,
+    )>,
+    pub(super) cell_operands_text: String,
     /// The Fraction panel's parts while it is open.
     pub fraction: Option<raw_stack::FractionDraft>,
     /// The name typed for a new style from the selection.
@@ -308,6 +266,7 @@ impl MTextEditorState {
     pub fn new(pos: DVec3, initial: &str, height: f64, editing: Option<Handle>) -> Self {
         static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
+            suspends_ortho: false,
             opened: OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             pos,
             content: text_editor::Content::with_text(initial),
@@ -334,6 +293,8 @@ impl MTextEditorState {
             fraction: None,
             new_style_name: String::new(),
             field_host: None,
+            cell_operands: Vec::new(),
+            cell_operands_text: String::new(),
             mask_draft: None,
             direction: None,
             typing_format: Default::default(),
@@ -354,6 +315,7 @@ impl MTextEditorState {
             // own width when editing an existing MText.
             rect_width: (height * 20.0).max(1.0),
             keep_width: false,
+            joins_run: None,
             rect_width_draft: None,
             box_dragging: false,
             height_dragging: false,
@@ -680,6 +642,7 @@ fn word_range(cells: &[Cell], off: usize) -> (usize, usize) {
 
 use crate::scene::convert::tessellate;
 use crate::scene::model::wire_model::WireModel;
+use crate::ui::messages::MTextMsg;
 
 /// Where the caret at `caret` stands: its x and the bottom and top of its
 /// line, as the preview draws it (the leading edge of the cell after it, or
@@ -814,6 +777,16 @@ fn seed_mtext_state(state: &mut MTextEditorState, m: &MText) {
 }
 
 impl super::OpenCADStudio {
+    pub(in crate::app) fn mtext_suspends_ortho(&self) -> bool {
+        self.tabs.get(self.active_tab).and_then(|tab| tab.active_cmd.as_ref())
+            .is_some_and(|command| command.name() == "MTEXT")
+            || self.mtext_editor.as_ref().is_some_and(|editor| editor.suspends_ortho)
+    }
+
+    pub(in crate::app) fn effective_ortho_mode(&self) -> bool {
+        self.drafting_settings.ortho_mode && !self.mtext_suspends_ortho()
+    }
+
     /// Open the in-place editor for a new (`handle = None`) or existing MText.
     /// Open the rich MText editor for a new or existing MText / MultiLeader.
     /// The committed slot is chosen by the edited entity's type.
@@ -844,12 +817,12 @@ impl super::OpenCADStudio {
         // Seed attachment / line-spacing / box width from the entity being edited.
         let has_template = template.is_some();
         if let Some(h) = handle {
-            match self.tabs[self.active_tab].scene.document.get_entity(h) {
+            match self.tabs[self.active_tab].scene.session.document.get_entity(h) {
                 Some(EntityType::MText(m)) => {
                     seed_mtext_state(&mut state, m);
                     // Native fields located in the value: the text around
                     // them becomes editable, the fields stay atomic.
-                    let doc = &self.tabs[self.active_tab].scene.document;
+                    let doc = &self.tabs[self.active_tab].scene.session.document;
                     state.field_host = raw_field::FieldHost::locate(doc, h, initial);
                 }
                 Some(EntityType::MultiLeader(ml)) => {
@@ -871,7 +844,7 @@ impl super::OpenCADStudio {
             // not the "Standard" default. See #92.
             let cur_style = self.tabs[self.active_tab]
                 .scene
-                .document
+                .session.document
                 .header
                 .current_text_style_name
                 .clone();
@@ -879,11 +852,11 @@ impl super::OpenCADStudio {
                 state.style = cur_style;
             }
         }
-        state.seed_object_values(&self.tabs[self.active_tab].scene.document);
+        state.seed_object_values(&self.tabs[self.active_tab].scene.session.document);
         // The Font field marks a missing font before the list is opened.
         state
             .font_picker
-            .refresh(&self.tabs[self.active_tab].scene.document, true);
+            .refresh(&self.tabs[self.active_tab].scene.session.document, true);
         // A rotation typed for a new text turns about the working plane's Z,
         // supported only where that is the drawing's.
         if handle.is_none() && self.tabs[self.active_tab].editing_model_space() {
@@ -896,7 +869,7 @@ impl super::OpenCADStudio {
         // Render the draft instead of the original MTEXT so the original
         // doesn't show through the translucent editor or duplicate its text.
         if let Some(h) = handle.filter(|&h| matches!(
-            self.tabs[self.active_tab].scene.document.get_entity(h), Some(EntityType::MText(_))
+            self.tabs[self.active_tab].scene.session.document.get_entity(h), Some(EntityType::MText(_))
         )) {
             state.hidden_source_tab = Some(self.tabs[self.active_tab].id);
             self.tabs[self.active_tab].scene.set_mtext_editor_hidden(Some(h));
@@ -970,9 +943,9 @@ impl super::OpenCADStudio {
         mt.normal = Vector3::new(0.0, 0.0, 1.0);
         let entity = EntityType::MText(Box::new(mt.clone()));
         let anno = 1.0;
-        let bg = self.tabs[i].scene.bg_color;
+        let bg = self.tabs[i].scene.view_state.bg_color;
         let wires: Vec<WireModel> = tessellate::tessellate(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             ed.editing.unwrap_or(Handle::new(1)),
             &entity,
             false,
@@ -987,9 +960,10 @@ impl super::OpenCADStudio {
             // Editor preview draws on a 2D canvas with no SDF shader — force the
             // glyph outline strokes so the text is visible (#308).
             true,
+            self.tabs[i].scene.display_settings.display_options,
         );
         // Per-character boxes share the preview wires' absolute coordinate frame.
-        let boxes = crate::entities::mtext::glyph_boxes(&mt, &self.tabs[i].scene.document);
+        let boxes = crate::entities::mtext::glyph_boxes(&mt, &self.tabs[i].scene.session.document);
         if let Some(ed) = self.mtext_editor.as_mut() {
             ed.preview_wires = wires;
             ed.glyph_boxes = boxes;
@@ -1084,38 +1058,7 @@ impl super::OpenCADStudio {
 
     pub(super) fn mtext_find_next(&mut self) {
         if let Some(ed) = self.mtext_editor.as_mut() {
-            let needle: Vec<char> = ed.find_text.chars().collect();
-            if needle.is_empty() {
-                return;
-            }
-            let cells = doc_to_cells(&ed.doc);
-            let chars: Vec<Option<char>> = cells
-                .iter()
-                .map(|cell| match cell {
-                    Cell::Char(ch, _) => Some(*ch),
-                    Cell::Break(..) => Some('\n'),
-                    Cell::Stack { .. } => None,
-                })
-                .collect();
-            if needle.len() > chars.len() {
-                return;
-            }
-            let start = ed.caret.min(chars.len());
-            let last_start = chars.len() - needle.len();
-            let found = (start..=last_start)
-                .chain(0..start.min(last_start + 1))
-                .find(|index| {
-                    chars[*index..*index + needle.len()]
-                        .iter()
-                        .zip(&needle)
-                        .all(|(actual, expected)| actual == &Some(*expected))
-                });
-            if let Some(found) = found {
-                ed.sel_anchor = found;
-                ed.sel = Some((found, found + needle.len()));
-                ed.caret = found + needle.len();
-                ed.caret_blink_on = true;
-            }
+            ed.find_next();
         }
     }
 
@@ -1164,7 +1107,7 @@ impl super::OpenCADStudio {
     /// The face a bold run without its own font is stamped with, so the
     /// bold flag has a name to ride on and still draws the same font.
     pub(super) fn format_face(&self) -> String {
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         self.mtext_editor
             .as_ref()
             .map(|ed| {
@@ -1230,25 +1173,7 @@ impl super::OpenCADStudio {
     /// Move the caret horizontally by `delta` visible characters.
     pub(super) fn mtext_caret_move(&mut self, delta: i32, extend_selection: bool) {
         if let Some(ed) = self.mtext_editor.as_mut() {
-            ed.typing_format = Default::default();
-            let n = doc_to_cells(&ed.doc).len() as i32;
-            let c = if extend_selection {
-                (ed.caret as i32 + delta).clamp(0, n) as usize
-            } else {
-                match ed.sel {
-                    Some((start, end)) if start < end && delta < 0 => start.min(n as usize),
-                    Some((start, end)) if start < end && delta > 0 => end.min(n as usize),
-                    _ => (ed.caret as i32 + delta).clamp(0, n) as usize,
-                }
-            };
-            ed.caret = c;
-            if extend_selection {
-                ed.sel = Some((ed.sel_anchor.min(c), ed.sel_anchor.max(c)));
-            } else {
-                ed.sel = Some((c, c));
-                ed.sel_anchor = c;
-            }
-            ed.caret_blink_on = true;
+            ed.caret_move(delta, extend_selection);
         }
     }
 
@@ -1256,17 +1181,7 @@ impl super::OpenCADStudio {
     /// horizontal position as closely as the laid-out glyph boxes allow.
     pub(super) fn mtext_caret_move_vertical(&mut self, direction: i8, extend_selection: bool) {
         if let Some(ed) = self.mtext_editor.as_mut() {
-            ed.typing_format = Default::default();
-            let visible_count = doc_to_cells(&ed.doc).len();
-            let caret = vertical_caret_target(&ed.glyph_boxes, ed.caret, visible_count, direction);
-            ed.caret = caret;
-            if extend_selection {
-                ed.sel = Some((ed.sel_anchor.min(caret), ed.sel_anchor.max(caret)));
-            } else {
-                ed.sel = Some((caret, caret));
-                ed.sel_anchor = caret;
-            }
-            ed.caret_blink_on = true;
+            ed.caret_move_vertical(direction, extend_selection);
         }
     }
 
@@ -1275,39 +1190,10 @@ impl super::OpenCADStudio {
     /// Shift extends the selection. `false` when the editor is closed or the
     /// key is another one.
     pub(in crate::app) fn mtext_navigation_key(&mut self, key: &str) -> bool {
-        let Some(ed) = self.mtext_editor.as_mut().filter(|ed| ed.show_preview) else {
-            return false;
-        };
-        let mut parts: Vec<&str> = key.split('+').collect();
-        let Some(name) = parts.pop() else {
-            return false;
-        };
-        if parts.iter().any(|part| !matches!(*part, "SHIFT" | "CTRL")) {
-            return false;
-        }
-        let extend_selection = parts.contains(&"SHIFT");
-        let whole = parts.contains(&"CTRL");
-        let visible_count = doc_to_cells(&ed.doc).len();
-        let caret = match name {
-            "PAGEUP" => 0,
-            "PAGEDOWN" => visible_count,
-            "HOME" if whole => 0,
-            "END" if whole => visible_count,
-            "HOME" | "END" => {
-                line_edge_caret(&ed.glyph_boxes, ed.caret, visible_count, name == "END")
-            }
-            _ => return false,
-        };
-        ed.typing_format = Default::default();
-        ed.caret = caret;
-        if extend_selection {
-            ed.sel = Some((ed.sel_anchor.min(caret), ed.sel_anchor.max(caret)));
-        } else {
-            ed.sel = Some((caret, caret));
-            ed.sel_anchor = caret;
-        }
-        ed.caret_blink_on = true;
-        true
+        self.mtext_editor
+            .as_mut()
+            .filter(|ed| ed.show_preview)
+            .is_some_and(|ed| ed.navigation_key(key))
     }
 
     /// Tab and the formatting keys in the editor: Tab types a tab (makes a
@@ -1322,7 +1208,7 @@ impl super::OpenCADStudio {
         }
         if key == "TAB" {
             // In a table cell Tab moves on to the next cell.
-            if self.table_cell_editor.is_some() {
+            if self.table_edit_ui.table_cell_editor.is_some() {
                 return None;
             }
             if let Some(task) = self.table_cell_tab(true) {
@@ -1337,7 +1223,7 @@ impl super::OpenCADStudio {
             "U" => MTextFmt::Underline,
             _ => return None,
         };
-        Some(self.update(crate::app::Message::MTextFmt(fmt)))
+        Some(self.update(crate::app::Message::MText(MTextMsg::Fmt(fmt))))
     }
 
     /// Visible-character count of the current text.
@@ -1368,7 +1254,7 @@ impl super::OpenCADStudio {
         // Effective name to stamp — never empty (so bold/italic survive
         // serialization): the picked font, or the resolved style font.
         let name: String = if default {
-            let doc = &self.tabs[self.active_tab].scene.document;
+            let doc = &self.tabs[self.active_tab].scene.session.document;
             self.mtext_editor
                 .as_ref()
                 .map(|ed| {
@@ -1403,7 +1289,7 @@ impl super::OpenCADStudio {
         if has_sel {
             self.raw_selection_color(color);
         } else if let Some(ed) = self.mtext_editor.as_mut().filter(|ed| {
-            !self.command_mtext_input && !(ed.editing.is_some() && ed.original.is_none())
+            !self.command_line_ui.command_mtext_input && !(ed.editing.is_some() && ed.original.is_none())
         }) {
             // No selection: the MTEXT's own colour, as the Properties panel
             // sets it; the text itself is not rewritten.
@@ -1451,7 +1337,7 @@ impl super::OpenCADStudio {
         let slice = cells.get(a..b.min(cells.len()))?;
         let doc = cells_to_doc(&ParagraphProperties::default(), slice);
         let plain = doc.to_plain_text();
-        self.mtext_clipboard = Some((plain.clone(), doc.to_mtext_string()));
+        self.mtext_ui.mtext_clipboard = Some((plain.clone(), doc.to_mtext_string()));
         Some(plain)
     }
 
@@ -1488,8 +1374,8 @@ impl super::OpenCADStudio {
     pub(super) fn mtext_cancel(&mut self) {
         self.close_table_cell_editor();
         self.close_mtext_editor();
-        self.command_mtext_input = false;
-        self.pending_command_editor_text = None;
+        self.command_line_ui.command_mtext_input = false;
+        self.pending.pending_command_editor_text = None;
         self.reset_modal_geometry();
     }
 }
@@ -1640,4 +1526,115 @@ fn style_font_family(style: &str, doc: &document::Document) -> String {
         .next()
         .unwrap_or(family)
         .to_string()
+}
+
+impl MTextEditorState {
+    /// Find Next: selects the next match of the find text after the caret,
+    /// wrapping round to the start.
+    fn find_next(&mut self) {
+        let needle: Vec<char> = self.find_text.chars().collect();
+        if needle.is_empty() {
+            return;
+        }
+        let cells = doc_to_cells(&self.doc);
+        let chars: Vec<Option<char>> = cells
+            .iter()
+            .map(|cell| match cell {
+                Cell::Char(ch, _) => Some(*ch),
+                Cell::Break(..) => Some('\n'),
+                Cell::Stack { .. } => None,
+            })
+            .collect();
+        if needle.len() > chars.len() {
+            return;
+        }
+        let start = self.caret.min(chars.len());
+        let last_start = chars.len() - needle.len();
+        let found = (start..=last_start)
+            .chain(0..start.min(last_start + 1))
+            .find(|index| {
+                chars[*index..*index + needle.len()]
+                    .iter()
+                    .zip(&needle)
+                    .all(|(actual, expected)| actual == &Some(*expected))
+            });
+        if let Some(found) = found {
+            self.sel_anchor = found;
+            self.sel = Some((found, found + needle.len()));
+            self.caret = found + needle.len();
+            self.caret_blink_on = true;
+        }
+    }
+
+    fn caret_move(&mut self, delta: i32, extend_selection: bool) {
+        self.typing_format = Default::default();
+        let n = doc_to_cells(&self.doc).len() as i32;
+        let c = if extend_selection {
+            (self.caret as i32 + delta).clamp(0, n) as usize
+        } else {
+            match self.sel {
+                Some((start, end)) if start < end && delta < 0 => start.min(n as usize),
+                Some((start, end)) if start < end && delta > 0 => end.min(n as usize),
+                _ => (self.caret as i32 + delta).clamp(0, n) as usize,
+            }
+        };
+        self.caret = c;
+        if extend_selection {
+            self.sel = Some((self.sel_anchor.min(c), self.sel_anchor.max(c)));
+        } else {
+            self.sel = Some((c, c));
+            self.sel_anchor = c;
+        }
+        self.caret_blink_on = true;
+    }
+
+    /// Moves the caret to the visually adjacent text line, keeping its
+    /// horizontal position as closely as the laid-out glyph boxes allow.
+    fn caret_move_vertical(&mut self, direction: i8, extend_selection: bool) {
+        self.typing_format = Default::default();
+        let visible_count = doc_to_cells(&self.doc).len();
+        let caret = vertical_caret_target(&self.glyph_boxes, self.caret, visible_count, direction);
+        self.caret = caret;
+        if extend_selection {
+            self.sel = Some((self.sel_anchor.min(caret), self.sel_anchor.max(caret)));
+        } else {
+            self.sel = Some((caret, caret));
+            self.sel_anchor = caret;
+        }
+        self.caret_blink_on = true;
+    }
+
+    /// Home / End / Page Up / Page Down; `false` for another key.
+    fn navigation_key(&mut self, key: &str) -> bool {
+        let mut parts: Vec<&str> = key.split('+').collect();
+        let Some(name) = parts.pop() else {
+            return false;
+        };
+        if parts.iter().any(|part| !matches!(*part, "SHIFT" | "CTRL")) {
+            return false;
+        }
+        let extend_selection = parts.contains(&"SHIFT");
+        let whole = parts.contains(&"CTRL");
+        let visible_count = doc_to_cells(&self.doc).len();
+        let caret = match name {
+            "PAGEUP" => 0,
+            "PAGEDOWN" => visible_count,
+            "HOME" if whole => 0,
+            "END" if whole => visible_count,
+            "HOME" | "END" => {
+                line_edge_caret(&self.glyph_boxes, self.caret, visible_count, name == "END")
+            }
+            _ => return false,
+        };
+        self.typing_format = Default::default();
+        self.caret = caret;
+        if extend_selection {
+            self.sel = Some((self.sel_anchor.min(caret), self.sel_anchor.max(caret)));
+        } else {
+            self.sel = Some((caret, caret));
+            self.sel_anchor = caret;
+        }
+        self.caret_blink_on = true;
+        true
+    }
 }

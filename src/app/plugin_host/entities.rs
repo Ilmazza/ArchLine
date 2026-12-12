@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// The pattern lines of a scripted hatch that only names its pattern. Done
+/// before an edit is validated: the checks ask for lines.
+pub(super) fn fill_scripted_hatch(entity: &mut EntityType) -> Result<(), String> {
+    match entity {
+        EntityType::Hatch(hatch) => crate::entities::hatch::normalize_scripted_hatch(hatch),
+        _ => Ok(()),
+    }
+}
+
 impl<'a> HostSession<'a> {
     /// Recompute host-derived state for entities a script created or edited.
     fn normalize_scripted_entity(
@@ -148,7 +157,7 @@ impl<'a> HostSession<'a> {
     pub(super) fn new_entity_layer_locked(&self, entity: &EntityType) -> bool {
         self.app.tabs[self.tab]
             .scene
-            .document
+            .session.document
             .layers
             .get(&entity.common().layer)
             .is_some_and(|layer| layer.is_locked())
@@ -159,7 +168,9 @@ impl<'a> HostSession<'a> {
             return Handle::NULL;
         }
         let epoch = self.geometry_epoch();
-        if self.normalize_scripted_entity(None, &mut entity).is_err() {
+        if fill_scripted_hatch(&mut entity).is_err()
+            || self.normalize_scripted_entity(None, &mut entity).is_err()
+        {
             return Handle::NULL;
         }
         if let EntityType::AttributeEntity(mut attribute) = entity {
@@ -216,6 +227,7 @@ impl<'a> HostSession<'a> {
         for entity in &mut entities {
             flags.push(
                 self.prepare_scripted_raster_image(entity).is_ok()
+                    && fill_scripted_hatch(entity).is_ok()
                     && self.normalize_scripted_entity(None, entity).is_ok()
                     && !self.new_entity_layer_locked(entity),
             );
@@ -289,6 +301,9 @@ impl<'a> HostSession<'a> {
     }
 
     fn update_entity_inner(&mut self, mut entity: EntityType) -> bool {
+        if fill_scripted_hatch(&mut entity).is_err() {
+            return false;
+        }
         let old = self.document().get_entity(entity.common().handle).cloned();
         // P1-10 route consistency: a direct update runs the same
         // reference-coverage validation as the transaction route (attributes
@@ -327,6 +342,85 @@ impl<'a> HostSession<'a> {
         ok
     }
 
+    /// Replace several existing entities in one host pass, preserving each
+    /// entity's handle and owning block (API v45). Valid items ride a single
+    /// batched scene write and one document-view / grip refresh.
+    pub fn update_entities(&mut self, entities: Vec<EntityType>) -> Vec<bool> {
+        if entities.is_empty() {
+            return Vec::new();
+        }
+        let epoch = self.geometry_epoch();
+        let mut results = vec![false; entities.len()];
+        let mut plain_slots: Vec<(usize, Handle)> = Vec::with_capacity(entities.len());
+        let mut plain_entities: Vec<EntityType> = Vec::with_capacity(entities.len());
+        let mut dirty_handles: Vec<Handle> = Vec::with_capacity(entities.len());
+
+        for (idx, mut entity) in entities.into_iter().enumerate() {
+            if fill_scripted_hatch(&mut entity).is_err() {
+                continue;
+            }
+            if matches!(entity, EntityType::AttributeEntity(_)) {
+                let handle = entity.common().handle;
+                let old = self.document().get_entity(handle).cloned();
+                if self
+                    .normalize_scripted_entity(old.as_ref(), &mut entity)
+                    .is_err()
+                {
+                    continue;
+                }
+                if let EntityType::AttributeEntity(attribute) = entity {
+                    if self.replace_nested_attribute(attribute) {
+                        results[idx] = true;
+                        dirty_handles.push(handle);
+                    }
+                }
+                continue;
+            }
+
+            let handle = entity.common().handle;
+            let Some(existing) = self.document().get_entity(handle).cloned() else {
+                continue;
+            };
+            let bound = ocs_plugin_api::entity_coverage::bind_canvas_entity_references(
+                self.document(),
+                &mut entity,
+            )
+            .is_ok();
+            let valid = bound
+                && ocs_plugin_api::entity_coverage::validate_entity_mutation(&existing, &entity)
+                    .is_ok()
+                && self
+                    .normalize_scripted_entity(Some(&existing), &mut entity)
+                    .is_ok();
+            if valid {
+                plain_slots.push((idx, handle));
+                plain_entities.push(entity);
+            }
+        }
+
+        if !plain_entities.is_empty() {
+            let applied = self.app.tabs[self.tab]
+                .scene
+                .update_entities_plugin_results(plain_entities);
+            for ((idx, handle), ok) in plain_slots.into_iter().zip(applied) {
+                if ok {
+                    results[idx] = true;
+                    dirty_handles.push(handle);
+                }
+            }
+        }
+
+        if !dirty_handles.is_empty() {
+            for handle in dirty_handles {
+                self.app.tabs[self.tab].mark_plugin_entity_dirty(handle, epoch);
+            }
+            self.app.sync_registered_layers(self.tab);
+            self.publish_document_view();
+            self.refresh_grips_of_active_tab();
+        }
+        results
+    }
+
     pub fn update_entities_transaction(
         &mut self,
         label: &str,
@@ -354,6 +448,7 @@ impl<'a> HostSession<'a> {
             if existing.common().owner_handle != entity.common().owner_handle {
                 return Err(format!("entity {handle:?} changes owner"));
             }
+            fill_scripted_hatch(entity).map_err(|error| format!("entity {handle:?}: {error}"))?;
             ocs_plugin_api::entity_coverage::bind_canvas_entity_references(self.document(), entity)
                 .map_err(|error| format!("entity {handle:?}: {error}"))?;
             ocs_plugin_api::entity_coverage::validate_entity_mutation(&existing, entity)
@@ -506,7 +601,7 @@ impl<'a> HostSession<'a> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if self.tab == self.app.active_tab {
-                self.app.last_plugin_selection = Some((
+                self.app.plugin_ui.last_plugin_selection = Some((
                     self.tab_id(),
                     self.app.tabs[self.tab].scene.selection_fingerprint(),
                 ));
@@ -534,7 +629,7 @@ impl<'a> HostSession<'a> {
         for &handle in handles {
             if self.app.tabs[self.tab]
                 .scene
-                .reference_only
+                .session.visibility.reference_only
                 .is_marked(handle)
             {
                 self.app
@@ -551,6 +646,89 @@ impl<'a> HostSession<'a> {
     /// actual outcome.
     pub fn remove_entity(&mut self, handle: Handle) -> bool {
         self.remove_entity_inner(handle)
+    }
+
+    /// Delete several entities in one host pass (API v45), keeping render
+    /// caches, block-record member lists, dirty regions, and undo designations
+    /// in sync with a single scene erase and one document-view refresh.
+    pub fn remove_entities(&mut self, handles: Vec<Handle>) -> Vec<bool> {
+        if handles.is_empty() {
+            return Vec::new();
+        }
+        let epoch = self.geometry_epoch();
+        let mut results = vec![false; handles.len()];
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut plain_entries: Vec<(usize, Handle, Handle)> = Vec::with_capacity(handles.len());
+        let mut nested_entries: Vec<(usize, Handle)> = Vec::new();
+
+        for (idx, handle) in handles.into_iter().enumerate() {
+            if handle.is_null() || !seen.insert(handle) {
+                continue;
+            }
+            if let Some(entity) = self.document().get_entity(handle) {
+                plain_entries.push((idx, handle, entity.common().owner_handle));
+            } else {
+                nested_entries.push((idx, handle));
+            }
+        }
+
+        let mut removed_handles: Vec<Handle> = Vec::with_capacity(plain_entries.len());
+
+        for (idx, handle) in nested_entries {
+            let Some(EntityType::AttributeEntity(attribute)) = self.nested_attribute(handle) else {
+                continue;
+            };
+            let owner = attribute.common.owner_handle;
+            let Some(EntityType::Insert(mut insert)) = self.document().get_entity(owner).cloned()
+            else {
+                continue;
+            };
+            insert
+                .attributes
+                .retain(|candidate| candidate.common.handle != handle);
+            if self.app.tabs[self.tab]
+                .scene
+                .update_entity(EntityType::Insert(insert))
+            {
+                results[idx] = true;
+                removed_handles.push(handle);
+            }
+        }
+
+        if !plain_entries.is_empty() {
+            let plain_handles: Vec<Handle> = plain_entries.iter().map(|&(_, h, _)| h).collect();
+            self.erase_entities_recording_designations(&plain_handles);
+
+            let mut removed_by_owner: rustc_hash::FxHashMap<Handle, rustc_hash::FxHashSet<Handle>> =
+                rustc_hash::FxHashMap::default();
+            for (idx, handle, owner) in plain_entries {
+                if self.document().get_entity(handle).is_none() {
+                    results[idx] = true;
+                    removed_handles.push(handle);
+                    if !owner.is_null() {
+                        removed_by_owner.entry(owner).or_default().insert(handle);
+                    }
+                }
+            }
+            if !removed_by_owner.is_empty() {
+                for record in self.document_mut().block_records.iter_mut() {
+                    if let Some(removed_set) = removed_by_owner.get(&record.handle) {
+                        record
+                            .entity_handles
+                            .retain(|member| !removed_set.contains(member));
+                    }
+                }
+            }
+        }
+
+        if !removed_handles.is_empty() {
+            for handle in removed_handles {
+                self.app.tabs[self.tab].mark_plugin_entity_dirty(handle, epoch);
+            }
+            self.publish_document_view();
+            self.refresh_grips_of_active_tab();
+        }
+        results
     }
 
     /// Dirty-region mark for a successful removal: a removed handle still
@@ -627,7 +805,8 @@ impl<'a> HostSession<'a> {
     /// Attach `record` to entity `handle`, replacing any existing record for the
     /// same application. Registers the application in the APPID table when
     /// missing so the file stays valid for other CAD apps. Returns `false` when
-    /// the entity does not exist.
+    /// the entity does not exist, is on a locked layer, or the record is larger
+    /// than a DWG keeps for one application.
     pub fn write_record(&mut self, handle: Handle, record: ExtendedDataRecord) -> bool {
         if !self.write_record_quiet(handle, record) {
             return false;
@@ -646,7 +825,9 @@ impl<'a> HostSession<'a> {
         handle: Handle,
         record: ExtendedDataRecord,
     ) -> bool {
-        if self.app.tabs[self.tab].scene.is_layer_locked(handle) {
+        if self.app.tabs[self.tab].scene.is_layer_locked(handle)
+            || dwg_eed_size_bound(&record) > i16::MAX as usize
+        {
             return false;
         }
         let app = record.application_name.clone();
@@ -656,18 +837,20 @@ impl<'a> HostSession<'a> {
             return false;
         };
         let xd = &mut entity.common_mut().extended_data;
-        // Drop any existing record for this app, then append the new one.
-        let kept: Vec<_> = xd
-            .records()
-            .iter()
-            .filter(|r| r.application_name != app)
-            .cloned()
-            .collect();
+        // Replace the app's record where it is (its place in the entity's
+        // order stays), or append it when the app has none yet.
+        let mut kept: Vec<_> = xd.records().to_vec();
+        match kept.iter().position(|r| r.application_name == app) {
+            Some(at) => {
+                kept.retain(|r| r.application_name != app);
+                kept.insert(at, record);
+            }
+            None => kept.push(record),
+        }
         xd.clear();
         for r in kept {
             xd.add_record(r);
         }
-        xd.add_record(record);
         // Drop stale verbatim EED for this app so the fresh record — not the
         // pre-edit bytes captured on a prior read — wins on the next save.
         // Otherwise a plugin's edit made after a save/reopen (which registered
@@ -738,4 +921,24 @@ impl<'a> HostSession<'a> {
             let _ = doc.app_ids.add(app);
         }
     }
+}
+
+/// An upper bound of the bytes `record` takes as one application's DWG EED
+/// block (R2007+ UTF-16 strings, the widest form). The DWG writer drops a
+/// block above `i16::MAX` bytes on save, so a bigger record is refused.
+fn dwg_eed_size_bound(record: &ocs_plugin_api::host::ExtendedDataRecord) -> usize {
+    use ocs_plugin_api::host::XDataValue as V;
+    record
+        .values
+        .iter()
+        .map(|value| match value {
+            V::String(text) => 4 + 2 * text.encode_utf16().count(),
+            V::ControlString(_) => 2,
+            V::LayerName(_) | V::Handle(_) | V::Real(_) | V::Distance(_) | V::ScaleFactor(_) => 9,
+            V::BinaryData(data) => data.len() + 2 * data.len().div_ceil(255),
+            V::Point3D(_) | V::Position3D(_) | V::Displacement3D(_) | V::Direction3D(_) => 25,
+            V::Integer16(_) => 3,
+            V::Integer32(_) => 5,
+        })
+        .sum()
 }

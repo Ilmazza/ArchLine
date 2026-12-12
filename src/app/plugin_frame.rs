@@ -20,6 +20,8 @@ use iced::futures::channel::oneshot;
 use iced::Task;
 
 use super::{Message, OpenCADStudio};
+use crate::ui::messages::PluginMsg;
+use crate::ui::messages::ScriptMsg;
 
 /// How long a command waits at most for its frame: a hidden window may not
 /// draw at all.
@@ -75,7 +77,7 @@ impl OpenCADStudio {
         line: &str,
         resume: impl FnOnce() -> Resume,
     ) -> Option<Task<Message>> {
-        if std::mem::take(&mut self.plugin_frame_drawn) {
+        if std::mem::take(&mut self.plugins.plugin_frame_drawn) {
             return None;
         }
         self.defer_plugin(line, resume)
@@ -88,7 +90,7 @@ impl OpenCADStudio {
         line: &str,
         resume: impl FnOnce() -> Resume,
     ) -> Option<Task<Message>> {
-        if self.plugin_frame_drawn {
+        if self.plugins.plugin_frame_drawn {
             return None;
         }
         self.defer_plugin(line, resume)
@@ -99,41 +101,41 @@ impl OpenCADStudio {
         line: &str,
         resume: impl FnOnce() -> Resume,
     ) -> Option<Task<Message>> {
-        if self.plugin_frame_pass
-            || self.main_window.is_none()
+        if self.plugins.plugin_frame_pass
+            || self.windows.main_window.is_none()
             || !crate::plugin::registry::advertises(self, line)
         {
             return None;
         }
         // A second command before the first frame waits with the first.
-        if let Some(frame) = self.plugin_frame.as_mut() {
+        if let Some(frame) = self.plugins.plugin_frame.as_mut() {
             frame.resumes.push(resume());
             return Some(Task::none());
         }
         let (sender, receiver) = oneshot::channel();
-        self.plugin_frame = Some(PluginFrame {
+        self.plugins.plugin_frame = Some(PluginFrame {
             label: label(line),
             resumes: vec![resume()],
             drawn: Some(sender),
         });
-        Some(Task::perform(receiver, |_| Message::PluginFrameResume))
+        Some(Task::perform(receiver, |_| Message::Plugin(PluginMsg::FrameResume)))
     }
 
     /// A frame was drawn (or the timeout passed): let the waiting command run.
     pub(super) fn on_plugin_frame_drawn(&mut self) {
-        if let Some(sender) = self.plugin_frame.as_mut().and_then(|f| f.drawn.take()) {
+        if let Some(sender) = self.plugins.plugin_frame.as_mut().and_then(|f| f.drawn.take()) {
             let _ = sender.send(());
         }
     }
 
     /// Run what waited for the frame.
     pub(super) fn resume_plugin_frame(&mut self) -> Task<Message> {
-        let Some(frame) = self.plugin_frame.take() else {
+        let Some(frame) = self.plugins.plugin_frame.take() else {
             return Task::none();
         };
         let mut tasks = Vec::new();
         for resume in frame.resumes {
-            self.plugin_frame_drawn = true;
+            self.plugins.plugin_frame_drawn = true;
             tasks.push(match resume {
                 Resume::Command(cmd) => self.dispatch_command(&cmd),
                 Resume::Line {
@@ -142,19 +144,19 @@ impl OpenCADStudio {
                     chain,
                     script_restricted,
                 } => self.run_command_line_impl(&line, finish, chain, script_restricted),
-                Resume::ScriptRow => match self.script_queue.pop_front() {
+                Resume::ScriptRow => match self.scripts.script_queue.pop_front() {
                     Some(line) => {
-                        self.script_running = true;
+                        self.scripts.script_running = true;
                         self.feed_script_line(&line)
-                            .chain(Task::done(Message::ScriptPump))
+                            .chain(Task::done(Message::Script(ScriptMsg::Pump)))
                     }
-                    None => Task::done(Message::ScriptPump),
+                    None => Task::done(Message::Script(ScriptMsg::Pump)),
                 },
                 Resume::Lines(lines, restricted) => self.run_script_lines(lines, restricted),
                 Resume::Direct(line) => self.dispatch_plugin_answer(&line, true),
             });
             // A path that did not reach a plugin command leaves nothing behind.
-            self.plugin_frame_drawn = false;
+            self.plugins.plugin_frame_drawn = false;
         }
         Task::batch(tasks)
     }
@@ -173,7 +175,7 @@ impl OpenCADStudio {
     /// The plugin command the status bar shows as running, with what it
     /// reported.
     pub(super) fn plugin_busy(&self) -> Option<crate::ui::statusbar::PluginBusy<'_>> {
-        if let Some(frame) = self.plugin_frame.as_ref() {
+        if let Some(frame) = self.plugins.plugin_frame.as_ref() {
             return Some(crate::ui::statusbar::PluginBusy {
                 command: &frame.label,
                 percent: None,
@@ -181,7 +183,7 @@ impl OpenCADStudio {
                 cancel: None,
             });
         }
-        self.plugin_run
+        self.plugins.plugin_run
             .as_ref()
             .map(|run| crate::ui::statusbar::PluginBusy {
                 command: &run.label,
@@ -193,10 +195,10 @@ impl OpenCADStudio {
 
     /// The plugin command the status bar shows as running.
     pub(super) fn plugin_busy_label(&self) -> Option<&str> {
-        self.plugin_frame
+        self.plugins.plugin_frame
             .as_ref()
             .map(|frame| frame.label.as_str())
-            .or_else(|| self.plugin_run.as_ref().map(|run| run.label.as_str()))
+            .or_else(|| self.plugins.plugin_run.as_ref().map(|run| run.label.as_str()))
     }
 
     /// The lines of a plugin's script, each answering what the one before
@@ -214,7 +216,7 @@ impl OpenCADStudio {
                 continue;
             }
             if restricted {
-                if !self.script_commands {
+                if !self.prefs.script_commands {
                     let err = "running commands from a script is turned off (SCRIPTCOMMANDS = 0); turn it on at the command line with SCRIPTCOMMANDS 1";
                     self.script_command_rejected = Some(err.to_owned());
                     self.command_line.push_error(err);
@@ -235,27 +237,27 @@ impl OpenCADStudio {
             // A plugin line that got its frame may run beside the window; the
             // rest of the script then waits for it to end. Any other line
             // runs to the end here, and what it starts does not wait.
-            let beside = self.plugin_frame_drawn && !self.plugin_frame_pass;
-            let pass = std::mem::replace(&mut self.plugin_frame_pass, !beside);
+            let beside = self.plugins.plugin_frame_drawn && !self.plugins.plugin_frame_pass;
+            let pass = std::mem::replace(&mut self.plugins.plugin_frame_pass, !beside);
             let task = if restricted {
                 self.run_script_command_line(&line, true, true)
             } else {
                 self.run_command_line_streaming(&line, true)
             };
             if beside && self.plugin_running() {
-                self.plugin_frame_pass = pass;
-                self.plugin_frame_drawn = false;
+                self.plugins.plugin_frame_pass = pass;
+                self.plugins.plugin_frame_drawn = false;
                 self.plugin_run_then(lines, restricted);
                 return task;
             }
             let _ = self.drive_headless_task(task);
-            self.plugin_frame_pass = pass;
+            self.plugins.plugin_frame_pass = pass;
             if restricted && self.script_command_rejected.take().is_some() {
                 break;
             }
         }
         // A line that did not reach a plugin command leaves nothing behind.
-        self.plugin_frame_drawn = false;
+        self.plugins.plugin_frame_drawn = false;
         Task::none()
     }
 
@@ -294,7 +296,7 @@ mod tests {
         TEST_ADVERTISED.with(|t| *t.borrow_mut() = verbs.iter().map(|v| v.to_string()).collect());
         let mut app = OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
-        app.main_window = Some(iced::window::Id::unique());
+        app.windows.main_window = Some(iced::window::Id::unique());
         app
     }
 
@@ -313,10 +315,10 @@ mod tests {
             .is_some_and(|p| p.contains("EX_RUN") && !p.contains(['\u{2068}', '\u{2069}'])));
         // The frame arrives: the command runs in the task's message, once.
         app.on_plugin_frame_drawn();
-        assert!(app.plugin_frame.as_ref().is_some_and(|f| f.drawn.is_none()));
+        assert!(app.plugins.plugin_frame.as_ref().is_some_and(|f| f.drawn.is_none()));
         let _ = app.resume_plugin_frame();
-        assert!(app.plugin_frame.is_none(), "it ran and did not wait again");
-        assert!(!app.plugin_frame_drawn);
+        assert!(app.plugins.plugin_frame.is_none(), "it ran and did not wait again");
+        assert!(!app.plugins.plugin_frame_drawn);
         clear();
     }
 
@@ -325,15 +327,15 @@ mod tests {
         let mut app = with_window(&["EX_RUN"]);
         let _ = app.dispatch_command("REGEN");
         assert!(
-            app.plugin_frame.is_none(),
+            app.plugins.plugin_frame.is_none(),
             "a built-in command runs at once"
         );
         let _ = app.dispatch_command("(princ)");
-        assert!(app.plugin_frame.is_none(), "Lisp is never a plugin command");
-        app.main_window = None;
+        assert!(app.plugins.plugin_frame.is_none(), "Lisp is never a plugin command");
+        app.windows.main_window = None;
         let _ = app.dispatch_command("EX_RUN");
         assert!(
-            app.plugin_frame.is_none(),
+            app.plugins.plugin_frame.is_none(),
             "no window, no frame to wait for"
         );
         clear();
@@ -343,7 +345,7 @@ mod tests {
     fn a_command_line_with_arguments_waits_and_resumes_whole() {
         let mut app = with_window(&["EX_RUN"]);
         let _ = app.run_command_line("EX_RUN \"/a b/c\" FAST");
-        let frame = app.plugin_frame.as_ref().expect("waits");
+        let frame = app.plugins.plugin_frame.as_ref().expect("waits");
         assert!(matches!(
             &frame.resumes[..],
             [Resume::Line { line, .. }] if line == "EX_RUN \"/a b/c\" FAST"
@@ -354,22 +356,22 @@ mod tests {
     #[test]
     fn a_script_waits_only_before_plugin_lines() {
         let mut app = with_window(&["EX_RUN"]);
-        app.script_queue.extend([
+        app.scripts.script_queue.extend([
             "REGEN".to_string(),
             "EX_RUN".to_string(),
             "REGEN".to_string(),
         ]);
         // The first row is no plugin command: it is fed at once.
         let _ = app.pump_script();
-        assert!(app.plugin_frame.is_none());
-        assert_eq!(app.script_queue.len(), 2);
+        assert!(app.plugins.plugin_frame.is_none());
+        assert_eq!(app.scripts.script_queue.len(), 2);
         // The plugin row waits, still queued, until its frame.
         let _ = app.pump_script();
         assert_eq!(app.plugin_busy_label(), Some("EX_RUN"));
-        assert_eq!(app.script_queue.len(), 2);
+        assert_eq!(app.scripts.script_queue.len(), 2);
         let _ = app.resume_plugin_frame();
-        assert_eq!(app.script_queue.len(), 1, "after the frame the row runs");
-        assert!(app.plugin_frame.is_none());
+        assert_eq!(app.scripts.script_queue.len(), 1, "after the frame the row runs");
+        assert!(app.plugins.plugin_frame.is_none());
         clear();
     }
 
@@ -380,16 +382,16 @@ mod tests {
             .map(str::to_string)
             .into();
         let _ = app.run_script_lines(lines, false);
-        let frame = app.plugin_frame.as_ref().expect("waits before EX_NOTE");
+        let frame = app.plugins.plugin_frame.as_ref().expect("waits before EX_NOTE");
         assert_eq!(frame.label, "EX_NOTE");
         assert!(matches!(&frame.resumes[..], [Resume::Lines(rest, _)] if rest.len() == 2));
         // After the frame EX_NOTE runs, then EX_RUN waits for one of its own.
         let _ = app.resume_plugin_frame();
-        let frame = app.plugin_frame.as_ref().expect("waits before EX_RUN");
+        let frame = app.plugins.plugin_frame.as_ref().expect("waits before EX_RUN");
         assert_eq!(frame.label, "EX_RUN");
         assert!(matches!(&frame.resumes[..], [Resume::Lines(rest, _)] if rest.len() == 1));
         let _ = app.resume_plugin_frame();
-        assert!(app.plugin_frame.is_none());
+        assert!(app.plugins.plugin_frame.is_none());
         clear();
     }
 
@@ -401,18 +403,18 @@ mod tests {
         let mut app = with_window(&["EX_RUN"]);
         let task = app.run_command_line("EX_RUN ALL");
         assert!(
-            app.plugin_frame.is_some(),
+            app.plugins.plugin_frame.is_some(),
             "on its own it waits for a frame"
         );
         assert!(app.drive_headless_task(task).is_ok());
-        assert!(app.plugin_frame.is_none(), "driven, it ran without waiting");
-        assert!(!app.plugin_frame_pass, "the pass ends with the drive");
+        assert!(app.plugins.plugin_frame.is_none(), "driven, it ran without waiting");
+        assert!(!app.plugins.plugin_frame_pass, "the pass ends with the drive");
         // A line driven where it is made defers nothing at all.
         let lines: VecDeque<String> = ["EX_RUN ALL"].map(str::to_string).into();
-        app.plugin_frame_pass = true;
+        app.plugins.plugin_frame_pass = true;
         let _ = app.run_script_lines(lines, false);
-        assert!(app.plugin_frame.is_none());
-        app.plugin_frame_pass = false;
+        assert!(app.plugins.plugin_frame.is_none());
+        app.plugins.plugin_frame_pass = false;
         clear();
     }
 
@@ -422,11 +424,11 @@ mod tests {
         let _ = app.dispatch_command("EX_A");
         let second = app.dispatch_command("EX_B");
         assert_eq!(second.units(), 0);
-        let frame = app.plugin_frame.as_ref().expect("waits");
+        let frame = app.plugins.plugin_frame.as_ref().expect("waits");
         assert_eq!(frame.label, "EX_A");
         assert_eq!(frame.resumes.len(), 2);
         let _ = app.resume_plugin_frame();
-        assert!(app.plugin_frame.is_none());
+        assert!(app.plugins.plugin_frame.is_none());
         clear();
     }
 }

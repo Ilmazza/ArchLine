@@ -17,6 +17,16 @@ use document::types::Color as AcadColor;
 use document::{EntityType as AcadEntityType, Handle};
 use iced::time::Instant;
 use iced::{mouse, Point, Task};
+use crate::ui::window::xref_manager::XrefMsg;
+use crate::ui::window::shortcuts::ShortcutMsg;
+use crate::ui::window::plugin_dialog::PluginDialogMsg;
+use crate::ui::messages::ViewportMsg;
+use crate::ui::messages::PluginMsg;
+use crate::ui::messages::TabMsg;
+use crate::ui::messages::PanelsMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::HistoryMsg;
+use crate::ui::messages::RenderMenuMsg;
 
 impl OpenCADStudio {
     pub(in crate::app) fn open_save_dialog_window(&mut self, tab_idx: usize) -> Task<Message> {
@@ -30,7 +40,7 @@ impl OpenCADStudio {
         // the flag back in save_with_default_format).
         #[cfg(target_arch = "wasm32")]
         {
-            self.save_plain_reuse_fs_handle = false;
+            self.save_dialog.save_plain_reuse_fs_handle = false;
         }
         // Default the format dropdown to the loaded file's own format — its
         // DWG-vs-DXF kind (from the extension) and its version (from the parsed
@@ -42,10 +52,10 @@ impl OpenCADStudio {
             .as_ref()
             .and_then(|path| path.extension())
             .and_then(|ext| ocs_save::external_format(&ext.to_string_lossy()));
-        self.save_dialog_format = if let Some(converter) = converter {
+        self.save_dialog.save_dialog_format = if let Some(converter) = converter {
             ocs_save::external_format_label(converter).to_string()
         } else if let Some(path) = &self.tabs[tab_idx].current_path {
-            let document = &self.tabs[tab_idx].scene.document;
+            let document = &self.tabs[tab_idx].scene.session.document;
             let is_dxf = crate::io::source_is_dxf(Some(path), document);
             let version = if is_dxf {
                 document.version
@@ -54,34 +64,34 @@ impl OpenCADStudio {
             };
             crate::io::format_for_version(version, is_dxf)
         } else {
-            self.default_save_format.clone()
+            self.prefs.default_save_format.clone()
         };
 
         // Pre-fill the default file name from the current path or the tab name;
         // the destination folder comes from the native OS dialog that follows.
         if let Some(p) = &self.tabs[tab_idx].current_path.clone() {
             if let Some(name) = p.file_name() {
-                self.save_dialog_filename = name.to_string_lossy().into_owned();
+                self.save_dialog.save_dialog_filename = name.to_string_lossy().into_owned();
             }
         } else {
-            let (ext, _) = crate::io::parse_save_format(&self.save_dialog_format);
-            self.save_dialog_filename = format!("{}.{ext}", self.tabs[tab_idx].tab_display_name());
+            let (ext, _) = crate::io::parse_save_format(&self.save_dialog.save_dialog_format);
+            self.save_dialog.save_dialog_filename = format!("{}.{ext}", self.tabs[tab_idx].tab_display_name());
         }
         if self.tabs[tab_idx].recovery_save_as_required {
-            let (ext, _) = crate::io::parse_save_format(&self.save_dialog_format);
-            let stem = std::path::Path::new(&self.save_dialog_filename)
+            let (ext, _) = crate::io::parse_save_format(&self.save_dialog.save_dialog_format);
+            let stem = std::path::Path::new(&self.save_dialog.save_dialog_filename)
                 .file_stem()
                 .map(|value| value.to_string_lossy().into_owned())
                 .unwrap_or_else(|| self.tabs[tab_idx].tab_display_name());
-            self.save_dialog_filename = format!("{stem}_recovered.{ext}");
+            self.save_dialog.save_dialog_filename = format!("{stem}_recovered.{ext}");
         }
-        self.aec_drop_acknowledged = false;
+        self.save_warnings.aec_drop_acknowledged = false;
         self.active_modal = Some(crate::app::ModalKind::SaveDialog);
         Task::none()
     }
 
     pub(in crate::app) fn close_save_dialog_window(&mut self) -> Task<Message> {
-        self.aec_drop_acknowledged = false;
+        self.save_warnings.aec_drop_acknowledged = false;
         if self.focus_dialog(crate::app::ModalKind::SaveDialog) {
             self.active_modal = None;
             self.reset_modal_geometry();
@@ -91,22 +101,29 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn open_unsaved_dialog_window(&mut self) -> Task<Message> {
         self.active_modal = Some(crate::app::ModalKind::Unsaved);
-        // The unsaved-changes prompt renders inside the main window, so bring
-        // that window to the foreground — a close signal can arrive while the
-        // app is backgrounded, leaving the prompt unseen behind other windows.
-        // `gain_focus` alone is ignored by most Linux WMs (focus-stealing
-        // prevention), so pair it with an urgency hint so the window is at
-        // least flagged for attention when the compositor blocks the raise.
-        let focus = match self.main_window {
-            Some(id) => Task::batch([
-                iced::window::gain_focus(id),
-                iced::window::request_user_attention(
-                    id,
-                    Some(iced::window::UserAttention::Critical),
-                ),
-            ]),
-            None => Task::none(),
-        };
+        // Native prompts open in their own window after measurement. A main
+        // window gain_focus task can run after that window opens and steal its
+        // keyboard, including when two tabs are closed independently. Let the
+        // new window take focus on opening; only raise an existing prompt.
+        #[cfg(not(target_arch = "wasm32"))]
+        let target = self.tool_ui.tool_windows.iter()
+            .find(|tool| tool.kind == crate::app::ModalKind::Unsaved)
+            .and_then(|tool| tool.window)
+            .or_else(|| self.windows.main_window.filter(|_| {
+                self.tool_ui.tool_windows.iter().any(|tool| {
+                    tool.kind == crate::app::ModalKind::Unsaved && tool.in_canvas()
+                })
+            }));
+        #[cfg(target_arch = "wasm32")]
+        let target = self.windows.main_window;
+        // Keep the urgency hint for backgrounded applications even before
+        // the new prompt has its own window.
+        let focus = Task::batch([
+            target.map(iced::window::gain_focus).unwrap_or_else(Task::none),
+            target.or(self.windows.main_window).map(|id| {
+                iced::window::request_user_attention(id, Some(iced::window::UserAttention::Critical))
+            }).unwrap_or_else(Task::none),
+        ]);
         // A previously focused command input must not capture the answer.
         Task::batch([focus, self.unfocus_widgets()])
     }
@@ -158,14 +175,14 @@ impl OpenCADStudio {
                 let i = self.active_tab;
                 self.tabs[i].scene.clear();
                 self.tabs[i].note_drawing_cleared();
-                self.tabs[i].properties = PropertiesPanel::empty();
+                *self.tabs[i].properties = PropertiesPanel::empty();
                 self.command_line
                     .push_output(crate::t!("Scene cleared.").as_ref());
             }
             ModuleEvent::SetVisualStyle(name) => {
                 use crate::modules::view::visual_style;
                 match visual_style::mode_for_keyword(&name) {
-                    Some(mode) => return Task::done(Message::SetRenderMode(mode)),
+                    Some(mode) => return Task::done(Message::RenderMenu(RenderMenuMsg::SetRenderMode(mode))),
                     None => {
                         // Name the styles that do exist, from the same
                         // list every other caller reads.
@@ -177,7 +194,7 @@ impl OpenCADStudio {
                 }
             }
             ModuleEvent::ToggleLayers => {
-                return Task::done(Message::ToggleLayers);
+                return Task::done(Message::Panels(PanelsMsg::ToggleLayers));
             }
             ModuleEvent::PluginFileDialog {
                 command,
@@ -197,7 +214,7 @@ impl OpenCADStudio {
                             .map(|h| crate::sys::handle_path(&h));
                         (command, path)
                     },
-                    |(command, path)| Message::PluginFileDialogResult { command, path },
+                    |(command, path)| Message::Plugin(PluginMsg::FileDialogResult { command, path }),
                 );
             }
             // A browser picks files, not folders.
@@ -214,7 +231,7 @@ impl OpenCADStudio {
                             .map(|h| crate::sys::handle_path(&h));
                         (command, path)
                     },
-                    |(command, path)| Message::PluginFileDialogResult { command, path },
+                    |(command, path)| Message::Plugin(PluginMsg::FileDialogResult { command, path }),
                 );
             }
         }
@@ -226,7 +243,7 @@ impl OpenCADStudio {
     }
 
     pub(super) fn on_unsaved_dialog_discard(&mut self) -> Task<Message> {
-        match self.pending_close.take() {
+        match self.pending.pending_close.take() {
             Some(crate::app::PendingClose::Tab(tab_id)) => {
                 let close_win = self.close_unsaved_dialog_window();
                 // Resolve the id now: the tab may have closed while
@@ -235,63 +252,7 @@ impl OpenCADStudio {
                 let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
                     return Task::batch([close_win, self.continue_tab_close_queue()]);
                 };
-                // A HATCH dialog flow owned by the discarded tab can never finish.
-                self.hatch_dialog_abandon_for_tab(tab_id);
-                // …and, on the web, its retained in-place save handle — the
-                // same hook on_tab_close runs: the user declined the save,
-                // so the picked file must never receive a later write, and
-                // the next tab to reuse this id must start with a fresh
-                // pick instead of silently writing over the discarded
-                // drawing's file.
-                #[cfg(target_arch = "wasm32")]
-                crate::io::fs_access::drop_handle(tab_id);
-                // Discarded — drop this tab's autosave recovery copy.
-                #[cfg(not(target_arch = "wasm32"))]
-                let _ = std::fs::remove_file(self.autosave_target(idx));
-                // Web counterpart: the OPFS snapshot must go too, or the
-                // drawing the user just declined to save is offered back at
-                // the next boot. A snapshot round still writing this tab's key
-                // would resurrect it after the remove, so defer to the round's
-                // end (the same guard the save flow uses).
-                #[cfg(target_arch = "wasm32")]
-                if !crate::io::host_bridge::is_embed_mode() {
-                    let key = Self::web_autosave_key(&self.tabs[idx]);
-                    if self.web_autosave_in_flight {
-                        self.web_autosave_clear_after.push(key);
-                    } else {
-                        wasm_bindgen_futures::spawn_local(async move {
-                            let _ = crate::io::web_autosave::remove(&key).await;
-                        });
-                    }
-                }
-                if self.tabs.len() == 1 {
-                    self.tab_counter += 1;
-                    self.tabs[0] =
-                        crate::app::tab_document::DocumentTab::new_drawing(self.tab_counter);
-                    self.active_tab = 0;
-                    self.apply_display_defaults(0);
-                } else {
-                    self.tabs.remove(idx);
-                    if self.active_tab >= self.tabs.len() {
-                        self.active_tab = self.tabs.len() - 1;
-                    }
-                }
-                // Discarded for good: the positions this drawing had placed
-                // go with it, so a later drawing cannot inherit them.
-                crate::modules::draw::draw::attdef::session().forget_place_of(tab_id);
-                crate::modules::annotate::text::forget_place_of(tab_id);
-                // The active tab is now a fresh blank or a
-                // different existing tab; sync ribbon chips so
-                // they don't keep showing the discarded tab's
-                // last selection. #21.
-                self.sync_ribbon_layers();
-                self.sync_ribbon_from_selection();
-                #[cfg(not(target_arch = "wasm32"))]
-                crate::plugin::v4_support::on_tab_closed(tab_id);
-                // The tab list just shrank: refresh the remembered
-                // session list (web session memory).
-                #[cfg(target_arch = "wasm32")]
-                self.persist_web_session();
+                self.close_tab_at(idx, None, true);
                 return Task::batch([close_win, self.continue_tab_close_queue()]);
             }
             Some(crate::app::PendingClose::Quit) => {
@@ -300,7 +261,7 @@ impl OpenCADStudio {
                 }
                 if self.tabs.iter().any(|t| t.dirty) {
                     // More dirty tabs remain — keep window open.
-                    self.pending_close = Some(crate::app::PendingClose::Quit);
+                    self.pending.pending_close = Some(crate::app::PendingClose::Quit);
                 } else {
                     let close_win = self.close_unsaved_dialog_window();
                     return Task::batch(vec![close_win, self.exit_app()]);
@@ -314,7 +275,7 @@ impl OpenCADStudio {
     pub(super) fn on_unsaved_dialog_save(&mut self) -> Task<Message> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let Some(pending) = self.pending_close.clone() else {
+            let Some(pending) = self.pending.pending_close.clone() else {
                 return Task::none();
             };
             let (idx, continuation) = match pending {
@@ -323,7 +284,7 @@ impl OpenCADStudio {
                     // current tab list so a tab closed in the meantime can
                     // neither panic the save path nor save the wrong file.
                     let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
-                        self.pending_close = None;
+                        self.pending.pending_close = None;
                         return Task::batch([
                             self.close_unsaved_dialog_window(),
                             self.continue_tab_close_queue(),
@@ -333,7 +294,7 @@ impl OpenCADStudio {
                 }
                 crate::app::PendingClose::Quit => {
                     let Some(idx) = self.tabs.iter().position(|tab| tab.dirty) else {
-                        self.pending_close = None;
+                        self.pending.pending_close = None;
                         return Task::batch([self.close_unsaved_dialog_window(), self.exit_app()]);
                     };
                     (idx, crate::app::SaveContinuation::Quit)
@@ -341,7 +302,7 @@ impl OpenCADStudio {
             };
 
             let tab_id = self.tabs[idx].id;
-            if self.active_save_jobs.contains_key(&tab_id) && !self.autosave_is_running(tab_id) {
+            if self.file_jobs.active_save_jobs.contains_key(&tab_id) && !self.autosave_is_running(tab_id) {
                 self.command_line
                     .push_info(crate::t!("Save already running for this drawing.").as_ref());
                 return Task::none();
@@ -349,7 +310,7 @@ impl OpenCADStudio {
 
             if !self.tabs[idx].recovery_save_as_required {
                 if let Some(path) = self.tabs[idx].current_path.clone() {
-                    let version = self.tabs[idx].scene.document.version;
+                    let version = self.tabs[idx].scene.session.document.version;
                     self.prepare_native_save(idx);
                     let close = self.close_unsaved_dialog_window();
                     let save = self.queue_native_save(
@@ -366,7 +327,7 @@ impl OpenCADStudio {
             }
 
             self.active_tab = idx;
-            self.save_dialog_for_unsaved = true;
+            self.save_dialog.save_dialog_for_unsaved = true;
             let close = self.close_unsaved_dialog_window();
             let save = self.save_with_default_format(idx);
             Task::batch([close, save])
@@ -389,7 +350,7 @@ impl OpenCADStudio {
                 // rather than block this save forever.
                 crate::io::fs_access::end_web_save(busy_tab);
             }
-            match self.pending_close.take() {
+            match self.pending.pending_close.take() {
                 Some(crate::app::PendingClose::Tab(tab_id)) => {
                     let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
                         return Task::batch([
@@ -397,8 +358,8 @@ impl OpenCADStudio {
                             self.continue_tab_close_queue(),
                         ]);
                     };
-                    self.pending_close = Some(crate::app::PendingClose::Tab(tab_id));
-                    self.save_dialog_for_unsaved = true;
+                    self.pending.pending_close = Some(crate::app::PendingClose::Tab(tab_id));
+                    self.save_dialog.save_dialog_for_unsaved = true;
                     let close = self.close_unsaved_dialog_window();
                     let save = self.save_with_default_format(idx);
                     Task::batch([close, save])
@@ -406,8 +367,8 @@ impl OpenCADStudio {
                 Some(crate::app::PendingClose::Quit) => {
                     if let Some(idx) = self.tabs.iter().position(|tab| tab.dirty) {
                         self.active_tab = idx;
-                        self.pending_close = Some(crate::app::PendingClose::Quit);
-                        self.save_dialog_for_unsaved = true;
+                        self.pending.pending_close = Some(crate::app::PendingClose::Quit);
+                        self.save_dialog.save_dialog_for_unsaved = true;
                         let close = self.close_unsaved_dialog_window();
                         let save = self.save_with_default_format(idx);
                         Task::batch([close, save])
@@ -428,7 +389,7 @@ impl OpenCADStudio {
         if base.is_empty() {
             return self.unique_block_name("Block");
         }
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         if doc.block_records.get(base).is_none() {
             return base.to_string();
         }
@@ -547,7 +508,7 @@ impl OpenCADStudio {
         let redefine = redefine
             && self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .block_records
                 .get(stem.trim())
                 .is_some();
@@ -573,7 +534,7 @@ impl OpenCADStudio {
         // name, so importing a source file that itself holds "Door" and
         // "Door (2)" cannot generate a colliding second "Door (2)".
         let mut reserved: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-        for existing in self.tabs[i].scene.document.block_records.names() {
+        for existing in self.tabs[i].scene.session.document.block_records.names() {
             reserved.insert(existing.to_string());
         }
         for def in &defs {
@@ -583,7 +544,7 @@ impl OpenCADStudio {
             // Keep the name only if it is truly unused in the active drawing.
             let used_in_dest = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .block_records
                 .get(&def.name)
                 .is_some();
@@ -655,12 +616,12 @@ impl OpenCADStudio {
             let scene = &mut self.tabs[i].scene;
             scene.define_block_from_owned_entities(entities, &name, glam::DVec3::ZERO)?;
             let block = scene
-                .document
+                .session.document
                 .block_records
                 .get(&name)
                 .map(|r| r.block_entity_handle);
             if let Some(document::EntityType::Block(block)) =
-                block.and_then(|h| scene.document.get_entity_mut(h))
+                block.and_then(|h| scene.session.document.get_entity_mut(h))
             {
                 block.base_point = base_point;
             }
@@ -671,7 +632,7 @@ impl OpenCADStudio {
         }
         {
             use crate::app::command_driver::clipboard::{block_record_map, import_block_def_graph};
-            let document = &mut self.tabs[i].scene.document;
+            let document = &mut self.tabs[i].scene.session.document;
             let records = block_record_map(document, &defs);
             for def in defs.iter().chain(file_def.iter()) {
                 import_block_def_graph(document, def, &records);
@@ -680,7 +641,7 @@ impl OpenCADStudio {
         // The block is drawn in the file's units: a reference placed later
         // scales by them against the drawing's INSUNITS, as an XREF of the
         // file does (#3474). A unitless file stays unitless.
-        if let Some(record) = self.tabs[i].scene.document.block_records.get_mut(&name) {
+        if let Some(record) = self.tabs[i].scene.session.document.block_records.get_mut(&name) {
             record.units = file_units;
         }
         self.tabs[i].scene.populate_meshes_from_document();
@@ -704,7 +665,7 @@ impl OpenCADStudio {
         crate::app::update::background_task(
             crate::t!("External References"),
             move || reader(&entry),
-            move |preview| Message::XrefPreviewRead(generation, key, preview),
+            move |preview| Message::Xref(XrefMsg::PreviewRead(generation, key, preview)),
         )
     }
 
@@ -733,8 +694,8 @@ impl OpenCADStudio {
         };
         let baselines = {
             let tab = &self.tabs[i];
-            self.xref_manager.refresh(
-                &tab.scene.document,
+            self.xref_ui.xref_manager.refresh(
+                &tab.scene.session.document,
                 &base_dir,
                 tab.xref_unloaded.as_set(),
                 &tab.xref_stat_cache.0,
@@ -744,7 +705,7 @@ impl OpenCADStudio {
         };
         let tab = &mut self.tabs[i];
         crate::io::xref::apply_native_source_status(
-            &mut self.xref_manager.entries,
+            &mut self.xref_ui.xref_manager.entries,
             tab.ifccad_session.as_ref(),
         );
         for (key, mtime) in baselines {
@@ -752,15 +713,15 @@ impl OpenCADStudio {
         }
         // A clean rescan clears the open-time missing notice.
         if !self
-            .xref_manager
+            .xref_ui.xref_manager
             .entries
             .iter()
             .any(|e| e.status == crate::io::xref_model::RefStatus::NotFound)
         {
             tab.xref_missing = 0;
         }
-        self.xref_manager.source_tab_id = Some(tab_id);
-        self.xref_manager.source_edit_revision = revision;
+        self.xref_ui.xref_manager.source_tab_id = Some(tab_id);
+        self.xref_ui.xref_manager.source_edit_revision = revision;
     }
 
     /// Re-scan when the palette is open but showing another tab's drawing or
@@ -772,8 +733,8 @@ impl OpenCADStudio {
             return;
         }
         let i = self.active_tab;
-        if self.xref_manager.source_tab_id != Some(self.tabs[i].id)
-            || self.xref_manager.source_edit_revision != self.tabs[i].edit_revision
+        if self.xref_ui.xref_manager.source_tab_id != Some(self.tabs[i].id)
+            || self.xref_ui.xref_manager.source_edit_revision != self.tabs[i].edit_revision
         {
             self.refresh_xref_manager();
         }
@@ -795,7 +756,7 @@ impl OpenCADStudio {
             .and_then(|p| p.parent().map(|p| p.to_path_buf()))
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let mut entries = crate::io::xref::collect_entries_with_prev(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             &base_dir,
             self.tabs[i].xref_unloaded.as_set(),
             &self.tabs[i].xref_stat_cache.0,
@@ -837,7 +798,7 @@ impl OpenCADStudio {
         // after clearing the corresponding session key.
         let hidden_images: Vec<document::types::Handle> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| match entity {
                 document::EntityType::RasterImage(image)
@@ -858,12 +819,12 @@ impl OpenCADStudio {
             })
             .collect();
         for handle in hidden_images {
-            self.tabs[i].scene.images.remove(&handle);
+            self.tabs[i].scene.models.images.remove(&handle);
         }
         self.tabs[i].scene.populate_meshes_from_document();
         // A reload re-links dimensions to the freshly merged xref copies;
         // touching those copies re-measures the dimensions from them.
-        let xref_targets = xref_dimension_targets(&self.tabs[i].scene.document);
+        let xref_targets = xref_dimension_targets(&self.tabs[i].scene.session.document);
         if !xref_targets.is_empty() {
             self.tabs[i].scene.bump_entities(&xref_targets);
         }
@@ -904,11 +865,11 @@ impl OpenCADStudio {
         // nested rows report per-entry errors instead of being silently
         // dropped by `actionable_selection` (mirrors the CLI arms).
         let picked: Vec<(u64, String, crate::io::xref_model::RefKind, bool)> = {
-            let mut idx: Vec<usize> = self.xref_manager.selected.iter().copied().collect();
+            let mut idx: Vec<usize> = self.xref_ui.xref_manager.selected.iter().copied().collect();
             idx.sort_unstable();
             idx.iter()
                 .filter_map(|idx| {
-                    self.xref_manager
+                    self.xref_ui.xref_manager
                         .entries
                         .get(*idx)
                         .map(|e| (e.key, e.name.clone(), e.kind, e.parent_key.is_some()))
@@ -953,7 +914,7 @@ impl OpenCADStudio {
                         ).as_ref());
                         continue;
                     }
-                    match crate::io::xref::detach_reference(&mut self.tabs[i].scene.document, *key)
+                    match crate::io::xref::detach_reference(&mut self.tabs[i].scene.session.document, *key)
                     {
                         Ok(name) => {
                             self.command_line
@@ -975,7 +936,7 @@ impl OpenCADStudio {
                         ).as_ref());
                         continue;
                     }
-                    match crate::io::xref::unload_reference(&mut self.tabs[i].scene.document, *key)
+                    match crate::io::xref::unload_reference(&mut self.tabs[i].scene.session.document, *key)
                     {
                         Ok(name) => {
                             self.command_line
@@ -1030,7 +991,7 @@ impl OpenCADStudio {
                             }
                             let handle = document::types::Handle::new(*key);
                             if let Some(document::objects::ObjectType::UnderlayDefinition(def)) =
-                                self.tabs[i].scene.document.objects.get_mut(&handle)
+                                self.tabs[i].scene.session.document.objects.get_mut(&handle)
                             {
                                 def.unloaded = false;
                             }
@@ -1042,7 +1003,7 @@ impl OpenCADStudio {
                         for (key, row_name, row_kind, _) in &picked {
                             if row_kind == kind && row_name == name {
                                 crate::io::xref::set_point_cloud_loaded(
-                                    &mut self.tabs[i].scene.document,
+                                    &mut self.tabs[i].scene.session.document,
                                     document::types::Handle::new(*key),
                                     true,
                                 );
@@ -1065,7 +1026,7 @@ impl OpenCADStudio {
                 done += self.reload_image_refs(i, &image_rows);
                 let handles: rustc_hash::FxHashSet<document::types::Handle> = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .block_records
                     .iter()
                     .filter(|br| dwg_picked.iter().any(|(key, _)| *key == br.handle.value()))
@@ -1073,7 +1034,7 @@ impl OpenCADStudio {
                     .collect();
                 let xref_session = self.tabs[i].ifccad_session.clone();
                 let infos = crate::io::xref::resolve_xrefs_for_keys_in_session(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     &base_dir,
                     &handles,
                     xref_session.as_ref(),
@@ -1081,7 +1042,7 @@ impl OpenCADStudio {
                 // Targeted reload updates baselines only for selected rows.
                 {
                     let fresh = crate::io::xref::collect_entries_with_prev(
-                        &self.tabs[i].scene.document,
+                        &self.tabs[i].scene.session.document,
                         &base_dir,
                         self.tabs[i].xref_unloaded.as_set(),
                         &self.tabs[i].xref_stat_cache.0,
@@ -1119,7 +1080,7 @@ impl OpenCADStudio {
                         continue;
                     }
                     match crate::io::xref::set_ref_type(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         *key,
                         crate::io::xref_model::RefType::Overlay,
                     ) {
@@ -1143,7 +1104,7 @@ impl OpenCADStudio {
                         continue;
                     }
                     match crate::io::xref::set_ref_type(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         *key,
                         crate::io::xref_model::RefType::Attach,
                     ) {
@@ -1178,7 +1139,7 @@ impl OpenCADStudio {
                         continue;
                     }
                     match crate::io::xref::bind_reference(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         *key,
                         &base_dir,
                         &host_dir,
@@ -1213,7 +1174,7 @@ impl OpenCADStudio {
                         continue;
                     }
                     match crate::io::xref::apply_pathtype(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         *key,
                         pathtype,
                         &host,
@@ -1239,9 +1200,6 @@ impl OpenCADStudio {
         self.refresh_xref_manager();
     }
 
-    /// Reload every direct drawing reference (toolbar Reload All). Same
-    /// engine path as `XRELOAD`: undo snapshot, session flags cleared,
-    /// full resolve, per-ref report, stat baselines refreshed.
     /// Reload image rows of the reference list (`(definition key, display name)`): clear their
     /// session-unloaded flag, re-read the files (and apply a path edited with XREF Path) and
     /// report each one. Callers push the undo snapshot first. Returns how many were reloaded.
@@ -1272,16 +1230,11 @@ impl OpenCADStudio {
         images.len()
     }
 
+    /// Reload every direct drawing reference (toolbar Reload All). Same
+    /// engine path as `XRELOAD`: undo snapshot, session flags cleared,
+    /// full resolve, per-ref report, stat baselines refreshed.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn xref_manager_reload_all(&mut self) {
-        if cfg!(target_arch = "wasm32") {
-            self.command_line.push_error(
-                crate::t!(
-                    "Reference changes are not available on web — the reference list is read-only."
-                )
-                .as_ref(),
-            );
-            return;
-        }
         let i = self.active_tab;
         let Some(path) = self.tabs[i].current_path.clone() else {
             self.command_line.push_error(
@@ -1296,7 +1249,7 @@ impl OpenCADStudio {
             return;
         };
         let entries = crate::io::xref::collect_entries_with_prev(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             &base_dir,
             self.tabs[i].xref_unloaded.as_set(),
             &self.tabs[i].xref_stat_cache.0,
@@ -1317,10 +1270,9 @@ impl OpenCADStudio {
             self.tabs[i].xref_stat_cache.remove(key);
         }
         self.reload_image_refs(i, &image_rows);
-        let infos =
-            crate::io::xref::resolve_xrefs(&mut self.tabs[i].scene.document, &base_dir);
+        let infos = crate::io::xref::resolve_xrefs(&mut self.tabs[i].scene.session.document, &base_dir);
         let fresh = crate::io::xref::collect_entries_with_prev(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             &base_dir,
             self.tabs[i].xref_unloaded.as_set(),
             &self.tabs[i].xref_stat_cache.0,
@@ -1356,7 +1308,7 @@ mod tests {
 
     /// A foreign document: the fresh scene's document plus one model-space LINE.
     fn foreign_doc(app: &OpenCADStudio) -> document::Document {
-        let mut doc = app.tabs[app.active_tab].scene.document.clone();
+        let mut doc = app.tabs[app.active_tab].scene.session.document.clone();
         let model_br = doc
             .objects
             .values()
@@ -1387,7 +1339,7 @@ mod tests {
         assert_eq!(name, "Fixture");
         assert!(app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .block_records
             .get("Fixture")
             .is_some());
@@ -1422,7 +1374,7 @@ mod tests {
             .unwrap();
         assert!(app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .layers
             .contains("Imported Fixtures"));
     }
@@ -1455,12 +1407,12 @@ mod tests {
         shared.flags.frozen = true;
         doc.layers.add(shared).unwrap();
         let mut own = Layer::new("Shared");
-        own.handle = app.tabs[i].scene.document.allocate_handle();
-        app.tabs[i].scene.document.layers.add(own).unwrap();
+        own.handle = app.tabs[i].scene.session.document.allocate_handle();
+        app.tabs[i].scene.session.document.layers.add(own).unwrap();
 
         app.import_document_as_block(doc, "Fixture".to_string())
             .unwrap();
-        let dest = &app.tabs[i].scene.document;
+        let dest = &app.tabs[i].scene.session.document;
         let layer = dest.layers.get("Empty Frozen").expect("the empty layer comes along");
         assert!(layer.flags.frozen, "with its state");
         assert!(
@@ -1612,7 +1564,7 @@ mod tests {
         let _ = app
             .import_document_as_block(doc, "Imported".to_string())
             .unwrap();
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         // The file's own "Door (2)" is kept intact and targets the file's
         // renamed "Door" (now "Door (3)" — "Door (2)" was taken by the source).
         assert_eq!(
@@ -1663,7 +1615,7 @@ mod tests {
             .unwrap();
         assert_eq!(name, "Imported");
 
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         // Both definitions survive: the destination's original and the imported one.
         assert!(
             doc.block_records.get("Door").is_some(),
@@ -1695,14 +1647,14 @@ mod tests {
             .import_document_as_block(doc, "Fixture".to_string())
             .unwrap();
         app.refresh_block_palette();
-        assert!(app.block_palette.blocks.iter().any(|b| b.name == "Fixture"));
+        assert!(app.block_dialogs.block_palette.blocks.iter().any(|b| b.name == "Fixture"));
         app.start_block_placement(&name);
         let cmd = app.tabs[app.active_tab]
             .active_cmd
             .as_ref()
             .expect("INSERT running");
         assert_eq!(cmd.name(), "-INSERT");
-        assert_eq!(app.block_palette.placing.as_deref(), Some("Fixture"));
+        assert_eq!(app.block_dialogs.block_palette.placing.as_deref(), Some("Fixture"));
     }
 
     #[test]
@@ -1720,7 +1672,7 @@ mod tests {
         line.end = Vector3::new(10.0, 0.0, 0.0);
         let first = app.tabs[i].scene.add_entity(EntityType::Line(line));
         app.tabs[i].scene.select_entity(first, false);
-        app.show_block_palette = true;
+        app.panels_shown.show_block_palette = true;
         let ws = Transform::identity();
         let id = Transform::identity();
         app.tabs[i]
@@ -1728,7 +1680,7 @@ mod tests {
             .create_block_from_entities(&[first], "First", &ws, &id)
             .unwrap();
         app.refresh_block_palette_if_stale();
-        assert!(app.block_palette.blocks.iter().any(|b| b.name == "First"));
+        assert!(app.block_dialogs.block_palette.blocks.iter().any(|b| b.name == "First"));
 
         // Create a second block on the same tab, then re-run the per-update
         // stale check. It must pick up the new block WITHOUT reopening.
@@ -1743,7 +1695,7 @@ mod tests {
             .unwrap();
         app.refresh_block_palette_if_stale();
         assert!(
-            app.block_palette.blocks.iter().any(|b| b.name == "Second"),
+            app.block_dialogs.block_palette.blocks.iter().any(|b| b.name == "Second"),
             "Second must appear without reopening the panel"
         );
     }
@@ -1789,21 +1741,21 @@ mod tests {
         let mut br = document::tables::BlockRecord::new("PLAN");
         br.flags.is_xref = true;
         br.xref_path = "refs/plan.dwg".to_string();
-        br.handle = app.tabs[i].scene.document.allocate_handle();
-        app.tabs[i].scene.document.block_records.add(br).unwrap();
+        br.handle = app.tabs[i].scene.session.document.allocate_handle();
+        app.tabs[i].scene.session.document.block_records.add(br).unwrap();
         app.tabs[i].current_path = Some(old_dir.join("host.dwg"));
         let tab_id = app.tabs[i].id;
         let job_id = 4242u64;
-        app.active_save_jobs.insert(tab_id, job_id);
+        app.file_jobs.active_save_jobs.insert(tab_id, job_id);
         let outcome = crate::app::SaveOutcome {
             job_id,
             tab_id,
-            epoch: app.tabs[i].scene.geometry_epoch,
+            epoch: app.tabs[i].scene.epochs.geometry_epoch,
             revision: app.tabs[i].edit_revision,
-            camera_generation: app.tabs[i].scene.camera_generation,
+            camera_generation: app.tabs[i].scene.epochs.camera_generation,
             path: new_dir.join("host.dwg"),
             physical_path: None,
-            version: app.tabs[i].scene.document.version,
+            version: app.tabs[i].scene.session.document.version,
             previous_autosave: None,
             set_current_path: true,
             purpose: crate::app::SavePurpose::SaveAs,
@@ -1818,7 +1770,7 @@ mod tests {
         );
         let br = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PLAN")
             .unwrap();
@@ -1862,10 +1814,10 @@ mod tests {
             key: u64::MAX,
             saved_path: "gone.dwg".to_string(),
         };
-        let records_before = app.tabs[i].scene.document.block_records.iter().count();
-        let _ = app.update(Message::XrefRowOp(ghost, XrefPaletteOp::Detach));
+        let records_before = app.tabs[i].scene.session.document.block_records.iter().count();
+        let _ = app.update(Message::Xref(XrefMsg::RowOp(ghost, XrefPaletteOp::Detach)));
         assert_eq!(
-            app.tabs[i].scene.document.block_records.iter().count(),
+            app.tabs[i].scene.session.document.block_records.iter().count(),
             records_before,
             "no-op must not disturb the document"
         );
@@ -1897,12 +1849,12 @@ mod tests {
         let mut br = BlockRecord::new("HOST");
         br.flags.is_xref = true;
         br.xref_path = dir.join("host.dwg").to_string_lossy().into_owned();
-        br.handle = app.tabs[i].scene.document.allocate_handle();
-        app.tabs[i].scene.document.block_records.add(br).unwrap();
+        br.handle = app.tabs[i].scene.session.document.allocate_handle();
+        app.tabs[i].scene.session.document.block_records.add(br).unwrap();
         app.tabs[i].current_path = Some(dir.join("app.dwg"));
         app.refresh_xref_manager();
         let row = app
-            .xref_manager
+            .xref_ui.xref_manager
             .entries
             .iter()
             .find(|e| e.name == "INNER")
@@ -1917,7 +1869,7 @@ mod tests {
             XrefPaletteOp::Overlay,
         ] {
             let start = app.command_line.history.len();
-            let _ = app.update(Message::XrefRowOp(row_id.clone(), op));
+            let _ = app.update(Message::Xref(XrefMsg::RowOp(row_id.clone(), op)));
             let out = palette_output(&app, start);
             assert!(
                 out.contains("INNER"),
@@ -1926,7 +1878,7 @@ mod tests {
             assert!(
                 app.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .block_records
                     .get("HOST")
                     .is_some(),
@@ -1949,13 +1901,13 @@ mod tests {
             let mut br = BlockRecord::new(name);
             br.flags.is_xref = true;
             br.xref_path = format!("old/{}.dwg", name.to_lowercase());
-            br.handle = app.tabs[i].scene.document.allocate_handle();
-            app.tabs[i].scene.document.block_records.add(br).unwrap();
+            br.handle = app.tabs[i].scene.session.document.allocate_handle();
+            app.tabs[i].scene.session.document.block_records.add(br).unwrap();
         }
         app.tabs[i].current_path = Some(std::env::temp_dir().join("ocs_repro_host.dwg"));
         app.refresh_xref_manager();
         let plan = app
-            .xref_manager
+            .xref_ui.xref_manager
             .entries
             .iter()
             .find(|e| e.name == "PLAN")
@@ -1963,20 +1915,20 @@ mod tests {
             .clone();
         let plan_id = XrefRowId::of(plan.key, &plan.saved_path);
         let start = app.command_line.history.len();
-        let _ = app.update(Message::XrefRowOp(plan_id, XrefPaletteOp::Detach));
+        let _ = app.update(Message::Xref(XrefMsg::RowOp(plan_id, XrefPaletteOp::Detach)));
         let out = palette_output(&app, start);
         assert!(out.contains("PLAN"), "detach output missing, got: {out:?}");
         assert!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .block_records
                 .get("PLAN")
                 .is_none(),
             "PLAN definition must be gone"
         );
         let site = app
-            .xref_manager
+            .xref_ui.xref_manager
             .entries
             .iter()
             .find(|e| e.name == "SITE")
@@ -1984,11 +1936,11 @@ mod tests {
             .clone();
         let site_id = XrefRowId::of(site.key, &site.saved_path);
         let start = app.command_line.history.len();
-        let _ = app.update(Message::XrefRowOp(site_id, XrefPaletteOp::Unload));
+        let _ = app.update(Message::Xref(XrefMsg::RowOp(site_id, XrefPaletteOp::Unload)));
         let out = palette_output(&app, start);
         assert!(out.contains("SITE"), "unload output missing, got: {out:?}");
         assert_eq!(
-            app.xref_manager
+            app.xref_ui.xref_manager
                 .entries
                 .iter()
                 .find(|e| e.name == "SITE")
@@ -2014,15 +1966,15 @@ mod tests {
             let mut br = BlockRecord::new(name);
             br.flags.is_xref = true;
             br.xref_path = format!("old/{}.dwg", name.to_lowercase());
-            br.handle = app.tabs[i].scene.document.allocate_handle();
-            app.tabs[i].scene.document.block_records.add(br).unwrap();
+            br.handle = app.tabs[i].scene.session.document.allocate_handle();
+            app.tabs[i].scene.session.document.block_records.add(br).unwrap();
         }
         app.tabs[i].current_path = Some(std::env::temp_dir().join("ocs_repro_host.dwg"));
-        app.show_external_references = true;
+        app.panels_shown.show_external_references = true;
         app.refresh_xref_manager();
         let row = |app: &OpenCADStudio, name: &str| {
             let e = app
-                .xref_manager
+                .xref_ui.xref_manager
                 .entries
                 .iter()
                 .find(|e| e.name == name)
@@ -2030,35 +1982,35 @@ mod tests {
             XrefRowId::of(e.key, &e.saved_path)
         };
         let has = |app: &OpenCADStudio, name: &str| {
-            app.tabs[i].scene.document.block_records.get(name).is_some()
+            app.tabs[i].scene.session.document.block_records.get(name).is_some()
         };
-        assert!(app.xref_manager.detach_gate().is_some(), "nothing selected");
+        assert!(app.xref_ui.xref_manager.detach_gate().is_some(), "nothing selected");
 
         // Delete without a click in the list stays the drawing's.
-        let _ = app.update(Message::ShortcutPressed("DELETE".into()));
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("DELETE".into())));
         assert!(has(&app, "PLAN") && has(&app, "SITE"));
 
-        let _ = app.update(Message::XrefManagerSelect(row(&app, "PLAN")));
-        assert!(app.xref_manager.keys_active);
-        assert!(app.xref_manager.detach_gate().is_none());
-        let _ = app.update(Message::ShortcutPressed("DELETE".into()));
+        let _ = app.update(Message::Xref(XrefMsg::ManagerSelect(row(&app, "PLAN"))));
+        assert!(app.xref_ui.xref_manager.keys_active);
+        assert!(app.xref_ui.xref_manager.detach_gate().is_none());
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("DELETE".into())));
         assert!(!has(&app, "PLAN"), "Delete detached PLAN");
         assert!(has(&app, "SITE"), "SITE was not selected");
 
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(HistoryMsg::Undo));
         assert!(has(&app, "PLAN"), "one undo step brings it back");
 
         // A click in the drawing gives Delete back to the drawing.
-        let _ = app.update(Message::XrefManagerSelect(row(&app, "SITE")));
-        let _ = app.update(Message::ViewportLeftPress);
-        assert!(!app.xref_manager.keys_active);
-        let _ = app.update(Message::ShortcutPressed("DELETE".into()));
+        let _ = app.update(Message::Xref(XrefMsg::ManagerSelect(row(&app, "SITE"))));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftPress));
+        assert!(!app.xref_ui.xref_manager.keys_active);
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("DELETE".into())));
         assert!(has(&app, "SITE"));
 
         // Esc in the list gives the keys back as well.
-        let _ = app.update(Message::XrefManagerSelect(row(&app, "SITE")));
-        let _ = app.update(Message::ShortcutPressed("ESCAPE".into()));
-        assert!(!app.xref_manager.keys_active);
+        let _ = app.update(Message::Xref(XrefMsg::ManagerSelect(row(&app, "SITE"))));
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ESCAPE".into())));
+        assert!(!app.xref_ui.xref_manager.keys_active);
     }
 
     #[test]
@@ -2074,12 +2026,12 @@ mod tests {
         let mut br = BlockRecord::new("PLAN");
         br.flags.is_xref = true;
         br.xref_path = "old/plan.dwg".to_string();
-        br.handle = app.tabs[i].scene.document.allocate_handle();
-        app.tabs[i].scene.document.block_records.add(br).unwrap();
+        br.handle = app.tabs[i].scene.session.document.allocate_handle();
+        app.tabs[i].scene.session.document.block_records.add(br).unwrap();
         app.tabs[i].current_path = Some(std::env::temp_dir().join("ocs_rowop_host.dwg"));
         app.refresh_xref_manager();
         let plan = app
-            .xref_manager
+            .xref_ui.xref_manager
             .entries
             .iter()
             .find(|e| e.name == "PLAN")
@@ -2087,18 +2039,18 @@ mod tests {
             .clone();
         let plan_id = XrefRowId::of(plan.key, &plan.saved_path);
         let start = app.command_line.history.len();
-        let _ = app.update(Message::XrefRowOp(plan_id.clone(), XrefPaletteOp::Overlay));
+        let _ = app.update(Message::Xref(XrefMsg::RowOp(plan_id.clone(), XrefPaletteOp::Overlay)));
         let out = palette_output(&app, start);
         assert!(out.contains("PLAN"), "got: {out:?}");
         let br = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PLAN")
             .unwrap();
         assert!(br.flags.is_xref_overlay && !br.flags.is_xref);
         assert_eq!(
-            app.xref_manager
+            app.xref_ui.xref_manager
                 .entries
                 .iter()
                 .find(|e| e.name == "PLAN")
@@ -2107,15 +2059,15 @@ mod tests {
             RefType::Overlay
         );
         let start = app.command_line.history.len();
-        let _ = app.update(Message::XrefRowOp(
+        let _ = app.update(Message::Xref(XrefMsg::RowOp(
             plan_id,
             XrefPaletteOp::Pathtype(Pathtype::None),
-        ));
+        )));
         let out = palette_output(&app, start);
         assert!(out.contains("PLAN"), "got: {out:?}");
         let br = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PLAN")
             .unwrap();
@@ -2139,8 +2091,8 @@ mod tests {
         let mut br = BlockRecord::new("PLAN");
         br.flags.is_xref = true;
         br.xref_path = dir.join("plan.dwg").to_string_lossy().into_owned();
-        br.handle = app.tabs[i].scene.document.allocate_handle();
-        app.tabs[i].scene.document.block_records.add(br).unwrap();
+        br.handle = app.tabs[i].scene.session.document.allocate_handle();
+        app.tabs[i].scene.session.document.block_records.add(br).unwrap();
         app.tabs[i].current_path = Some(dir.join("host.dwg"));
         let start = app.command_line.history.len();
         app.xref_manager_reload_all();
@@ -2150,7 +2102,7 @@ mod tests {
             "reload-all must report the reference, got: {out:?}"
         );
         let entry = app
-            .xref_manager
+            .xref_ui.xref_manager
             .entries
             .iter()
             .find(|e| e.name == "PLAN")
@@ -2169,7 +2121,7 @@ mod tests {
         // parsing a prefilled command line.
         use crate::app::Message;
         let mut app = fresh();
-        let _ = app.update(Message::XrefFindReplacePrompt);
+        let _ = app.update(Message::Xref(XrefMsg::FindReplacePrompt));
         assert_eq!(app.command_line.input, "XREF Path Find ");
     }
 
@@ -2192,18 +2144,18 @@ mod tests {
         let mut br = BlockRecord::new("HOST");
         br.flags.is_xref = true;
         br.xref_path = dir.join("host.dwg").to_string_lossy().into_owned();
-        br.handle = app.tabs[i].scene.document.allocate_handle();
-        app.tabs[i].scene.document.block_records.add(br).unwrap();
+        br.handle = app.tabs[i].scene.session.document.allocate_handle();
+        app.tabs[i].scene.session.document.block_records.add(br).unwrap();
         app.tabs[i].current_path = Some(dir.join("app.dwg"));
         app.refresh_xref_manager();
         let idx = app
-            .xref_manager
+            .xref_ui.xref_manager
             .entries
             .iter()
             .position(|e| e.name == "INNER")
             .expect("nested INNER listed");
-        assert!(app.xref_manager.entries[idx].parent_key.is_some());
-        app.xref_manager.selected.insert(idx);
+        assert!(app.xref_ui.xref_manager.entries[idx].parent_key.is_some());
+        app.xref_ui.xref_manager.selected.insert(idx);
         let start = app.command_line.history.len();
         app.xref_manager_op(XrefPaletteOp::Unload);
         let out = palette_output(&app, start);
@@ -2231,12 +2183,12 @@ mod tests {
         let path = png.to_string_lossy().to_string();
         let mut app = fresh();
         let i = app.active_tab;
-        let h = app.tabs[i].scene.document.allocate_handle();
+        let h = app.tabs[i].scene.session.document.allocate_handle();
         let mut def = ImageDefinition::with_dimensions(&path, w, w);
         def.handle = h;
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .insert(h, ObjectType::ImageDefinition(def));
         let mut img = document::entities::RasterImage::with_size(
@@ -2262,16 +2214,17 @@ mod tests {
         // report "reload applies to drawing references only" and leave the flag).
         use crate::io::xref_model::RefKind;
         use crate::ui::window::xref_manager::XrefPaletteOp;
-        let (mut app, dir, png, key, image) = app_with_png_image("imgreload", 4);
+        let (mut app, dir, png, _key, image) = app_with_png_image("imgreload", 4);
         let i = app.active_tab;
-        assert_eq!(app.tabs[i].scene.images.get(&image).unwrap().width, 4);
+        assert_eq!(app.tabs[i].scene.models.images.get(&image).unwrap().width, 4);
         let idx = app
-            .xref_manager
+            .xref_ui.xref_manager
             .entries
             .iter()
             .position(|e| e.kind == RefKind::Image)
             .expect("image listed");
-        app.xref_manager.selected.insert(idx);
+        let key = app.xref_ui.xref_manager.entries[idx].key;
+        app.xref_ui.xref_manager.selected.insert(idx);
         app.tabs[i].xref_unloaded.add(key);
         image::RgbaImage::new(8, 8).save(&png).unwrap();
 
@@ -2290,7 +2243,7 @@ mod tests {
             !app.tabs[i].xref_unloaded.is_unloaded(key),
             "Reload must clear the flag"
         );
-        assert_eq!(app.tabs[i].scene.images.get(&image).unwrap().width, 8);
+        assert_eq!(app.tabs[i].scene.models.images.get(&image).unwrap().width, 8);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2306,7 +2259,7 @@ mod tests {
             !app.tabs[i].xref_unloaded.is_unloaded(key),
             "Reload All must clear the flag"
         );
-        assert_eq!(app.tabs[i].scene.images.get(&image).unwrap().width, 8);
+        assert_eq!(app.tabs[i].scene.models.images.get(&image).unwrap().width, 8);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2317,7 +2270,7 @@ mod tests {
         let i = app.active_tab;
         let other = dir.join("other.png");
         image::RgbaImage::new(6, 6).save(&other).unwrap();
-        assert_eq!(app.tabs[i].scene.images.get(&image).unwrap().width, 4);
+        assert_eq!(app.tabs[i].scene.models.images.get(&image).unwrap().width, 4);
 
         let start = app.command_line.history.len();
         let _ = app.run_command_line(&format!("XREF Path plan.png {}", other.display()));
@@ -2330,6 +2283,7 @@ mod tests {
         assert_eq!(
             app.tabs[i]
                 .scene
+                .models
                 .images
                 .get(&image)
                 .expect("resolves")
@@ -2365,6 +2319,17 @@ mod tests {
             fn on_enter(&mut self) -> CmdResult {
                 CmdResult::Cancel
             }
+
+            fn dialog_command(&self) -> Option<&dyn crate::command::DialogCommand> {
+                Some(self)
+            }
+
+            fn dialog_command_mut(&mut self) -> Option<&mut dyn crate::command::DialogCommand> {
+                Some(self)
+            }
+        }
+
+        impl crate::command::DialogCommand for MockStartupCommand {
             fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
                 if event.control_id == "file_input" && event.action == "pick" {
                     if let Some(DialogValue::FilePath(p)) = event.value {
@@ -2414,7 +2379,7 @@ mod tests {
         app.open_plugin_dialog(def);
 
         let initial_table = app
-            .plugin_dialog_state
+            .plugins.plugin_dialog_state
             .as_ref()
             .unwrap()
             .table_values
@@ -2423,12 +2388,12 @@ mod tests {
         assert_eq!(initial_table.len(), 0);
 
         // Simulate typing into the file input (should send "change", not "pick")
-        let _ = app.update(Message::PluginDialogFileTextChange(
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::FileTextChange(
             "file_input".to_string(),
             "C:/AutoLISP/partial".to_string(),
-        ));
+        )));
         {
-            let state = app.plugin_dialog_state.as_ref().unwrap();
+            let state = app.plugins.plugin_dialog_state.as_ref().unwrap();
             assert_eq!(state.table_values.get("scripts_table").unwrap().len(), 0);
             assert_eq!(
                 state.file_values.get("file_input").unwrap(),
@@ -2437,12 +2402,12 @@ mod tests {
         }
 
         // Simulate picking a file via Browse dialog (sends "pick")
-        let _ = app.update(Message::PluginDialogFilePicked(
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::FilePicked(
             "file_input".to_string(),
             Some(std::path::PathBuf::from("C:/AutoLISP/my_startup.lsp")),
-        ));
+        )));
 
-        let updated_state = app.plugin_dialog_state.as_ref().unwrap();
+        let updated_state = app.plugins.plugin_dialog_state.as_ref().unwrap();
         let updated_table = updated_state.table_values.get("scripts_table").unwrap();
         assert_eq!(updated_table.len(), 1);
         assert_eq!(updated_table[0][0], "C:/AutoLISP/my_startup.lsp");
@@ -2478,6 +2443,25 @@ mod tests {
             fn on_enter(&mut self) -> CmdResult {
                 CmdResult::Cancel
             }
+
+            fn plugin_command(&self) -> Option<&dyn crate::command::PluginCommand> {
+                Some(self)
+            }
+
+            fn plugin_command_mut(&mut self) -> Option<&mut dyn crate::command::PluginCommand> {
+                Some(self)
+            }
+
+            fn dialog_command(&self) -> Option<&dyn crate::command::DialogCommand> {
+                Some(self)
+            }
+
+            fn dialog_command_mut(&mut self) -> Option<&mut dyn crate::command::DialogCommand> {
+                Some(self)
+            }
+        }
+
+        impl crate::command::DialogCommand for ChoiceRecorderCmd {
             fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
                 self.events.lock().unwrap().push(event.clone());
                 if event.control_id == "mode" && event.action == "change" {
@@ -2494,6 +2478,9 @@ mod tests {
                 }
                 DialogActionResponse::None
             }
+        }
+
+        impl crate::command::PluginCommand for ChoiceRecorderCmd {
             fn take_pending_panel_updates(
                 &mut self,
             ) -> Vec<(String, HashMap<String, DialogValue>)> {
@@ -2502,7 +2489,7 @@ mod tests {
         }
 
         let mut app = fresh();
-        let _ = app.update(Message::TabNew);
+        let _ = app.update(Message::Tab(TabMsg::New));
         let second_tab = app.active_tab;
         let opening_tab = 0;
         assert_ne!(opening_tab, second_tab);
@@ -2533,7 +2520,7 @@ mod tests {
         assert_ne!(app.active_tab, opening_tab);
 
         // Select static option index 1 ("Static Beta")
-        let _ = app.update(Message::PluginDialogChoiceSelect("mode".to_string(), 1));
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::ChoiceSelect("mode".to_string(), 1)));
 
         {
             let events = recorded_events.lock().unwrap();
@@ -2551,13 +2538,13 @@ mod tests {
 
         // Verify pending panel updates updated the open dialog's "submode" options
         {
-            let state = app.plugin_dialog_state.as_ref().unwrap();
+            let state = app.plugins.plugin_dialog_state.as_ref().unwrap();
             assert_eq!(state.choice_option_text("submode", 1), "Dyn Y");
             assert_eq!(state.choice_values.get("submode").copied(), Some(1));
         }
 
         // Select dynamic option index 0 ("Dyn X")
-        let _ = app.update(Message::PluginDialogChoiceSelect("submode".to_string(), 0));
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::ChoiceSelect("submode".to_string(), 0)));
         {
             let events = recorded_events.lock().unwrap();
             assert_eq!(events.len(), 2);
@@ -2615,16 +2602,16 @@ mod tests {
         app.open_plugin_dialog(def);
 
         // Mutate text value, then test "clear" button fallback
-        let _ = app.update(Message::PluginDialogTextChange(
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::TextChange(
             "txt".to_string(),
             "modified".to_string(),
-        ));
-        let _ = app.update(Message::PluginDialogButtonClick(
+        )));
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::ButtonClick(
             "btn_clear".to_string(),
             Some("clear".to_string()),
-        ));
+        )));
         assert!(app
-            .plugin_dialog_state
+            .plugins.plugin_dialog_state
             .as_ref()
             .unwrap()
             .table_values
@@ -2632,7 +2619,7 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(
-            app.plugin_dialog_state
+            app.plugins.plugin_dialog_state
                 .as_ref()
                 .unwrap()
                 .text_values
@@ -2642,12 +2629,12 @@ mod tests {
         );
 
         // Test "reset" button fallback restores initial defaults
-        let _ = app.update(Message::PluginDialogButtonClick(
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::ButtonClick(
             "btn_reset".to_string(),
             Some("reset".to_string()),
-        ));
+        )));
         assert_eq!(
-            app.plugin_dialog_state
+            app.plugins.plugin_dialog_state
                 .as_ref()
                 .unwrap()
                 .text_values
@@ -2656,7 +2643,7 @@ mod tests {
             "initial"
         );
         assert_eq!(
-            app.plugin_dialog_state
+            app.plugins.plugin_dialog_state
                 .as_ref()
                 .unwrap()
                 .table_values
@@ -2667,11 +2654,11 @@ mod tests {
         );
 
         // Test "close" button fallback closes the dialog
-        let _ = app.update(Message::PluginDialogButtonClick(
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::ButtonClick(
             "btn_close".to_string(),
             Some("close".to_string()),
-        ));
-        assert!(app.plugin_dialog_state.is_none());
+        )));
+        assert!(app.plugins.plugin_dialog_state.is_none());
     }
 
     #[test]
@@ -2699,6 +2686,17 @@ mod tests {
             fn on_enter(&mut self) -> crate::command::CmdResult {
                 crate::command::CmdResult::Done
             }
+
+            fn dialog_command(&self) -> Option<&dyn crate::command::DialogCommand> {
+                Some(self)
+            }
+
+            fn dialog_command_mut(&mut self) -> Option<&mut dyn crate::command::DialogCommand> {
+                Some(self)
+            }
+        }
+
+        impl crate::command::DialogCommand for MockLispCommand {
             fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
                 self.received_events.push(event.clone());
                 let mut updates = std::collections::HashMap::new();
@@ -2837,7 +2835,7 @@ mod tests {
 
         // 1. Verify initial status text
         assert_eq!(
-            app.plugin_dialog_state
+            app.plugins.plugin_dialog_state
                 .as_ref()
                 .unwrap()
                 .text_values
@@ -2847,12 +2845,12 @@ mod tests {
         );
 
         // 2. Simulate FilePicked event
-        let _ = app.update(Message::PluginDialogFilePicked(
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::FilePicked(
             "picker".to_string(),
             Some(std::path::PathBuf::from("C:/test/third.lsp")),
-        ));
+        )));
 
-        let state = app.plugin_dialog_state.as_ref().unwrap();
+        let state = app.plugins.plugin_dialog_state.as_ref().unwrap();
         assert_eq!(state.table_values.get("tbl_files").unwrap().len(), 3);
         assert_eq!(state.file_values.get("picker").unwrap(), "");
         assert_eq!(
@@ -2861,22 +2859,22 @@ mod tests {
         );
 
         // 3. Inspect State button with custom action string
-        let _ = app.update(Message::PluginDialogButtonClick(
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::ButtonClick(
             "btn_inspect".to_string(),
             Some("inspect_action".to_string()),
-        ));
-        let state = app.plugin_dialog_state.as_ref().unwrap();
+        )));
+        let state = app.plugins.plugin_dialog_state.as_ref().unwrap();
         assert_eq!(
             state.text_values.get("lbl_status").unwrap(),
             "Active Mode: \"Standard\" | Console Log: ON"
         );
 
         // 4. Clear List button with custom action string
-        let _ = app.update(Message::PluginDialogButtonClick(
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::ButtonClick(
             "btn_clear".to_string(),
             Some("clear_action".to_string()),
-        ));
-        let state = app.plugin_dialog_state.as_ref().unwrap();
+        )));
+        let state = app.plugins.plugin_dialog_state.as_ref().unwrap();
         assert_eq!(state.table_values.get("tbl_files").unwrap().len(), 0);
         assert_eq!(
             state.text_values.get("lbl_status").unwrap(),
@@ -2884,22 +2882,22 @@ mod tests {
         );
 
         // 5. Inspect State button with None action (defaulting to click)
-        let _ = app.update(Message::PluginDialogButtonClick(
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::ButtonClick(
             "btn_inspect".to_string(),
             None,
-        ));
-        let state = app.plugin_dialog_state.as_ref().unwrap();
+        )));
+        let state = app.plugins.plugin_dialog_state.as_ref().unwrap();
         assert_eq!(
             state.text_values.get("lbl_status").unwrap(),
             "Active Mode: \"Standard\" | Console Log: ON"
         );
 
         // 6. Clear List button with None action (defaulting to click)
-        let _ = app.update(Message::PluginDialogButtonClick(
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::ButtonClick(
             "btn_clear".to_string(),
             None,
-        ));
-        let state = app.plugin_dialog_state.as_ref().unwrap();
+        )));
+        let state = app.plugins.plugin_dialog_state.as_ref().unwrap();
         assert_eq!(state.table_values.get("tbl_files").unwrap().len(), 0);
         assert_eq!(
             state.text_values.get("lbl_status").unwrap(),
@@ -2936,6 +2934,17 @@ mod tests {
             fn on_enter(&mut self) -> CmdResult {
                 CmdResult::Cancel
             }
+
+            fn dialog_command(&self) -> Option<&dyn crate::command::DialogCommand> {
+                Some(self)
+            }
+
+            fn dialog_command_mut(&mut self) -> Option<&mut dyn crate::command::DialogCommand> {
+                Some(self)
+            }
+        }
+
+        impl crate::command::DialogCommand for DateCmd {
             fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
                 self.events.lock().unwrap().push(event);
                 DialogActionResponse::None
@@ -2955,10 +2964,10 @@ mod tests {
             format: "DD.MM.YYYY".to_string(),
         }));
         let date = |app: &mut OpenCADStudio, msg| {
-            let _ = app.update(Message::PluginDialogDate("issued".to_string(), msg));
+            let _ = app.update(Message::PluginDialog(PluginDialogMsg::Date("issued".to_string(), msg)));
         };
         let open = |app: &OpenCADStudio| {
-            app.plugin_dialog_state
+            app.plugins.plugin_dialog_state
                 .as_ref()
                 .unwrap()
                 .open_calendar
@@ -2971,7 +2980,7 @@ mod tests {
         assert_eq!(open(&app), Some(("issued".to_string(), 2026, 12)));
         date(&mut app, DateMsg::Pick("03.12.2026".to_string()));
         assert_eq!(open(&app), None);
-        let state = app.plugin_dialog_state.as_ref().unwrap();
+        let state = app.plugins.plugin_dialog_state.as_ref().unwrap();
         assert_eq!(state.text_values.get("issued").unwrap(), "03.12.2026");
         assert_eq!(
             state.collect_response_map().get("issued"),
@@ -2990,24 +2999,24 @@ mod tests {
             );
         }
 
-        let _ = app.update(Message::PluginDialogTextChange(
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::TextChange(
             "issued".to_string(),
             "1.2.2027".to_string(),
-        ));
+        )));
         assert_eq!(events.lock().unwrap().last().unwrap().action, "change");
         date(&mut app, DateMsg::Toggle);
         assert_eq!(open(&app), Some(("issued".to_string(), 2027, 2)));
         date(&mut app, DateMsg::Close);
         assert_eq!(open(&app), None);
-        assert!(app.plugin_dialog_state.is_some(), "the dialog stays open");
+        assert!(app.plugins.plugin_dialog_state.is_some(), "the dialog stays open");
 
         // Escape closes the open calendar first, the dialog only after.
         date(&mut app, DateMsg::Toggle);
         app.active_modal = Some(crate::app::ModalKind::PluginDialog);
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
         assert_eq!(open(&app), None);
         assert!(
-            app.plugin_dialog_state.is_some(),
+            app.plugins.plugin_dialog_state.is_some(),
             "Esc closed the calendar only"
         );
 
@@ -3015,13 +3024,13 @@ mod tests {
         // Escape is the calendar's too.
         date(&mut app, DateMsg::Toggle);
         date(&mut app, DateMsg::Close);
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
         assert!(
-            app.plugin_dialog_state.is_some(),
+            app.plugins.plugin_dialog_state.is_some(),
             "the calendar's Escape left the dialog open"
         );
-        let _ = app.update(Message::CommandEscape);
-        assert!(app.plugin_dialog_state.is_none(), "the next Esc closes it");
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
+        assert!(app.plugins.plugin_dialog_state.is_none(), "the next Esc closes it");
     }
 
     /// A text field in a dialog reports each edit to the command as a
@@ -3054,6 +3063,17 @@ mod tests {
             fn on_enter(&mut self) -> CmdResult {
                 CmdResult::Cancel
             }
+
+            fn dialog_command(&self) -> Option<&dyn crate::command::DialogCommand> {
+                Some(self)
+            }
+
+            fn dialog_command_mut(&mut self) -> Option<&mut dyn crate::command::DialogCommand> {
+                Some(self)
+            }
+        }
+
+        impl crate::command::DialogCommand for FilterCmd {
             fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
                 self.events.lock().unwrap().push(event.clone());
                 match (
@@ -3105,12 +3125,12 @@ mod tests {
         );
 
         for typed in ["a", "al", "alp"] {
-            let _ = app.update(Message::PluginDialogTextChange(
+            let _ = app.update(Message::PluginDialog(PluginDialogMsg::TextChange(
                 "filter".to_string(),
                 typed.to_string(),
-            ));
+            )));
         }
-        let state = app.plugin_dialog_state.as_ref().unwrap();
+        let state = app.plugins.plugin_dialog_state.as_ref().unwrap();
         assert_eq!(state.text_values.get("filter").unwrap(), "alp");
         assert_eq!(state.text_values.get("count").unwrap(), "2 match");
         {
@@ -3125,10 +3145,10 @@ mod tests {
             );
         }
 
-        let _ = app.update(Message::PluginDialogTextChange(
+        let _ = app.update(Message::PluginDialog(PluginDialogMsg::TextChange(
             "size".to_string(),
             "2.".to_string(),
-        ));
+        )));
         let events = events.lock().unwrap();
         let last = events.last().unwrap();
         assert_eq!(last.control_id, "size");
@@ -3137,7 +3157,7 @@ mod tests {
             last.current_values.get("size"),
             Some(&DialogValue::Number(2.0))
         );
-        assert!(app.plugin_dialog_state.is_some(), "the dialog stays open");
+        assert!(app.plugins.plugin_dialog_state.is_some(), "the dialog stays open");
     }
 }
 

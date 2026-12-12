@@ -645,7 +645,7 @@ pub fn exploded(doc: &Document, table: &Table) -> Option<Vec<EntityType>> {
     let style = table
         .table_style_handle
         .and_then(|handle| match doc.objects.get(&handle) {
-            Some(ObjectType::TableStyle(style)) => Some(style),
+            Some(ObjectType::TableStyle(style)) => Some(&**style),
             _ => None,
         });
     let flow = if crate::entities::table::resolved_flow_up(table, style) {
@@ -1319,7 +1319,7 @@ mod tests {
         let mut style = document::objects::TableStyle::standard();
         style.name = "Abaco".into();
         style.handle = mine;
-        doc.objects.insert(mine, ObjectType::TableStyle(style));
+        doc.objects.insert(mine, ObjectType::TableStyle(Box::new(style)));
         doc.header.current_table_style_name = "ABACO".into();
         assert_eq!(current_table_style(&doc), Some(mine));
 
@@ -1528,7 +1528,7 @@ mod tests {
         style.name = "Su".into();
         style.handle = handle;
         style.flow_direction = document::objects::TableFlowDirection::Up;
-        doc.objects.insert(handle, ObjectType::TableStyle(style));
+        doc.objects.insert(handle, ObjectType::TableStyle(Box::new(style)));
         table.table_style_handle = Some(handle);
         let (p, _) = title(&doc, &table);
         assert!(near(p, [w / 2.0, rh / 2.0]), "{p:?}");

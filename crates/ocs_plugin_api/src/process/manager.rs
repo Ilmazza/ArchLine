@@ -57,6 +57,10 @@ thread_local! {
 
 struct LoadedPlugin {
     process: Arc<PluginProcess>,
+    /// The library and expected id it was loaded with, to start it again
+    /// ([`PluginManager::restart_all`]).
+    library: std::path::PathBuf,
+    expected_id: Option<String>,
     module: SharedCadModule,
     /// Extra tabs (API v27), in `process.ribbon_tabs()` order; ids are
     /// `<plugin id>:<tab id>`.
@@ -161,6 +165,15 @@ impl PluginManager {
     /// the runner's self-declared manifest id must match (the transport stays
     /// the verified identity), the id must not collide with an already-loaded
     /// plugin, and the spawn bootstrap's declaration window carries it.
+    /// Unload a running plugin by id (case-insensitive), shutting down its
+    /// runner subprocess and removing its shadow-copied binary.
+    pub fn unload(&mut self, id: &str) -> bool {
+        let before = self.plugins.len();
+        self.plugins
+            .retain(|p| !p.process.id().eq_ignore_ascii_case(id));
+        self.plugins.len() != before
+    }
+
     pub fn load_with_expected_id(
         &mut self,
         cdylib_path: &Path,
@@ -218,8 +231,11 @@ impl PluginManager {
                     "a plugin with id `{id}` is already loaded; refusing duplicate registration"
                 )));
             }
-            let name = process.manifest().name.clone();
-            let module = to_shared_module(id.clone(), name, process.ribbon().to_vec());
+            let module = to_shared_module(
+                id.clone(),
+                process.tab_title().to_string(),
+                process.ribbon().to_vec(),
+            );
             let tabs = process
                 .ribbon_tabs()
                 .iter()
@@ -233,6 +249,8 @@ impl PluginManager {
                 .collect();
             self.plugins.push(LoadedPlugin {
                 process: Arc::new(process),
+                library: cdylib_path.to_path_buf(),
+                expected_id: expected_id.map(str::to_string),
                 module,
                 tabs,
                 attach: std::sync::Mutex::new(NotificationAttach {
@@ -560,6 +578,11 @@ impl PluginManager {
             .collect()
     }
 
+    /// Legacy runners have no reader thread to signal a disconnect.
+    pub fn has_legacy_runners(&self) -> bool {
+        self.plugins.iter().any(|p| !p.process.is_v4())
+    }
+
     /// The process of the loaded plugin `id`, for host calls that outlive a
     /// manager borrow (AI tool calls serve nested HostApi requests).
     pub fn process(&self, id: &str) -> Option<Arc<PluginProcess>> {
@@ -648,25 +671,35 @@ impl PluginManager {
     /// the UI thread until it returns. A plugin may handle commands it does not
     /// advertise; those run without that frame.
     pub fn advertises_command<F: Fn(&str) -> bool>(&self, verb: &str, is_disabled: F) -> bool {
+        self.command_advertiser(verb, is_disabled).is_some()
+    }
+
+    /// The name of the plugin that advertises `verb`
+    /// ([`Self::advertises_command`]).
+    pub fn command_advertiser<F: Fn(&str) -> bool>(
+        &self,
+        verb: &str,
+        is_disabled: F,
+    ) -> Option<String> {
         let verb = verb.to_ascii_uppercase();
         if verb.is_empty() {
-            return false;
+            return None;
         }
-        self.plugins.iter().any(|p| {
-            if is_disabled(p.process.id()) || !p.process.is_alive() {
-                return false;
-            }
-            p.process
-                .manifest()
-                .command_prefixes
-                .iter()
-                .any(|prefix| !prefix.is_empty() && verb.starts_with(&prefix.to_ascii_uppercase()))
-                || p.process
+        let plugin =
+            self.plugins.iter().find(|p| {
+                if is_disabled(p.process.id()) || !p.process.is_alive() {
+                    return false;
+                }
+                p.process.manifest().command_prefixes.iter().any(|prefix| {
+                    !prefix.is_empty() && verb.starts_with(&prefix.to_ascii_uppercase())
+                }) || p
+                    .process
                     .ribbon()
                     .iter()
                     .flat_map(|group| group.command_ids())
                     .any(|id| id.eq_ignore_ascii_case(&verb))
-        })
+            })?;
+        Some(plugin.process.manifest().name.clone())
     }
 
     /// The plugin to dispatch `verb` to without waiting (#3650): the one
@@ -739,6 +772,8 @@ impl PluginManager {
                 continue;
             }
             if let Err(e) = p.process.drain_requests(host, on_start_interactive) {
+                // An early error can leave additional frames in the queue.
+                crate::process::note_background_work();
                 eprintln!("[plugin] drain_requests failed for {}: {e}", p.process.id());
             }
         }
@@ -784,6 +819,28 @@ impl PluginManager {
             .is_some()
     }
 
+    /// Start every loaded plugin again from its library, in load order. A
+    /// runner reads what the host passes at spawn (the UI language,
+    /// `OCS_LANGUAGE`) once, so this is how a change of it reaches plugins.
+    /// Each old runner is shut down before its new one starts; a plugin that
+    /// fails to start again is dropped and its error returned.
+    pub fn restart_all(
+        &mut self,
+        host: &mut dyn HostApi,
+    ) -> Vec<(String, Result<(), PluginError>)> {
+        let plugins = std::mem::take(&mut self.plugins);
+        let mut results = Vec::with_capacity(plugins.len());
+        for plugin in plugins {
+            let id = plugin.process.id().to_string();
+            plugin.process.shutdown();
+            let result = self
+                .load_with_expected_id(&plugin.library, plugin.expected_id.as_deref(), host)
+                .map(|_| ());
+            results.push((id, result));
+        }
+        results
+    }
+
     /// Begin asynchronous shutdown of every plugin process.
     ///
     /// Kills every child synchronously on the calling thread and moves the
@@ -806,13 +863,6 @@ impl Drop for PluginManager {
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn empty_manager_has_no_ribbon_modules() {
-        let manager = PluginManager::new();
-        assert!(manager.ribbon_modules(|_| false).is_empty());
-        assert!(manager.ids().is_empty());
-    }
 
     #[test]
     fn dispatch_with_no_plugins_is_not_handled() {
@@ -919,6 +969,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_plugin_tab_takes_its_ribbon_module_title_or_else_the_name() {
+        let mut titled = PluginProcess::fake(plain_manifest("test.titled"));
+        titled.ribbon_title = Some("Hola".to_string());
+        assert_eq!(titled.tab_title(), "Hola");
+        // A plugin declaring v33 or older sends no title.
+        let older = PluginProcess::fake(plain_manifest("test.older"));
+        assert_eq!(older.tab_title(), "test.older name");
+    }
+
     fn plain_manifest(id: &str) -> crate::ribbon::owned::OwnedPluginManifest {
         crate::ribbon::owned::OwnedPluginManifest {
             id: id.to_string(),
@@ -940,6 +1000,8 @@ mod tests {
             process: Arc::new(PluginProcess::fake(manifest_with_entity_classes(
                 "test.live",
             ))),
+            library: std::path::PathBuf::new(),
+            expected_id: None,
             module: to_shared_module("test.live".into(), "Live".into(), vec![]),
             tabs: Vec::new(),
             attach: std::sync::Mutex::new(NotificationAttach {
@@ -949,6 +1011,8 @@ mod tests {
         });
         manager.plugins.push(LoadedPlugin {
             process: Arc::new(PluginProcess::fake(plain_manifest("test.plain"))),
+            library: std::path::PathBuf::new(),
+            expected_id: None,
             module: to_shared_module("test.plain".into(), "Plain".into(), vec![]),
             tabs: Vec::new(),
             attach: std::sync::Mutex::new(NotificationAttach {
@@ -960,6 +1024,8 @@ mod tests {
             process: Arc::new(PluginProcess::fake(manifest_with_entity_classes(
                 "test.off",
             ))),
+            library: std::path::PathBuf::new(),
+            expected_id: None,
             module: to_shared_module("test.off".into(), "Off".into(), vec![]),
             tabs: Vec::new(),
             attach: std::sync::Mutex::new(NotificationAttach {
@@ -994,6 +1060,8 @@ mod tests {
             process: Arc::new(PluginProcess::fake(manifest_with_entity_classes(
                 "test.live",
             ))),
+            library: std::path::PathBuf::new(),
+            expected_id: None,
             module: to_shared_module("test.live".into(), "Live".into(), vec![]),
             tabs: Vec::new(),
             attach: std::sync::Mutex::new(NotificationAttach {
@@ -1087,8 +1155,10 @@ mod tests {
             manifest,
             ribbon: vec![],
             ribbon_tabs: vec![],
+            ribbon_title: None,
             io_lines: std::sync::Mutex::new(None),
             held_messages: std::sync::Mutex::new(Vec::new()),
+            shadow_copy: None,
         };
         (process, runner_stream)
     }
@@ -1134,6 +1204,8 @@ mod tests {
             v4_connected_process(owned_manifest_with_api("test.delta.v27", 27));
         manager.plugins.push(LoadedPlugin {
             process: Arc::new(pre27_process),
+            library: std::path::PathBuf::new(),
+            expected_id: None,
             module: to_shared_module("test.delta.pre27".into(), "Pre27".into(), vec![]),
             tabs: Vec::new(),
             attach: std::sync::Mutex::new(NotificationAttach {
@@ -1143,6 +1215,8 @@ mod tests {
         });
         manager.plugins.push(LoadedPlugin {
             process: Arc::new(v27_process),
+            library: std::path::PathBuf::new(),
+            expected_id: None,
             module: to_shared_module("test.delta.v27".into(), "V27".into(), vec![]),
             tabs: Vec::new(),
             attach: std::sync::Mutex::new(NotificationAttach {

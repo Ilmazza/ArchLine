@@ -9,6 +9,23 @@ use crate::app::OpenCADStudio;
 use crate::modules::surface::command::{civil_class, SurfaceRequest};
 use crate::scene::ChangeKind;
 
+/// The point name template's counter field.
+const COUNTER: &str = "<[Next Counter(CP)]>";
+
+/// The drawing's name template node the point names count in (measured:
+/// node 307, its counter 4 after three named points).
+const POINT_NAMES: (i32, &str) = (307, "Point - (<[67112990(2449)]>)");
+
+/// The name asked of the COGO point a command is making.
+#[derive(Debug, Default)]
+pub(crate) enum PointName {
+    /// Not asked yet for this point.
+    #[default]
+    Due,
+    Asking,
+    Given(Option<String>),
+}
+
 /// "`base` n" with n one more than the drawing's objects of class `dxf`.
 fn next_name(document: &document::Document, dxf: &str, base: &str) -> String {
     let n = document.entities().filter(|e| civil_class(e) == Some(dxf)).count()
@@ -216,7 +233,7 @@ impl OpenCADStudio {
                     return Ok(String::new());
                 }
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let mut failed = None;
                 for p in &req.points {
                     match c3d::add_cogo_point(doc, None, Vector3::new(p.x, p.y, p.z), None, None, layer) {
@@ -243,7 +260,7 @@ impl OpenCADStudio {
                 }
                 let orientation = req.text("orientation").and_then(|t| crate::modules::civil::LABEL_ORIENTATIONS.iter().position(|o| *o == t)).map(|o| o as i32);
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 // The first free "Point Label Style n".
                 let mut k = 1;
                 let (style, h) = loop {
@@ -274,13 +291,14 @@ impl OpenCADStudio {
                 crate::tf!("Label style {} created and given to {} point(s).", style, points.len()).into_owned()
             }
             "CREATEALIGNMENT" => {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let entity = req.objects[0].first().and_then(|h| doc.get_entity(*h)).ok_or("no object")?;
                 let points = vertices(entity)?;
-                if points.iter().any(|p| p.1 != 0.0) {
-                    return Err(crate::t!("Polylines with arcs cannot be made into alignments yet.").into_owned());
+                // The walk's first segment always becomes a line: a bulged
+                // first segment has no spanning slot ahead of it.
+                if points[0].1 != 0.0 {
+                    return Err(crate::t!("An alignment cannot start with an arc; make the polyline start on a straight segment.").into_owned());
                 }
-                let points: Vec<Vector2> = points.iter().map(|p| Vector2::new(p.0.x, p.0.y)).collect();
                 let radius = req.value("radius", 0.0);
                 let spiral = req.value("spiral", 0.0);
                 let corner = if radius <= 0.0 {
@@ -297,18 +315,42 @@ impl OpenCADStudio {
                 };
                 let alignment = next_name(doc, "AECC_ALIGNMENT", "Alignment");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
-                let curves = vec![corner; points.len().saturating_sub(2)];
-                let h = c3d::add_alignment_of_kind(doc, &alignment, &points, &curves, kind, layer).map_err(refused)?;
+                let doc = &mut self.tabs[i].scene.session.document;
+                // Per inner vertex a curve: a bulged segment becomes the fixed
+                // arc through its bulge's start, middle and end (it spans that
+                // vertex to the next one, which gets no line); the radius and
+                // spiral treatment is tangent to the lines beside the vertex,
+                // so it only fits where both are written — beside a bulged
+                // segment the polyline's own corner stands.
+                let curves: Vec<c3d::VertexCurve> = (0..points.len().saturating_sub(2))
+                    .map(|j| {
+                        if points[j + 1].1 != 0.0 {
+                            let (a, b) = (points[j + 1].0, points[j + 2].0);
+                            return ocs_geom::geom2d::BulgeArc::from_bulge([a.x, a.y], [b.x, b.y], points[j + 1].1)
+                                .map(|arc| {
+                                    let mid = arc.sample(0.5);
+                                    c3d::VertexCurve::FixedArc { mid: Vector2::new(mid[0], mid[1]) }
+                                })
+                                .unwrap_or(c3d::VertexCurve::None);
+                        }
+                        if points[j].1 != 0.0 {
+                            c3d::VertexCurve::None
+                        } else {
+                            corner
+                        }
+                    })
+                    .collect();
+                let vertices: Vec<Vector2> = points.iter().map(|p| Vector2::new(p.0.x, p.0.y)).collect();
+                let h = c3d::add_alignment_of_kind(doc, &alignment, &vertices, &curves, kind, layer).map_err(refused)?;
                 changes.push((h, ChangeKind::Added));
                 crate::tf!("Alignment {} created.", alignment).into_owned()
             }
             "CREATEOFFSETALIGNMENT" => {
                 let parent = *req.objects[0].first().ok_or("no alignment")?;
                 let offset = req.value("offset", 3.5);
-                let alignment = next_name(&self.tabs[i].scene.document, "AECC_ALIGNMENT", "Alignment");
+                let alignment = next_name(&self.tabs[i].scene.session.document, "AECC_ALIGNMENT", "Alignment");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let h = c3d::add_offset_alignment(doc, parent, &alignment, offset, None, layer).map_err(refused)?;
                 changes.push((parent, ChangeKind::Modified));
                 changes.push((h, ChangeKind::Added));
@@ -319,9 +361,9 @@ impl OpenCADStudio {
                 if req.points.is_empty() {
                     return Err(crate::t!("No stations given.").into_owned());
                 }
-                let label = arch(&self.tabs[i].scene.document, alignment).and_then(|a| a.decode().strings.get(3).cloned()).unwrap_or_default();
+                let label = arch(&self.tabs[i].scene.session.document, alignment).and_then(|a| a.decode().strings.get(3).cloned()).unwrap_or_default();
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 changes.push((alignment, ChangeKind::Modified));
                 if name == "ADDDESIGNSPEEDS" {
                     let mut speeds: Vec<(f64, f64)> = req.points.iter().map(|p| (p.x, p.y)).collect();
@@ -342,7 +384,7 @@ impl OpenCADStudio {
                 if !(nc > 0.0 && e > nc && lr > 0.0) {
                     return Err(crate::t!("The superelevation needs a rate above the normal slope and a positive runoff length.").into_owned());
                 }
-                let a = arch(&self.tabs[i].scene.document, alignment).ok_or("no alignment")?;
+                let a = arch(&self.tabs[i].scene.session.document, alignment).ok_or("no alignment")?;
                 let elements = alignment_curves(a).ok_or_else(|| crate::t!("The alignment cannot be solved.").into_owned())?;
                 if elements.is_empty() {
                     return Err(crate::t!("The alignment has no curves.").into_owned());
@@ -375,12 +417,12 @@ impl OpenCADStudio {
                     })
                     .collect();
                 self.push_undo_snapshot(i, name);
-                c3d::add_superelevation(&mut self.tabs[i].scene.document, alignment, &curves).map_err(refused)?;
+                c3d::add_superelevation(&mut self.tabs[i].scene.session.document, alignment, &curves).map_err(refused)?;
                 changes.push((alignment, ChangeKind::Modified));
                 crate::tf!("Superelevation added to {} curve(s).", curves.len()).into_owned()
             }
-            "CREATESURFACE" => {
-                let doc = &self.tabs[i].scene.document;
+            "-CREATESURFACE" => {
+                let doc = &self.tabs[i].scene.session.document;
                 let cogo = c3d::cogo_points(doc);
                 let mut points: Vec<Vector3> = Vec::new();
                 for h in &req.objects[0] {
@@ -431,7 +473,7 @@ impl OpenCADStudio {
                 }
                 let surface = next_name(doc, "AECC_TIN_SURFACE", "Surface");
                 self.push_undo_snapshot(i, name);
-                let h = c3d::add_tin_surface_with(&mut self.tabs[i].scene.document, &surface, &definitions, false, layer).map_err(refused)?;
+                let h = c3d::add_tin_surface_with(&mut self.tabs[i].scene.session.document, &surface, &definitions, false, layer).map_err(refused)?;
                 changes.push((h, ChangeKind::Added));
                 crate::tf!("Surface {} created from {} point(s).", surface, count).into_owned()
             }
@@ -459,9 +501,9 @@ impl OpenCADStudio {
                         _ => 0.0,
                     })?),
                 };
-                let profile = next_name(&self.tabs[i].scene.document, "AECC_PROFILE", "Profile");
+                let profile = next_name(&self.tabs[i].scene.session.document, "AECC_PROFILE", "Profile");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let h = match &fixed {
                     Some(entities) => c3d::add_profile_entities(doc, alignment, &profile, entities, layer),
                     None => c3d::add_profile_with_curves(doc, alignment, &profile, &pvis, &curves, layer),
@@ -475,16 +517,16 @@ impl OpenCADStudio {
                 let alignment = *req.objects[0].first().ok_or("no alignment")?;
                 let surface = *req.objects[1].first().ok_or_else(|| crate::t!("Select a TIN surface.").into_owned())?;
                 let offset = req.value("offset", 0.0);
-                let profile = next_name(&self.tabs[i].scene.document, "AECC_PROFILE", "Profile");
+                let profile = next_name(&self.tabs[i].scene.session.document, "AECC_PROFILE", "Profile");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let h = c3d::add_surface_profile(doc, alignment, surface, &profile, offset, None, layer).map_err(refused)?;
                 changes.push((alignment, ChangeKind::Modified));
                 changes.push((h, ChangeKind::Added));
                 crate::tf!("Surface profile {} created.", profile).into_owned()
             }
             "CREATEOFFSETPROFILE" => {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let alignment = *req.objects[0].first().ok_or("no alignment")?;
                 let parent = arch(doc, alignment)
                     .and_then(|a| a.alignment_offset_parent())
@@ -494,7 +536,7 @@ impl OpenCADStudio {
                 let source = newest_profile(doc, parent).ok_or_else(|| crate::t!("The offset alignment's parent has no profile.").into_owned())?;
                 let profile = next_name(doc, "AECC_PROFILE", "Profile");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let h = c3d::add_offset_profile(doc, source, alignment, &profile, req.value("slope", 0.0), layer).map_err(refused)?;
                 changes.extend([(parent, ChangeKind::Modified), (alignment, ChangeKind::Modified), (source, ChangeKind::Modified), (h, ChangeKind::Added)]);
                 crate::tf!("Offset profile {} created.", profile).into_owned()
@@ -502,9 +544,9 @@ impl OpenCADStudio {
             "CREATEPROFILEVIEW" => {
                 let alignment = *req.objects[0].first().ok_or("no alignment")?;
                 let corner = req.points.first().ok_or("no corner")?;
-                let view = next_name(&self.tabs[i].scene.document, "AECC_PROFILE_VIEW", "Profile View");
+                let view = next_name(&self.tabs[i].scene.session.document, "AECC_PROFILE_VIEW", "Profile View");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 // A range given at the closing prompt, both of its ends; none: the automatic one.
                 let range = |lo: &str, hi: &str| -> Result<Option<(f64, f64)>, String> {
                     match (req.values.get(lo), req.values.get(hi)) {
@@ -549,7 +591,7 @@ impl OpenCADStudio {
                 crate::tf!("Profile view {} created.", view).into_owned()
             }
             "CREATEFEATURELINE" => {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let paths = req.objects[0]
                     .iter()
                     .filter_map(|h| doc.get_entity(*h))
@@ -565,7 +607,7 @@ impl OpenCADStudio {
                 let first = next_name(doc, "AECC_FEATURE_LINE", "Feature Line");
                 let site_name = next_name(doc, "AECC_PARCEL", "Site");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let base = first.rsplit_once(' ').and_then(|(_, n)| n.parse::<usize>().ok()).unwrap_or(1);
                 for (k, points) in paths.iter().enumerate() {
                     let line = format!("Feature Line {}", base + k);
@@ -579,7 +621,7 @@ impl OpenCADStudio {
             }
             "EDITFEATURELINE" => {
                 let line = *req.objects[0].first().ok_or("no feature line")?;
-                let mut vertices = feature_line_vertices(&self.tabs[i].scene.document, line).ok_or_else(|| crate::t!("The feature line cannot be read.").into_owned())?;
+                let mut vertices = feature_line_vertices(&self.tabs[i].scene.session.document, line).ok_or_else(|| crate::t!("The feature line cannot be read.").into_owned())?;
                 if req.points.is_empty() {
                     return Err(crate::t!("No points given.").into_owned());
                 }
@@ -624,12 +666,12 @@ impl OpenCADStudio {
                 vertices[0].elevation_point = false;
                 vertices[n - 1].elevation_point = false;
                 self.push_undo_snapshot(i, name);
-                c3d::set_feature_line_vertices(&mut self.tabs[i].scene.document, line, &vertices).map_err(refused)?;
+                c3d::set_feature_line_vertices(&mut self.tabs[i].scene.session.document, line, &vertices).map_err(refused)?;
                 // The site's container is written again: redraw everything.
                 crate::t!("Feature line edited.").into_owned()
             }
             "CREATEPARCEL" => {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 // Each line or polyline: its vertices with their bulges, and whether it closes.
                 let lines = req.objects[0]
                     .iter()
@@ -648,7 +690,7 @@ impl OpenCADStudio {
                 let mut site = last_site(doc);
                 let site_name = next_name(doc, "AECC_PARCEL", "Site");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let mut parcels = 0;
                 for (points, closed) in &lines {
                     let mut made = Vec::new();
@@ -672,9 +714,9 @@ impl OpenCADStudio {
                     .iter()
                     .filter_map(|k| req.values.get(k).map(|v| (k.to_string(), c3d::pkt::PktValue::Double(*v))))
                     .collect();
-                let assembly = next_name(&self.tabs[i].scene.document, "AECC_ASSEMBLY", "Assembly");
+                let assembly = next_name(&self.tabs[i].scene.session.document, "AECC_ASSEMBLY", "Assembly");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let h = c3d::add_assembly(doc, &assembly, Vector3::new(at.x, at.y, at.z), layer).map_err(refused)?;
                 // Each side: the lane at the baseline, the shoulder on its outer point, the
                 // side slope on the shoulder's.
@@ -692,7 +734,7 @@ impl OpenCADStudio {
                 crate::tf!("Assembly {} created.", assembly).into_owned()
             }
             "CREATECORRIDOR" => {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let alignment = *req.objects[0].first().ok_or("no alignment")?;
                 let assembly = *req.objects[1].first().ok_or("no assembly")?;
                 let profile = newest_profile(doc, alignment).ok_or_else(|| crate::t!("The alignment has no profile.").into_owned())?;
@@ -716,6 +758,10 @@ impl OpenCADStudio {
                         link_codes: vec![(code.to_string(), true)],
                         feature_line_codes: Vec::new(),
                         overhang_correction: *correction,
+                        // The writer gives the default style and material.
+                        surface: 0,
+                        style: 0,
+                        render_material: 0,
                     })
                     .collect();
                 let boundaries = surfaces
@@ -756,7 +802,7 @@ impl OpenCADStudio {
                     ..c3d::CorridorDefinition::default()
                 };
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let h = c3d::add_corridor_with(doc, &def, layer).map_err(refused)?;
                 // A geometry lock writes the alignment again with an anchor at each region end.
                 changes.push((alignment, ChangeKind::Modified));
@@ -764,7 +810,7 @@ impl OpenCADStudio {
                 crate::tf!("Corridor {} created; it is built when the corridor is rebuilt.", corridor).into_owned()
             }
             "CREATESAMPLELINES" => {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let alignment = *req.objects[0].first().ok_or("no alignment")?;
                 let a = arch(doc, alignment).ok_or("no alignment")?;
                 let increment = req.value("increment", 20.0);
@@ -783,7 +829,7 @@ impl OpenCADStudio {
                 let surfaces = req.objects[1].clone();
                 let group = next_name(doc, "AECC_SAMPLE_LINE_GROUP", "SL Collection");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let g = c3d::add_sample_line_group(doc, alignment, &group, layer).map_err(refused)?;
                 changes.push((alignment, ChangeKind::Modified));
                 changes.push((g, ChangeKind::Added));
@@ -799,7 +845,7 @@ impl OpenCADStudio {
                 crate::tf!("Sample line group {} created with {} line(s).", group, stations.len()).into_owned()
             }
             "CREATESECTIONVIEWS" => {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let group = *req.objects[0].first().ok_or("no sample line group")?;
                 let at = *req.points.first().ok_or("no point")?;
                 let group_name = arch(doc, group).and_then(|g| g.decode().strings.get(2).cloned()).unwrap_or_default();
@@ -814,7 +860,7 @@ impl OpenCADStudio {
                     return Err(crate::t!("The group has no sample lines.").into_owned());
                 }
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 // The group's own group plot when the codec writes one (lines with at most one
                 // section, not sampled yet); otherwise a view per line.
                 if let Ok(views) = c3d::add_section_view_group(doc, group, Vector2::new(at.x, at.y), layer) {
@@ -859,7 +905,7 @@ impl OpenCADStudio {
                 }
             }
             "CREATEINTERSECTION" => {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let main = *req.objects[0].first().ok_or("no alignment")?;
                 // The second step's selection keeps the main road picked before it.
                 let other = *req.objects[1].iter().find(|h| **h != main).ok_or("no alignment")?;
@@ -874,12 +920,12 @@ impl OpenCADStudio {
                 let offsets = (width > 0.0).then_some(c3d::IntersectionOffsets { main_left: width, main_right: width, other_left: width, other_right: width });
                 let intersection = next_name(doc, "AECC_INTERSECTION", "Intersection");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 c3d::add_intersection_with(doc, &intersection, main, main_profile, other, other_profile, ["", ""], offsets, layer).map_err(refused)?;
                 crate::tf!("Intersection {} created.", intersection).into_owned()
             }
             "CREATECURBRETURN" => {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let first = *req.objects[0].first().ok_or("no alignment")?;
                 // The second step's selection keeps the first road picked before it.
                 let second = *req.objects[1].iter().find(|h| **h != first).ok_or("no alignment")?;
@@ -919,7 +965,7 @@ impl OpenCADStudio {
                 let side = |d: Vector2| if cross(d, p - junction) > 0.0 { -width } else { width };
                 let curb = next_name(doc, "AECC_ALIGNMENT", "Curb Return");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let h = c3d::add_curb_return(doc, &curb, incoming, side(d_in), outgoing, side(d_out), forward, radius, (overlap, overlap), layer).map_err(refused)?;
                 changes.push((h, ChangeKind::Added));
                 crate::tf!("Curb return {} created.", curb).into_owned()
@@ -930,9 +976,9 @@ impl OpenCADStudio {
                 }
                 let structure_family = req.text("structure").map(str::to_owned);
                 let pipe_family = req.text("pipe").map(str::to_owned);
-                let network = next_name(&self.tabs[i].scene.document, "AECC_NETWORK", "Network");
+                let network = next_name(&self.tabs[i].scene.session.document, "AECC_NETWORK", "Network");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let h = c3d::add_pipe_network(doc, &network, layer).map_err(refused)?;
                 // A structure at each point, a pipe between each two, connected at its ends.
                 let mut structures = Vec::new();
@@ -960,9 +1006,9 @@ impl OpenCADStudio {
                     return Err(crate::t!("A pressure network needs at least two points.").into_owned());
                 }
                 let size = req.text("pipe").map(str::to_owned);
-                let network = next_name(&self.tabs[i].scene.document, "AECC_PRESSUREPIPES_NETWORK", "Pressure Network");
+                let network = next_name(&self.tabs[i].scene.session.document, "AECC_PRESSUREPIPES_NETWORK", "Pressure Network");
                 self.push_undo_snapshot(i, name);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 let h = c3d::add_pressure_network(doc, &network, layer).map_err(refused)?;
                 // A pipe between each two points, joined end to start.
                 let mut previous = None;
@@ -991,6 +1037,93 @@ impl OpenCADStudio {
         Ok(message)
     }
 
+    /// A COGO point command at a field of the point it makes, with the
+    /// drawing's point creation settings: Prompt For Point Names Manual asks
+    /// the name before the point's first field; a description or elevation
+    /// the settings do not leave to the user is answered for it (automatic:
+    /// the default, none: none — measured: the commands then ask only the
+    /// location and the values the object gives). `None` when the field is
+    /// the user's to answer.
+    pub(in crate::app) fn answer_point_field(&mut self, quiet: bool) -> Option<iced::Task<crate::app::Message>> {
+        use crate::command::{CmdResult, PointField};
+        use crate::command::result::DocumentEdit;
+        let i = self.active_tab;
+        // Every command's prompt comes through here: read the settings only
+        // for a command at a point field.
+        self.tabs[i].active_cmd.as_ref()?.point_field()?;
+        let s = c3d::point_creation_settings(&self.tabs[i].scene.session.document)?;
+        let mut answered = false;
+        // A loop, not recursion: a divide of many points answers each.
+        loop {
+            let Some(field) = self.tabs[i].active_cmd.as_ref().and_then(|c| c.point_field()) else {
+                return answered.then(|| self.apply_cmd_result(CmdResult::NeedPoint));
+            };
+            if matches!(self.point_ui.point_name, PointName::Asking) || (matches!(self.point_ui.point_name, PointName::Due) && s.prompt_names == 2) {
+                self.point_ui.point_name = PointName::Asking;
+                if !quiet || answered {
+                    self.command_line.push_info(&crate::t!("Enter a point name:"));
+                }
+                return Some(iced::Task::none());
+            }
+            let answer = match field {
+                PointField::Description if s.prompt_descriptions != 2 => {
+                    if s.prompt_descriptions == 3 || s.default_description.is_empty() { ".".to_string() } else { s.default_description.clone() }
+                }
+                PointField::Elevation if s.prompt_elevations != 2 => {
+                    if s.prompt_elevations == 3 { ".".to_string() } else { s.default_elevation.to_string() }
+                }
+                // The user's field: its prompt, as the command shows it.
+                _ => return answered.then(|| self.apply_cmd_result(CmdResult::NeedPoint)),
+            };
+            answered = true;
+            match self.tabs[i].active_cmd.as_mut()?.on_text_input(&answer).unwrap_or(CmdResult::NeedPoint) {
+                CmdResult::NeedPoint | CmdResult::NeedPointQuiet => {}
+                CmdResult::Edit(DocumentEdit::AddCogoPoint { position, description, elevation, echo, then }) => {
+                    self.add_created_cogo_point(position, description, elevation, echo);
+                    if let Some(line) = then {
+                        self.command_line.push_output(&line);
+                    }
+                }
+                r => return Some(self.apply_cmd_result(r)),
+            }
+        }
+    }
+
+    /// The name typed at "Enter a point name:" (Enter: none). Names are
+    /// unique, case ignored, and kept in lower case (measured).
+    pub(in crate::app) fn take_point_name(&mut self, typed: &str) -> iced::Task<crate::app::Message> {
+        let name = typed.trim().to_lowercase();
+        if !name.is_empty() {
+            let doc = &self.tabs[self.active_tab].scene.session.document;
+            if c3d::cogo_points(doc).iter().any(|p| p.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&name))) {
+                self.command_line.push_output(&crate::t!("Unique name must be specified."));
+                self.command_line.push_info(&crate::t!("Enter a point name:"));
+                return iced::Task::none();
+            }
+        }
+        self.point_ui.point_name = PointName::Given(Some(name).filter(|n| !n.is_empty()));
+        self.apply_cmd_result(crate::command::CmdResult::NeedPoint)
+    }
+
+    /// The name the next written point takes: the one typed, or with
+    /// Prompt For Point Names Automatic the point name template's next
+    /// (lower case, measured: "point - (1)", "point - (2)").
+    fn next_point_name(&mut self) -> Option<String> {
+        let given = std::mem::take(&mut self.point_ui.point_name);
+        if let PointName::Given(name) = given {
+            return name;
+        }
+        let doc = &mut self.tabs[self.active_tab].scene.session.document;
+        let s = c3d::point_creation_settings(doc)?;
+        if s.prompt_names == 3 || s.point_name_template.is_empty() {
+            return None;
+        }
+        let next = c3d::name_counter(doc, POINT_NAMES.0).unwrap_or(1).max(1);
+        let name = s.point_name_template.replace(COUNTER, &next.to_string()).to_lowercase();
+        let _ = c3d::set_name_counter(doc, POINT_NAMES, next + 1);
+        Some(name)
+    }
+
     /// A point of CREATEPOINTMANUAL: written at once on the layer the drawing's
     /// point creation settings name (else the current layer), then its
     /// northing and easting echoed. The command's points are one undo step.
@@ -1001,11 +1134,18 @@ impl OpenCADStudio {
             self.push_undo_snapshot(i, label);
         }
         let current = self.tabs[i].active_layer.clone();
-        let doc = &mut self.tabs[i].scene.document;
+        let doc = &mut self.tabs[i].scene.session.document;
         let layer = c3d::point_creation_layer(doc).filter(|l| doc.layers.get(l).is_some()).unwrap_or(current);
         let z = elevation.unwrap_or(c3d::NO_ELEVATION);
         match c3d::create_cogo_point(doc, Vector3::new(at.x, at.y, z), description.as_deref(), Some(&layer)) {
             Ok((point, _)) => {
+                if let Some(name) = self.next_point_name() {
+                    let doc = &mut self.tabs[i].scene.session.document;
+                    if let Err(e) = c3d::set_cogo_point_name(doc, point, Some(&name)) {
+                        self.command_line.push_error(&e.to_string());
+                    }
+                }
+                let doc = &self.tabs[i].scene.session.document;
                 // Coordinates as the drawing's units show them: 4 places, m or '.
                 let unit = crate::modules::civil::point_alignment::unit_mark(doc.header.insertion_units);
                 let (n, e) = (format!("{:.4}{unit}", at.y), format!("{:.4}{unit}", at.x));
@@ -1032,7 +1172,7 @@ impl OpenCADStudio {
         let handles = self.property_target_handles(i);
         self.push_undo_snapshot(i, "PROPERTIES");
         for h in handles {
-            match c3d::set_cogo_point_name(&mut self.tabs[i].scene.document, h, name) {
+            match c3d::set_cogo_point_name(&mut self.tabs[i].scene.session.document, h, name) {
                 Err(document::error::DxfError::Parse(message)) => self.command_line.push_error(&message),
                 Err(e) => self.command_line.push_error(&e.to_string()),
                 Ok(()) => {}

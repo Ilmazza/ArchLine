@@ -14,6 +14,7 @@ use crate::ui::window::block_palette::{
 };
 use glam::DVec3;
 use iced::Task;
+use crate::ui::messages::DocumentFileMsg;
 
 /// A one-line prompt for a palette block's new name. The answer runs
 /// through the shared `RENAME` dispatcher, so the palette, the command
@@ -91,14 +92,16 @@ fn is_drawing(path: &Path) -> bool {
 
 impl OpenCADStudio {
     pub(super) fn on_block_palette(&mut self, m: BlockPaletteMsg) -> Task<Message> {
+        let Some(m) = self.block_dialogs.block_palette.edit(m) else {
+            return Task::none();
+        };
         match m {
-            BlockPaletteMsg::Search(s) => self.block_palette.search = s,
             BlockPaletteMsg::Tab(tab) => {
                 self.show_block_palette_tab(tab);
                 self.persist_settings_if_changed();
             }
             BlockPaletteMsg::View(v) => {
-                self.block_palette.view = v;
+                self.block_dialogs.block_palette.view = v;
                 self.persist_settings_if_changed();
             }
             BlockPaletteMsg::Refresh => self.refresh_block_palette(),
@@ -168,9 +171,6 @@ impl OpenCADStudio {
                 }
             }
             BlockPaletteMsg::Option(o) => self.on_block_option(o),
-            BlockPaletteMsg::ToggleOptions => {
-                self.block_palette.options_collapsed ^= true;
-            }
             // Browsers expose no folder picker.
             #[cfg(target_arch = "wasm32")]
             BlockPaletteMsg::LibraryBrowse | BlockPaletteMsg::LibraryBrowseDrawing => {}
@@ -214,7 +214,7 @@ impl OpenCADStudio {
             BlockPaletteMsg::LibrarySelect(path) => self.open_block_library(PathBuf::from(path)),
             BlockPaletteMsg::LibraryUp => {
                 if let Some(parent) = self
-                    .block_palette
+                    .block_dialogs.block_palette
                     .library_dir
                     .as_ref()
                     .and_then(|d| d.parent())
@@ -224,9 +224,8 @@ impl OpenCADStudio {
                     self.persist_settings_if_changed();
                 }
             }
-            BlockPaletteMsg::Press(item) => self.block_palette.pressed = Some(item),
             BlockPaletteMsg::Release(item) => {
-                if self.block_palette.pressed.take().as_ref() == Some(&item) {
+                if self.block_dialogs.block_palette.pressed.take().as_ref() == Some(&item) {
                     return match item {
                         Item::Folder(dir) => {
                             self.list_block_library(dir);
@@ -238,32 +237,28 @@ impl OpenCADStudio {
                 }
             }
             BlockPaletteMsg::Menu(item, action) => return self.on_block_menu(item, action),
-            BlockPaletteMsg::Scrolled { offset, height } => {
-                self.block_palette.scroll = (offset, height);
-            }
-            BlockPaletteMsg::GalleryScrolled(offset) => {
-                self.block_palette.gallery_offset = offset;
-            }
             BlockPaletteMsg::Thumbnails(read) => self.apply_palette_thumbnails(read),
+            // `BlockPalette::edit` applied the rest.
+            _ => {}
         }
         Task::none()
     }
 
     /// BLOCKSPALETTE: open (expanded) on `tab`, or on the tab it was left on.
     pub(crate) fn open_blocks_palette(&mut self, tab: Option<Tab>) {
-        self.show_block_palette = true;
+        self.panels_shown.show_block_palette = true;
         self.dock_reveal(crate::ui::dock::PanelId::BlockPalette);
-        self.show_block_palette_tab(tab.unwrap_or(self.block_palette.tab));
+        self.show_block_palette_tab(tab.unwrap_or(self.block_dialogs.block_palette.tab));
     }
 
     fn show_block_palette_tab(&mut self, tab: Tab) {
-        self.block_palette.tab = tab;
-        if tab == Tab::Libraries && self.block_palette.library_dir.is_none() {
-            let start = Some(self.block_navigate.trim())
+        self.block_dialogs.block_palette.tab = tab;
+        if tab == Tab::Libraries && self.block_dialogs.block_palette.library_dir.is_none() {
+            let start = Some(self.prefs.block_navigate.trim())
                 .filter(|p| !p.is_empty() && *p != "." && Path::new(p).is_dir())
                 .map(PathBuf::from)
-                .or_else(|| self.block_palette.library_resume.take())
-                .or_else(|| self.block_palette.libraries.first().map(PathBuf::from));
+                .or_else(|| self.block_dialogs.block_palette.library_resume.take())
+                .or_else(|| self.block_dialogs.block_palette.libraries.first().map(PathBuf::from));
             if let Some(dir) = start {
                 self.list_block_library(dir);
             }
@@ -279,7 +274,7 @@ impl OpenCADStudio {
 
     fn open_block_library(&mut self, root: PathBuf) {
         let key = root.display().to_string();
-        let libraries = &mut self.block_palette.libraries;
+        let libraries = &mut self.block_dialogs.block_palette.libraries;
         libraries.retain(|l| l != &key);
         libraries.insert(0, key);
         libraries.truncate(MAX_LIBRARIES);
@@ -308,7 +303,7 @@ impl OpenCADStudio {
                 .map(|br| br.name.clone())
                 .collect();
             names.sort_by_key(|name| name.to_lowercase());
-            self.block_palette.library_entries = names
+            self.block_dialogs.block_palette.library_entries = names
                 .into_iter()
                 .map(|name| LibraryEntry {
                     path: dir.clone(),
@@ -317,7 +312,7 @@ impl OpenCADStudio {
                     block: Some(name),
                 })
                 .collect();
-            self.block_palette.library_dir = Some(dir);
+            self.block_dialogs.block_palette.library_dir = Some(dir);
             return;
         }
         let mut entries: Vec<LibraryEntry> = std::fs::read_dir(&dir)
@@ -358,15 +353,15 @@ impl OpenCADStudio {
                     .map(|n| n.to_string_lossy().to_lowercase()),
             )
         });
-        self.block_palette
+        self.block_dialogs.block_palette
             .thumb_requests
             .extend(entries.iter().filter(|e| !e.folder).map(|e| e.path.clone()));
-        self.block_palette.library_dir = Some(dir);
-        self.block_palette.library_entries = entries;
+        self.block_dialogs.block_palette.library_dir = Some(dir);
+        self.block_dialogs.block_palette.library_entries = entries;
     }
 
     fn on_block_option(&mut self, o: OptionMsg) {
-        let p = &mut self.block_palette;
+        let p = &mut self.block_dialogs.block_palette;
         let number = |t: &str| t.trim().parse::<f64>().ok().filter(|v| v.is_finite());
         match o {
             OptionMsg::InsertionPoint(v) => p.options.insertion_point = v,
@@ -415,11 +410,11 @@ impl OpenCADStudio {
         let i = self.active_tab;
         self.build_block_preview(name);
         let wires = self
-            .block_palette
+            .block_dialogs.block_palette
             .current_entry(name)
             .and_then(|b| b.preview.wires().map(<[_]>::to_vec))
             .unwrap_or_else(|| self.tabs[i].scene.block_preview_wires(name));
-        let mut options = self.block_palette.options.clone();
+        let mut options = self.block_dialogs.block_palette.options.clone();
         if drop_at.is_some() {
             // A dropped block goes in where it lands with the fixed values.
             options.insertion_point = false;
@@ -428,8 +423,8 @@ impl OpenCADStudio {
             options.repeat = false;
         }
         let mut cmd = InsertBlockCommand::palette(name.to_string(), wires, &options);
-        if let Some(record) = self.tabs[i].scene.document.block_records.get(name) {
-            let doc = &self.tabs[i].scene.document;
+        if let Some(record) = self.tabs[i].scene.session.document.block_records.get(name) {
+            let doc = &self.tabs[i].scene.session.document;
             cmd.set_insertion_points(
                 crate::scene::render_graph::block_base_point(doc, name),
                 crate::scene::block_grips::insertion_points(doc, record.handle),
@@ -448,7 +443,7 @@ impl OpenCADStudio {
         let first = cmd.initial();
         let prompt = cmd.prompt();
         self.tabs[i].active_cmd = Some(Box::new(cmd));
-        self.block_palette.placing = Some(name.to_string());
+        self.block_dialogs.block_palette.placing = Some(name.to_string());
         match first {
             Some(result) => self.apply_cmd_result(result),
             None => {
@@ -486,7 +481,7 @@ impl OpenCADStudio {
     fn block_exists(&self, name: &str) -> bool {
         self.tabs[self.active_tab]
             .scene
-            .document
+            .session.document
             .block_records
             .get(name)
             .is_some()
@@ -508,7 +503,7 @@ impl OpenCADStudio {
             Item::Ref(r) if r.drawing => self.block_from_drawing(PathBuf::from(&r.source)),
             Item::Ref(r) => {
                 let elsewhere = !r.source.is_empty() && r.source != self.current_drawing_path();
-                if self.block_exists(&r.name) && !(elsewhere && self.block_redefine_mode == 2) {
+                if self.block_exists(&r.name) && !(elsewhere && self.prefs.block_redefine_mode == 2) {
                     return Ok((r.name.clone(), false));
                 }
                 if !elsewhere {
@@ -530,12 +525,12 @@ impl OpenCADStudio {
     /// Whether it was imported comes with the name.
     fn block_from_drawing(&mut self, path: PathBuf) -> Result<(String, bool), String> {
         let stem = file_stem(&path);
-        let (name, imported) = if self.block_exists(&stem) && self.block_redefine_mode != 2 {
+        let (name, imported) = if self.block_exists(&stem) && self.prefs.block_redefine_mode != 2 {
             (stem, false)
         } else {
             (self.import_drawing_block(path.clone(), true)?, true)
         };
-        self.block_palette
+        self.block_dialogs.block_palette
             .file_sources
             .insert(name.to_ascii_uppercase(), path.display().to_string());
         Ok((name, imported))
@@ -561,7 +556,7 @@ impl OpenCADStudio {
         self.push_undo_snapshot(i, "INSERT");
         self.merge_dependencies(i, &deps);
         let apps =
-            crate::app::command_driver::clipboard::eed_app_map(&self.tabs[i].scene.document, &deps);
+            crate::app::command_driver::clipboard::eed_app_map(&self.tabs[i].scene.session.document, &deps);
         let mut created = Vec::new();
         for def in &deps.blocks {
             let scene = &mut self.tabs[i].scene;
@@ -574,14 +569,14 @@ impl OpenCADStudio {
                     self.command_line.push_error(&err);
                     return Err(err);
                 }
-            } else if scene.document.block_records.get(&def.name).is_none() {
+            } else if scene.session.document.block_records.get(&def.name).is_none() {
                 scene.define_block_raw(&def.name, def.base_point, entities);
                 created.push(def);
             }
         }
         // A dynamic definition keeps its parameters and states.
         use crate::app::command_driver::clipboard::{block_record_map, import_block_def_graph};
-        let document = &mut self.tabs[i].scene.document;
+        let document = &mut self.tabs[i].scene.session.document;
         let records = block_record_map(document, &deps.blocks);
         for def in created {
             import_block_def_graph(document, def, &records);
@@ -621,7 +616,7 @@ impl OpenCADStudio {
             // showing it comes to the front.
             MenuAction::OpenDrawing => {
                 if let Some(path) = item.drawing() {
-                    return self.update(Message::FileDropped(path));
+                    return self.update(Message::DocumentFile(DocumentFileMsg::FileDropped(path)));
                 }
             }
             MenuAction::ShowBlocks => {
@@ -657,7 +652,7 @@ impl OpenCADStudio {
                     if !r.drawing && r.source == self.current_drawing_path() {
                         self.build_block_preview(&r.name);
                     }
-                    let favorites = &mut self.block_palette.favorites;
+                    let favorites = &mut self.block_dialogs.block_palette.favorites;
                     favorites.retain(|f| !same(f, &r));
                     favorites.insert(0, r);
                     self.persist_settings_if_changed();
@@ -668,7 +663,7 @@ impl OpenCADStudio {
             }
             MenuAction::Unfavorite => {
                 if let Some(r) = self.palette_ref(&item) {
-                    self.block_palette.favorites.retain(|f| !same(f, &r));
+                    self.block_dialogs.block_palette.favorites.retain(|f| !same(f, &r));
                     self.persist_settings_if_changed();
                 }
             }
@@ -686,7 +681,7 @@ impl OpenCADStudio {
                 let i = self.active_tab;
                 let reference = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .entities()
                     .find_map(|e| match e {
                         document::EntityType::Insert(ins)
@@ -705,7 +700,11 @@ impl OpenCADStudio {
                     )),
                 }
             }
-            MenuAction::Remove => match self.block_palette.tab {
+            MenuAction::ClearRecent => {
+                self.block_dialogs.block_palette.recent.clear();
+                self.persist_settings_if_changed();
+            }
+            MenuAction::Remove => match self.block_dialogs.block_palette.tab {
                 Tab::Current => {
                     let name = item.name();
                     let i = self.active_tab;
@@ -745,10 +744,10 @@ impl OpenCADStudio {
                 }
                 Tab::Recent | Tab::Favorites => {
                     if let Some(r) = self.palette_ref(&item) {
-                        let list = if self.block_palette.tab == Tab::Recent {
-                            &mut self.block_palette.recent
+                        let list = if self.block_dialogs.block_palette.tab == Tab::Recent {
+                            &mut self.block_dialogs.block_palette.recent
                         } else {
-                            &mut self.block_palette.favorites
+                            &mut self.block_dialogs.block_palette.favorites
                         };
                         list.retain(|f| !same(f, &r));
                         self.persist_settings_if_changed();
@@ -763,7 +762,7 @@ impl OpenCADStudio {
     /// A press in the drawing ends any palette press; a release there with
     /// a block still pressed drops it at the cursor.
     pub(super) fn take_block_drop(&mut self) -> Option<Item> {
-        self.block_palette.pressed.take()
+        self.block_dialogs.block_palette.pressed.take()
     }
 
     pub(super) fn drop_block(&mut self, item: Item) -> Task<Message> {
@@ -774,7 +773,7 @@ impl OpenCADStudio {
     /// Put `name` at the top of the Recent list (BLOCKMRULIST long).
     pub(crate) fn note_recent_block(&mut self, name: &str) {
         let (source, drawing) = match self
-            .block_palette
+            .block_dialogs.block_palette
             .file_sources
             .get(&name.to_ascii_uppercase())
         {
@@ -791,7 +790,7 @@ impl OpenCADStudio {
             time: now_secs(),
             drawing,
         };
-        let recent = &mut self.block_palette.recent;
+        let recent = &mut self.block_dialogs.block_palette.recent;
         recent.retain(|r| !(r.name.eq_ignore_ascii_case(&entry.name) && r.source == entry.source));
         recent.insert(0, entry);
         self.trim_recent_blocks();
@@ -803,9 +802,9 @@ impl OpenCADStudio {
     }
 
     pub(crate) fn trim_recent_blocks(&mut self) {
-        self.block_palette
+        self.block_dialogs.block_palette
             .recent
-            .truncate(self.block_mru_list as usize);
+            .truncate(self.prefs.block_mru_list as usize);
     }
 
     /// Rebuild the Current Drawing list, and the previews kept for blocks
@@ -819,10 +818,10 @@ impl OpenCADStudio {
         let i = self.active_tab;
         let tab_id = self.tabs[i].id;
         let names = self.tabs[i].scene.custom_block_names();
-        let doc = &self.tabs[i].scene.document;
-        let changed = match std::mem::take(&mut self.block_palette.change_hint) {
+        let doc = &self.tabs[i].scene.session.document;
+        let changed = match std::mem::take(&mut self.block_dialogs.block_palette.change_hint) {
             ChangeHint::Blocks(tab, changed)
-                if tab == tab_id && self.block_palette.source_tab_id == Some(tab_id) =>
+                if tab == tab_id && self.block_dialogs.block_palette.source_tab_id == Some(tab_id) =>
             {
                 Some(with_holding_blocks(doc, changed))
             }
@@ -833,7 +832,7 @@ impl OpenCADStudio {
             if changed.contains(&name.to_ascii_uppercase()) {
                 return None;
             }
-            self.block_palette
+            self.block_dialogs.block_palette
                 .current_entry(name)
                 .map(|entry| std::rc::Rc::clone(&entry.preview))
         };
@@ -848,24 +847,24 @@ impl OpenCADStudio {
                 name: name.clone(),
             })
             .collect();
-        self.block_palette.cached_names = names;
-        self.block_palette.source_tab_id = Some(tab_id);
-        self.block_palette.source_block_epoch = self.tabs[i].scene.block_epoch;
+        self.block_dialogs.block_palette.cached_names = names;
+        self.block_dialogs.block_palette.source_tab_id = Some(tab_id);
+        self.block_dialogs.block_palette.source_block_epoch = self.tabs[i].scene.epochs.block_epoch;
         let here = self.current_drawing_path();
         for entry in &entries {
             let key = format!("{here}|{}", entry.name.to_ascii_uppercase());
-            self.block_palette
+            self.block_dialogs.block_palette
                 .ref_wires
                 .insert(key, std::rc::Rc::clone(&entry.preview));
         }
-        self.block_palette.set_blocks(entries);
+        self.block_dialogs.block_palette.set_blocks(entries);
         // Recent / Favorites keep this drawing's blocks' previews for other
         // drawings, so theirs are worked out now rather than when shown.
         let listed: Vec<String> = self
-            .block_palette
+            .block_dialogs.block_palette
             .recent
             .iter()
-            .chain(&self.block_palette.favorites)
+            .chain(&self.block_dialogs.block_palette.favorites)
             .filter(|r| !r.drawing && r.source == here)
             .map(|r| r.name.clone())
             .collect();
@@ -879,20 +878,20 @@ impl OpenCADStudio {
     /// that are not read (or being read) yet.
     fn load_palette_drawing_thumbs(&mut self) {
         let drawings: Vec<String> = self
-            .block_palette
+            .block_dialogs.block_palette
             .recent
             .iter()
-            .chain(&self.block_palette.favorites)
-            .filter(|r| r.drawing && !self.block_palette.file_thumbs.contains_key(&r.source))
+            .chain(&self.block_dialogs.block_palette.favorites)
+            .filter(|r| r.drawing && !self.block_dialogs.block_palette.file_thumbs.contains_key(&r.source))
             .map(|r| r.source.clone())
             .collect();
         for source in drawings {
             // Marked as asked for; the thumbnail arrives with
             // `BlockPaletteMsg::Thumbnails`.
-            self.block_palette
+            self.block_dialogs.block_palette
                 .thumb_requests
                 .push(PathBuf::from(&source));
-            self.block_palette.file_thumbs.insert(source, None);
+            self.block_dialogs.block_palette.file_thumbs.insert(source, None);
         }
     }
 
@@ -905,13 +904,13 @@ impl OpenCADStudio {
     ) {
         for (path, thumb) in read {
             let Some(thumb) = thumb else { continue };
-            for entry in &mut self.block_palette.library_entries {
+            for entry in &mut self.block_dialogs.block_palette.library_entries {
                 if entry.path == path {
                     entry.thumb = Some(thumb.clone());
                 }
             }
             if let Some(slot) = self
-                .block_palette
+                .block_dialogs.block_palette
                 .file_thumbs
                 .get_mut(path.to_string_lossy().as_ref())
             {
@@ -922,7 +921,7 @@ impl OpenCADStudio {
 
     /// Start reading the asked-for thumbnails in the background.
     pub(crate) fn palette_thumbnail_task(&mut self) -> Task<Message> {
-        let paths = std::mem::take(&mut self.block_palette.thumb_requests);
+        let paths = std::mem::take(&mut self.block_dialogs.block_palette.thumb_requests);
         if paths.is_empty() {
             return Task::none();
         }
@@ -934,10 +933,10 @@ impl OpenCADStudio {
     /// Work out the previews the palette is about to show that are still
     /// pending.
     pub(crate) fn ensure_block_previews(&mut self) {
-        if !self.block_palette.shown_previews_changed() {
+        if !self.block_dialogs.block_palette.shown_previews_changed() {
             return;
         }
-        for name in self.block_palette.shown_preview_names() {
+        for name in self.block_dialogs.block_palette.shown_preview_names() {
             self.build_block_preview(&name);
         }
     }
@@ -945,11 +944,11 @@ impl OpenCADStudio {
     /// Work out the previews the ribbon's block gallery is about to show
     /// that are still pending.
     pub(crate) fn ensure_gallery_previews(&mut self) {
-        if !self.block_palette.gallery_previews_changed() {
+        if !self.block_dialogs.block_palette.gallery_previews_changed() {
             return;
         }
         let scene = &self.tabs[self.active_tab].scene;
-        for entry in self.block_palette.gallery_shown().1 {
+        for entry in self.block_dialogs.block_palette.gallery_shown().1 {
             entry
                 .preview
                 .fill_with(|| scene.block_preview_wires(&entry.name));
@@ -966,7 +965,7 @@ impl OpenCADStudio {
     /// Work out block `name`'s preview if it is a block of the drawing whose
     /// preview is pending.
     fn build_block_preview(&mut self, name: &str) {
-        let Some(entry) = self.block_palette.current_entry(name) else {
+        let Some(entry) = self.block_dialogs.block_palette.current_entry(name) else {
             return;
         };
         let scene = &self.tabs[self.active_tab].scene;
@@ -976,7 +975,7 @@ impl OpenCADStudio {
     /// Cheap per-update check: rebuild when the active drawing's definitions
     /// changed, even when their names happen to stay the same.
     pub(crate) fn refresh_block_palette_if_stale(&mut self) {
-        if (self.show_block_palette || self.block_gallery_open()) && self.block_palette_stale() {
+        if (self.panels_shown.show_block_palette || self.block_gallery_open()) && self.block_palette_stale() {
             self.refresh_block_palette();
         }
     }
@@ -992,7 +991,7 @@ impl OpenCADStudio {
         I::Item: AsRef<str>,
     {
         let tab = self.tabs[self.active_tab].id;
-        let hint = &mut self.block_palette.change_hint;
+        let hint = &mut self.block_dialogs.block_palette.change_hint;
         match hint {
             _ if !fresh => *hint = ChangeHint::Spoiled,
             ChangeHint::Spoiled => {}
@@ -1014,13 +1013,13 @@ impl OpenCADStudio {
     /// before the active drawing's block definitions last changed.
     pub(crate) fn block_palette_stale(&self) -> bool {
         let i = self.active_tab;
-        self.block_palette.source_tab_id != Some(self.tabs[i].id)
-            || self.block_palette.source_block_epoch != self.tabs[i].scene.block_epoch
+        self.block_dialogs.block_palette.source_tab_id != Some(self.tabs[i].id)
+            || self.block_dialogs.block_palette.source_block_epoch != self.tabs[i].scene.epochs.block_epoch
     }
 
     /// What `-INSERT`'s name step knows about the drawing's blocks.
     pub(crate) fn block_catalog(&self) -> BlockCatalog {
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         let host = doc.header.insertion_units;
         let mut user = Vec::new();
         let mut unnamed = 0;
@@ -1172,7 +1171,7 @@ pub(super) fn read_thumbnails(
 fn drawn_thumbnail(path: &Path) -> Option<iced::widget::image::Handle> {
     const SIZE: usize = 128;
     let mut scene = crate::scene::Scene::new();
-    scene.document = crate::io::load_file(path).ok()?;
+    scene.session.document = crate::io::load_file(path).ok()?;
     let bgra = crate::scene::wire_thumbnail_bgra(
         &scene.block_preview_wires("*Model_Space"),
         SIZE,

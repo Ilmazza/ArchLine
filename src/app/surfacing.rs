@@ -2,7 +2,6 @@
 //! Solidcore through [`ocs_solid::surfacing`], its results added to the drawing or put in place
 //! of the objects they change, as one undo step.
 
-
 use document::entities::{Surface, SurfaceKind};
 use document::{EntityType, Handle};
 use glam::DVec3;
@@ -15,6 +14,10 @@ use solidcore_record::brep as r;
 use crate::app::{Message, OpenCADStudio};
 use crate::modules::surface::command::SurfaceRequest;
 pub(crate) use crate::modules::surface::{modeling_mode, set_modeling_mode};
+
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["SURFACEMODELINGMODE"]));
 
 /// How closely surfaces are fitted to the curves they are made through, mm.
 const TOLERANCE: f64 = 1e-3;
@@ -133,10 +136,10 @@ impl OpenCADStudio {
     /// The B-rep of a surface, solid or region.
     pub(super) fn surfacing_body(&mut self, i: usize, handle: Handle) -> Option<Brep> {
         self.tabs[i].scene.restore_solid_models(&[handle]);
-        if let Some(body) = self.tabs[i].scene.solid_models.get(&handle) {
+        if let Some(body) = self.tabs[i].scene.models.solid_models.get(&handle) {
             return Some(body.clone());
         }
-        match self.tabs[i].scene.document.get_entity(handle)? {
+        match self.tabs[i].scene.session.document.get_entity(handle)? {
             EntityType::Surface(surface) => crate::scene::convert::solid3d_tess::surface_record(surface),
             _ => None,
         }
@@ -149,7 +152,7 @@ impl OpenCADStudio {
             .map(|h| {
                 self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(*h)
                     .and_then(entity_record_curves)
                     .ok_or_else(|| crate::t!("An object is not a curve these surfaces are made through.").into_owned())
@@ -171,7 +174,7 @@ impl OpenCADStudio {
         else {
             return false;
         };
-        let Some(entity) = self.tabs[i].scene.document.get_entity(handle).cloned() else {
+        let Some(entity) = self.tabs[i].scene.session.document.get_entity(handle).cloned() else {
             return false;
         };
         let Some(mut entity) = super::model_ops::entity_with_boolean_body(entity, &body) else {
@@ -265,7 +268,7 @@ impl OpenCADStudio {
                     for handle in &req.objects[0] {
                         let Some(planar) = self.tabs[i]
                             .scene
-                            .document
+                            .session.document
                             .get_entity(*handle)
                             .and_then(crate::entities::curve::entity_curve)
                         else {
@@ -500,7 +503,7 @@ impl OpenCADStudio {
                 let curves: Vec<Span> = self.surfacing_curves(i, &req.objects[0])?.into_iter().flatten().collect();
                 let direction = match req.value("project", 0.0) as i32 {
                     1 => {
-                        let camera = self.tabs[i].scene.camera.borrow().clone();
+                        let camera = self.tabs[i].scene.view_state.camera.borrow().clone();
                         (camera.rotation * glam::Vec3::NEG_Z).as_dvec3()
                     }
                     2 => match req.points[..] {
@@ -521,7 +524,7 @@ impl OpenCADStudio {
                 self.push_undo_snapshot(i, name);
                 // SURFACEAUTOTRIM: a surface loses the area the projected curves enclose.
                 let trimmed = crate::modules::mesh::var("SURFACEAUTOTRIM") != 0.0
-                    && matches!(self.tabs[i].scene.document.get_entity(handle), Some(EntityType::Surface(_)))
+                    && matches!(self.tabs[i].scene.session.document.get_entity(handle), Some(EntityType::Surface(_)))
                     && {
                         let middle = projected
                             .iter()
@@ -577,7 +580,7 @@ impl OpenCADStudio {
                 "SURFACEMODELINGMODE",
                 &modeling_mode().to_string(),
             ));
-            app.pending_setvar = Some("SURFACEMODELINGMODE".to_string());
+            app.pending.pending_setvar = Some("SURFACEMODELINGMODE".to_string());
         };
         match value.map(str::trim).filter(|v| !v.is_empty()) {
             None => ask(self),
@@ -639,3 +642,8 @@ impl OpenCADStudio {
         Some(Task::none())
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 280,
+    dispatch: |app, cmd, i| app.dispatch_surface(cmd, i),
+});

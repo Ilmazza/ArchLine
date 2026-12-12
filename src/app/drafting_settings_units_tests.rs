@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::ui::window::drafting_settings::{DraftingSettingsState, DraftingSettingsTab};
+use crate::ui::window::drafting_settings::DraftingMsg;
+use crate::ui::command_line::CommandLineMsg;
 
 /// A new drawing with the given LUNITS (2 decimal, 4 architectural) and
 /// LUPREC.
@@ -10,17 +12,17 @@ fn app_with_units(lunits: i16, luprec: i16) -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
     app.automation_op(r#"{"op":"new"}"#);
     let i = app.active_tab;
-    let header = &mut app.tabs[i].scene.document.header;
+    let header = &mut app.tabs[i].scene.session.document.header;
     header.linear_unit_format = lunits;
     header.linear_unit_precision = luprec;
     app
 }
 
 fn open_dialog(app: &mut OpenCADStudio) -> DraftingSettingsState {
-    let _ = app.update(Message::OpenDraftingSettings(
+    let _ = app.update(Message::Drafting(DraftingMsg::OpenDraftingSettings(
         DraftingSettingsTab::SnapAndGrid,
-    ));
-    app.drafting_settings_state
+    )));
+    app.drafting_settings.drafting_settings_state
         .clone()
         .expect("the dialog is open")
 }
@@ -28,14 +30,14 @@ fn open_dialog(app: &mut OpenCADStudio) -> DraftingSettingsState {
 /// A line typed at the command line and ended with Enter.
 fn type_line(app: &mut OpenCADStudio, text: &str) {
     let _ = app.update(Message::CommandInput(text.to_string()));
-    let _ = app.update(Message::CommandSubmit);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
 }
 
 fn set_spacings(app: &mut OpenCADStudio, snap: f32, grid: (f32, f32)) {
     app.snapper.snap_spacing_x = snap;
     app.snapper.snap_spacing_y = snap;
-    app.grid_spacing_x = grid.0;
-    app.grid_spacing_y = grid.1;
+    app.prefs.grid_spacing_x = grid.0;
+    app.prefs.grid_spacing_y = grid.1;
 }
 
 #[test]
@@ -53,16 +55,16 @@ fn an_architectural_drawing_shows_the_spacings_in_feet_and_inches() {
 fn feet_and_inches_typed_in_the_dialog_set_the_spacings() {
     let mut app = app_with_units(4, 4);
     open_dialog(&mut app);
-    let _ = app.update(Message::DraftingSettingsSnapXChanged("1'-6\"".into()));
-    let _ = app.update(Message::DraftingSettingsGridXChanged("6\"".into()));
-    let _ = app.update(Message::DraftingSettingsGridYChanged("1/2\"".into()));
-    let _ = app.update(Message::DraftingSettingsOk);
+    let _ = app.update(Message::Drafting(DraftingMsg::SettingsSnapXChanged("1'-6\"".into())));
+    let _ = app.update(Message::Drafting(DraftingMsg::SettingsGridXChanged("6\"".into())));
+    let _ = app.update(Message::Drafting(DraftingMsg::SettingsGridYChanged("1/2\"".into())));
+    let _ = app.update(Message::Drafting(DraftingMsg::SettingsOk));
     assert!(app.active_modal.is_none(), "OK closes the dialog");
     assert_eq!(
         (app.snapper.snap_spacing_x, app.snapper.snap_spacing_y),
         (18.0, 18.0)
     );
-    assert_eq!((app.grid_spacing_x, app.grid_spacing_y), (6.0, 0.5));
+    assert_eq!((app.prefs.grid_spacing_x, app.prefs.grid_spacing_y), (6.0, 0.5));
 }
 
 #[test]
@@ -70,7 +72,7 @@ fn a_decimal_drawing_shows_the_spacings_at_its_precision() {
     let mut app = app_with_units(2, 2);
     // DIMZIN 0: no trailing zeros are dropped, so LUPREC shows.
     let i = app.active_tab;
-    app.tabs[i].scene.document.header.dim_zero_suppression = 0;
+    app.tabs[i].scene.session.document.header.dim_zero_suppression = 0;
     set_spacings(&mut app, 10.0, (2.5, 2.5));
     let state = open_dialog(&mut app);
     assert_eq!(state.snap_x_input, "10.00");
@@ -88,11 +90,11 @@ fn an_unchanged_spacing_keeps_the_value_that_its_text_rounds() {
         ("0.0313", "0.1563")
     );
     assert_eq!(state.grid_y_input, "0.0469");
-    let _ = app.update(Message::DraftingSettingsOk);
+    let _ = app.update(Message::Drafting(DraftingMsg::SettingsOk));
     assert_eq!(app.snapper.snap_spacing_x, 0.03125);
     assert_eq!(app.snapper.snap_spacing_y, 0.03125);
-    assert_eq!(app.grid_spacing_x, 0.15625);
-    assert_eq!(app.grid_spacing_y, 0.046875);
+    assert_eq!(app.prefs.grid_spacing_x, 0.15625);
+    assert_eq!(app.prefs.grid_spacing_y, 0.046875);
 }
 
 #[test]
@@ -100,10 +102,10 @@ fn a_spacing_that_is_not_a_positive_length_is_refused() {
     let mut app = app_with_units(4, 4);
     set_spacings(&mut app, 10.0, (10.0, 10.0));
     open_dialog(&mut app);
-    let _ = app.update(Message::DraftingSettingsGridXChanged("-6\"".into()));
-    let _ = app.update(Message::DraftingSettingsOk);
+    let _ = app.update(Message::Drafting(DraftingMsg::SettingsGridXChanged("-6\"".into())));
+    let _ = app.update(Message::Drafting(DraftingMsg::SettingsOk));
     assert!(app.active_modal.is_some(), "the dialog stays open");
-    assert_eq!(app.grid_spacing_x, 10.0);
+    assert_eq!(app.prefs.grid_spacing_x, 10.0);
 }
 
 #[test]
@@ -111,10 +113,10 @@ fn gridunit_reads_feet_and_inches() {
     let mut app = app_with_units(4, 4);
     type_line(&mut app, "GRIDUNIT");
     type_line(&mut app, "1'-0\",6\"");
-    assert_eq!((app.grid_spacing_x, app.grid_spacing_y), (12.0, 6.0));
+    assert_eq!((app.prefs.grid_spacing_x, app.prefs.grid_spacing_y), (12.0, 6.0));
     type_line(&mut app, "GRIDUNIT");
     type_line(&mut app, "2'");
-    assert_eq!((app.grid_spacing_x, app.grid_spacing_y), (24.0, 24.0));
+    assert_eq!((app.prefs.grid_spacing_x, app.prefs.grid_spacing_y), (24.0, 24.0));
 }
 
 #[test]

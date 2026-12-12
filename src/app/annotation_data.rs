@@ -16,6 +16,15 @@ use crate::ui::window::annotation_data::{
     ExtractionPage, ExtractionSource, LinkPathType, LinkRange, TableInsertField, TableInsertion,
     TableSource,
 };
+use crate::ui::window::annotation_data::DataExtractionMsg;
+use crate::ui::window::annotation_data::DataLinkMsg;
+
+/// Where an attribute extraction keeps its settings file. DATAEXTRACTION
+/// persists a `.dxex` next to the drawing; ATTEXT's settings are session-only.
+enum ExtractionSettings {
+    NextToDrawing,
+    SessionOnly,
+}
 
 /// One extracted object: the name it is listed under and the value of every
 /// property it offers.
@@ -248,7 +257,7 @@ fn link_fallback_name(link: &DataLink) -> String {
 pub(crate) fn add_data_link(doc: &mut Document, name: &str, mut link: DataLink) -> Handle {
     stamp_data_link(&mut link);
     let handle = doc.allocate_handle();
-    let mut object = ClassObject::new(ClassObjectData::DataLink(link));
+    let mut object = ClassObject::new(ClassObjectData::DataLink(Box::new(link)));
     object.handle = handle;
     doc.objects.insert(handle, ObjectType::ClassObject(object));
     put_data_link_entry(doc, handle, name);
@@ -784,13 +793,13 @@ fn table_style_choices(doc: &Document) -> Vec<crate::modules::annotate::table_cm
                 Some(crate::modules::annotate::table_cmd::StyleChoice {
                     name: style.name.clone(),
                     handle: *handle,
-                    style: style_copy,
-                    template: style.template().and_then(|template| {
+                    style: *(style_copy),
+                    template: (style.template().and_then(|template| {
                         match doc.objects.get(&template) {
                             Some(ObjectType::TableTemplate(table)) => Some(table.clone()),
                             _ => None,
                         }
-                    }),
+                    })).map(|b| *b),
                 })
             }
             _ => None,
@@ -1301,7 +1310,7 @@ fn csv_escape(value: &str) -> String {
     }
 }
 
-fn rows_to_csv(rows: &[Vec<String>]) -> String {
+pub(in crate::app) fn rows_to_csv(rows: &[Vec<String>]) -> String {
     let mut csv = String::new();
     for row in rows {
         csv.push_str(
@@ -1755,20 +1764,20 @@ impl OpenCADStudio {
 
     pub(super) fn open_table_insert(&mut self) {
         let i = self.active_tab;
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let styles = table_styles(doc);
         let current = doc.header.current_table_style_name.clone();
         let links = data_link_choices(doc);
-        self.table_insert.styles = styles;
-        self.table_insert.style = current;
-        self.table_insert.links = links;
-        self.table_insert.link = self.table_insert.links.first().cloned();
+        self.table_edit_ui.table_insert.styles = styles;
+        self.table_edit_ui.table_insert.style = current;
+        self.table_edit_ui.table_insert.links = links;
+        self.table_edit_ui.table_insert.link = self.table_edit_ui.table_insert.links.first().cloned();
         let saved = *crate::modules::annotate::table_cmd::session();
-        let state = &mut self.table_insert;
+        let state = &mut self.table_edit_ui.table_insert;
         state.columns = saved.columns.to_string();
         state.data_rows = saved.data_rows.to_string();
         state.column_width = crate::entities::common::format_length(
-            saved.cell_width(self.tabs[i].scene.document.header.measurement == 1),
+            saved.cell_width(self.tabs[i].scene.session.document.header.measurement == 1),
         );
         state.row_height = saved.row_lines.to_string();
         state.insertion = if saved.window {
@@ -1778,7 +1787,7 @@ impl OpenCADStudio {
         };
         state.columns_fixed = saved.columns_fixed;
         state.rows_fixed = saved.rows_fixed;
-        self.table_insert.error.clear();
+        self.table_edit_ui.table_insert.error.clear();
         self.refresh_table_insert_cell_styles();
         self.reset_annotation_modal(ModalKind::InsertTable);
     }
@@ -1786,7 +1795,7 @@ impl OpenCADStudio {
     /// -TABLE: the table settings on the command line.
     pub(super) fn start_command_line_table(&mut self) {
         let i = self.active_tab;
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let styles = table_style_choices(doc);
         let current = styles
             .iter()
@@ -1817,7 +1826,7 @@ impl OpenCADStudio {
     pub(super) fn place_command_line_link_table(&mut self, args: &str) {
         let i = self.active_tab;
         let (handle, style) = args.split_once(' ').unwrap_or((args, ""));
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let Some((handle, link)) = u64::from_str_radix(handle.trim(), 16)
             .ok()
             .map(Handle::new)
@@ -1865,7 +1874,7 @@ impl OpenCADStudio {
                 return;
             }
         };
-        let table = pasted_table(&self.tabs[i].scene.document, &rows);
+        let table = pasted_table(&self.tabs[i].scene.session.document, &rows);
         let command = crate::modules::annotate::data_link::DataLinkPlaceCommand::of_cells(
             table,
             &source.file,
@@ -1878,20 +1887,20 @@ impl OpenCADStudio {
     }
 
     pub(super) fn open_data_link_manager(&mut self, from_table: bool) {
-        self.data_link_parent_table = from_table;
+        self.data_links.data_link_parent_table = from_table;
         self.refresh_data_link_manager(None);
-        self.data_link_manager.editing = false;
-        self.data_link_manager.status.clear();
+        self.data_links.data_link_manager.editing = false;
+        self.data_links.data_link_manager.status.clear();
         self.reset_annotation_modal(ModalKind::DataLinkManager);
     }
 
     fn refresh_data_link_manager(&mut self, selected: Option<Handle>) {
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         let links = data_link_choices(doc);
         let selected = selected
             .and_then(|handle| links.iter().find(|value| value.handle == handle).cloned())
             .or_else(|| {
-                self.data_link_manager.selected.as_ref().and_then(|old| {
+                self.data_links.data_link_manager.selected.as_ref().and_then(|old| {
                     links
                         .iter()
                         .find(|value| value.handle == old.handle)
@@ -1904,20 +1913,34 @@ impl OpenCADStudio {
             .and_then(|choice| data_link(doc, choice.handle))
             .and_then(|link| read_link_rows(doc, link).ok())
             .unwrap_or_default();
-        self.data_link_manager.links = links;
-        self.data_link_manager.selected = selected;
-        self.data_link_manager.preview = preview;
+        self.data_links.data_link_manager.links = links;
+        self.data_links.data_link_manager.selected = selected;
+        self.data_links.data_link_manager.preview = preview;
     }
 
     pub(super) fn open_data_extraction(&mut self) {
+        self.open_data_extraction_with(ExtractionSettings::NextToDrawing);
+    }
+
+    /// ATTEXT opens the extraction wizard on an unsaved drawing too: unlike
+    /// DATAEXTRACTION it does not need to persist a `.dxex` settings file next
+    /// to the drawing, so the unsaved-drawing notice is not shown.
+    pub(super) fn open_attext(&mut self) {
+        self.open_data_extraction_with(ExtractionSettings::SessionOnly);
+    }
+
+    fn open_data_extraction_with(&mut self, settings: ExtractionSettings) {
         let i = self.active_tab;
-        // The extraction keeps settings next to the drawing and lists the
-        // drawing among its sources, so it needs a saved drawing.
-        if self.tabs[i].current_path.is_none() {
+        // DATAEXTRACTION keeps its settings next to the drawing and lists the
+        // drawing among its sources, so it needs a saved drawing. ATTEXT's
+        // settings live for this session only and need no saved path.
+        if matches!(settings, ExtractionSettings::NextToDrawing)
+            && self.tabs[i].current_path.is_none()
+        {
             self.reset_annotation_modal(ModalKind::DataExtractionUnsaved);
             return;
         }
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let selection_handles = self.tabs[i]
             .scene
             .selected_entities()
@@ -1928,7 +1951,7 @@ impl OpenCADStudio {
         state.selection_handles = selection_handles;
         state.table_styles = table_styles(doc);
         state.table_style = doc.header.current_table_style_name.clone();
-        self.data_extraction = state;
+        self.data_links.data_extraction = state;
         self.reset_annotation_modal(ModalKind::DataExtraction);
     }
 
@@ -1945,7 +1968,7 @@ impl OpenCADStudio {
                     .await?;
                 Some(crate::sys::handle_path(&handle))
             },
-            Message::DataExtractionSaveDrawingResult,
+            |v0| Message::DataExtraction(DataExtractionMsg::SaveDrawingResult(v0)),
         )
     }
 
@@ -1984,7 +2007,7 @@ impl OpenCADStudio {
             return;
         }
         let rows = match rerun_extraction(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             self.tabs[i].current_path.as_deref(),
             path,
         ) {
@@ -2017,9 +2040,9 @@ impl OpenCADStudio {
             }
         }
         if state.output_table {
-            let saved = std::mem::replace(&mut self.data_extraction, state);
+            let saved = std::mem::replace(&mut self.data_links.data_extraction, state);
             let table = self.extraction_table(&rows);
-            self.data_extraction = saved;
+            self.data_links.data_extraction = saved;
             let command = crate::modules::annotate::data_link::DataLinkPlaceCommand::extraction(
                 table,
                 path.to_string(),
@@ -2030,7 +2053,7 @@ impl OpenCADStudio {
     }
 
     pub(super) fn on_table_insert_style(&mut self, style: String) -> Task<Message> {
-        self.table_insert.style = style;
+        self.table_edit_ui.table_insert.style = style;
         self.refresh_table_insert_cell_styles();
         Task::none()
     }
@@ -2038,11 +2061,11 @@ impl OpenCADStudio {
     /// The user cell styles of the Insert Table dialog's style, for its row
     /// cell style lists.
     pub(in crate::app) fn refresh_table_insert_cell_styles(&mut self) {
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         let style = table_style_choices(doc)
             .into_iter()
-            .find(|choice| choice.name.eq_ignore_ascii_case(&self.table_insert.style));
-        self.table_insert.template = style.as_ref().and_then(|choice| {
+            .find(|choice| choice.name.eq_ignore_ascii_case(&self.table_edit_ui.table_insert.style));
+        self.table_edit_ui.table_insert.template = style.as_ref().and_then(|choice| {
             let template = choice.template.as_ref()?;
             let width = template.columns.first().map_or(0.0, |c| c.width);
             Some((
@@ -2050,12 +2073,12 @@ impl OpenCADStudio {
                 "1".to_string(),
             ))
         });
-        if self.table_insert.template.is_some() {
-            self.table_insert.insertion = TableInsertion::Point;
+        if self.table_edit_ui.table_insert.template.is_some() {
+            self.table_edit_ui.table_insert.insertion = TableInsertion::Point;
         }
-        self.table_insert.template_options =
+        self.table_edit_ui.table_insert.template_options =
             *crate::modules::annotate::table_cmd::template_options();
-        self.table_insert.cell_styles = style.map_or_else(Vec::new, |choice| {
+        self.table_edit_ui.table_insert.cell_styles = style.map_or_else(Vec::new, |choice| {
             choice
                 .style
                 .cell_styles()
@@ -2068,26 +2091,26 @@ impl OpenCADStudio {
     pub(super) fn on_table_insert_field(&mut self, field: TableInsertField) -> Task<Message> {
         match field {
             TableInsertField::Style(value) => {
-                self.table_insert.style = value;
+                self.table_edit_ui.table_insert.style = value;
                 self.refresh_table_insert_cell_styles();
             }
-            TableInsertField::Source(value) => self.table_insert.source = value,
-            TableInsertField::Link(value) => self.table_insert.link = Some(value),
-            TableInsertField::Insertion(value) => self.table_insert.insertion = value,
-            TableInsertField::Columns(value) => self.table_insert.columns = value,
-            TableInsertField::DataRows(value) => self.table_insert.data_rows = value,
-            TableInsertField::ColumnWidth(value) => self.table_insert.column_width = value,
-            TableInsertField::RowHeight(value) => self.table_insert.row_height = value,
-            TableInsertField::Preview(value) => self.table_insert.preview = value,
-            TableInsertField::ColumnsFixed(value) => self.table_insert.columns_fixed = value,
-            TableInsertField::RowsFixed(value) => self.table_insert.rows_fixed = value,
-            TableInsertField::FirstRowStyle(value) => self.table_insert.first_row_style = value,
-            TableInsertField::SecondRowStyle(value) => self.table_insert.second_row_style = value,
-            TableInsertField::OtherRowStyle(value) => self.table_insert.other_row_style = value,
-            TableInsertField::ExtraColumns(value) => self.table_insert.extra_columns = value,
-            TableInsertField::ExtraRows(value) => self.table_insert.extra_rows = value,
+            TableInsertField::Source(value) => self.table_edit_ui.table_insert.source = value,
+            TableInsertField::Link(value) => self.table_edit_ui.table_insert.link = Some(value),
+            TableInsertField::Insertion(value) => self.table_edit_ui.table_insert.insertion = value,
+            TableInsertField::Columns(value) => self.table_edit_ui.table_insert.columns = value,
+            TableInsertField::DataRows(value) => self.table_edit_ui.table_insert.data_rows = value,
+            TableInsertField::ColumnWidth(value) => self.table_edit_ui.table_insert.column_width = value,
+            TableInsertField::RowHeight(value) => self.table_edit_ui.table_insert.row_height = value,
+            TableInsertField::Preview(value) => self.table_edit_ui.table_insert.preview = value,
+            TableInsertField::ColumnsFixed(value) => self.table_edit_ui.table_insert.columns_fixed = value,
+            TableInsertField::RowsFixed(value) => self.table_edit_ui.table_insert.rows_fixed = value,
+            TableInsertField::FirstRowStyle(value) => self.table_edit_ui.table_insert.first_row_style = value,
+            TableInsertField::SecondRowStyle(value) => self.table_edit_ui.table_insert.second_row_style = value,
+            TableInsertField::OtherRowStyle(value) => self.table_edit_ui.table_insert.other_row_style = value,
+            TableInsertField::ExtraColumns(value) => self.table_edit_ui.table_insert.extra_columns = value,
+            TableInsertField::ExtraRows(value) => self.table_edit_ui.table_insert.extra_rows = value,
             TableInsertField::TemplateOption(index, on) => {
-                let o = &mut self.table_insert.template_options;
+                let o = &mut self.table_edit_ui.table_insert.template_options;
                 *match index {
                     0 => &mut o.label_text,
                     1 => &mut o.data_text,
@@ -2099,37 +2122,37 @@ impl OpenCADStudio {
                 } = on;
             }
         }
-        self.table_insert.error.clear();
+        self.table_edit_ui.table_insert.error.clear();
         Task::none()
     }
 
     pub(super) fn on_table_insert_apply(&mut self) -> Task<Message> {
         let i = self.active_tab;
-        if self.table_insert.source == TableSource::DataExtraction {
+        if self.table_edit_ui.table_insert.source == TableSource::DataExtraction {
             self.open_data_extraction();
             return Task::none();
         }
-        if self.table_insert.source == TableSource::DataLink {
-            let Some(choice) = self.table_insert.link.clone() else {
-                self.table_insert.error = crate::t!("Select a data link.").into_owned();
+        if self.table_edit_ui.table_insert.source == TableSource::DataLink {
+            let Some(choice) = self.table_edit_ui.table_insert.link.clone() else {
+                self.table_edit_ui.table_insert.error = crate::t!("Select a data link.").into_owned();
                 return Task::none();
             };
-            let doc = &self.tabs[i].scene.document;
+            let doc = &self.tabs[i].scene.session.document;
             let Some(link) = data_link(doc, choice.handle) else {
-                self.table_insert.error =
+                self.table_edit_ui.table_insert.error =
                     crate::t!("The selected data link no longer exists.").into_owned();
                 return Task::none();
             };
             let rows = match read_link_rows(doc, link) {
                 Ok(rows) => rows,
                 Err(error) => {
-                    self.table_insert.error = error;
+                    self.table_edit_ui.table_insert.error = error;
                     return Task::none();
                 }
             };
             let table = build_table(
                 &rows,
-                table_style_handle(doc, &self.table_insert.style),
+                table_style_handle(doc, &self.table_edit_ui.table_insert.style),
                 None,
             );
             let command =
@@ -2146,22 +2169,22 @@ impl OpenCADStudio {
         }
         // A style with a starting table places that table, grown by the
         // additional rows and columns.
-        let template_style = self.table_insert.template.is_some().then(|| {
-            table_style_choices(&self.tabs[i].scene.document)
+        let template_style = self.table_edit_ui.table_insert.template.is_some().then(|| {
+            table_style_choices(&self.tabs[i].scene.session.document)
                 .into_iter()
-                .find(|choice| choice.name.eq_ignore_ascii_case(&self.table_insert.style))
+                .find(|choice| choice.name.eq_ignore_ascii_case(&self.table_edit_ui.table_insert.style))
         });
         if let Some(Some(style)) = template_style {
             let (Ok(extra_columns), Ok(extra_rows)) = (
-                self.table_insert.extra_columns.trim().parse::<usize>(),
-                self.table_insert.extra_rows.trim().parse::<usize>(),
+                self.table_edit_ui.table_insert.extra_columns.trim().parse::<usize>(),
+                self.table_edit_ui.table_insert.extra_rows.trim().parse::<usize>(),
             ) else {
-                self.table_insert.error =
+                self.table_edit_ui.table_insert.error =
                     crate::t!("Additional rows and columns must be whole numbers.").into_owned();
                 return Task::none();
             };
             *crate::modules::annotate::table_cmd::template_options() =
-                self.table_insert.template_options;
+                self.table_edit_ui.table_insert.template_options;
             let command = crate::modules::annotate::table_cmd::TableCommand::from_style(
                 style,
                 extra_rows,
@@ -2187,7 +2210,7 @@ impl OpenCADStudio {
                 .ok()
                 .filter(|value| value.is_finite() && *value > 0.0)
         };
-        let state = &self.table_insert;
+        let state = &self.table_edit_ui.table_insert;
         let window = state.insertion == TableInsertion::Window;
         let (Some(columns), Some(data_rows), Some(column_width), Some(row_lines)) = (
             parse_usize(&state.columns),
@@ -2195,7 +2218,7 @@ impl OpenCADStudio {
             parse_number(&state.column_width),
             parse_usize(&state.row_height),
         ) else {
-            self.table_insert.error =
+            self.table_edit_ui.table_insert.error =
                 crate::t!("Columns, rows, width, and height must be positive values.").into_owned();
             return Task::none();
         };
@@ -2209,7 +2232,8 @@ impl OpenCADStudio {
             saved.columns_fixed = state.columns_fixed;
             saved.rows_fixed = state.rows_fixed;
         }
-        let doc = &self.tabs[i].scene.document;
+        self.prefs.table_insert = *crate::modules::annotate::table_cmd::session();
+        let doc = &self.tabs[i].scene.session.document;
         let style = table_style_choices(doc)
             .into_iter()
             .find(|choice| choice.name.eq_ignore_ascii_case(&state.style));
@@ -2235,22 +2259,22 @@ impl OpenCADStudio {
     }
 
     pub(super) fn on_data_link_new(&mut self) -> Task<Message> {
-        self.data_link_manager.name.clear();
-        self.data_link_manager.path.clear();
-        self.data_link_manager.path_type = LinkPathType::Full;
-        self.data_link_manager.editing_handle = None;
-        self.data_link_manager.editing = true;
-        self.data_link_manager.range_kind = LinkRange::EntireSheet;
-        self.data_link_manager.range.clear();
-        self.data_link_manager.sheets.clear();
-        self.data_link_manager.sheet.clear();
-        self.data_link_manager.named_ranges.clear();
-        self.data_link_manager.allow_write = false;
-        self.data_link_manager.use_source_formatting = true;
-        self.data_link_manager.update_source_formatting = true;
-        self.data_link_manager.insert_table = false;
-        self.data_link_manager.more_options = false;
-        self.data_link_manager.status.clear();
+        self.data_links.data_link_manager.name.clear();
+        self.data_links.data_link_manager.path.clear();
+        self.data_links.data_link_manager.path_type = LinkPathType::Full;
+        self.data_links.data_link_manager.editing_handle = None;
+        self.data_links.data_link_manager.editing = true;
+        self.data_links.data_link_manager.range_kind = LinkRange::EntireSheet;
+        self.data_links.data_link_manager.range.clear();
+        self.data_links.data_link_manager.sheets.clear();
+        self.data_links.data_link_manager.sheet.clear();
+        self.data_links.data_link_manager.named_ranges.clear();
+        self.data_links.data_link_manager.allow_write = false;
+        self.data_links.data_link_manager.use_source_formatting = true;
+        self.data_links.data_link_manager.update_source_formatting = true;
+        self.data_links.data_link_manager.insert_table = false;
+        self.data_links.data_link_manager.more_options = false;
+        self.data_links.data_link_manager.status.clear();
         Task::none()
     }
 
@@ -2260,66 +2284,66 @@ impl OpenCADStudio {
     }
 
     pub(super) fn on_data_link_edit(&mut self) -> Task<Message> {
-        let Some(choice) = self.data_link_manager.selected.clone() else {
+        let Some(choice) = self.data_links.data_link_manager.selected.clone() else {
             return Task::none();
         };
-        let Some(link) = data_link(&self.tabs[self.active_tab].scene.document, choice.handle)
+        let Some(link) = data_link(&self.tabs[self.active_tab].scene.session.document, choice.handle)
         else {
             return Task::none();
         };
-        self.data_link_manager.editing = true;
-        self.data_link_manager.editing_handle = Some(choice.handle);
-        self.data_link_manager.name = choice.name.clone();
-        let path = resolve_link_path(&self.tabs[self.active_tab].scene.document, link);
-        self.data_link_manager.path = path.to_string_lossy().into_owned();
-        self.data_link_manager.path_type = match link.path_option {
+        self.data_links.data_link_manager.editing = true;
+        self.data_links.data_link_manager.editing_handle = Some(choice.handle);
+        self.data_links.data_link_manager.name = choice.name.clone();
+        let path = resolve_link_path(&self.tabs[self.active_tab].scene.session.document, link);
+        self.data_links.data_link_manager.path = path.to_string_lossy().into_owned();
+        self.data_links.data_link_manager.path_type = match link.path_option {
             2 => LinkPathType::Relative,
             3 => LinkPathType::FileName,
             _ => LinkPathType::Full,
         };
         let (sheet, range_kind, range) =
-            link_selection(&self.tabs[self.active_tab].scene.document, link);
+            link_selection(&self.tabs[self.active_tab].scene.session.document, link);
         let (sheets, named_ranges) = workbook_metadata(&path).unwrap_or_default();
-        self.data_link_manager.sheets = sheets;
-        self.data_link_manager.named_ranges = named_ranges;
-        self.data_link_manager.sheet = sheet
+        self.data_links.data_link_manager.sheets = sheets;
+        self.data_links.data_link_manager.named_ranges = named_ranges;
+        self.data_links.data_link_manager.sheet = sheet
             .filter(|value| {
-                self.data_link_manager
+                self.data_links.data_link_manager
                     .sheets
                     .iter()
                     .any(|candidate| candidate == value)
             })
-            .or_else(|| self.data_link_manager.sheets.first().cloned())
+            .or_else(|| self.data_links.data_link_manager.sheets.first().cloned())
             .unwrap_or_default();
-        self.data_link_manager.range = range.unwrap_or_default();
-        self.data_link_manager.range_kind = range_kind;
-        self.data_link_manager.allow_write = link.update_option & UPDATE_ALLOW_SOURCE_UPDATE != 0;
-        self.data_link_manager.use_source_formatting = link.update_option & UPDATE_SKIP_FORMAT == 0;
-        self.data_link_manager.update_source_formatting =
+        self.data_links.data_link_manager.range = range.unwrap_or_default();
+        self.data_links.data_link_manager.range_kind = range_kind;
+        self.data_links.data_link_manager.allow_write = link.update_option & UPDATE_ALLOW_SOURCE_UPDATE != 0;
+        self.data_links.data_link_manager.use_source_formatting = link.update_option & UPDATE_SKIP_FORMAT == 0;
+        self.data_links.data_link_manager.update_source_formatting =
             link.update_option & UPDATE_SKIP_FORMAT_AFTER_FIRST == 0;
-        self.data_link_manager.status.clear();
+        self.data_links.data_link_manager.status.clear();
         Task::none()
     }
 
     pub(super) fn on_data_link_field(&mut self, field: DataLinkField) -> Task<Message> {
         match field {
-            DataLinkField::Name(value) => self.data_link_manager.name = value,
-            DataLinkField::Path(value) => self.data_link_manager.path = value,
-            DataLinkField::PathType(value) => self.data_link_manager.path_type = value,
-            DataLinkField::RangeKind(value) => self.data_link_manager.range_kind = value,
-            DataLinkField::Range(value) => self.data_link_manager.range = value,
-            DataLinkField::Sheet(value) => self.data_link_manager.sheet = value,
-            DataLinkField::AllowWrite(value) => self.data_link_manager.allow_write = value,
+            DataLinkField::Name(value) => self.data_links.data_link_manager.name = value,
+            DataLinkField::Path(value) => self.data_links.data_link_manager.path = value,
+            DataLinkField::PathType(value) => self.data_links.data_link_manager.path_type = value,
+            DataLinkField::RangeKind(value) => self.data_links.data_link_manager.range_kind = value,
+            DataLinkField::Range(value) => self.data_links.data_link_manager.range = value,
+            DataLinkField::Sheet(value) => self.data_links.data_link_manager.sheet = value,
+            DataLinkField::AllowWrite(value) => self.data_links.data_link_manager.allow_write = value,
             DataLinkField::UseSourceFormatting(value) => {
-                self.data_link_manager.use_source_formatting = value
+                self.data_links.data_link_manager.use_source_formatting = value
             }
             DataLinkField::UpdateSourceFormatting(value) => {
-                self.data_link_manager.update_source_formatting = value
+                self.data_links.data_link_manager.update_source_formatting = value
             }
-            DataLinkField::InsertTable(value) => self.data_link_manager.insert_table = value,
-            DataLinkField::MoreOptions(value) => self.data_link_manager.more_options = value,
+            DataLinkField::InsertTable(value) => self.data_links.data_link_manager.insert_table = value,
+            DataLinkField::MoreOptions(value) => self.data_links.data_link_manager.more_options = value,
         }
-        self.data_link_manager.status.clear();
+        self.data_links.data_link_manager.status.clear();
         Task::none()
     }
 
@@ -2382,7 +2406,7 @@ impl OpenCADStudio {
                 }
                 Some(path)
             },
-            Message::DataLinkBrowseResult,
+            |v0| Message::DataLink(DataLinkMsg::BrowseResult(v0)),
         )
     }
 
@@ -2397,31 +2421,31 @@ impl OpenCADStudio {
             );
         }
         if let Some(path) = path {
-            self.data_link_manager.path = path.to_string_lossy().into_owned();
+            self.data_links.data_link_manager.path = path.to_string_lossy().into_owned();
             let (sheets, named_ranges) = workbook_metadata(&path).unwrap_or_default();
-            self.data_link_manager.sheets = sheets;
-            self.data_link_manager.named_ranges = named_ranges;
-            self.data_link_manager.sheet = self
-                .data_link_manager
+            self.data_links.data_link_manager.sheets = sheets;
+            self.data_links.data_link_manager.named_ranges = named_ranges;
+            self.data_links.data_link_manager.sheet = self
+                .data_links.data_link_manager
                 .sheets
                 .first()
                 .cloned()
                 .unwrap_or_default();
-            if self.data_link_manager.range_kind == LinkRange::NamedRange {
-                self.data_link_manager.range = self
-                    .data_link_manager
+            if self.data_links.data_link_manager.range_kind == LinkRange::NamedRange {
+                self.data_links.data_link_manager.range = self
+                    .data_links.data_link_manager
                     .named_ranges
                     .first()
                     .cloned()
                     .unwrap_or_default();
             }
-            self.data_link_manager.preview = read_tabular_file(
+            self.data_links.data_link_manager.preview = read_tabular_file(
                 &path,
-                (!self.data_link_manager.sheet.is_empty())
-                    .then_some(self.data_link_manager.sheet.as_str()),
-                self.data_link_manager.range_kind,
-                (!self.data_link_manager.range.is_empty())
-                    .then_some(self.data_link_manager.range.as_str()),
+                (!self.data_links.data_link_manager.sheet.is_empty())
+                    .then_some(self.data_links.data_link_manager.sheet.as_str()),
+                self.data_links.data_link_manager.range_kind,
+                (!self.data_links.data_link_manager.range.is_empty())
+                    .then_some(self.data_links.data_link_manager.range.as_str()),
             )
             .unwrap_or_default();
         }
@@ -2430,37 +2454,37 @@ impl OpenCADStudio {
 
     pub(super) fn on_data_link_save(&mut self) -> Task<Message> {
         let i = self.active_tab;
-        let name = self.data_link_manager.name.trim().to_string();
-        let input_path = PathBuf::from(self.data_link_manager.path.trim());
+        let name = self.data_links.data_link_manager.name.trim().to_string();
+        let input_path = PathBuf::from(self.data_links.data_link_manager.path.trim());
         if name.is_empty() {
-            self.data_link_manager.status = crate::t!("Enter a data link name.").into_owned();
+            self.data_links.data_link_manager.status = crate::t!("Enter a data link name.").into_owned();
             return Task::none();
         }
-        if self.data_link_manager.links.iter().any(|link| {
+        if self.data_links.data_link_manager.links.iter().any(|link| {
             link.name.eq_ignore_ascii_case(&name)
-                && Some(link.handle) != self.data_link_manager.editing_handle
+                && Some(link.handle) != self.data_links.data_link_manager.editing_handle
         }) {
-            self.data_link_manager.status =
+            self.data_links.data_link_manager.status =
                 crate::t!("A data link with that name already exists.").into_owned();
             return Task::none();
         }
-        let range = (self.data_link_manager.range_kind != LinkRange::EntireSheet)
-            .then(|| self.data_link_manager.range.trim().to_string())
+        let range = (self.data_links.data_link_manager.range_kind != LinkRange::EntireSheet)
+            .then(|| self.data_links.data_link_manager.range.trim().to_string())
             .filter(|value| !value.is_empty());
         let preview = match read_tabular_file(
             &input_path,
-            (!self.data_link_manager.sheet.is_empty())
-                .then_some(self.data_link_manager.sheet.as_str()),
-            self.data_link_manager.range_kind,
+            (!self.data_links.data_link_manager.sheet.is_empty())
+                .then_some(self.data_links.data_link_manager.sheet.as_str()),
+            self.data_links.data_link_manager.range_kind,
             range.as_deref(),
         ) {
             Ok(rows) => rows,
             Err(error) => {
-                self.data_link_manager.status = error;
+                self.data_links.data_link_manager.status = error;
                 return Task::none();
             }
         };
-        let stored_path = match self.data_link_manager.path_type {
+        let stored_path = match self.data_links.data_link_manager.path_type {
             // A full path as the user knows it, without the verbatim prefix
             // Windows canonical paths carry.
             LinkPathType::Full => std::fs::canonicalize(&input_path)
@@ -2471,7 +2495,7 @@ impl OpenCADStudio {
                 .unwrap_or(input_path.clone()),
             LinkPathType::Relative => self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .source_path
                 .as_deref()
                 .map(Path::new)
@@ -2484,28 +2508,28 @@ impl OpenCADStudio {
                 .map(PathBuf::from)
                 .unwrap_or(input_path.clone()),
         };
-        let path_option = match self.data_link_manager.path_type {
+        let path_option = match self.data_links.data_link_manager.path_type {
             LinkPathType::Full => 1,
             LinkPathType::Relative => 2,
             LinkPathType::FileName => 3,
         };
         let input_text = input_path.to_string_lossy().into_owned();
         let stored_text = stored_path.to_string_lossy().into_owned();
-        let sheet = self.data_link_manager.sheet.clone();
+        let sheet = self.data_links.data_link_manager.sheet.clone();
         let settings = SpreadsheetLinkSettings {
             path: &input_text,
             stored_path: &stored_text,
             sheet: &sheet,
-            kind: self.data_link_manager.range_kind,
+            kind: self.data_links.data_link_manager.range_kind,
             range: range.as_deref(),
             path_option,
-            allow_write: self.data_link_manager.allow_write,
-            use_source_formatting: self.data_link_manager.use_source_formatting,
-            keep_source_formatting: self.data_link_manager.update_source_formatting,
+            allow_write: self.data_links.data_link_manager.allow_write,
+            use_source_formatting: self.data_links.data_link_manager.use_source_formatting,
+            keep_source_formatting: self.data_links.data_link_manager.update_source_formatting,
         };
         self.push_undo_snapshot(i, "DATALINK");
-        let document = &mut self.tabs[i].scene.document;
-        let handle = if let Some(handle) = self.data_link_manager.editing_handle {
+        let document = &mut self.tabs[i].scene.session.document;
+        let handle = if let Some(handle) = self.data_links.data_link_manager.editing_handle {
             if let Some(link) = data_link_mut(document, handle) {
                 set_spreadsheet_link(link, &settings);
                 stamp_data_link(link);
@@ -2518,14 +2542,14 @@ impl OpenCADStudio {
             add_data_link(document, &name, link)
         };
         self.tabs[i].dirty = true;
-        self.data_link_manager.editing = false;
-        self.data_link_manager.editing_handle = None;
-        self.data_link_manager.preview = preview.clone();
+        self.data_links.data_link_manager.editing = false;
+        self.data_links.data_link_manager.editing_handle = None;
+        self.data_links.data_link_manager.preview = preview.clone();
         self.refresh_data_link_manager(Some(handle));
-        if self.data_link_manager.insert_table {
+        if self.data_links.data_link_manager.insert_table {
             let style = table_style_handle(
-                &self.tabs[i].scene.document,
-                &self.tabs[i].scene.document.header.current_table_style_name,
+                &self.tabs[i].scene.session.document,
+                &self.tabs[i].scene.session.document.header.current_table_style_name,
             );
             let table = build_table(&preview, style, None);
             let command =
@@ -2540,7 +2564,7 @@ impl OpenCADStudio {
 
     pub(super) fn on_data_link_delete(&mut self) -> Task<Message> {
         let Some(handle) = self
-            .data_link_manager
+            .data_links.data_link_manager
             .selected
             .as_ref()
             .map(|value| value.handle)
@@ -2549,7 +2573,7 @@ impl OpenCADStudio {
         };
         let i = self.active_tab;
         self.push_undo_snapshot(i, "DATALINK");
-        for entity in self.tabs[i].scene.document.entities_mut() {
+        for entity in self.tabs[i].scene.session.document.entities_mut() {
             if let EntityType::Table(table) = entity {
                 for row in &mut table.rows {
                     for cell in &mut row.cells {
@@ -2568,28 +2592,28 @@ impl OpenCADStudio {
                 }
             }
         }
-        remove_data_link(&mut self.tabs[i].scene.document, handle);
+        remove_data_link(&mut self.tabs[i].scene.session.document, handle);
         self.tabs[i].dirty = true;
-        self.data_link_manager.selected = None;
+        self.data_links.data_link_manager.selected = None;
         self.refresh_data_link_manager(None);
-        self.data_link_manager.status =
+        self.data_links.data_link_manager.status =
             crate::t!("Data link deleted; existing table values were retained.").into_owned();
         Task::none()
     }
 
     pub(super) fn on_data_link_insert(&mut self) -> Task<Message> {
-        let Some(choice) = self.data_link_manager.selected.clone() else {
+        let Some(choice) = self.data_links.data_link_manager.selected.clone() else {
             return Task::none();
         };
         let i = self.active_tab;
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let Some(link) = data_link(doc, choice.handle) else {
             return Task::none();
         };
         let rows = match read_link_rows(doc, link) {
             Ok(rows) => rows,
             Err(error) => {
-                self.data_link_manager.status = error;
+                self.data_links.data_link_manager.status = error;
                 return Task::none();
             }
         };
@@ -2608,27 +2632,27 @@ impl OpenCADStudio {
     /// Back from the Table Style dialog: the style lists and the current
     /// style as that dialog left them.
     pub(in crate::app) fn return_to_table_insert(&mut self) {
-        let doc = &self.tabs[self.active_tab].scene.document;
-        self.table_insert.styles = table_styles(doc);
-        self.table_insert.style = doc.header.current_table_style_name.clone();
+        let doc = &self.tabs[self.active_tab].scene.session.document;
+        self.table_edit_ui.table_insert.styles = table_styles(doc);
+        self.table_edit_ui.table_insert.style = doc.header.current_table_style_name.clone();
         self.refresh_table_insert_cell_styles();
         self.reset_annotation_modal(ModalKind::InsertTable);
     }
 
     pub(super) fn on_data_link_close(&mut self) -> Task<Message> {
-        if std::mem::take(&mut self.data_link_cell_target) {
+        if std::mem::take(&mut self.data_links.data_link_cell_target) {
             self.active_modal = None;
             self.reset_modal_geometry();
-            if let Some(link) = self.data_link_manager.selected.as_ref().map(|s| s.handle) {
+            if let Some(link) = self.data_links.data_link_manager.selected.as_ref().map(|s| s.handle) {
                 self.link_picked_cells(link);
             }
             return Task::none();
         }
-        if self.data_link_parent_table {
-            self.data_link_parent_table = false;
-            let links = data_link_choices(&self.tabs[self.active_tab].scene.document);
-            self.table_insert.links = links;
-            self.table_insert.link = self.table_insert.links.first().cloned();
+        if self.data_links.data_link_parent_table {
+            self.data_links.data_link_parent_table = false;
+            let links = data_link_choices(&self.tabs[self.active_tab].scene.session.document);
+            self.table_edit_ui.table_insert.links = links;
+            self.table_edit_ui.table_insert.link = self.table_edit_ui.table_insert.links.first().cloned();
             self.reset_annotation_modal(ModalKind::InsertTable);
         } else {
             self.active_modal = None;
@@ -2639,89 +2663,23 @@ impl OpenCADStudio {
     }
 
     pub(super) fn on_data_extraction_field(&mut self, field: DataExtractionField) -> Task<Message> {
-        match field {
-            DataExtractionField::Begin(value) => self.data_extraction.begin = value,
-            DataExtractionField::SettingsPath(value) => self.data_extraction.settings_path = value,
-            DataExtractionField::Source(value) => self.data_extraction.source = value,
-            DataExtractionField::IncludeCurrent(value) => {
-                self.data_extraction.include_current = value
-            }
-            DataExtractionField::IncludeSubfolders(value) => {
-                self.data_extraction.include_subfolders = value
-            }
-            DataExtractionField::Object(index, value) => {
-                if let Some(item) = self.data_extraction.objects.get_mut(index) {
-                    item.checked = value;
-                }
-            }
-            DataExtractionField::Property(index, value) => {
-                if let Some(item) = self.data_extraction.properties.get_mut(index) {
-                    item.checked = value;
-                }
-            }
-            DataExtractionField::Category(category, value) => {
-                if value {
-                    self.data_extraction.hidden_categories.remove(&category);
-                    self.data_extraction.categories.insert(category);
-                } else {
-                    self.data_extraction
-                        .hidden_categories
-                        .insert(category.clone());
-                    self.data_extraction.categories.remove(&category);
-                }
-            }
-            DataExtractionField::CombineIdentical(value) => {
-                self.data_extraction.combine_identical = value
-            }
-            DataExtractionField::ShowCount(value) => self.data_extraction.show_count = value,
-            DataExtractionField::ShowName(value) => self.data_extraction.show_name = value,
-            DataExtractionField::OutputTable(value) => self.data_extraction.output_table = value,
-            DataExtractionField::OutputFile(value) => {
-                self.data_extraction.output_file = value;
-                if value && self.data_extraction.output_path.trim().is_empty() {
-                    self.data_extraction.output_path = self.default_extraction_output();
-                }
-            }
-            DataExtractionField::OutputPath(value) => self.data_extraction.output_path = value,
-            DataExtractionField::TableStyle(value) => self.data_extraction.table_style = value,
-            DataExtractionField::TableTitle(value) => self.data_extraction.table_title = value,
-            DataExtractionField::DisplayAllTypes(value) => {
-                self.data_extraction.display_all_types = value
-            }
-            DataExtractionField::BlocksOnly(value) => self.data_extraction.blocks_only = value,
-            DataExtractionField::AttributedBlocksOnly(value) => {
-                self.data_extraction.attributed_blocks_only = value
-            }
-            DataExtractionField::InUseOnly(value) => self.data_extraction.in_use_only = value,
-            DataExtractionField::TitleCellStyle(value) => {
-                self.data_extraction.title_cell_style = value
-            }
-            DataExtractionField::HeaderCellStyle(value) => {
-                self.data_extraction.header_cell_style = value
-            }
-            DataExtractionField::DataCellStyle(value) => {
-                self.data_extraction.data_cell_style = value
-            }
-            DataExtractionField::PropertyHeaders(value) => {
-                self.data_extraction.property_headers = value
-            }
-        }
-        self.data_extraction.error.clear();
-        if self.data_extraction.page == ExtractionPage::Refine {
+        let default_output = matches!(field, DataExtractionField::OutputFile(true))
+            .then(|| self.default_extraction_output());
+        if self.data_links.data_extraction.set_field(field, default_output) {
             self.update_extraction_preview();
         }
         Task::none()
     }
 
     fn refresh_extraction_objects(&mut self) -> Result<(), String> {
-        let state = self.data_extraction.clone();
+        let state = self.data_links.data_extraction.clone();
         let selected = state
             .selection_handles
             .iter()
             .copied()
             .collect::<BTreeSet<_>>();
         let mut catalog = ObjectCatalog::new();
-        let current = &self.tabs[self.active_tab].scene.document;
+        let current = &self.tabs[self.active_tab].scene.session.document;
         match state.source {
             ExtractionSource::CurrentDrawing => collect_object_catalog(current, None, &mut catalog),
             ExtractionSource::CurrentSelection => {
@@ -2737,12 +2695,12 @@ impl OpenCADStudio {
             }
         }
         let mut previous = self
-            .data_extraction
+            .data_links.data_extraction
             .objects
             .iter()
             .map(|item| (item.name.to_ascii_lowercase(), item.checked))
             .collect::<BTreeMap<_, _>>();
-        if let Some(saved) = self.data_extraction.saved_objects.take() {
+        if let Some(saved) = self.data_links.data_extraction.saved_objects.take() {
             for name in catalog.keys() {
                 previous.insert(
                     name.to_ascii_lowercase(),
@@ -2751,163 +2709,146 @@ impl OpenCADStudio {
             }
         }
         let objects = objects_from_catalog(catalog, &previous);
-        self.data_extraction.objects = objects;
+        self.data_links.data_extraction.objects = objects;
         Ok(())
     }
 
     fn refresh_extraction_properties(&mut self) {
         let mut previous = self
-            .data_extraction
+            .data_links.data_extraction
             .properties
             .iter()
             .map(|item| (item.key.clone(), item.checked))
             .collect::<BTreeMap<_, _>>();
-        if let Some(saved) = self.data_extraction.saved_properties.take() {
-            for object in &self.data_extraction.objects {
+        if let Some(saved) = self.data_links.data_extraction.saved_properties.take() {
+            for object in &self.data_links.data_extraction.objects {
                 for (key, _, _) in &object.properties {
                     previous.insert(key.clone(), saved.is_empty() || saved.contains(key));
                 }
             }
         }
-        let (properties, categories) = extraction_properties(&self.data_extraction, &previous);
-        self.data_extraction.categories = categories;
-        self.data_extraction.properties = properties;
+        let (properties, categories) = extraction_properties(&self.data_links.data_extraction, &previous);
+        self.data_links.data_extraction.categories = categories;
+        self.data_links.data_extraction.properties = properties;
     }
 
     fn update_extraction_preview(&mut self) {
         match extraction_preview(
-            &self.data_extraction,
-            &self.tabs[self.active_tab].scene.document,
+            &self.data_links.data_extraction,
+            &self.tabs[self.active_tab].scene.session.document,
             self.tabs[self.active_tab].current_path.as_deref(),
         ) {
             Ok(rows) => {
-                self.data_extraction.preview = rows;
-                self.data_extraction.error.clear();
+                self.data_links.data_extraction.preview = rows;
+                self.data_links.data_extraction.error.clear();
             }
-            Err(error) => self.data_extraction.error = error,
+            Err(error) => self.data_links.data_extraction.error = error,
         }
     }
 
-    pub(super) fn on_data_extraction_back(&mut self) -> Task<Message> {
-        self.data_extraction.page = match self.data_extraction.page {
-            ExtractionPage::Begin => ExtractionPage::Begin,
-            ExtractionPage::Source => ExtractionPage::Begin,
-            ExtractionPage::Objects => ExtractionPage::Source,
-            ExtractionPage::Properties => ExtractionPage::Objects,
-            ExtractionPage::Refine => ExtractionPage::Properties,
-            ExtractionPage::Output => ExtractionPage::Refine,
-            ExtractionPage::TableStyle => ExtractionPage::Output,
-            ExtractionPage::Finish if self.data_extraction.output_table => {
-                ExtractionPage::TableStyle
-            }
-            ExtractionPage::Finish => ExtractionPage::Output,
-        };
-        self.data_extraction.error.clear();
-        Task::none()
-    }
 
     pub(super) fn on_data_extraction_next(&mut self) -> Task<Message> {
-        self.data_extraction.error.clear();
-        match self.data_extraction.page {
+        self.data_links.data_extraction.error.clear();
+        match self.data_links.data_extraction.page {
             ExtractionPage::Begin => {
-                if self.data_extraction.settings_path.trim().is_empty() {
+                if self.data_links.data_extraction.settings_path.trim().is_empty() {
                     return self.on_data_extraction_browse_settings();
                 }
-                if self.data_extraction.begin != ExtractionBegin::New {
-                    if let Err(error) = load_extraction_settings(&mut self.data_extraction) {
-                        self.data_extraction.error = error;
+                if self.data_links.data_extraction.begin != ExtractionBegin::New {
+                    if let Err(error) = load_extraction_settings(&mut self.data_links.data_extraction) {
+                        self.data_links.data_extraction.error = error;
                         return Task::none();
                     }
                 }
-                self.data_extraction.page = ExtractionPage::Source;
+                self.data_links.data_extraction.page = ExtractionPage::Source;
             }
             ExtractionPage::Source => {
-                if self.data_extraction.source == ExtractionSource::CurrentSelection
-                    && self.data_extraction.selection_handles.is_empty()
+                if self.data_links.data_extraction.source == ExtractionSource::CurrentSelection
+                    && self.data_links.data_extraction.selection_handles.is_empty()
                 {
-                    self.data_extraction.error =
+                    self.data_links.data_extraction.error =
                         crate::t!("No objects were selected when the wizard opened.").into_owned();
                     return Task::none();
                 }
-                if self.data_extraction.source == ExtractionSource::DrawingsAndFolders
-                    && !self.data_extraction.include_current
-                    && self.data_extraction.source_files.is_empty()
+                if self.data_links.data_extraction.source == ExtractionSource::DrawingsAndFolders
+                    && !self.data_links.data_extraction.include_current
+                    && self.data_links.data_extraction.source_files.is_empty()
                 {
-                    self.data_extraction.error =
+                    self.data_links.data_extraction.error =
                         crate::t!("Add a drawing or include the current drawing.").into_owned();
                     return Task::none();
                 }
                 if let Err(error) = self.refresh_extraction_objects() {
-                    self.data_extraction.error = error;
+                    self.data_links.data_extraction.error = error;
                     return Task::none();
                 }
-                if self.data_extraction.objects.is_empty() {
-                    self.data_extraction.error =
+                if self.data_links.data_extraction.objects.is_empty() {
+                    self.data_links.data_extraction.error =
                         crate::t!("No extractable objects were found in the selected source.")
                             .into_owned();
                     return Task::none();
                 }
-                self.data_extraction.page = ExtractionPage::Objects;
+                self.data_links.data_extraction.page = ExtractionPage::Objects;
             }
             ExtractionPage::Objects => {
                 if !self
-                    .data_extraction
+                    .data_links.data_extraction
                     .objects
                     .iter()
-                    .any(|value| value.checked && self.data_extraction.shows_object(value))
+                    .any(|value| value.checked && self.data_links.data_extraction.shows_object(value))
                 {
-                    self.data_extraction.error =
+                    self.data_links.data_extraction.error =
                         crate::t!("Select at least one object type.").into_owned();
                     return Task::none();
                 }
                 self.refresh_extraction_properties();
-                self.data_extraction.page = ExtractionPage::Properties;
+                self.data_links.data_extraction.page = ExtractionPage::Properties;
             }
             ExtractionPage::Properties => {
                 if !self
-                    .data_extraction
+                    .data_links.data_extraction
                     .properties
                     .iter()
                     .any(|value| value.checked)
                 {
-                    self.data_extraction.error =
+                    self.data_links.data_extraction.error =
                         crate::t!("Select at least one property.").into_owned();
                     return Task::none();
                 }
-                self.data_extraction.page = ExtractionPage::Refine;
+                self.data_links.data_extraction.page = ExtractionPage::Refine;
                 self.update_extraction_preview();
             }
             ExtractionPage::Refine => {
                 self.update_extraction_preview();
-                if self.data_extraction.error.is_empty() {
-                    self.data_extraction.page = ExtractionPage::Output;
+                if self.data_links.data_extraction.error.is_empty() {
+                    self.data_links.data_extraction.page = ExtractionPage::Output;
                 }
             }
             ExtractionPage::Output => {
-                if !self.data_extraction.output_table && !self.data_extraction.output_file {
-                    self.data_extraction.error =
+                if !self.data_links.data_extraction.output_table && !self.data_links.data_extraction.output_file {
+                    self.data_links.data_extraction.error =
                         crate::t!("Choose at least one output.").into_owned();
                     return Task::none();
                 }
-                if self.data_extraction.output_file
-                    && self.data_extraction.output_path.trim().is_empty()
+                if self.data_links.data_extraction.output_file
+                    && self.data_links.data_extraction.output_path.trim().is_empty()
                 {
                     return self.on_data_extraction_browse_output();
                 }
-                self.data_extraction.page = if self.data_extraction.output_table {
+                self.data_links.data_extraction.page = if self.data_links.data_extraction.output_table {
                     ExtractionPage::TableStyle
                 } else {
                     ExtractionPage::Finish
                 };
             }
-            ExtractionPage::TableStyle => self.data_extraction.page = ExtractionPage::Finish,
+            ExtractionPage::TableStyle => self.data_links.data_extraction.page = ExtractionPage::Finish,
             ExtractionPage::Finish => return self.on_data_extraction_finish(),
         }
         Task::none()
     }
 
     pub(super) fn on_data_extraction_browse_settings(&mut self) -> Task<Message> {
-        let save = self.data_extraction.begin == ExtractionBegin::New;
+        let save = self.data_links.data_extraction.begin == ExtractionBegin::New;
         Task::perform(
             async move {
                 let dialog = crate::sys::file_dialog()
@@ -2943,7 +2884,7 @@ impl OpenCADStudio {
                 }
                 Some(path)
             },
-            Message::DataExtractionBrowseSettingsResult,
+            |v0| Message::DataExtraction(DataExtractionMsg::BrowseSettingsResult(v0)),
         )
     }
 
@@ -2953,20 +2894,20 @@ impl OpenCADStudio {
     ) -> Task<Message> {
         #[cfg(target_arch = "wasm32")]
         if let Some(name) = take_last_collision().take() {
-            self.data_extraction.error = crate::tf!(
+            self.data_links.data_extraction.error = crate::tf!(
                 "\"{name}\" is already loaded with different contents; the existing file was kept."
             )
             .into_owned();
         }
         if let Some(path) = path {
-            self.data_extraction.settings_path = path.to_string_lossy().into_owned();
-            if self.data_extraction.begin != ExtractionBegin::New {
-                if let Err(error) = load_extraction_settings(&mut self.data_extraction) {
-                    self.data_extraction.error = error;
+            self.data_links.data_extraction.settings_path = path.to_string_lossy().into_owned();
+            if self.data_links.data_extraction.begin != ExtractionBegin::New {
+                if let Err(error) = load_extraction_settings(&mut self.data_links.data_extraction) {
+                    self.data_links.data_extraction.error = error;
                     return Task::none();
                 }
             }
-            self.data_extraction.page = ExtractionPage::Source;
+            self.data_links.data_extraction.page = ExtractionPage::Source;
         }
         Task::none()
     }
@@ -2989,7 +2930,7 @@ impl OpenCADStudio {
                     .map(|handle| crate::sys::handle_path(&handle))
                     .collect())
             },
-            Message::DataExtractionAddDrawingsResult,
+            |v0| Message::DataExtraction(DataExtractionMsg::AddDrawingsResult(v0)),
         )
     }
 
@@ -3034,7 +2975,7 @@ impl OpenCADStudio {
                 }
                 Ok(paths)
             },
-            Message::DataExtractionAddDrawingsResult,
+            |v0| Message::DataExtraction(DataExtractionMsg::AddDrawingsResult(v0)),
         )
     }
 
@@ -3045,12 +2986,12 @@ impl OpenCADStudio {
         for path in paths {
             let text = path.to_string_lossy().into_owned();
             if !self
-                .data_extraction
+                .data_links.data_extraction
                 .source_files
                 .iter()
                 .any(|value| value.eq_ignore_ascii_case(&text))
             {
-                self.data_extraction.source_files.push(text);
+                self.data_links.data_extraction.source_files.push(text);
             }
         }
         Task::none()
@@ -3066,7 +3007,7 @@ impl OpenCADStudio {
                     .await
                     .map(|handle| crate::sys::handle_path(&handle))
             },
-            Message::DataExtractionAddFolderResult,
+            |v0| Message::DataExtraction(DataExtractionMsg::AddFolderResult(v0)),
         )
     }
 
@@ -3082,12 +3023,12 @@ impl OpenCADStudio {
         if let Some(path) = path {
             let text = path.to_string_lossy().into_owned();
             if !self
-                .data_extraction
+                .data_links.data_extraction
                 .source_files
                 .iter()
                 .any(|value| value.eq_ignore_ascii_case(&text))
             {
-                self.data_extraction.source_files.push(text);
+                self.data_links.data_extraction.source_files.push(text);
             }
         }
         Task::none()
@@ -3106,7 +3047,7 @@ impl OpenCADStudio {
                     .await
                     .map(|handle| crate::sys::handle_path(&handle))
             },
-            Message::DataExtractionBrowseOutputResult,
+            |v0| Message::DataExtraction(DataExtractionMsg::BrowseOutputResult(v0)),
         )
     }
 
@@ -3115,10 +3056,10 @@ impl OpenCADStudio {
         path: Option<PathBuf>,
     ) -> Task<Message> {
         if let Some(path) = path {
-            self.data_extraction.output_path = path.to_string_lossy().into_owned();
-            self.data_extraction.output_file = true;
-            if self.data_extraction.page == ExtractionPage::Output {
-                self.data_extraction.page = if self.data_extraction.output_table {
+            self.data_links.data_extraction.output_path = path.to_string_lossy().into_owned();
+            self.data_links.data_extraction.output_file = true;
+            if self.data_links.data_extraction.page == ExtractionPage::Output {
+                self.data_links.data_extraction.page = if self.data_links.data_extraction.output_table {
                     ExtractionPage::TableStyle
                 } else {
                     ExtractionPage::Finish
@@ -3130,18 +3071,18 @@ impl OpenCADStudio {
 
     pub(super) fn on_data_extraction_finish(&mut self) -> Task<Message> {
         self.update_extraction_preview();
-        if !self.data_extraction.error.is_empty() {
+        if !self.data_links.data_extraction.error.is_empty() {
             return Task::none();
         }
-        if let Err(error) = save_extraction_settings(&self.data_extraction) {
-            self.data_extraction.error = error;
+        if let Err(error) = save_extraction_settings(&self.data_links.data_extraction) {
+            self.data_links.data_extraction.error = error;
             return Task::none();
         }
-        let rows = self.data_extraction.preview.clone();
-        if self.data_extraction.output_file {
-            let path = PathBuf::from(self.data_extraction.output_path.trim());
+        let rows = self.data_links.data_extraction.preview.clone();
+        if self.data_links.data_extraction.output_file {
+            let path = PathBuf::from(self.data_links.data_extraction.output_path.trim());
             if let Err(error) = write_extraction_file(&path, &rows) {
-                self.data_extraction.error = error;
+                self.data_links.data_extraction.error = error;
                 return Task::none();
             }
             self.command_line.push_output(
@@ -3155,9 +3096,9 @@ impl OpenCADStudio {
         let i = self.active_tab;
         self.active_modal = None;
         self.reset_modal_geometry();
-        if self.data_extraction.output_table {
+        if self.data_links.data_extraction.output_table {
             let table = self.extraction_table(&rows);
-            let settings = self.data_extraction.settings_path.trim().to_string();
+            let settings = self.data_links.data_extraction.settings_path.trim().to_string();
             let command = crate::modules::annotate::data_link::DataLinkPlaceCommand::extraction(
                 table, settings,
             );
@@ -3173,8 +3114,8 @@ impl OpenCADStudio {
     /// the column headers, then the data, in the chosen table and cell
     /// styles, each column as wide as its longest entry.
     fn extraction_table(&self, rows: &[Vec<String>]) -> document::entities::Table {
-        let state = &self.data_extraction;
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let state = &self.data_links.data_extraction;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         let style = doc
             .objects
             .iter()
@@ -3500,7 +3441,7 @@ mod tests {
         let mut app = crate::app::OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let i = app.active_tab;
-        let doc = &mut app.tabs[i].scene.document;
+        let doc = &mut app.tabs[i].scene.session.document;
 
         let mut record = document::tables::BlockRecord::new("VALVE");
         record.handle = doc.allocate_handle();
@@ -3595,7 +3536,7 @@ mod tests {
         let i = app.active_tab;
         let reference;
         {
-            let doc = &mut app.tabs[i].scene.document;
+            let doc = &mut app.tabs[i].scene.session.document;
             let mut record = document::tables::BlockRecord::new("FLAG");
             record.handle = doc.allocate_handle();
             let owner = record.handle;
@@ -3615,10 +3556,10 @@ mod tests {
         let def = app.tabs[i].active_block_edit_session().unwrap().br_handle;
         // Build a distance parameter with a move action so the reference
         // really is dynamic.
-        let source = &app.tabs[i].scene.document;
+        let source = &app.tabs[i].scene.session.document;
         let member = source.block_records.get("FLAG").unwrap().entity_handles[0];
         let parameter = distance::create(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             def,
             distance::Kind::Linear,
             Vector3::ZERO,
@@ -3626,8 +3567,8 @@ mod tests {
             Vector3::UNIT_Y,
         )
         .unwrap();
-        let _ = actions::create(&mut app.tabs[i].scene.document, def, actions::Kind::Move, parameter, &[member], DVec3::ZERO).unwrap();
-        let p = actions::all_parameters(&app.tabs[i].scene.document, def)
+        let _ = actions::create(&mut app.tabs[i].scene.session.document, def, actions::Kind::Move, parameter, &[member], DVec3::ZERO).unwrap();
+        let p = actions::all_parameters(&app.tabs[i].scene.session.document, def)
             .into_iter()
             .find(|p| p.handle == parameter)
             .unwrap();
@@ -3636,7 +3577,7 @@ mod tests {
         let _ = app.dispatch_command("BSAVE");
         let _ = app.dispatch_command("BCLOSE");
 
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         let mut records = Vec::new();
         collect_records(
             doc,

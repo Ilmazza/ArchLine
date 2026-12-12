@@ -22,7 +22,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -260,6 +260,139 @@ impl HostApi for NullHost {
     }
 }
 
+/// The host surface of one step of an interactive command or one action of
+/// its open dialog. The step may read the real drawing and change its symbol
+/// tables (a dialog button that adds, renames or copies a layout); everything
+/// else answers like [`NullHost`]: commands, selection and undo groups wait for
+/// the command's end, entities reach the drawing in the step's result, and
+/// command-line messages are held so they keep their order.
+pub(crate) struct StepHost<'h> {
+    host: &'h mut dyn HostApi,
+    null: NullHost,
+}
+
+impl HostApi for StepHost<'_> {
+    fn tab_index(&self) -> usize {
+        self.host.tab_index()
+    }
+    fn tab_id(&self) -> u64 {
+        self.host.tab_id()
+    }
+    fn document(&self) -> &Document {
+        self.host.document()
+    }
+    fn document_mut(&mut self) -> &mut Document {
+        self.null.document_mut()
+    }
+    fn document_reader(&self) -> Box<dyn crate::host::DocumentReader + '_> {
+        self.host.document_reader()
+    }
+    fn document_view(&mut self) -> Option<crate::shm::DocumentViewInfo> {
+        self.host.document_view()
+    }
+    fn document_view_v4(&mut self, tab_id: u64) -> Option<crate::shm::DocumentViewInfo> {
+        self.host.document_view_v4(tab_id)
+    }
+    fn close_document_view_v4(&mut self, tab_id: u64) {
+        self.host.close_document_view_v4(tab_id)
+    }
+    fn document_path(&self, tab_id: u64) -> Option<std::path::PathBuf> {
+        self.host.document_path(tab_id)
+    }
+    fn system_variable(&self, name: &str) -> Option<crate::host::HostSettingValue> {
+        self.host.system_variable(name)
+    }
+    fn query_entities(&mut self, query: &str) -> Result<crate::host::EntityPage, String> {
+        self.host.query_entities(query)
+    }
+    fn entities_batch(&self, handles: &[Handle]) -> Result<Vec<Option<EntityType>>, String> {
+        self.host.entities_batch(handles)
+    }
+    fn read_record(
+        &self,
+        handle: Handle,
+        app_name: &str,
+    ) -> Option<&crate::ipc::protocol::ExtendedDataRecord> {
+        self.host.read_record(handle, app_name)
+    }
+    fn read_xrecord(
+        &self,
+        dictionary_path: &[&str],
+        name: &str,
+    ) -> Result<Vec<crate::host::XRecordEntry>, String> {
+        self.host.read_xrecord(dictionary_path, name)
+    }
+    fn read_xrecords(
+        &self,
+        reads: &[crate::host::XRecordRead],
+    ) -> Result<Vec<Result<Vec<crate::host::XRecordEntry>, String>>, String> {
+        self.host.read_xrecords(reads)
+    }
+    fn list_xrecords(&self, dictionary_path: &[&str]) -> Result<Vec<String>, String> {
+        self.host.list_xrecords(dictionary_path)
+    }
+    fn list_xrecords_with_entries(
+        &self,
+        dictionary_path: &[&str],
+    ) -> Result<Vec<(String, Vec<crate::host::XRecordEntry>)>, String> {
+        self.host.list_xrecords_with_entries(dictionary_path)
+    }
+    fn xrefs(&mut self) -> Result<Vec<crate::host::XrefInfo>, String> {
+        self.host.xrefs()
+    }
+    fn table_operation(&mut self, operation: crate::host::TableOperation) -> Result<Handle, String> {
+        self.host.table_operation(operation)
+    }
+    fn add_layer(&mut self, config: crate::host::LayerConfig) -> Option<Handle> {
+        self.host.add_layer(config)
+    }
+    fn modify_layer(&mut self, config: crate::host::LayerConfig) -> bool {
+        self.host.modify_layer(config)
+    }
+    fn add_entity(&mut self, entity: EntityType) -> Handle {
+        self.null.add_entity(entity)
+    }
+    fn bump_geometry(&mut self) {}
+    fn write_record(
+        &mut self,
+        handle: Handle,
+        record: crate::ipc::protocol::ExtendedDataRecord,
+    ) -> bool {
+        self.null.write_record(handle, record)
+    }
+    fn remove_record(&mut self, handle: Handle, app_name: &str) -> bool {
+        self.null.remove_record(handle, app_name)
+    }
+    fn push_undo(&mut self, _label: &str) {}
+    fn set_dirty(&mut self) {}
+    fn push_info(&mut self, msg: &str) {
+        self.null.push_info(msg)
+    }
+    fn push_output(&mut self, msg: &str) {
+        self.null.push_output(msg)
+    }
+    fn push_error(&mut self, msg: &str) {
+        self.null.push_error(msg)
+    }
+    fn start_interactive(&mut self, _command: Box<dyn crate::host::InteractiveCommand>) {}
+    fn plugin_state_any(&self, _plugin_id: &str) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        None
+    }
+    fn plugin_state_any_mut(
+        &mut self,
+        _plugin_id: &str,
+    ) -> Option<&mut (dyn std::any::Any + Send + Sync)> {
+        None
+    }
+    fn ensure_plugin_state_any(
+        &mut self,
+        _plugin_id: &'static str,
+        _init: &mut dyn FnMut() -> Box<dyn std::any::Any + Send + Sync>,
+    ) -> Option<&mut (dyn std::any::Any + Send + Sync)> {
+        None
+    }
+}
+
 struct NullReader;
 impl crate::host::DocumentReader for NullReader {
     fn entity_count(&self) -> usize {
@@ -372,7 +505,7 @@ fn base_max_floor(base: Duration, kind: &'static str) -> Duration {
         return base.max(Duration::from_secs(secs));
     }
     let floor = match kind {
-        "GetManifest" | "GetRibbon" | "GetRibbonTabs" => Duration::from_secs(5),
+        "GetManifest" | "GetRibbon" | "GetRibbonTabs" | "GetRibbonTitle" => Duration::from_secs(5),
         "Dispatch" | "CustomGripSettle" => Duration::from_secs(10),
         "InteractiveEvent" | "GetPrompt" | "NeedsEntityPick" | "CustomGripBegin"
         | "CustomGripCancel" => Duration::from_secs(2),
@@ -424,6 +557,7 @@ pub(crate) fn request_kind(req: &HostRequest) -> &'static str {
         HostRequest::GetManifest => "GetManifest",
         HostRequest::GetRibbon => "GetRibbon",
         HostRequest::GetRibbonTabs => "GetRibbonTabs",
+        HostRequest::GetRibbonTitle => "GetRibbonTitle",
         HostRequest::Dispatch { .. } => "Dispatch",
         HostRequest::InteractiveEvent { .. } => "InteractiveEvent",
         HostRequest::GetPrompt { .. } => "GetPrompt",
@@ -488,13 +622,51 @@ pub struct PluginProcess {
     ribbon: Vec<OwnedRibbonGroupAlias>,
     /// Extra ribbon tabs (API v31); empty for older plugins.
     ribbon_tabs: Vec<crate::ribbon::owned::OwnedRibbonTab>,
+    /// The main tab's title from the ribbon module (API v34); `None` for
+    /// older plugins, whose tab carries the manifest's name.
+    ribbon_title: Option<String>,
     io_lines: Mutex<Option<mpsc::Receiver<PluginIoLine>>>,
     /// Command-line messages the plugin sent during calls that had no host
     /// surface, in order. `replay_held_messages` shows them.
     held_messages: Mutex<Vec<HeldMessage>>,
+    /// Temp shadow copy of the cdylib so the OS does not lock the original
+    /// binary while the runner is alive (enables live rebuild + reload on Windows).
+    shadow_copy: Option<PathBuf>,
+}
+
+static SHADOW_COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Copy `cdylib_path` into a process-unique temp file so the runner loads the
+/// shadow copy and leaves the original binary unlocked for live rebuilds.
+fn shadow_copy_cdylib(cdylib_path: &Path) -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join("ocs-plugin-shadow");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file_name = cdylib_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "plugin.bin".to_string());
+    let seq = SHADOW_COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dest = dir.join(format!("{}-{seq}-{file_name}", std::process::id()));
+    std::fs::copy(cdylib_path, &dest).ok()?;
+    Some(dest)
 }
 
 static HOST_LANGUAGE: Mutex<String> = Mutex::new(String::new());
+
+// One desktop host drains all the plugin queues. Reader threads and output
+// pumps set this after enqueueing; a burst needs only one host update.
+static BACKGROUND_WORK: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_background_work() {
+    BACKGROUND_WORK.store(true, Ordering::Release);
+}
+
+/// Take the signal that a runner has queued work or disconnected. The desktop
+/// timer calls this before scheduling the drain, so work arriving during that
+/// drain leaves a fresh signal for the next tick.
+pub fn take_background_work() -> bool {
+    BACKGROUND_WORK.swap(false, Ordering::AcqRel)
+}
 
 /// The UI language plugin runners started from now on are told
 /// ([`crate::host_language`]).
@@ -531,6 +703,8 @@ impl PluginProcess {
         // Create the listener before spawning so the runner can connect immediately.
         let listener = ListenerOptions::new().name(socket_name_ref).create_sync()?;
 
+        let shadow_copy = shadow_copy_cdylib(cdylib_path);
+        let load_path = shadow_copy.as_deref().unwrap_or(cdylib_path);
         let mut command = Command::new(&runner_path);
         let language = HOST_LANGUAGE
             .lock()
@@ -538,9 +712,13 @@ impl PluginProcess {
             .clone();
         command
             .env(crate::HOST_LANGUAGE_ENV, language)
+            // Preserve the original installed cdylib path even when the runner
+            // loads a temp shadow copy so plugins can find sibling binaries and
+            // assets (e.g. OCIDE, locales/, tutorials/).
+            .env("OCS_PLUGIN_CDYLIB_PATH", cdylib_path)
             .arg("--ocs-plugin-runner")
             .arg(&socket_name)
-            .arg(cdylib_path)
+            .arg(load_path)
             .env(PLUGIN_TOKEN_ENV, &token)
             .env(
                 crate::version_info::WIRE_SCHEMA_ENV,
@@ -668,6 +846,7 @@ impl PluginProcess {
         let manifest;
         let ribbon;
         let mut ribbon_tabs = Vec::new();
+        let mut ribbon_title = None;
         let v4: Option<V4Connection>;
         if is_v4 {
             // V4 path: split the stream into reader/writer halves and start
@@ -718,6 +897,13 @@ impl PluginProcess {
             if manifest.api_version >= 31 {
                 ribbon_tabs = match v4_conn.call(host, HostRequest::GetRibbonTabs, no_op)? {
                     HostResponse::RibbonTabs(tabs) => tabs,
+                    other => return Err(PluginError::UnexpectedResponse(Box::new(other))),
+                };
+            }
+            // A runner older than v34 cannot decode the request.
+            if manifest.api_version >= 34 {
+                ribbon_title = match v4_conn.call(host, HostRequest::GetRibbonTitle, no_op)? {
+                    HostResponse::Text(title) => Some(title).filter(|t| !t.trim().is_empty()),
                     other => return Err(PluginError::UnexpectedResponse(Box::new(other))),
                 };
             }
@@ -774,8 +960,10 @@ impl PluginProcess {
             manifest,
             ribbon,
             ribbon_tabs,
+            ribbon_title,
             io_lines: Mutex::new(Some(io_rx)),
             held_messages: Mutex::new(Vec::new()),
+            shadow_copy,
         })
     }
 
@@ -796,6 +984,12 @@ impl PluginProcess {
         &self.ribbon_tabs
     }
 
+    /// The title of the plugin's main ribbon tab: its ribbon module's title
+    /// for plugins declaring v34, the manifest's name otherwise.
+    pub fn tab_title(&self) -> &str {
+        self.ribbon_title.as_deref().unwrap_or(&self.manifest.name)
+    }
+
     /// Drain any stdout/stderr lines that have accumulated from the plugin
     /// runner. This should be called regularly by the host (e.g., alongside
     /// [`drain_requests`]) so plugin `println!` / `eprintln!` output appears in
@@ -813,6 +1007,9 @@ impl PluginProcess {
                 Ok(line) => out.push(line),
                 Err(_) => break,
             }
+        }
+        if out.len() == MAX_IO_LINES_PER_DRAIN {
+            note_background_work();
         }
         out
     }
@@ -990,8 +1187,67 @@ impl PluginProcess {
             held.append(&mut host.messages);
             let excess = held.len().saturating_sub(HELD_MESSAGE_LIMIT);
             held.drain(..excess);
+            note_background_work();
         }
         result
+    }
+
+    /// Make a V4 call for one step of an interactive command, or one action
+    /// of its dialog, with `host`'s tab behind it: see [`StepHost`]. Messages
+    /// are held like [`Self::call_unhosted`]'s.
+    fn call_stepped(
+        &self,
+        v4: &V4Connection,
+        host: &mut dyn HostApi,
+        req: HostRequest,
+    ) -> Result<HostResponse, PluginError> {
+        let mut step_host = StepHost {
+            host,
+            null: NullHost::default(),
+        };
+        let result = v4.call(&mut step_host, req, &mut |_| {});
+        if !step_host.null.messages.is_empty() {
+            let mut held = self.held_messages.lock().unwrap_or_else(|e| e.into_inner());
+            held.append(&mut step_host.null.messages);
+            let excess = held.len().saturating_sub(HELD_MESSAGE_LIMIT);
+            held.drain(..excess);
+            note_background_work();
+        }
+        result
+    }
+
+    /// [`Self::interactive_event`] with `host`'s tab behind the step: the
+    /// command may read the drawing and change its symbol tables meanwhile.
+    pub fn interactive_event_hosted(
+        &self,
+        host: &mut dyn HostApi,
+        command_id: u64,
+        event: InteractiveEvent,
+    ) -> Result<CommandStep, PluginError> {
+        let Some(v4) = &self.v4 else {
+            return self.interactive_event(command_id, event);
+        };
+        match self.call_stepped(v4, host, HostRequest::InteractiveEvent { command_id, event })? {
+            HostResponse::CommandStep(s) => Ok(*s),
+            other => Err(PluginError::UnexpectedResponse(Box::new(other))),
+        }
+    }
+
+    /// [`Self::dialog_action`] with `host`'s tab behind the action: a dialog
+    /// button may read the drawing and change its symbol tables.
+    pub fn dialog_action_hosted(
+        &self,
+        host: &mut dyn HostApi,
+        command_id: u64,
+        event: crate::dialog::DialogEvent,
+    ) -> Result<crate::dialog::DialogActionResponse, PluginError> {
+        let Some(v4) = &self.v4 else {
+            return self.dialog_action(command_id, event);
+        };
+        match self.call_stepped(v4, host, HostRequest::DialogAction { command_id, event })? {
+            HostResponse::DialogAction(answer) => Ok(answer),
+            other => Err(PluginError::UnexpectedResponse(Box::new(other))),
+        }
     }
 
     /// Show the command-line messages held from calls that had no host
@@ -1486,6 +1742,9 @@ impl PluginProcess {
 impl Drop for PluginProcess {
     fn drop(&mut self) {
         self.shutdown();
+        if let Some(ref shadow) = self.shadow_copy {
+            let _ = std::fs::remove_file(shadow);
+        }
     }
 }
 
@@ -1583,11 +1842,14 @@ fn pump_stream_lines(
             }
         }
         let id = plugin_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let _ = io_tx.try_send(PluginIoLine {
+        let queued = io_tx.try_send(PluginIoLine {
             source,
             plugin_id: id,
             text,
         });
+        if queued.is_ok() {
+            note_background_work();
+        }
     }
 
     let mut buffer: Vec<u8> = Vec::new();
@@ -2029,8 +2291,10 @@ impl PluginProcess {
             manifest,
             ribbon: vec![],
             ribbon_tabs: vec![],
+            ribbon_title: None,
             io_lines: Mutex::new(None),
             held_messages: Mutex::new(Vec::new()),
+            shadow_copy: None,
         }
     }
 }
@@ -2287,8 +2551,10 @@ mod timeout_tests {
             manifest: fake_manifest(),
             ribbon: vec![],
             ribbon_tabs: vec![],
+            ribbon_title: None,
             io_lines: Mutex::new(None),
             held_messages: Mutex::new(Vec::new()),
+            shadow_copy: None,
         };
         (process, runner_stream)
     }

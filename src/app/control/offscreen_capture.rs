@@ -11,6 +11,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use crate::ui::messages::ControlMsg;
 
 const MM_PER_PX: f64 = 25.4 / 96.0;
 const HIGHLIGHT_COLOR: [f32; 4] = [0.0, 0.72, 1.0, 1.0];
@@ -23,6 +24,7 @@ enum RequestedRenderer {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum EffectiveBackend {
     Gpu,
     Cpu,
@@ -32,6 +34,9 @@ enum EffectiveBackend {
 /// `aspect_fit`, or explicit `renderer` capture instead of a live window screenshot.
 pub(super) fn is_offscreen_capture(req: &Value) -> bool {
     req.get("layout").is_some_and(|v| !v.is_null())
+        || req.get("fit_layer").is_some_and(|v| !v.is_null())
+        || req.get("visible_layers").is_some_and(|v| !v.is_null())
+        || req.get("include_spatial").and_then(Value::as_bool) == Some(false)
         || req
             .get("aspect_fit")
             .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
@@ -253,10 +258,10 @@ fn union_entity_bounds(scene: &crate::scene::Scene, handles: &[document::Handle]
         if !scene.entity_belongs_to_current_layout(handle) {
             continue;
         }
-        let Some(entity) = scene.document.get_entity(handle) else {
+        let Some(entity) = scene.session.document.get_entity(handle) else {
             continue;
         };
-        let (b_min, b_max) = crate::scene::convert::tess::entity_bounds_in(&scene.document, entity);
+        let (b_min, b_max) = crate::scene::convert::tess::entity_bounds_in(&scene.session.document, entity);
         let min_dvec = glam::DVec3::from(b_min);
         let max_dvec = glam::DVec3::from(b_max);
         if !min_dvec.is_finite() || !max_dvec.is_finite() {
@@ -736,11 +741,54 @@ impl OpenCADStudio {
                 .ok_or_else(|| failure("invalid_request", "layout must be a string"))?;
             sheets::canonical_layout_name(&self.tabs[self.active_tab].scene, raw_str)?
         } else {
-            self.tabs[self.active_tab].scene.current_layout.clone()
+            self.tabs[self.active_tab].scene.session.current_layout.clone()
         };
 
         let max_dimension = req["max_dimension"].as_u64().unwrap_or(1600).clamp(256, 4096) as u32;
         let annotate = req["annotate"].as_bool().unwrap_or(false);
+        let include_spatial = req["include_spatial"].as_bool().unwrap_or(true);
+        let fit_layer: Option<String> = match req.get("fit_layer") {
+            Some(v) if !v.is_null() => {
+                let s = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        failure("invalid_request", "fit_layer must be a non-empty string")
+                    })?;
+                Some(s.to_string())
+            }
+            _ => None,
+        };
+        let visible_layers: Option<Vec<String>> = match req.get("visible_layers") {
+            Some(v) if !v.is_null() => {
+                let arr = v
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .ok_or_else(|| {
+                        failure(
+                            "invalid_request",
+                            "visible_layers must be a non-empty array of layer names or patterns",
+                        )
+                    })?;
+                let mut patterns = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            failure(
+                                "invalid_request",
+                                "visible_layers entries must be non-empty strings",
+                            )
+                        })?;
+                    patterns.push(s.to_string());
+                }
+                Some(patterns)
+            }
+            _ => None,
+        };
         let focus_handles = parse_hex_handles(req, "focus_handles")?;
         let highlight_handles_vec = parse_hex_handles(req, "highlight_handles")?;
         let highlight_set: Option<rustc_hash::FxHashSet<document::Handle>> =
@@ -753,13 +801,13 @@ impl OpenCADStudio {
         let tab = &self.tabs[self.active_tab];
         let tab_id = tab.id;
         let edit_revision = tab.edit_revision;
-        let original_camera_gen = tab.scene.camera_generation;
-        let original_layout = tab.scene.current_layout.clone();
-        let original_block_edit = tab.scene.block_edit_block;
-        let original_camera = tab.scene.camera.borrow().clone();
+        let original_camera_gen = tab.scene.epochs.camera_generation;
+        let original_layout = tab.scene.session.current_layout.clone();
+        let original_block_edit = tab.scene.block_edit.block_edit_block;
+        let original_camera = tab.scene.view_state.camera.borrow().clone();
         let live_vp_size = tab.scene.selection.borrow().view.vp_size;
         let doc_unit = crate::app::properties::insunits_name(
-            tab.scene.document.header.insertion_units,
+            tab.scene.session.document.header.insertion_units,
         );
         #[cfg(not(target_arch = "wasm32"))]
         let model_render_mode = tab.scene.active_model_tile_render_mode();
@@ -767,12 +815,59 @@ impl OpenCADStudio {
         let (job, img_w, img_h, grounding) = self.tabs[self.active_tab]
             .scene
             .with_transient_layout(&target_layout, |scene| -> Result<_, Value> {
+                let saved_layer_flags: Option<Vec<(String, bool, bool)>> =
+                    if let Some(ref patterns) = visible_layers {
+                        let mut saved = Vec::new();
+                        for layer in scene.session.document.layers.iter_mut() {
+                            saved.push((layer.name.clone(), layer.flags.off, layer.flags.frozen));
+                            let keep = patterns.iter().any(|pat| {
+                                crate::io::xref_model::wildcard_match(&layer.name, pat)
+                            });
+                            if keep {
+                                layer.flags.off = false;
+                                layer.flags.frozen = false;
+                            } else {
+                                layer.flags.off = true;
+                            }
+                        }
+                        if matches!(backend, EffectiveBackend::Gpu) {
+                            scene.bump_geometry();
+                        }
+                        Some(saved)
+                    } else {
+                        None
+                    };
+
+                let build_res = (|| -> Result<_, Value> {
                 let paper_space_last = target_layout != "Model"
                     && scene
-                        .plot_settings_for(&target_layout)
+                        .session.plot_settings_for(&target_layout)
                         .map(|ps| ps.flags.draw_viewports_first)
                         .unwrap_or(true);
                 let layout_block = scene.current_layout_block_handle();
+                let focus_handles: Vec<document::Handle> = if !focus_handles.is_empty() {
+                    focus_handles.clone()
+                } else if let Some(ref layer_name) = fit_layer {
+                    let matched: Vec<document::Handle> = scene
+                        .session
+                        .document
+                        .entities()
+                        .filter(|e| {
+                            e.common().owner_handle == layout_block
+                                && e.common().layer.eq_ignore_ascii_case(layer_name)
+                        })
+                        .map(|e| e.common().handle)
+                        .collect();
+                    if matched.is_empty() {
+                        return Err(failure(
+                            "invalid_request",
+                            format!("fit_layer '{layer_name}' matched no entities in layout '{target_layout}'"),
+                        ));
+                    }
+                    matched
+                } else {
+                    Vec::new()
+                };
 
                 match backend {
                     EffectiveBackend::Cpu => {
@@ -890,7 +985,7 @@ impl OpenCADStudio {
                                 let cx = (vis_bounds[0] + vis_bounds[2]) * 0.5;
                                 let cy = (vis_bounds[1] + vis_bounds[3]) * 0.5;
                                 let cam = make_top_down_camera(cx, cy, vis_bounds, &original_camera);
-                                *scene.camera.borrow_mut() = cam;
+                                *scene.view_state.camera.borrow_mut() = cam;
                                 (w, h, vis_bounds, None)
                             };
 
@@ -907,9 +1002,9 @@ impl OpenCADStudio {
                                 paper_space_last,
                             );
                             let clear_color = if target_layout == "Model" {
-                                scene.bg_color
+                                scene.view_state.bg_color
                             } else {
-                                scene.desk_bg_color
+                                scene.view_state.desk_bg_color
                             };
                             let grounding = vision::compute_offscreen_grounding(
                                 scene,
@@ -933,6 +1028,20 @@ impl OpenCADStudio {
                         }
                     }
                 }
+                })();
+
+                if let Some(saved) = saved_layer_flags {
+                    for (name, off, frozen) in saved {
+                        if let Some(layer) = scene.session.document.layers.get_mut(&name) {
+                            layer.flags.off = off;
+                            layer.flags.frozen = frozen;
+                        }
+                    }
+                    if matches!(backend, EffectiveBackend::Gpu) {
+                        scene.bump_geometry();
+                    }
+                }
+                build_res
             })?;
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -989,7 +1098,6 @@ impl OpenCADStudio {
                 }
                 save_capture_png(&image, &path).map_err(|e| failure("capture_failed", e))?;
 
-                let spatial_obj = spatial_metadata_json(doc_unit, &image, &grounding);
                 let mut payload = json!({
                     "path": path,
                     "scope": "viewport",
@@ -1005,15 +1113,18 @@ impl OpenCADStudio {
                     "document_id": tab_id,
                     "revision": edit_revision,
                     "camera_revision": original_camera_gen,
-                    "_spatial": spatial_obj,
                     "pixel_to_world_matrix": grounding.pixel_to_world_matrix,
                     "world_to_pixel_matrix": grounding.world_to_pixel_matrix,
                     "viewport_world_bounds": grounding.viewport_world_bounds,
                     "camera": grounding.camera,
                     "annotated": annotate,
-                    "annotations": grounding.visible_entities.clone(),
-                    "visible_entities": grounding.visible_entities,
                 });
+                if include_spatial {
+                    let spatial_obj = spatial_metadata_json(doc_unit, &image, &grounding);
+                    payload["_spatial"] = spatial_obj;
+                    payload["annotations"] = json!(grounding.visible_entities.clone());
+                    payload["visible_entities"] = json!(grounding.visible_entities);
+                }
                 if let Some(adapter) = gpu_adapter {
                     payload["gpu_adapter"] = json!(adapter);
                 }
@@ -1022,7 +1133,7 @@ impl OpenCADStudio {
                 }
                 Ok(payload)
             },
-            Message::ControlOffscreenCaptureDone,
+            |v0| Message::Control(ControlMsg::OffscreenCaptureDone(v0)),
         );
 
         Ok(task)
@@ -1157,15 +1268,15 @@ mod tests {
 
             let mut off_layer = document::tables::Layer::new("OFF_L");
             off_layer.flags.off = true;
-            let _ = scene.document.layers.add(off_layer);
+            let _ = scene.session.document.layers.add(off_layer);
 
             let mut frozen_layer = document::tables::Layer::new("FROZEN_L");
             frozen_layer.flags.frozen = true;
-            let _ = scene.document.layers.add(frozen_layer);
+            let _ = scene.session.document.layers.add(frozen_layer);
 
             let mut dp_layer = document::tables::Layer::new("Defpoints");
             dp_layer.is_plottable = false;
-            let _ = scene.document.layers.add(dp_layer);
+            let _ = scene.session.document.layers.add(dp_layer);
 
             let mut off_line = document::entities::Line::from_points(
                 document::types::Vector3::new(5.0, 5.0, 0.0),
@@ -1252,18 +1363,18 @@ mod tests {
         let idx = app.active_tab;
         {
             let scene = &mut app.tabs[idx].scene;
-            scene.deselect_all();
+            scene.session.deselect_all();
             scene.select_entity(line_handle, false);
             {
-                let mut cam = scene.camera.borrow_mut();
+                let mut cam = scene.view_state.camera.borrow_mut();
                 cam.target = glam::DVec3::new(17.5, -9.25, 0.0);
                 cam.distance = 123.0;
             }
-            scene.camera_generation += 7;
+            scene.epochs.camera_generation += 7;
         }
-        let orig_cam_target = app.tabs[idx].scene.camera.borrow().target;
-        let orig_cam_distance = app.tabs[idx].scene.camera.borrow().distance;
-        let orig_cam_gen = app.tabs[idx].scene.camera_generation;
+        let orig_cam_target = app.tabs[idx].scene.view_state.camera.borrow().target;
+        let orig_cam_distance = app.tabs[idx].scene.view_state.camera.borrow().distance;
+        let orig_cam_gen = app.tabs[idx].scene.epochs.camera_generation;
         let orig_selection = app.tabs[idx].scene.selected_handles_in_order();
 
         let layout_file = TempFile::new(&format!("layout1-{renderer}"), "png");
@@ -1288,10 +1399,10 @@ mod tests {
         // Verify zero live-state mutation.
         {
             let scene = &app.tabs[idx].scene;
-            assert_eq!(scene.current_layout, "Model");
-            assert_eq!(scene.camera.borrow().target, orig_cam_target);
-            assert_eq!(scene.camera.borrow().distance, orig_cam_distance);
-            assert_eq!(scene.camera_generation, orig_cam_gen);
+            assert_eq!(scene.session.current_layout, "Model");
+            assert_eq!(scene.view_state.camera.borrow().target, orig_cam_target);
+            assert_eq!(scene.view_state.camera.borrow().distance, orig_cam_distance);
+            assert_eq!(scene.epochs.camera_generation, orig_cam_gen);
             assert_eq!(scene.selected_handles_in_order(), orig_selection);
         }
 
@@ -1319,7 +1430,7 @@ mod tests {
             request(&mut app, json!({"op": "layout_activate", "name": "Layout1"}))["ok"],
             true
         );
-        app.tabs[app.active_tab].scene.deselect_all();
+        app.tabs[app.active_tab].scene.session.deselect_all();
         let _ = app.tabs[app.active_tab].scene.entity_wires();
 
         let base_file = TempFile::new(&format!("model-base-{renderer}"), "png");
@@ -1335,7 +1446,7 @@ mod tests {
             }),
         );
         assert_eq!(cap_base["ok"], true, "{cap_base}");
-        assert_eq!(app.tabs[app.active_tab].scene.current_layout, "Layout1");
+        assert_eq!(app.tabs[app.active_tab].scene.session.current_layout, "Layout1");
 
         let hl_file = TempFile::new(&format!("model-hl-{renderer}"), "png");
         let cap_hl = request(

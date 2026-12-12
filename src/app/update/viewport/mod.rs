@@ -24,6 +24,19 @@ use iced::time::Instant;
 use iced::{mouse, Point, Task};
 use std::sync::Arc;
 
+impl OpenCADStudio {
+    fn with_entered_viewport_snap_clip(
+        &mut self,
+        pick: impl FnOnce(&mut Self) -> Task<Message>,
+    ) -> Task<Message> {
+        let clip = self.tabs[self.active_tab].scene.active_viewport_snap_clip();
+        let previous = self.snapper.replace_viewport_clip(clip);
+        let task = pick(self);
+        self.snapper.replace_viewport_clip(previous);
+        task
+    }
+}
+
 /// Pixel radius for grabbing a UCS-icon grip (origin dot or an axis tip).
 const UCS_GRIP_HIT_PX: f32 = 9.0;
 /// Pixel reach for hovering/clicking the icon body (origin, tips, or an arm).
@@ -187,23 +200,27 @@ const ZOOM_DIR_FLIP_PX: f32 = 2.0;
 
 /// Scroll zooms unless the user has enabled touchpad panning.
 ///
-/// Delta units are not a reliable device identifier: smooth-scrolling mice
-/// can report pixels on macOS too. Honor the explicit touchpad option for
-/// both kinds of delta, with Ctrl+scroll always available for zooming and
-/// Shift+scroll orbiting instead of panning.
+/// Delta units alone are not a reliable device identifier: smooth-scrolling
+/// mice can report pixels on macOS too. When the platform exposes scroll
+/// provenance (`ScrollSource::Wheel` for macOS scroll events with no gesture
+/// or momentum phase), mouse wheels keep zooming even with `touchpad_pan`
+/// enabled; trackpad gestures pan (or orbit with Shift) unless Ctrl is held.
 fn scroll_intent(
     delta: mouse::ScrollDelta,
     touchpad_pan: bool,
     ctrl: bool,
     shift: bool,
+    source: crate::input::trackpad::ScrollSource,
 ) -> ScrollIntent {
     /// Screen pixels one wheel line pans.
     const LINE_PX: f32 = 40.0;
-    // A notched wheel reports lines and a trackpad never does there, so on
-    // macOS a line delta zooms even with touchpad panning on.
-    let wheel_notch =
-        cfg!(target_os = "macos") && matches!(delta, mouse::ScrollDelta::Lines { .. });
-    if touchpad_pan && !ctrl && !wheel_notch {
+    // A notched wheel reports lines on macOS and a trackpad never does; a
+    // smooth-scrolling mouse reports pixels with no gesture/momentum phase
+    // (`ScrollSource::Wheel`). Both stay on the zoom path even when touchpad
+    // panning is enabled (#2734).
+    let wheel_scroll = source == crate::input::trackpad::ScrollSource::Wheel
+        || (cfg!(target_os = "macos") && matches!(delta, mouse::ScrollDelta::Lines { .. }));
+    if touchpad_pan && !ctrl && !wheel_scroll {
         let (dx, dy) = match delta {
             mouse::ScrollDelta::Pixels { x, y } => (x, y),
             mouse::ScrollDelta::Lines { x, y } => (x * LINE_PX, y * LINE_PX),
@@ -507,9 +524,9 @@ impl OpenCADStudio {
     /// OSNAPZ: object snaps land on the current UCS at the current
     /// elevation while it is on.
     pub(in crate::app) fn sync_osnap_z_plane(&mut self, i: usize) {
-        self.snapper.osnap_z_plane = self.osnap_z.then(|| {
+        self.snapper.osnap_z_plane = self.prefs.osnap_z.then(|| {
             let (origin, _, _, normal) = self.tabs[i].ucs_xform().axes();
-            let elevation = self.tabs[i].scene.document.header.elevation;
+            let elevation = self.tabs[i].scene.session.document.header.elevation;
             (origin + normal * elevation, normal)
         });
     }

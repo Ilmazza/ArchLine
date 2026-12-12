@@ -8,6 +8,8 @@ use crate::app::{Message, OpenCADStudio};
 use document::entities::table::{CellRange, CellStateFlags, TableCell, TableRow};
 use document::entities::Table;
 use iced::Task;
+#[cfg(test)]
+use crate::ui::ribbon::RibbonMsg;
 
 /// A blank cell carrying `cell`'s own style and state, not its content.
 /// A text or field cell's format stays (its text height among it), as
@@ -117,10 +119,10 @@ impl OpenCADStudio {
         if !cmd.starts_with("_TCELL") {
             return None;
         }
-        let cells = self.tabs[i].scene.table_cells?;
+        let cells = self.tabs[i].scene.session.selection_set.table_cells?;
         let (r0, c0, r1, c1) = {
             let Some(document::EntityType::Table(table)) =
-                self.tabs[i].scene.document.get_entity(cells.table)
+                self.tabs[i].scene.session.document.get_entity(cells.table)
             else {
                 return Some(Task::none());
             };
@@ -252,12 +254,41 @@ impl OpenCADStudio {
             ),
             _ => return None,
         };
+        // What the table's formulas must follow, as in a spreadsheet.
+        use crate::entities::table::TableLineEdit;
+        let line_edit = match cmd {
+            "_TCELLROWABOVE" => Some(TableLineEdit::InsertRows {
+                at: r0,
+                count: r1 - r0 + 1,
+            }),
+            "_TCELLROWBELOW" => Some(TableLineEdit::InsertRows {
+                at: r1 + 1,
+                count: r1 - r0 + 1,
+            }),
+            "_TCELLDELROWS" => Some(TableLineEdit::DeleteRows {
+                first: r0,
+                last: r1,
+            }),
+            "_TCELLCOLLEFT" => Some(TableLineEdit::InsertColumns {
+                at: c0,
+                count: c1 - c0 + 1,
+            }),
+            "_TCELLCOLRIGHT" => Some(TableLineEdit::InsertColumns {
+                at: c1 + 1,
+                count: c1 - c0 + 1,
+            }),
+            "_TCELLDELCOLS" => Some(TableLineEdit::DeleteColumns {
+                first: c0,
+                last: c1,
+            }),
+            _ => None,
+        };
         let handle = cells.table;
         if self.tabs[i].scene.is_layer_locked(handle) {
             self.command_line.push_info("1 was on a locked layer.");
             return Some(Task::none());
         }
-        let mut table = match self.tabs[i].scene.document.get_entity(handle) {
+        let mut table = match self.tabs[i].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Table(table)) => (**table).clone(),
             _ => return Some(Task::none()),
         };
@@ -266,10 +297,17 @@ impl OpenCADStudio {
         };
         self.push_undo_snapshot(i, label);
         if let Some(document::EntityType::Table(target)) =
-            self.tabs[i].scene.document.get_entity_mut(handle)
+            self.tabs[i].scene.session.document.get_entity_mut(handle)
         {
             **target = table;
             target.block_record_handle = None;
+        }
+        if let Some(edit) = line_edit {
+            crate::entities::table::remap_table_formulas(
+                &mut self.tabs[i].scene.session.document,
+                handle,
+                edit,
+            );
         }
         self.tabs[i]
             .scene
@@ -292,8 +330,8 @@ impl OpenCADStudio {
     /// picked range, else the panel's current cell.
     pub(in crate::app) fn picked_cell_positions(&self, i: usize) -> Vec<(usize, usize)> {
         let scene = &self.tabs[i].scene;
-        if let Some(cells) = scene.table_cells {
-            if let Some(document::EntityType::Table(table)) = scene.document.get_entity(cells.table)
+        if let Some(cells) = scene.session.selection_set.table_cells {
+            if let Some(document::EntityType::Table(table)) = scene.session.document.get_entity(cells.table)
             {
                 let (r0, c0, r1, c1) =
                     crate::entities::table::widen_to_merged(table, cells.range());
@@ -350,7 +388,7 @@ impl OpenCADStudio {
         column: usize,
         text: String,
     ) {
-        self.table_cell_entry = Some(CellEntry {
+        self.table_edit_ui.table_cell_entry = Some(CellEntry {
             handle,
             row,
             column,
@@ -366,13 +404,13 @@ impl OpenCADStudio {
     /// on as the key that ended the editing would; "change the value"
     /// reopens the cell's editor with the value.
     fn resume_cell_entry(&mut self, entry: CellEntry, change_type: bool) -> Task<Message> {
-        if let Some(cell) = self.table_cell_editor.as_ref() {
+        if let Some(cell) = self.table_edit_ui.table_cell_editor.as_ref() {
             if !change_type {
                 self.mtext_select_all();
                 return self.unfocus_widgets();
             }
             let pending_move = cell.pending_move;
-            self.table_cell_entry_typed = true;
+            self.table_edit_ui.table_cell_entry_typed = true;
             return if let Some((dr, dc, tab)) = pending_move {
                 self.table_editor_step(dr, dc, tab)
             } else {
@@ -382,7 +420,7 @@ impl OpenCADStudio {
         }
         let i = self.active_tab;
         let Some(document::EntityType::Table(table)) =
-            self.tabs[i].scene.document.get_entity(entry.handle)
+            self.tabs[i].scene.session.document.get_entity(entry.handle)
         else {
             return Task::none();
         };
@@ -408,14 +446,14 @@ impl OpenCADStudio {
                 .focus_cmd_input()
                 .chain(iced::widget::operation::select_all(input));
         }
-        self.table_cell_entry_typed = true;
+        self.table_edit_ui.table_cell_entry_typed = true;
         self.table_cell_step(entry.step).unwrap_or_else(Task::none)
     }
 
     fn table_cell_step(&mut self, step: CellStep) -> Option<Task<Message>> {
         let forward = step == CellStep::Next;
         let i = self.active_tab;
-        let (handle, row, column) = self.tabs[i].active_cmd.as_ref()?.table_cell()?;
+        let (handle, row, column) = self.tabs[i].active_cmd.as_ref()?.host_display().and_then(|c| c.table_cell())?;
         // A trailing Space is not content (Space types a literal space).
         let text = std::mem::take(&mut self.command_line.input)
             .trim_end()
@@ -423,9 +461,9 @@ impl OpenCADStudio {
         // A value that does not read as the cell's data type is not put in:
         // a question asks whether the type changes, the value is edited
         // again, or the value is dropped.
-        let fits = match self.tabs[i].scene.document.get_entity(handle) {
+        let fits = match self.tabs[i].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Table(table)) => crate::entities::table::typed_text_fits(
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
                 table,
                 row,
                 column,
@@ -433,9 +471,9 @@ impl OpenCADStudio {
             ),
             _ => true,
         };
-        if !fits && !self.table_cell_entry_typed {
+        if !fits && !self.table_edit_ui.table_cell_entry_typed {
             self.tabs[i].active_cmd = None;
-            self.table_cell_entry = Some(CellEntry {
+            self.table_edit_ui.table_cell_entry = Some(CellEntry {
                 handle,
                 row,
                 column,
@@ -446,7 +484,7 @@ impl OpenCADStudio {
             self.reset_modal_geometry();
             return Some(Task::none());
         }
-        self.table_cell_entry_typed = false;
+        self.table_edit_ui.table_cell_entry_typed = false;
         let committed = if text.is_empty() {
             self.tabs[i].active_cmd = None;
             Task::none()
@@ -455,7 +493,7 @@ impl OpenCADStudio {
         };
         self.tabs[i].active_cmd = None;
         let Some(document::EntityType::Table(table)) =
-            self.tabs[i].scene.document.get_entity(handle)
+            self.tabs[i].scene.session.document.get_entity(handle)
         else {
             return Some(committed);
         };
@@ -496,7 +534,7 @@ impl OpenCADStudio {
                 table.block_record_handle = None;
                 self.push_undo_snapshot(i, "TABLE INSERT ROW");
                 if let Some(document::EntityType::Table(target)) =
-                    self.tabs[i].scene.document.get_entity_mut(handle)
+                    self.tabs[i].scene.session.document.get_entity_mut(handle)
                 {
                     **target = table;
                 }
@@ -509,7 +547,7 @@ impl OpenCADStudio {
             None => (row, column),
         };
         let Some(document::EntityType::Table(table)) =
-            self.tabs[i].scene.document.get_entity(handle)
+            self.tabs[i].scene.session.document.get_entity(handle)
         else {
             return Some(committed);
         };
@@ -609,7 +647,7 @@ impl OpenCADStudio {
     /// One edit of the picked cells' table as one undo step; the picked
     /// range stays picked.
     fn edit_picked_table(&mut self, i: usize, label: &str, edit: impl FnOnce(&mut Table) -> bool) {
-        let Some(cells) = self.tabs[i].scene.table_cells else {
+        let Some(cells) = self.tabs[i].scene.session.selection_set.table_cells else {
             return;
         };
         let handle = cells.table;
@@ -617,7 +655,7 @@ impl OpenCADStudio {
             self.command_line.push_info("1 was on a locked layer.");
             return;
         }
-        let mut table = match self.tabs[i].scene.document.get_entity(handle) {
+        let mut table = match self.tabs[i].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Table(table)) => (**table).clone(),
             _ => return,
         };
@@ -626,7 +664,7 @@ impl OpenCADStudio {
         }
         self.push_undo_snapshot(i, label);
         if let Some(document::EntityType::Table(target)) =
-            self.tabs[i].scene.document.get_entity_mut(handle)
+            self.tabs[i].scene.session.document.get_entity_mut(handle)
         {
             **target = table;
             target.block_record_handle = None;
@@ -649,7 +687,7 @@ impl OpenCADStudio {
         use crate::command::{CadCommand, KeywordCommand};
         let (verb, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
         let rest = rest.trim();
-        let table_handle = self.tabs[i].scene.table_cells?.table;
+        let table_handle = self.tabs[i].scene.session.selection_set.table_cells?.table;
         let format_editable = |cell: &TableCell| {
             !cell
                 .state
@@ -667,79 +705,81 @@ impl OpenCADStudio {
         match verb {
             // Match Cell: the first picked cell's formatting goes to each
             // cell picked next, until Enter.
-            "_TCELLMATCH" if rest.is_empty() => {
-                start(
-                    self,
-                    Box::new(crate::modules::annotate::table_cmd::CellPointsCommand::new(
-                        "_TCELLMATCH",
-                        vec!["Select destination cell:"],
-                    )),
-                );
-            }
             "_TCELLMATCH" => {
-                let point = parse_points(rest).first().copied()?;
-                let target = self.tabs[i]
-                    .scene
-                    .table_cell_pick(point, 0.0)
-                    .filter(|(hit, _)| *hit == table_handle)
-                    .map(|(_, cell)| cell);
-                if let Some((row, column)) = target {
-                    self.edit_picked_table(i, "TABLE MATCH CELL", |table| {
-                        let Some(source) = table.cell(r0, c0).cloned() else {
-                            return false;
-                        };
-                        let Some(target) = table.cell_mut(row, column) else {
-                            return false;
-                        };
-                        if !format_editable(target) {
-                            return false;
-                        }
-                        target.style = source.style.clone();
-                        target.style_id = source.style_id;
-                        true
-                    });
+                if rest.is_empty() {
+                    start(
+                        self,
+                        Box::new(crate::modules::annotate::table_cmd::CellPointsCommand::new(
+                            "_TCELLMATCH",
+                            vec!["Select destination cell:"],
+                        )),
+                    );
+                } else {
+                    let point = parse_points(rest).first().copied()?;
+                    let target = self.tabs[i]
+                        .scene
+                        .table_cell_pick(point, 0.0)
+                        .filter(|(hit, _)| *hit == table_handle)
+                        .map(|(_, cell)| cell);
+                    if let Some((row, column)) = target {
+                        self.edit_picked_table(i, "TABLE MATCH CELL", |table| {
+                            let Some(source) = table.cell(r0, c0).cloned() else {
+                                return false;
+                            };
+                            let Some(target) = table.cell_mut(row, column) else {
+                                return false;
+                            };
+                            if !format_editable(target) {
+                                return false;
+                            }
+                            target.style = source.style.clone();
+                            target.style_id = source.style_id;
+                            true
+                        });
+                    }
+                    start(
+                        self,
+                        Box::new(crate::modules::annotate::table_cmd::CellPointsCommand::new(
+                            "_TCELLMATCH",
+                            vec!["Select destination cell:"],
+                        )),
+                    );
                 }
-                start(
-                    self,
-                    Box::new(crate::modules::annotate::table_cmd::CellPointsCommand::new(
-                        "_TCELLMATCH",
-                        vec!["Select destination cell:"],
-                    )),
-                );
-            }
-            "_TCELLALIGN" if rest.is_empty() => {
-                let command = KeywordCommand::new(
-                    "_TCELLALIGN",
-                    "Enter cell alignment [TL/TC/TR/ML/MC/MR/BL/BC/BR]:",
-                    ALIGNMENTS
-                        .iter()
-                        .map(|(label, keyword, _)| (*label, *keyword, None))
-                        .collect(),
-                );
-                start(self, Box::new(command));
             }
             "_TCELLALIGN" => {
-                let code = ALIGNMENTS
-                    .iter()
-                    .find(|(_, keyword, _)| keyword.eq_ignore_ascii_case(rest))
-                    .map(|(_, _, code)| *code)?;
-                let picked = self.picked_cell_positions(i);
-                self.edit_picked_table(i, "TABLE CELL ALIGNMENT", |table| {
-                    let mut changed = false;
-                    for &(row, column) in &picked {
-                        if let Some(cell) =
-                            table.cell_mut(row, column).filter(|c| format_editable(c))
-                        {
-                            let style = cell.style.get_or_insert_with(Default::default);
-                            style.alignment = code;
-                            style.property_flags.insert(
-                                document::entities::table::CellStylePropertyFlags::ALIGNMENT,
-                            );
-                            changed = true;
+                if rest.is_empty() {
+                    let command = KeywordCommand::new(
+                        "_TCELLALIGN",
+                        "Enter cell alignment [TL/TC/TR/ML/MC/MR/BL/BC/BR]:",
+                        ALIGNMENTS
+                            .iter()
+                            .map(|(label, keyword, _)| (*label, *keyword, None))
+                            .collect(),
+                    );
+                    start(self, Box::new(command));
+                } else {
+                    let code = ALIGNMENTS
+                        .iter()
+                        .find(|(_, keyword, _)| keyword.eq_ignore_ascii_case(rest))
+                        .map(|(_, _, code)| *code)?;
+                    let picked = self.picked_cell_positions(i);
+                    self.edit_picked_table(i, "TABLE CELL ALIGNMENT", |table| {
+                        let mut changed = false;
+                        for &(row, column) in &picked {
+                            if let Some(cell) =
+                                table.cell_mut(row, column).filter(|c| format_editable(c))
+                            {
+                                let style = cell.style.get_or_insert_with(Default::default);
+                                style.alignment = code;
+                                style.property_flags.insert(
+                                    document::entities::table::CellStylePropertyFlags::ALIGNMENT,
+                                );
+                                changed = true;
+                            }
                         }
-                    }
-                    changed
-                });
+                        changed
+                    });
+                }
             }
             // Data Format and Insert Block open their windows; the keyword
             // forms stay for scripts.
@@ -780,7 +820,7 @@ impl OpenCADStudio {
             // cells; `?` lists the blocks.
             "_TCELLBLOCK" if rest.is_empty() => self.open_cell_block(i),
             "_TCELLBLOCK" => {
-                let document = &self.tabs[i].scene.document;
+                let document = &self.tabs[i].scene.session.document;
                 if rest == "?" {
                     let mut names: Vec<String> = document
                         .block_records
@@ -831,130 +871,131 @@ impl OpenCADStudio {
             }
             // Formula: Sum / Average / Count over a picked range of cells,
             // a reference to one cell, or an equation typed in the cell.
-            "_TCELLFORMULA" if rest.is_empty() => {
-                let command = KeywordCommand::new(
-                    "_TCELLFORMULA",
-                    "Enter a formula [Sum/Average/Count/Cell/Equation]:",
-                    vec![
-                        ("Sum", "SUM", None),
-                        ("Average", "AVERAGE", None),
-                        ("Count", "COUNT", None),
-                        ("Cell", "CELL", None),
-                        ("Equation", "EQUATION", None),
-                    ],
-                );
-                start(self, Box::new(command));
-            }
             "_TCELLFORMULA" => {
-                let (function, points) = rest.split_once(' ').unwrap_or((rest, ""));
-                let function = function.to_ascii_uppercase();
-                let points = parse_points(points);
-                let cell_at = |app: &Self, point: glam::DVec3| {
-                    app.tabs[i]
-                        .scene
-                        .table_cell_pick(point, 0.0)
-                        .filter(|(hit, _)| *hit == table_handle)
-                        .map(|(_, cell)| cell)
-                };
-                let label = |(row, column): (usize, usize)| {
-                    format!(
-                        "{}{}",
-                        crate::entities::table::column_label(column),
-                        row + 1
-                    )
-                };
-                let formula = match (function.as_str(), points.as_slice()) {
-                    ("EQUATION", _) => {
-                        self.edit_picked_table(i, "TABLE CELL FORMULA", |table| {
-                            table
-                                .cell_mut(r0, c0)
-                                .filter(|c| content_editable(c))
-                                .map(|cell| cell.set_text("="))
-                                .is_some()
-                        });
-                        let Some(document::EntityType::Table(table)) =
-                            self.tabs[i].scene.document.get_entity(table_handle)
-                        else {
+                if rest.is_empty() {
+                    let command = KeywordCommand::new(
+                        "_TCELLFORMULA",
+                        "Enter a formula [Sum/Average/Count/Cell/Equation]:",
+                        vec![
+                            ("Sum", "SUM", None),
+                            ("Average", "AVERAGE", None),
+                            ("Count", "COUNT", None),
+                            ("Cell", "CELL", None),
+                            ("Equation", "EQUATION", None),
+                        ],
+                    );
+                    start(self, Box::new(command));
+                } else {
+                    let (function, points) = rest.split_once(' ').unwrap_or((rest, ""));
+                    let function = function.to_ascii_uppercase();
+                    let points = parse_points(points);
+                    let cell_at = |app: &Self, point: glam::DVec3| {
+                        app.tabs[i]
+                            .scene
+                            .table_cell_pick(point, 0.0)
+                            .filter(|(hit, _)| *hit == table_handle)
+                            .map(|(_, cell)| cell)
+                    };
+                    let label = |(row, column): (usize, usize)| {
+                        format!(
+                            "{}{}",
+                            crate::entities::table::column_label(column),
+                            row + 1
+                        )
+                    };
+                    let formula = match (function.as_str(), points.as_slice()) {
+                        ("EQUATION", _) => {
+                            self.edit_picked_table(i, "TABLE CELL FORMULA", |table| {
+                                table
+                                    .cell_mut(r0, c0)
+                                    .filter(|c| content_editable(c))
+                                    .map(|cell| cell.set_text("="))
+                                    .is_some()
+                            });
+                            let Some(document::EntityType::Table(table)) =
+                                self.tabs[i].scene.session.document.get_entity(table_handle)
+                            else {
+                                return Some(Task::none());
+                            };
+                            let command =
+                                crate::modules::annotate::table_cmd::TableCellEditCommand::new(
+                                    table_handle,
+                                    table,
+                                    r0,
+                                    c0,
+                                );
+                            start(self, Box::new(command));
                             return Some(Task::none());
-                        };
-                        let command =
-                            crate::modules::annotate::table_cmd::TableCellEditCommand::new(
-                                table_handle,
-                                table,
-                                r0,
-                                c0,
+                        }
+                        ("CELL", []) => {
+                            start(
+                                self,
+                                Box::new(crate::modules::annotate::table_cmd::CellPointsCommand::new(
+                                    "_TCELLFORMULA CELL",
+                                    vec!["Select table cell:"],
+                                )),
                             );
-                        start(self, Box::new(command));
-                        return Some(Task::none());
-                    }
-                    ("CELL", []) => {
-                        start(
-                            self,
-                            Box::new(crate::modules::annotate::table_cmd::CellPointsCommand::new(
-                                "_TCELLFORMULA CELL",
-                                vec!["Select table cell:"],
-                            )),
-                        );
-                        return Some(Task::none());
-                    }
-                    ("SUM" | "AVERAGE" | "COUNT", []) => {
-                        let name: &'static str = match function.as_str() {
-                            "SUM" => "_TCELLFORMULA SUM",
-                            "AVERAGE" => "_TCELLFORMULA AVERAGE",
-                            _ => "_TCELLFORMULA COUNT",
-                        };
-                        start(
-                            self,
-                            Box::new(crate::modules::annotate::table_cmd::CellPointsCommand::new(
-                                name,
-                                vec![
-                                    "Select first corner of table cell range:",
-                                    "Select second corner of table cell range:",
-                                ],
-                            )),
-                        );
-                        return Some(Task::none());
-                    }
-                    ("CELL", [point, ..]) => {
-                        let Some(cell) = cell_at(self, *point) else {
-                            self.command_line
-                                .push_error(crate::t!("Invalid cell.").as_ref());
                             return Some(Task::none());
-                        };
-                        format!("={}", label(cell))
-                    }
-                    (_, [first, second, ..]) => {
-                        let (Some(a), Some(b)) = (cell_at(self, *first), cell_at(self, *second))
-                        else {
-                            self.command_line
-                                .push_error(crate::t!("Invalid cell.").as_ref());
+                        }
+                        ("SUM" | "AVERAGE" | "COUNT", []) => {
+                            let name: &'static str = match function.as_str() {
+                                "SUM" => "_TCELLFORMULA SUM",
+                                "AVERAGE" => "_TCELLFORMULA AVERAGE",
+                                _ => "_TCELLFORMULA COUNT",
+                            };
+                            start(
+                                self,
+                                Box::new(crate::modules::annotate::table_cmd::CellPointsCommand::new(
+                                    name,
+                                    vec![
+                                        "Select first corner of table cell range:",
+                                        "Select second corner of table cell range:",
+                                    ],
+                                )),
+                            );
                             return Some(Task::none());
-                        };
-                        let from = (a.0.min(b.0), a.1.min(b.1));
-                        let to = (a.0.max(b.0), a.1.max(b.1));
-                        let name = match function.as_str() {
-                            "SUM" => "Sum",
-                            "AVERAGE" => "Average",
-                            _ => "Count",
-                        };
-                        format!("={name}({}:{})", label(from), label(to))
-                    }
-                    _ => return None,
-                };
-                self.edit_picked_table(i, "TABLE CELL FORMULA", |table| {
-                    table
-                        .cell_mut(r0, c0)
-                        .filter(|c| content_editable(c))
-                        .map(|cell| cell.set_text(&formula))
-                        .is_some()
-                });
+                        }
+                        ("CELL", [point, ..]) => {
+                            let Some(cell) = cell_at(self, *point) else {
+                                self.command_line
+                                    .push_error(crate::t!("Invalid cell.").as_ref());
+                                return Some(Task::none());
+                            };
+                            format!("={}", label(cell))
+                        }
+                        (_, [first, second, ..]) => {
+                            let (Some(a), Some(b)) = (cell_at(self, *first), cell_at(self, *second))
+                            else {
+                                self.command_line
+                                    .push_error(crate::t!("Invalid cell.").as_ref());
+                                return Some(Task::none());
+                            };
+                            let from = (a.0.min(b.0), a.1.min(b.1));
+                            let to = (a.0.max(b.0), a.1.max(b.1));
+                            let name = match function.as_str() {
+                                "SUM" => "Sum",
+                                "AVERAGE" => "Average",
+                                _ => "Count",
+                            };
+                            format!("={name}({}:{})", label(from), label(to))
+                        }
+                        _ => return None,
+                    };
+                    self.edit_picked_table(i, "TABLE CELL FORMULA", |table| {
+                        table
+                            .cell_mut(r0, c0)
+                            .filter(|c| content_editable(c))
+                            .map(|cell| cell.set_text(&formula))
+                            .is_some()
+                    });
+                }
             }
             "_TCELLBORDERS" => self.open_cell_borders(i),
             "_TCELLCONTENTS" => self.open_cell_contents(i, (r0, c0)),
             // Link Cell: the data link chosen in the Data Link Manager feeds
             // the picked cells from their first one.
             "_TCELLLINK" => {
-                self.data_link_cell_target = true;
+                self.data_links.data_link_cell_target = true;
                 self.open_data_link_manager(false);
             }
             "_TCELLDOWNLOAD" => {
@@ -970,14 +1011,14 @@ impl OpenCADStudio {
     pub(in crate::app) fn link_picked_cells(&mut self, link: document::Handle) {
         let i = self.active_tab;
         let rows =
-            match crate::app::annotation_data::read_data_link(&self.tabs[i].scene.document, link) {
+            match crate::app::annotation_data::read_data_link(&self.tabs[i].scene.session.document, link) {
                 Ok(rows) => rows,
                 Err(error) => {
                     self.command_line.push_error(&error);
                     return;
                 }
             };
-        let Some(cells) = self.tabs[i].scene.table_cells else {
+        let Some(cells) = self.tabs[i].scene.session.selection_set.table_cells else {
             return;
         };
         let (r0, c0, _, _) = cells.range();
@@ -997,7 +1038,7 @@ impl OpenCADStudio {
             changed
         });
         crate::app::annotation_data::connect_data_link(
-            &mut self.tabs[i].scene.document,
+            &mut self.tabs[i].scene.session.document,
             link,
             table_handle,
         );
@@ -1005,10 +1046,10 @@ impl OpenCADStudio {
 
     fn open_cell_borders(&mut self, i: usize) {
         use crate::ui::window::table_cell_dialog::{BorderSet, CellBordersState};
-        let Some(cells) = self.tabs[i].scene.table_cells else {
+        let Some(cells) = self.tabs[i].scene.session.selection_set.table_cells else {
             return;
         };
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let ((r0, c0, r1, c1), spacing) = match document.get_entity(cells.table) {
             Some(document::EntityType::Table(table)) => (
                 crate::entities::table::widen_to_merged(table, cells.range()),
@@ -1033,7 +1074,7 @@ impl OpenCADStudio {
                     !name.eq_ignore_ascii_case("ByBlock") && !name.eq_ignore_ascii_case("ByLayer")
                 }),
         );
-        self.table_cell_borders = Some(CellBordersState {
+        self.table_edit_ui.table_cell_borders = Some(CellBordersState {
             lineweights,
             lineweight: "ByBlock".into(),
             linetypes,
@@ -1055,8 +1096,8 @@ impl OpenCADStudio {
 
     fn open_cell_contents(&mut self, i: usize, (row, column): (usize, usize)) {
         use crate::ui::window::table_cell_dialog::CellContentsState;
-        let document = &self.tabs[i].scene.document;
-        let Some(cells) = self.tabs[i].scene.table_cells else {
+        let document = &self.tabs[i].scene.session.document;
+        let Some(cells) = self.tabs[i].scene.session.selection_set.table_cells else {
             return;
         };
         let Some(document::EntityType::Table(table)) = document.get_entity(cells.table) else {
@@ -1099,7 +1140,7 @@ impl OpenCADStudio {
                 }
             })
             .unwrap_or_else(|| crate::entities::table::data_text_height(table, document));
-        self.table_cell_contents = Some(CellContentsState {
+        self.table_edit_ui.table_cell_contents = Some(CellContentsState {
             order: (0..items.len()).collect(),
             items,
             selected: None,
@@ -1121,7 +1162,7 @@ impl OpenCADStudio {
         if matches!(message, M::EntryType | M::EntryValue)
             && self.active_modal == Some(crate::app::ModalKind::TableCellEntry)
         {
-            if let Some(entry) = self.table_cell_entry.take() {
+            if let Some(entry) = self.table_edit_ui.table_cell_entry.take() {
                 self.close_active_modal();
                 return self.resume_cell_entry(entry, matches!(message, M::EntryType));
             }
@@ -1130,14 +1171,14 @@ impl OpenCADStudio {
         if matches!(message, M::WarnOk)
             && self.active_modal == Some(crate::app::ModalKind::TableCellWarning)
         {
-            if let Some((state, _)) = self.table_cell_warning.take() {
+            if let Some((state, _)) = self.table_edit_ui.table_cell_warning.take() {
                 self.close_active_modal();
                 self.apply_cell_format(i, state, true);
             }
             return Task::none();
         }
         if let Some(state) = self
-            .table_cell_borders
+            .table_edit_ui.table_cell_borders
             .as_mut()
             .filter(|_| self.active_modal == Some(crate::app::ModalKind::TableCellBorders))
         {
@@ -1164,7 +1205,7 @@ impl OpenCADStudio {
                     .command_line
                     .push_info(crate::tr!("table-cells", "borders-help").as_str()),
                 M::Ok => {
-                    let state = self.table_cell_borders.take().expect("open");
+                    let state = self.table_edit_ui.table_cell_borders.take().expect("open");
                     self.close_active_modal();
                     self.apply_cell_borders(i, &state);
                 }
@@ -1173,7 +1214,7 @@ impl OpenCADStudio {
             return Task::none();
         }
         if let Some(state) = self
-            .table_cell_block
+            .table_edit_ui.table_cell_block
             .as_mut()
             .filter(|_| self.active_modal == Some(crate::app::ModalKind::TableCellBlock))
         {
@@ -1214,7 +1255,7 @@ impl OpenCADStudio {
                     .command_line
                     .push_info(crate::tr!("table-cells", "block-help").as_str()),
                 M::Ok => {
-                    let state = self.table_cell_block.take().expect("open");
+                    let state = self.table_edit_ui.table_cell_block.take().expect("open");
                     self.close_active_modal();
                     self.apply_cell_block(i, state);
                 }
@@ -1223,7 +1264,7 @@ impl OpenCADStudio {
             return Task::none();
         }
         if let Some(state) = self
-            .table_cell_format
+            .table_edit_ui.table_cell_format
             .as_mut()
             .filter(|_| self.active_modal == Some(crate::app::ModalKind::TableCellFormat))
         {
@@ -1277,10 +1318,10 @@ impl OpenCADStudio {
                     .command_line
                     .push_info(crate::tr!("table-cells", "format-help").as_str()),
                 M::Ok => {
-                    let state = self.table_cell_format.take().expect("open");
+                    let state = self.table_edit_ui.table_cell_format.take().expect("open");
                     // Opened from the table style window: the cell style
                     // takes the format.
-                    if self.ts_format_return {
+                    if self.table_style_dialog.ts_format_return {
                         self.table_style_format_back(Some(state));
                         return Task::none();
                     }
@@ -1290,13 +1331,13 @@ impl OpenCADStudio {
                 }
                 _ => {}
             }
-            let preview = format_preview(&self.tabs[i].scene.document, state);
-            if let Some(state) = self.table_cell_format.as_mut() {
+            let preview = format_preview(&self.tabs[i].scene.session.document, state);
+            if let Some(state) = self.table_edit_ui.table_cell_format.as_mut() {
                 state.preview = preview;
             }
             return Task::none();
         }
-        if let Some(state) = self.table_cell_contents.as_mut() {
+        if let Some(state) = self.table_edit_ui.table_cell_contents.as_mut() {
             match message {
                 M::Pick(position) => state.selected = Some(position),
                 M::Up => {
@@ -1324,14 +1365,14 @@ impl OpenCADStudio {
                     .command_line
                     .push_info(crate::tr!("table-cells", "contents-help").as_str()),
                 M::Ok => {
-                    let state = self.table_cell_contents.take().expect("open");
+                    let state = self.table_edit_ui.table_cell_contents.take().expect("open");
                     self.close_active_modal();
-                    let Some(cells) = self.tabs[i].scene.table_cells else {
+                    let Some(cells) = self.tabs[i].scene.session.selection_set.table_cells else {
                         return Task::none();
                     };
                     let (row, column) = {
                         let Some(document::EntityType::Table(table)) =
-                            self.tabs[i].scene.document.get_entity(cells.table)
+                            self.tabs[i].scene.session.document.get_entity(cells.table)
                         else {
                             return Task::none();
                         };
@@ -1390,11 +1431,11 @@ impl OpenCADStudio {
         use crate::entities::table::TableCellBordersExt;
         use crate::ui::window::table_cell_dialog::BorderSet;
         use document::entities::table::{BorderPropertyFlags as B, BorderType, CellEdgeFlags as E};
-        let Some(cells) = self.tabs[i].scene.table_cells else {
+        let Some(cells) = self.tabs[i].scene.session.selection_set.table_cells else {
             return;
         };
         let picked = self.picked_cell_positions(i);
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let Some(document::EntityType::Table(table)) = document.get_entity(cells.table) else {
             return;
         };
@@ -1585,10 +1626,10 @@ pub(crate) fn format_badges(
 impl OpenCADStudio {
     fn open_cell_block(&mut self, i: usize) {
         use crate::ui::window::table_cell_dialog::CellBlockState;
-        let Some(cells) = self.tabs[i].scene.table_cells else {
+        let Some(cells) = self.tabs[i].scene.session.selection_set.table_cells else {
             return;
         };
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let mut names: Vec<String> = document
             .block_records
             .iter()
@@ -1619,7 +1660,7 @@ impl OpenCADStudio {
         };
         let (name, scale, rotation, autofit) =
             current.unwrap_or_else(|| (names.first().cloned().unwrap_or_default(), 1.0, 0.0, true));
-        self.table_cell_block = Some(CellBlockState {
+        self.table_edit_ui.table_cell_block = Some(CellBlockState {
             names,
             name,
             path: String::new(),
@@ -1634,10 +1675,10 @@ impl OpenCADStudio {
 
     fn open_cell_format(&mut self, i: usize) {
         use crate::ui::window::table_cell_dialog::{CellFormatState, FORMAT_KINDS};
-        let Some(cells) = self.tabs[i].scene.table_cells else {
+        let Some(cells) = self.tabs[i].scene.session.selection_set.table_cells else {
             return;
         };
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let Some(document::EntityType::Table(table)) = document.get_entity(cells.table) else {
             return;
         };
@@ -1688,7 +1729,7 @@ impl OpenCADStudio {
         };
         state.read_picture(&picture);
         state.preview = format_preview(document, &state);
-        self.table_cell_format = Some(state);
+        self.table_edit_ui.table_cell_format = Some(state);
         self.active_modal = Some(crate::app::ModalKind::TableCellFormat);
         self.reset_modal_geometry();
     }
@@ -1712,7 +1753,7 @@ impl OpenCADStudio {
                 }
             }
         };
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let Some(record) = document
             .block_records
             .iter()
@@ -1735,12 +1776,12 @@ impl OpenCADStudio {
         }
         let size = (max - min).max(glam::DVec2::ZERO);
         // The table's own vertical margin where a cell does not override it.
-        let table_v_margin = self.tabs[i].scene.table_cells.and_then(|cells| {
+        let table_v_margin = self.tabs[i].scene.session.selection_set.table_cells.and_then(|cells| {
             match document.get_entity(cells.table) {
                 Some(document::EntityType::Table(table)) => {
                     let style = table.table_style_handle.and_then(|handle| {
                         match document.objects.get(&handle) {
-                            Some(document::objects::ObjectType::TableStyle(style)) => Some(style),
+                            Some(document::objects::ObjectType::TableStyle(style)) => Some(&**style),
                             _ => None,
                         }
                     });
@@ -1842,10 +1883,10 @@ impl OpenCADStudio {
             return;
         };
         let picked = self.picked_cell_positions(i);
-        let Some(cells) = self.tabs[i].scene.table_cells else {
+        let Some(cells) = self.tabs[i].scene.session.selection_set.table_cells else {
             return;
         };
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         use crate::entities::table::TypedValue;
         let values: Vec<((usize, usize), Option<TypedValue>)> =
             match document.get_entity(cells.table) {
@@ -1879,7 +1920,7 @@ impl OpenCADStudio {
             })
             .collect();
         if !invalid.is_empty() && !confirmed {
-            self.table_cell_warning = Some((owned, invalid));
+            self.table_edit_ui.table_cell_warning = Some((owned, invalid));
             self.active_modal = Some(crate::app::ModalKind::TableCellWarning);
             return;
         }
@@ -1956,7 +1997,7 @@ mod table_cell_ribbon_tests {
         assert!(!shown, "no Table Cell tab before anything happens");
         let _ = app.update(Message::Noop);
         assert_eq!(app.ribbon.tab_state("table_cell"), ("table_cell", true));
-        app.tabs[i].scene.table_cells = None;
+        app.tabs[i].scene.session.selection_set.table_cells = None;
         let _ = app.update(Message::Noop);
         assert_eq!(
             app.ribbon.tab_state("table_cell"),
@@ -1969,11 +2010,11 @@ mod table_cell_ribbon_tests {
     fn the_palette_alignment_buttons_align_the_picked_cells() {
         let (mut app, i, handle) = app_with_cells_picked();
         let tl = crate::ui::ribbon::table_cell_alignments().remove(0);
-        let _ = app.update(Message::RibbonToolClick {
+        let _ = app.update(Message::Ribbon(RibbonMsg::ToolClick {
             tool_id: tl.id.to_string(),
             event: tl.event.clone(),
-        });
-        let Some(document::EntityType::Table(t)) = app.tabs[i].scene.document.get_entity(handle)
+        }));
+        let Some(document::EntityType::Table(t)) = app.tabs[i].scene.session.document.get_entity(handle)
         else {
             panic!("table")
         };
@@ -1990,6 +2031,11 @@ mod table_cell_ribbon_tests {
         assert_ne!(align(0, 0), Some(1), "cells outside the pick keep theirs");
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 220,
+    dispatch: |app, cmd, i| app.dispatch_table_cells(cmd, i),
+});
 
 #[cfg(test)]
 mod tests {
@@ -2021,8 +2067,8 @@ mod tests {
                 anchor: (1, 0),
                 end: (2, 1),
             });
-        let _ = app.update(Message::DeleteSelected);
-        let Some(document::EntityType::Table(t)) = app.tabs[i].scene.document.get_entity(handle)
+        let _ = app.update(Message::SelectionEdit(crate::ui::messages::SelectionEditMsg::DeleteSelected));
+        let Some(document::EntityType::Table(t)) = app.tabs[i].scene.session.document.get_entity(handle)
         else {
             panic!("Delete on picked cells must keep the table");
         };
@@ -2071,7 +2117,7 @@ mod tests {
         let handle = document.allocate_handle();
         document
             .objects
-            .insert(handle, document::objects::ObjectType::TableStyle(style));
+            .insert(handle, document::objects::ObjectType::TableStyle(Box::new(style)));
         let mut t = table();
         t.table_style_handle = Some(handle);
         for row in &mut t.rows {
@@ -2131,11 +2177,11 @@ mod tests {
             }
             style.horizontal_margin = 1.524;
             style.vertical_margin = 1.524;
-            let document = &mut app.tabs[i].scene.document;
+            let document = &mut app.tabs[i].scene.session.document;
             let style_handle = document.allocate_handle();
             document.objects.insert(
                 style_handle,
-                document::objects::ObjectType::TableStyle(style),
+                document::objects::ObjectType::TableStyle(Box::new(style)),
             );
             let mut t = Table::new(Vector3::ZERO, 5, 5);
             t.table_style_handle = Some(style_handle);
@@ -2172,7 +2218,7 @@ mod tests {
             }
             let heights = |t: &Table| t.rows.iter().map(|r| r.height).collect::<Vec<_>>();
             let mut settled = t.clone();
-            crate::entities::table::settle_table(&mut settled, &app.tabs[i].scene.document);
+            crate::entities::table::settle_table(&mut settled, &app.tabs[i].scene.session.document);
             let before = heights(&settled);
             assert!(
                 before.iter().all(|h| (h - ROW).abs() < 1e-9),
@@ -2203,12 +2249,12 @@ mod tests {
                 });
             let _ = app.dispatch_table_cells(cmd, i);
             let Some(document::EntityType::Table(t)) =
-                app.tabs[i].scene.document.get_entity(handle)
+                app.tabs[i].scene.session.document.get_entity(handle)
             else {
                 panic!("{cmd}: the table must stay");
             };
             let mut t = (**t).clone();
-            crate::entities::table::settle_table(&mut t, &app.tabs[i].scene.document);
+            crate::entities::table::settle_table(&mut t, &app.tabs[i].scene.session.document);
             let after = heights(&t);
             assert_eq!(after.len(), 6, "{cmd} at {pick:?}: rows");
             assert!(
@@ -2282,12 +2328,12 @@ mod tests {
             ] {
                 role.text_height = 2.5;
             }
-            let document = &mut app.tabs[i].scene.document;
+            let document = &mut app.tabs[i].scene.session.document;
             let style_handle = document.allocate_handle();
             let field = document.allocate_handle();
             document.objects.insert(
                 style_handle,
-                document::objects::ObjectType::TableStyle(style),
+                document::objects::ObjectType::TableStyle(Box::new(style)),
             );
             // a title, a header and data in columns 1, 2 and 3 wide; the last
             // row's cells hold fields
@@ -2313,7 +2359,7 @@ mod tests {
                     }
                 }
             }
-            crate::entities::table::settle_table(&mut t, &app.tabs[i].scene.document);
+            crate::entities::table::settle_table(&mut t, &app.tabs[i].scene.session.document);
             let widths = |t: &Table| t.columns.iter().map(|c| c.width).collect::<Vec<_>>();
             let heights = |t: &Table| t.rows.iter().map(|r| r.height).collect::<Vec<_>>();
             let (widths_before, heights_before) = (widths(&t), heights(&t));
@@ -2329,12 +2375,12 @@ mod tests {
                 });
             let _ = app.dispatch_table_cells(cmd, i);
             let Some(document::EntityType::Table(t)) =
-                app.tabs[i].scene.document.get_entity(handle)
+                app.tabs[i].scene.session.document.get_entity(handle)
             else {
                 panic!("{cmd}: the table must stay");
             };
             let mut t = (**t).clone();
-            crate::entities::table::settle_table(&mut t, &app.tabs[i].scene.document);
+            crate::entities::table::settle_table(&mut t, &app.tabs[i].scene.session.document);
             let mut expected = widths_before.clone();
             expected.insert(at, widths_before[source]);
             assert_eq!(widths(&t), expected, "{cmd} at {pick}: column widths");
@@ -2392,12 +2438,12 @@ mod tests {
             ] {
                 role.text_height = 2.5;
             }
-            let document = &mut app.tabs[i].scene.document;
+            let document = &mut app.tabs[i].scene.session.document;
             let style_handle = document.allocate_handle();
             let field = document.allocate_handle();
             document.objects.insert(
                 style_handle,
-                document::objects::ObjectType::TableStyle(style),
+                document::objects::ObjectType::TableStyle(Box::new(style)),
             );
             // title, header, data, fields, data; the last column is merged
             // over the first three rows and its hidden cells are empty
@@ -2427,7 +2473,7 @@ mod tests {
             for r in 1..3 {
                 t.rows[r].cells[2].contents.clear();
             }
-            crate::entities::table::settle_table(&mut t, &app.tabs[i].scene.document);
+            crate::entities::table::settle_table(&mut t, &app.tabs[i].scene.session.document);
             let heights = |t: &Table| t.rows.iter().map(|r| r.height).collect::<Vec<_>>();
             let before = heights(&t);
             assert!(before.iter().all(|h| (h - 1.0).abs() < 1e-9), "{before:?}");
@@ -2444,12 +2490,12 @@ mod tests {
                 });
             let _ = app.dispatch_table_cells(cmd, i);
             let Some(document::EntityType::Table(t)) =
-                app.tabs[i].scene.document.get_entity(handle)
+                app.tabs[i].scene.session.document.get_entity(handle)
             else {
                 panic!("{cmd}: the table must stay");
             };
             let mut t = (**t).clone();
-            crate::entities::table::settle_table(&mut t, &app.tabs[i].scene.document);
+            crate::entities::table::settle_table(&mut t, &app.tabs[i].scene.session.document);
             let after = heights(&t);
             assert_eq!(after.len(), rows, "{cmd} at {pick:?}: rows");
             assert!(
@@ -2457,5 +2503,110 @@ mod tests {
                 "{cmd} at {pick:?}: row heights {after:?}"
             );
         }
+    }
+
+    /// A row or column inserted or deleted with the cell tools keeps every
+    /// formula on the cells it read, as a spreadsheet does: a formula field
+    /// (in the store it is evaluated from and in the object that is saved)
+    /// and a typed formula alike. A formula whose cell was deleted shows
+    /// #REF!, not "####".
+    #[test]
+    fn inserted_and_deleted_rows_and_columns_keep_the_formulas_on_their_cells() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        let mut t = Table::new(Vector3::ZERO, 6, 4);
+        t.set_cell_text(0, 0, "=(D5*515)/1000");
+        t.set_cell_text(0, 1, "=D5+1");
+        t.set_cell_text(4, 3, "1000");
+        let handle = app.tabs[i]
+            .scene
+            .add_entity(document::EntityType::Table(Box::new(t)));
+        assert!(crate::entities::table::typed_formula_to_field(
+            &mut app.tabs[i].scene.session.document,
+            handle,
+            0,
+            0
+        ));
+        let check =
+            |app: &OpenCADStudio, step: &str, code: &str, shown: (&str, &str), typed: &str| {
+                use document::objects::ObjectType;
+                let document = &app.tabs[app.active_tab].scene.session.document;
+                let Some(document::EntityType::Table(t)) = document.get_entity(handle) else {
+                    panic!("{step}: table");
+                };
+                let container = t.cell(0, 0).unwrap().contents[0].field_handle.unwrap();
+                let Some(ObjectType::Field(container)) = document.objects.get(&container) else {
+                    panic!("{step}: container field");
+                };
+                let child = container.child_fields[0];
+                let Some(ObjectType::Field(saved)) = document.objects.get(&child) else {
+                    panic!("{step}: formula field");
+                };
+                assert_eq!(saved.code, code, "{step}: saved formula");
+                assert_eq!(
+                    document.fields[&child].code, code,
+                    "{step}: evaluated formula"
+                );
+                let show = |column| {
+                    crate::entities::table::content_display_value(
+                        document,
+                        t,
+                        &t.cell(0, column).unwrap().contents[0],
+                    )
+                };
+                assert_eq!((show(0).as_str(), show(1).as_str()), shown, "{step}: shown");
+                assert_eq!(
+                    t.cell(0, 1).unwrap().text_value(),
+                    typed,
+                    "{step}: typed formula"
+                );
+            };
+        check(
+            &app,
+            "before",
+            r"\AcExpr ((D5*515)/1000)",
+            ("515", "1001"),
+            "=D5+1",
+        );
+        let run = |app: &mut OpenCADStudio, cmd: &str, cell: (usize, usize)| {
+            app.tabs[i]
+                .scene
+                .select_table_cells(crate::scene::TableCellSelection {
+                    table: handle,
+                    anchor: cell,
+                    end: cell,
+                });
+            let _ = app.dispatch_table_cells(cmd, i);
+        };
+        // A row below row 3: the value moves down to D6.
+        run(&mut app, "_TCELLROWBELOW", (2, 0));
+        // A column left of column C: it moves right to E6.
+        run(&mut app, "_TCELLCOLLEFT", (0, 2));
+        check(
+            &app,
+            "inserted",
+            r"\AcExpr ((E6*515)/1000)",
+            ("515", "1001"),
+            "=E6+1",
+        );
+        // A row deleted above it: back up to E5.
+        run(&mut app, "_TCELLDELROWS", (2, 0));
+        check(
+            &app,
+            "deleted above",
+            r"\AcExpr ((E5*515)/1000)",
+            ("515", "1001"),
+            "=E5+1",
+        );
+        // Its own row deleted.
+        run(&mut app, "_TCELLDELROWS", (4, 0));
+        check(
+            &app,
+            "deleted",
+            r"\AcExpr ((#REF!*515)/1000)",
+            ("#REF!", "#REF!"),
+            "=#REF!+1",
+        );
     }
 }

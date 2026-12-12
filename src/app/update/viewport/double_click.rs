@@ -1,5 +1,6 @@
 use super::*;
 use super::super::util::*;
+use crate::ui::window::attribute_editor::AttrMsg;
 
 impl OpenCADStudio {
     /// What a double-click on an object opens: a table cell, a constraint
@@ -22,7 +23,7 @@ impl OpenCADStudio {
             view_rot,
             eye,
             bounds,
-            crate::ui::overlay::pick_box_aperture_px(self.pick_box) * 2.0,
+            crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box) * 2.0,
         );
         let candidate_handles = self.tabs[i]
             .scene
@@ -38,8 +39,8 @@ impl OpenCADStudio {
             view_rot,
             eye,
             bounds,
-            self.tabs[i].scene.document.header.lineweight_display,
-            crate::ui::overlay::pick_box_aperture_px(self.pick_box),
+            self.tabs[i].scene.session.document.header.lineweight_display,
+            crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
             &self.tabs[i].scene.draw_depth_map(),
         )
         .and_then(Scene::handle_from_wire_name)
@@ -53,7 +54,7 @@ impl OpenCADStudio {
                 view_rot,
                 eye,
                 bounds,
-                crate::ui::overlay::pick_box_aperture_px(self.pick_box),
+                crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
                 &self.tabs[i].scene.draw_depth_map(),
                 candidate_handles.as_ref(),
             )
@@ -65,7 +66,7 @@ impl OpenCADStudio {
                 view_rot,
                 eye,
                 bounds,
-                crate::ui::overlay::pick_box_aperture_px(self.pick_box),
+                crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
                 &self.tabs[i].scene.draw_depth_map(),
                 candidate_handles.as_ref(),
             )
@@ -78,7 +79,7 @@ impl OpenCADStudio {
                 eye,
                 bounds,
                 candidate_handles.as_ref(),
-                crate::ui::overlay::pick_box_aperture_px(self.pick_box),
+                crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
             )
         })
         // Inside an empty table cell nothing is drawn to hit: the
@@ -92,7 +93,7 @@ impl OpenCADStudio {
         let handle = hit?;
         // Locked layer: double-click must not open any editor
         // (text / attribute / in-place block edit).
-        if let Some(layer) = self.tabs[i].scene.locked_layer_name(handle) {
+        if let Some(layer) = self.tabs[i].scene.session.locked_layer_name(handle) {
             self.command_line.push_info(
                 crate::tf!("Object is on locked layer \"{layer}\" — unlock the layer to edit it.")
                     .as_ref(),
@@ -101,7 +102,7 @@ impl OpenCADStudio {
         }
         // An embedded document opens in its own program.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(task) = self.edit_ole_package(i, handle) {
+        if let Some(task) = self.ask_open_ole_package(i, handle) {
             return Some(task);
         }
         // Table double-click: shared TABLEDIT editor setup. A
@@ -132,7 +133,7 @@ impl OpenCADStudio {
         // Leader resolves to the entity it annotates.
         let is_editable_text = self.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .is_some_and(|e| {
                 crate::app::text_inline::read_text_field(e).is_some()
@@ -147,10 +148,10 @@ impl OpenCADStudio {
         // Properties, but Properties already follows a single
         // click here, so the double-click edits.)
         if matches!(
-            self.tabs[i].scene.document.get_entity(handle),
+            self.tabs[i].scene.session.document.get_entity(handle),
             Some(AcadEntityType::Hatch(_))
         ) {
-            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.session.deselect_all();
             self.tabs[i].scene.select_entity(handle, true);
             self.tabs[i].selected_handle = Some(handle);
             self.refresh_properties();
@@ -161,28 +162,28 @@ impl OpenCADStudio {
         // attributes, Options > Drawing chooses BEDIT (default)
         // or in-place REFEDIT. (#136, #192, #261)
         let insert_has_attrs = matches!(
-            self.tabs[i].scene.document.get_entity(handle),
+            self.tabs[i].scene.session.document.get_entity(handle),
             Some(AcadEntityType::Insert(ins)) if !ins.attributes.is_empty()
         );
         if insert_has_attrs
-            && self.double_click_block_attedit
+            && self.prefs.double_click_block_attedit
             && self.tabs[i].active_block_edit.is_none()
         {
-            return Some(Task::done(Message::AttrEditorOpen(handle)));
+            return Some(Task::done(Message::Attr(AttrMsg::EditorOpen(handle))));
         }
         let is_insert = matches!(
-            self.tabs[i].scene.document.get_entity(handle),
+            self.tabs[i].scene.session.document.get_entity(handle),
             Some(AcadEntityType::Insert(_))
         );
         if is_insert && self.tabs[i].refedit_session.is_none() {
-            if self.block_editor_preferences.locked && !self.double_click_block_refedit {
-                self.tabs[i].scene.deselect_all();
+            if self.prefs.block_editor.locked && !self.prefs.double_click_block_refedit {
+                self.tabs[i].scene.session.deselect_all();
                 self.tabs[i].scene.select_entity(handle, true);
                 self.tabs[i].selected_handle = Some(handle);
                 self.refresh_properties();
                 return Some(self.dock_set_open(crate::ui::dock::PanelId::Properties, true));
             }
-            let command = if self.double_click_block_refedit {
+            let command = if self.prefs.double_click_block_refedit {
                 "REFEDIT_BEGIN"
             } else {
                 "BEDIT_BEGIN"
@@ -203,11 +204,11 @@ impl OpenCADStudio {
             return;
         }
         self.tabs[i].scene.set_hover_highlight(None);
-        self.hover_dwell = None;
-        self.snap_dwell = None;
-        self.constraint_glyph_tooltip = None;
-        self.grip_hover = None;
-        self.ucs_icon_hover = false;
+        self.pointer_pulses.hover_dwell = None;
+        self.snap_ui.snap_dwell = None;
+        self.constraint_ui.constraint_glyph_tooltip = None;
+        self.grip_edit.grip_hover = None;
+        self.ucs_icon_ui.ucs_icon_hover = false;
     }
 
     /// Queue a fresh rollover pick at the stationary cursor after camera motion
@@ -218,12 +219,12 @@ impl OpenCADStudio {
     pub(in crate::app) fn arm_resolved_command_snap_dwell(&mut self, i: usize, point: iced::Point) {
         let point_pick_pending = self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
             !command.needs_entity_pick()
-                && !command.needs_structure_point_pick()
-                && !command.needs_tangent_pick()
-                && !command.is_selection_gathering()
+                && !command.object_point_pick().is_some_and(|c| c.needs_structure_point_pick())
+                && !command.tangent_input().is_some_and(|c| c.needs_tangent_pick())
+                && !command.selection_gathering().is_some_and(|cap| cap.is_selection_gathering())
         });
         if point_pick_pending {
-            self.snap_dwell = Some(crate::app::SnapDwell {
+            self.snap_ui.snap_dwell = Some(crate::app::SnapDwell {
                 last_move_at: Instant::now(),
                 last_preview_snap_at: Instant::now(),
                 point,

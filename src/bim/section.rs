@@ -436,7 +436,7 @@ mod tests {
     /// Le facce dei muri e i contorni di A e B del caso dato.
     fn plan(entities: Vec<document::EntityType>) -> (Vec<Vec<[f64; 2]>>, Vec<Vec<[f64; 2]>>) {
         let scene = scene_with(entities, M.insunits());
-        let walls = wall_set_without_rooms(&scene.document, TOL);
+        let walls = wall_set_without_rooms(&scene.session.document, TOL);
         let all = faces(&walls.sources, TOL);
         let rooms = [[2.0, 1.5], [6.0, 1.5]]
             .into_iter()
@@ -541,7 +541,7 @@ mod tests {
     fn the_door_vano_is_mass_for_the_profile() {
         let entities = case_a_with_door(Form::Continua, M);
         let scene = scene_with(entities, M.insunits());
-        let mut sources = wall_set_without_rooms(&scene.document, TOL).sources;
+        let mut sources = wall_set_without_rooms(&scene.session.document, TOL).sources;
         // La porta chiude A e B con le sue soglie.
         let a = crate::bim::aperture::Aperture {
             kind: crate::bim::aperture::ApertureKind::Porta,
@@ -554,7 +554,7 @@ mod tests {
             lintel: false,
             bearing: None,
         };
-        let mut doc = scene.document.clone();
+        let mut doc = scene.session.document.clone();
         crate::bim::aperture::ensure_layer(&mut doc);
         doc.add_entity(crate::bim::aperture::aperture_polyline(&a).unwrap())
             .unwrap();

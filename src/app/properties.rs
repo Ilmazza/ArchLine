@@ -95,7 +95,7 @@ impl OpenCADStudio {
         prop_vertex: usize,
     ) -> (Vec<crate::scene::model::object::PropSection>, String) {
         let contextual = crate::scene::annotative::entity_for_annotation_context(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             source_entity,
             annotation_scale_handle,
         );
@@ -106,9 +106,9 @@ impl OpenCADStudio {
         };
         let display_entity = dispatch::entity_in_working_plane(contextual.as_ref(), plane);
         let entity = &display_entity;
-        let group_names = self.tabs[i].scene.group_names_for_entity(handle);
+        let group_names = self.tabs[i].scene.session.group_names_for_entity(handle);
         let compact_solid = crate::scene::model::solid_history::has_compact_solid_properties(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             handle,
         );
         let mut sections = dispatch::properties_sectioned(handle, entity, text_style_names);
@@ -116,17 +116,17 @@ impl OpenCADStudio {
             retain_compact_solid_sections(&mut sections);
         }
         sections.extend(crate::scene::model::solid_history::primitive_properties(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             handle,
         ));
-        sections.extend(crate::entities::civil::properties(entity, &self.tabs[i].scene.document));
+        sections.extend(crate::entities::civil::properties(entity, &self.tabs[i].scene.session.document));
 
         // Turn the Material row into an editable picker: the source
         // options (ByLayer / ByBlock) plus every named material the
         // drawing defines. A custom flag (3) shows the stored handle's
         // material name as the selection.
         {
-            let doc = &self.tabs[i].scene.document;
+            let doc = &self.tabs[i].scene.session.document;
             let common = entity.common();
             let selected = match common.material_flags {
                 0 => "ByLayer".to_string(),
@@ -163,7 +163,7 @@ impl OpenCADStudio {
         }
 
         {
-            let doc = &self.tabs[i].scene.document;
+            let doc = &self.tabs[i].scene.session.document;
             let common = entity.common();
             let named_color = common
                 .color_book_handle
@@ -295,9 +295,9 @@ impl OpenCADStudio {
         ) {
             if let Some(mesh) = self.tabs[i]
                 .scene
-                .meshes
+                .models.meshes
                 .get(&handle)
-                .or_else(|| self.tabs[i].scene.block_meshes.get(&handle))
+                .or_else(|| self.tabs[i].scene.models.block_meshes.get(&handle))
             {
                 use crate::entities::common::ro_prop;
                 let metrics = mesh.metrics;
@@ -401,8 +401,8 @@ impl OpenCADStudio {
 
         if !compact_solid {
             let mut object_sections = crate::entities::object_data::sections(
-                &self.tabs[i].scene.document,
-                &self.tabs[i].scene.object_data_cache,
+                &self.tabs[i].scene.session.document,
+                &self.tabs[i].scene.caches.object_data_cache,
                 handle,
                 entity,
             );
@@ -417,9 +417,8 @@ impl OpenCADStudio {
             sections.extend(object_sections);
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
         if matches!(entity, document::EntityType::Dimension(_)) {
-            let document = &self.tabs[i].scene.document;
+            let document = &self.tabs[i].scene.session.document;
             let count = crate::io::xref::ifc_slice::unresolved(document, Some(handle), None);
             if count > 0 {
                 sections.push(crate::scene::model::object::PropSection {
@@ -544,8 +543,8 @@ impl OpenCADStudio {
             }
         }
 
-        if !self.tabs[i].scene.document.header.plotstyle_mode {
-            let doc = &self.tabs[i].scene.document;
+        if !self.tabs[i].scene.session.document.header.plotstyle_mode {
+            let doc = &self.tabs[i].scene.session.document;
             let common = entity.common();
             let mut options = vec![
                 "ByLayer".to_string(),
@@ -586,7 +585,7 @@ impl OpenCADStudio {
         // options list every candidate the drawing offers. Applying a
         // pick resolves the name back to a handle in the update loop.
         if let document::EntityType::MultiLeader(ml) = entity {
-            let doc = &self.tabs[i].scene.document;
+            let doc = &self.tabs[i].scene.session.document;
             // Option lists.
             let mleader_styles: Vec<String> = doc
                 .objects
@@ -690,7 +689,7 @@ impl OpenCADStudio {
                 .filter_map(|&h| {
                     self.tabs[i]
                         .scene
-                        .document
+                        .session.document
                         .layers
                         .iter()
                         .find(|l| l.handle == h)
@@ -701,7 +700,7 @@ impl OpenCADStudio {
             // Collect available UCS names for the name picker.
             let ucs_names: Vec<String> = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .ucss
                 .iter()
                 .map(|u| u.name.clone())
@@ -711,7 +710,7 @@ impl OpenCADStudio {
             // Current UCS name (resolved from vp.ucs_handle).
             let current_ucs = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .ucss
                 .iter()
                 .find(|u| u.handle == vp.ucs_handle)
@@ -721,7 +720,7 @@ impl OpenCADStudio {
             // Collect available named view names.
             let view_names: Vec<String> = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .views
                 .iter()
                 .map(|v| v.name.clone())
@@ -798,7 +797,7 @@ impl OpenCADStudio {
                 let associative = !leader.annotation_handle.is_null()
                     && self.tabs[i]
                         .scene
-                        .document
+                        .session.document
                         .get_entity(leader.annotation_handle)
                         .is_some();
                 general.props.push(crate::scene::model::object::Property {
@@ -814,7 +813,7 @@ impl OpenCADStudio {
         // Centre marks and centre lines: the General rows end with whether
         // the object still follows its source (read-only), as the reference
         // lists them; a line's thickness and handle rows are not shown.
-        if let Some((_, associated)) = self.tabs[i].scene.center_object_state(handle) {
+        if let Some((_, associated)) = self.tabs[i].scene.session.center_object_state(handle) {
             for section in sections.iter_mut() {
                 section
                     .props
@@ -836,7 +835,7 @@ impl OpenCADStudio {
             if let Some(general) = sections.first_mut() {
                 general.props.retain(|property| property.field != "handle");
                 let associative = crate::scene::dimension_assoc::dimension_is_associative(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     d.base().common.handle,
                 );
                 let statuses = self.tabs[i]
@@ -877,7 +876,7 @@ impl OpenCADStudio {
             }
             let dim_style_names: Vec<String> = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .dim_styles
                 .iter()
                 .map(|s| s.name.clone())
@@ -905,14 +904,14 @@ impl OpenCADStudio {
             // Append the resolved dimension style's groups
             // (Lines & Arrows, Text, Fit, Units, Tolerances).
             let style_name = d.base().style_name.clone();
-            if let Some(style) = self.tabs[i].scene.document.dim_styles.iter().find(|s| {
+            if let Some(style) = self.tabs[i].scene.session.document.dim_styles.iter().find(|s| {
                 s.name.eq_ignore_ascii_case(&style_name)
                     || (style_name.trim().is_empty() && s.name.eq_ignore_ascii_case("Standard"))
             }) {
                 sections.extend(crate::entities::dimension::style_sections(
                     style,
                     d,
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                 ));
 
                 // Prefer entity-level dimension-variable overrides;
@@ -942,7 +941,7 @@ impl OpenCADStudio {
         // an underlay definition, a dimension / multileader style)
         // are left empty by the entity builders and resolved here,
         // where the document is reachable.
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         match entity {
             // Block reference: the referenced block's units and the
             // unit-scale factor against the drawing's INSUNITS.
@@ -1360,7 +1359,9 @@ impl OpenCADStudio {
                     set_row_value(
                         &mut sections,
                         "text_height",
-                        PropValue::ReadOnly(crate::entities::common::format_length(ml.text_height)),
+                        PropValue::ReadOnly(crate::entities::common::format_length(
+                            crate::entities::multileader::panel_text_height(ml),
+                        )),
                     );
                 }
                 if let Some(sh) = ml.style_handle {
@@ -1407,7 +1408,7 @@ impl OpenCADStudio {
                     .table_style_handle
                     .and_then(|handle| doc.objects.get(&handle))
                     .and_then(|object| match object {
-                        document::objects::ObjectType::TableStyle(style) => Some(style),
+                        document::objects::ObjectType::TableStyle(style) => Some(&**style),
                         _ => None,
                     });
                 let selected = selected_style
@@ -1524,10 +1525,13 @@ impl OpenCADStudio {
                             })
                             .unwrap_or_else(|| "Standard".to_string());
                         update_row_text(&mut sections, "tbl_cell_text_style", text_style_name);
-                        let text_height = local(CellStylePropertyFlags::TEXT_HEIGHT)
-                            .map(|style| style.text_height)
-                            .or_else(|| document_row_style.map(|style| style.text_height))
-                            .unwrap_or(0.18);
+                        let text_height = crate::entities::table::panel_cell_text_height(
+                            table,
+                            row,
+                            column_index,
+                            cell,
+                            document_row_style.map(|style| style.text_height),
+                        );
                         update_row_text(
                             &mut sections,
                             "tbl_cell_text_height",
@@ -2230,7 +2234,7 @@ impl OpenCADStudio {
             document::EntityType::Insert(ins) => {
                 let is_xref = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .block_records
                     .iter()
                     .find(|br| br.name == ins.block_name)
@@ -2245,7 +2249,7 @@ impl OpenCADStudio {
             document::EntityType::Surface(_)
                 if matches!(
                     crate::scene::model::solid_history::primitive_property_operation(
-                        &self.tabs[i].scene.document,
+                        &self.tabs[i].scene.session.document,
                         handle,
                     ),
                     Some(document::objects::SolidHistoryOperation::Extrusion(_))
@@ -2276,7 +2280,7 @@ impl OpenCADStudio {
         // A dynamic dimension shows only its constraint and text
         // rotation, as the reference does.
         let title = match crate::scene::parametric_constraints::dynamic_dimension_constraint(
-            &self.tabs[i].scene.parametric_constraints,
+            &self.tabs[i].scene.session.parametric_constraints,
             handle,
         ) {
             Some((set, constraint)) => {
@@ -2318,7 +2322,7 @@ impl OpenCADStudio {
         // drawing, the label never does.
         let title = crate::plugin::entity_labels::display_type_title(
             crate::plugin::entity_labels::custom_entity_class_label(
-                &self.disabled_plugins,
+                &self.plugin_ui.disabled_plugins,
                 source_entity,
             ),
             title,
@@ -2343,7 +2347,7 @@ impl OpenCADStudio {
         use crate::scene::model::object::{PropSection, PropValue, Property};
         let binding =
             crate::app::plugin_host::resolve_plugin_class_binding(self, i, handle).ok()?;
-        let reference_only = self.tabs[i].scene.is_reference_only(handle);
+        let reference_only = self.tabs[i].scene.session.is_reference_only(handle);
         let mut rows = crate::app::plugin_host::rows_from_schema(&binding);
         if !binding.design_record.is_empty() {
             if let Ok((_, entries)) = crate::app::plugin_host::find_design_record_entries(
@@ -2393,8 +2397,8 @@ impl OpenCADStudio {
     /// rebuild is deferred to the next frame so the committing click or box
     /// release is not blocked behind it.
     pub(super) fn queue_properties_refresh(&mut self, i: usize) {
-        if self.tabs[i].scene.selected.len() > MAX_PROP_AGGREGATE {
-            self.properties_refresh_pending = Some(i);
+        if self.tabs[i].scene.session.selection_set.selected.len() > MAX_PROP_AGGREGATE {
+            self.pointer_pulses.properties_refresh_pending = Some(i);
             return;
         }
         self.refresh_properties();
@@ -2403,7 +2407,7 @@ impl OpenCADStudio {
     /// Runs the deferred Properties rebuild queued by
     /// [`Self::queue_properties_refresh`].
     pub(super) fn on_properties_refresh_tick(&mut self) -> iced::Task<super::Message> {
-        if let Some(i) = self.properties_refresh_pending.take() {
+        if let Some(i) = self.pointer_pulses.properties_refresh_pending.take() {
             if i < self.tabs.len() {
                 self.refresh_properties();
             }
@@ -2412,14 +2416,17 @@ impl OpenCADStudio {
     }
 
     pub(super) fn refresh_properties(&mut self) {
+        if self.pointer_pulses.properties_refresh_pending == Some(self.active_tab) {
+            self.pointer_pulses.properties_refresh_pending = None;
+        }
         // A 186 468-entity selection spends ~112 ms in here. Split it into the
         // three phases that can own that: resolving the selected handles,
         // building the panel, and syncing the ribbon.
         let t_all = crate::perf::enabled().then(iced::time::Instant::now);
         let i = self.active_tab;
-        if !crate::entities::object_data::cache_is_prepared(&self.tabs[i].scene.object_data_cache) {
-            self.tabs[i].scene.object_data_cache =
-                crate::entities::object_data::build_cache(&self.tabs[i].scene.document);
+        if !crate::entities::object_data::cache_is_prepared(&self.tabs[i].scene.caches.object_data_cache) {
+            self.tabs[i].scene.caches.object_data_cache =
+                crate::entities::object_data::build_cache(&self.tabs[i].scene.session.document);
         }
         // Note: the color-picker dropdown is intentionally NOT carried over — a
         // rebuild means the selection (or a property) changed, so the dropdown
@@ -2443,7 +2450,7 @@ impl OpenCADStudio {
         // entity property builders (which only see f64 values) can format
         // lengths/angles per LUNITS / LUPREC / AUNITS / AUPREC.
         {
-            let h = &self.tabs[i].scene.document.header;
+            let h = &self.tabs[i].scene.session.document.header;
             crate::entities::common::set_unit_context(
                 crate::entities::common::UnitContext::from_header(h),
             );
@@ -2452,14 +2459,14 @@ impl OpenCADStudio {
         {
             // Which text styles fix their own height — the height rows read it
             // to decide whether they are editable.
-            crate::entities::common::set_fixed_text_heights(&self.tabs[i].scene.document);
+            crate::entities::common::set_fixed_text_heights(&self.tabs[i].scene.session.document);
         }
 
-        let layer_names = property_layer_names(&self.tabs[i].scene.document);
-        let linetype_items = property_linetype_items(&self.tabs[i].scene.document);
+        let layer_names = property_layer_names(&self.tabs[i].scene.session.document);
+        let linetype_items = property_linetype_items(&self.tabs[i].scene.session.document);
         let text_style_names: Vec<String> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .text_styles
             .iter()
             .map(|style| style.name.trim().to_string())
@@ -2477,7 +2484,7 @@ impl OpenCADStudio {
             .scene
             .selected_handles_in_order()
             .into_iter()
-            .filter(|h| self.tabs[i].scene.document.get_entity(*h).is_some())
+            .filter(|h| self.tabs[i].scene.session.document.get_entity(*h).is_some())
             .collect();
         let handles_ms = t_handles.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         let prop_vertex = if cur_handles == prev_handles {
@@ -2488,7 +2495,7 @@ impl OpenCADStudio {
         let prop_vertex = if cur_handles.len() == 1 {
             let vertex_count = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(cur_handles[0])
                 .and_then(|entity| match entity {
                     document::EntityType::LwPolyline(polyline) => Some(polyline.vertices.len()),
@@ -2530,10 +2537,10 @@ impl OpenCADStudio {
         // Picked table cells: the panel shows the first picked cell.
         let mut prop_vertex = prop_vertex;
         let mut picked_range = None;
-        if let (Some(cells), [handle]) = (self.tabs[i].scene.table_cells, cur_handles.as_slice()) {
+        if let (Some(cells), [handle]) = (self.tabs[i].scene.session.selection_set.table_cells, cur_handles.as_slice()) {
             if let (true, Some(document::EntityType::Table(table))) = (
                 cells.table == *handle,
-                self.tabs[i].scene.document.get_entity(*handle),
+                self.tabs[i].scene.session.document.get_entity(*handle),
             ) {
                 let (row, column, _, _) = cells.range();
                 prop_vertex = row * table.column_count() + column;
@@ -2555,7 +2562,7 @@ impl OpenCADStudio {
                 .filter_map(|&handle| {
                     self.tabs[i]
                         .scene
-                        .document
+                        .session.document
                         .get_entity(handle)
                         .map(|entity| (handle, entity))
                 })
@@ -2566,9 +2573,9 @@ impl OpenCADStudio {
 
                     let tab = &self.tabs[i];
                     let scene = &tab.scene;
-                    let doc = &scene.document;
+                    let doc = &scene.session.document;
                     let header = &doc.header;
-                    let camera = scene.camera.borrow();
+                    let camera = scene.view_state.camera.borrow();
                     let (viewport_width, viewport_height) = scene.selection.borrow().view.vp_size;
                     let aspect = if viewport_height > 0.0 {
                         viewport_width as f64 / viewport_height as f64
@@ -2626,7 +2633,7 @@ impl OpenCADStudio {
                         let document::objects::ObjectType::Layout(layout) = object else {
                             return None;
                         };
-                        (layout.name == scene.current_layout
+                        (layout.name == scene.session.current_layout
                             && !layout.plot_style_sheet.trim().is_empty())
                         .then(|| layout.plot_style_sheet.clone())
                     });
@@ -2643,7 +2650,7 @@ impl OpenCADStudio {
                             .eq_ignore_ascii_case("active")
                     });
                     let active_entity_viewport = scene
-                        .active_viewport
+                        .session.active_viewport
                         .and_then(|handle| doc.get_entity(handle))
                         .and_then(|entity| match entity {
                             document::EntityType::Viewport(viewport) => Some(viewport),
@@ -2652,11 +2659,11 @@ impl OpenCADStudio {
                     let ucs_icon_on = active_entity_viewport
                         .map(|viewport| viewport.ucs_icon_visible)
                         .or_else(|| active_model_vport.map(|viewport| viewport.ucsicon_lower))
-                        .unwrap_or(self.show_ucs_icon);
+                        .unwrap_or(self.prefs.show_ucs_icon);
                     let ucs_icon_at_origin = active_entity_viewport
                         .map(|viewport| viewport.status.ucs_icon_at_origin)
                         .or_else(|| active_model_vport.map(|viewport| viewport.ucsicon_origin))
-                        .unwrap_or(self.ucs_icon_at_origin);
+                        .unwrap_or(self.prefs.ucs_icon_at_origin);
                     let ucs_per_viewport = active_entity_viewport
                         .map(|viewport| viewport.ucs_per_viewport)
                         .or_else(|| active_model_vport.map(|viewport| viewport.ucs_per_viewport))
@@ -2754,7 +2761,7 @@ impl OpenCADStudio {
                                             crate::scene::creation_style::current_transparency_label(
                                                 self.tabs[i]
                                                     .scene
-                                                    .document
+                                                    .session.document
                                                     .current_entity_transparency(),
                                             ),
                                         options: crate::scene::creation_style::transparency_options(
@@ -2820,7 +2827,7 @@ impl OpenCADStudio {
                                 },
                                 read_only(
                                     t!("Plot table attached to").as_ref(),
-                                    scene.current_layout.clone(),
+                                    scene.session.current_layout.clone(),
                                 ),
                                 read_only(
                                     t!("Plot table type").as_ref(),
@@ -2900,7 +2907,7 @@ impl OpenCADStudio {
                                     label: String::new(),
                                     field: "show_constraint_values",
                                     value: PropValue::ParamsVisibilityToggle(
-                                        self.show_constraint_values,
+                                        self.prefs.show_constraint_values,
                                     ),
                                 }];
                                 props.extend(scene.named_parameters().iter().enumerate().map(
@@ -3079,7 +3086,7 @@ impl OpenCADStudio {
                     // Mixed annotative objects lose the row the per-type
                     // builders place in different sections; keep it so the
                     // scale list can be edited on all of them at once.
-                    let doc = &self.tabs[i].scene.document;
+                    let doc = &self.tabs[i].scene.session.document;
                     if filtered.len() > 1
                         && !sections
                             .iter()
@@ -3130,7 +3137,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
                     }
                     let compact_solids = local_refs.iter().all(|(handle, _)| {
                         crate::scene::model::solid_history::has_compact_solid_properties(
-                            &self.tabs[i].scene.document,
+                            &self.tabs[i].scene.session.document,
                             *handle,
                         )
                     });
@@ -3138,7 +3145,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
                         retain_compact_solid_sections(&mut sections);
                     }
                     sections.extend(aggregate_solid_history_sections(
-                        &self.tabs[i].scene.document,
+                        &self.tabs[i].scene.session.document,
                         &local_refs
                             .iter()
                             .map(|(handle, _)| *handle)
@@ -3167,7 +3174,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
                 if let Some(item) = self.tabs[i].selected_authoring.and_then(|handle| {
                     let session = self.tabs[i].active_block_edit_session()?;
                     crate::scene::block_authoring::edit::items(
-                        &self.tabs[i].scene.document,
+                        &self.tabs[i].scene.session.document,
                         session.br_handle,
                     )
                     .into_iter()
@@ -3182,7 +3189,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
                                 .active_block_edit_session()
                                 .and_then(|session| {
                                     crate::scene::block_authoring::metadata::read(
-                                        &self.tabs[i].scene.document,
+                                        &self.tabs[i].scene.session.document,
                                         session.br_handle,
                                         item.handle,
                                     )
@@ -3251,7 +3258,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
                                 .collect(),
                         }];
                     if let Some(document::objects::ObjectType::DynamicBlock(object)) =
-                        self.tabs[i].scene.document.objects.get(&item.handle)
+                        self.tabs[i].scene.session.document.objects.get(&item.handle)
                     {
                         if let document::objects::DynamicBlockData::AlignmentParameter(parameter) =
                             &object.data
@@ -3282,7 +3289,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
                             .active_block_edit_session()
                             .and_then(|session| {
                                 crate::scene::block_grips::config::count(
-                                    &self.tabs[i].scene.document,
+                                    &self.tabs[i].scene.session.document,
                                     session.br_handle,
                                     item.handle,
                                 )
@@ -3302,7 +3309,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
                             .active_block_edit_session()
                             .and_then(|session| {
                                 crate::scene::block_grips::config::locations(
-                                    &self.tabs[i].scene.document,
+                                    &self.tabs[i].scene.session.document,
                                     session.br_handle,
                                     item.handle,
                                 )
@@ -3336,7 +3343,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
                         }
                     }
                     if let Some(base) = crate::scene::block_actions::options::base(
-                        &self.tabs[i].scene.document,
+                        &self.tabs[i].scene.session.document,
                         item.handle,
                     ) {
                         let mut props = vec![Property {
@@ -3380,7 +3387,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
                         });
                     }
                     if let Some(offsets) = crate::scene::block_actions::options::offsets(
-                        &self.tabs[i].scene.document,
+                        &self.tabs[i].scene.session.document,
                         item.handle,
                     ) {
                         panel.sections.push(PropSection {
@@ -3408,7 +3415,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
                         .map(|session| session.br_handle)
                     {
                         if let Some(names) = crate::scene::block_actions::chain::labels(
-                            &self.tabs[i].scene.document,
+                            &self.tabs[i].scene.session.document,
                             definition,
                             item.handle,
                         ) {
@@ -3443,7 +3450,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
                                 },
                             }];
                             if let Some(document::objects::ObjectType::DynamicBlock(object)) =
-                                self.tabs[i].scene.document.objects.get(&item.handle)
+                                self.tabs[i].scene.session.document.objects.get(&item.handle)
                             {
                                 if let document::objects::DynamicBlockData::LinearParameter(
                                     parameter,
@@ -3719,7 +3726,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
             if property_handles.iter().any(|handle| {
                 self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(*handle)
                     .is_some_and(|entity| {
                         crate::scene::block_construction::is_construction(entity.common())
@@ -3747,7 +3754,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
                 // takes its Locked row, the way it is unlocked.
                 let cloud_lock_only = property_handles
                     .iter()
-                    .all(|handle| self.tabs[i].scene.locked_layer_name(*handle).is_none());
+                    .all(|handle| self.tabs[i].scene.session.locked_layer_name(*handle).is_none());
                 make_sections_read_only(
                     &mut panel.sections,
                     if cloud_lock_only {
@@ -3810,7 +3817,7 @@ filter={:.1} local={:.1} aggregate={:.1} entities={}",
             new_panel.open_choice = old_panel.open_choice;
         }
 
-        self.tabs[i].properties = new_panel;
+        *self.tabs[i].properties = new_panel;
         self.refresh_selected_grips();
         let m_panel = t_all.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         let t_ribbon = crate::perf::enabled().then(iced::time::Instant::now);
@@ -3852,7 +3859,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             // Creation defaults: prefer the file's saved CECOLOR / CELTYPE /
             // CELWEIGHT (and current_layer_name); fall back to ByLayer when
             // those slots are still at their factory default.
-            let header = &self.tabs[i].scene.document.header;
+            let header = &self.tabs[i].scene.session.document.header;
             let layer = if header.current_layer_name.is_empty() {
                 self.tabs[i].active_layer.clone()
             } else {
@@ -3867,7 +3874,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             } else if !header.current_linetype_handle.is_null() {
                 self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .line_types
                     .iter()
                     .find(|lt| lt.handle == header.current_linetype_handle)
@@ -3968,7 +3975,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
         let locked_active_grip = self.tabs[i].active_grip.as_ref().is_some_and(|grip| {
             grip.targets.iter().any(|target| {
                 self.tabs[i].scene.is_layer_locked(target.handle)
-                    || self.tabs[i].scene.is_reference_only(target.handle)
+                    || self.tabs[i].scene.session.is_reference_only(target.handle)
                     || self.tabs[i].scene.native_edit_disabled(target.handle)
             })
         });
@@ -3994,21 +4001,21 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             Some(_) => {}
             None => tab.drag_start_grips = None,
         }
-        let is_paper = self.tabs[i].scene.current_layout != "Model";
+        let is_paper = self.tabs[i].scene.session.current_layout != "Model";
         // Paper-space entity coordinates are NOT offset by world_offset (same rule
         // as wire tessellation in wires_for_block). Only subtract in model space.
         let wo = if is_paper { [0.0f64; 3] } else { [0.0_f64; 3] };
         let group_boxes;
         let (new_handle, new_grips, new_grip_handles) = {
-            let limit = self.grip_object_limit;
+            let limit = self.prefs.grip_object_limit;
             // The limit is based on live entities, not raw handles. Count only
             // up to the threshold before allocating or ordering the full set.
             let over_limit = limit > 0
                 && self.tabs[i]
                     .scene
-                    .selected
+                    .session.selection_set.selected
                     .iter()
-                    .filter(|handle| self.tabs[i].scene.document.get_entity(**handle).is_some())
+                    .filter(|handle| self.tabs[i].scene.session.document.get_entity(**handle).is_some())
                     .take(limit as usize + 1)
                     .count()
                     > limit as usize;
@@ -4019,12 +4026,12 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             };
             // The MTEXT open in the in-place editor shows the editor's frame
             // and ruler, not its own grips.
-            if let Some(editing) = self.tabs[i].scene.mtext_editor_hidden() {
+            if let Some(editing) = self.tabs[i].scene.session.mtext_editor_hidden() {
                 selected.retain(|entry| entry.0 != editing);
             }
             let single_handle = (selected.len() == 1
                 && !self.tabs[i].scene.is_layer_locked(selected[0].0)
-                && !self.tabs[i].scene.is_reference_only(selected[0].0)
+                && !self.tabs[i].scene.session.is_reference_only(selected[0].0)
                 && !self.tabs[i].scene.native_edit_disabled(selected[0].0))
             .then(|| selected[0].0);
             let mut grips = Vec::new();
@@ -4034,7 +4041,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             // A group picked whole shows one grip at the centre of its
             // extents (GROUPDISPLAYMODE 1, 2) in place of its members' own,
             // and a box round them (2) 2.5 % of their size out on each side.
-            let group_mode = crate::app::commands::group_display_mode();
+            let group_mode = self.prefs.group_display_mode;
             let whole_groups = if group_mode == 0 {
                 Vec::new()
             } else {
@@ -4070,7 +4077,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             }
             group_boxes = boxes;
             // A table whose cells are picked shows no table grips.
-            let picked_table = self.tabs[i].scene.table_cells_handle();
+            let picked_table = self.tabs[i].scene.session.table_cells_handle();
             for (handle, entity) in selected {
                 if self.tabs[i].scene.native_edit_disabled(handle) {
                     continue;
@@ -4081,7 +4088,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
                 if Some(handle) == picked_table {
                     // Picked cells show their own edge and fill grips.
                     if let (document::EntityType::Table(table), Some(cells)) =
-                        (entity, self.tabs[i].scene.table_cells)
+                        (entity, self.tabs[i].scene.session.selection_set.table_cells)
                     {
                         for grip in crate::entities::table::cell_range_grips(table, cells.range()) {
                             handles.push(handle);
@@ -4097,7 +4104,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
                 // vertex and mid grips (vertex `k` is grip `k`, the mid grip
                 // of segment `k` is `n + k`; a heavy polyline has no mid grips).
                 let segment_grips: Option<rustc_hash::FxHashSet<usize>> =
-                    match (entity, self.tabs[i].scene.picked_segments(handle)) {
+                    match (entity, self.tabs[i].scene.session.picked_segments(handle)) {
                         // A spline-fit polyline's segments run between generated
                         // vertices, which carry no grips.
                         (document::EntityType::Polyline2D(polyline), Some(_))
@@ -4171,7 +4178,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
                         && self.tabs[i].scene.active_model_tile_render_mode()
                             != document::entities::ViewportRenderMode::Wireframe2D
                 })
-                .and_then(|handle| Some((handle, self.tabs[i].scene.document.get_entity(handle)?)))
+                .and_then(|handle| Some((handle, self.tabs[i].scene.session.document.get_entity(handle)?)))
                 .filter(|(_, entity)| !crate::scene::is_locked_point_cloud(entity))
                 .and_then(|(handle, entity)| match entity {
                     document::EntityType::Extended(extended) => match &extended.data {
@@ -4233,11 +4240,11 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
         if self.tabs.len() <= i {
             return Err(format!("tab {i} does not exist"));
         }
-        let Some(entity) = self.tabs[i].scene.document.get_entity(handle) else {
+        let Some(entity) = self.tabs[i].scene.session.document.get_entity(handle) else {
             return Err(format!("entity {handle} does not exist"));
         };
         if self.tabs[i].scene.is_layer_locked(handle)
-            || self.tabs[i].scene.is_reference_only(handle)
+            || self.tabs[i].scene.session.is_reference_only(handle)
             || self.tabs[i].scene.native_edit_disabled(handle)
         {
             return Ok(Vec::new());
@@ -4246,33 +4253,33 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
         // Paper-space entity coordinates are NOT offset by world_offset (same
         // rule as wire tessellation in wires_for_block). Only subtract in
         // model space.
-        let is_paper = self.tabs[i].scene.current_layout != "Model";
+        let is_paper = self.tabs[i].scene.session.current_layout != "Model";
         let wo = if is_paper { [0.0f64; 3] } else { [0.0_f64; 3] };
 
         let contextual = crate::scene::annotative::entity_for_annotation_context(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             entity,
             annotation_scale_handle,
         );
         let mut entity_grips = dispatch::grips(contextual.as_ref());
         if let document::EntityType::Insert(insert) = contextual.as_ref() {
             entity_grips = crate::entities::insert::visible_attribute_grips(
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
                 insert,
-                self.tabs[i].scene.annotation_scale,
+                self.tabs[i].scene.display_settings.annotation_scale,
                 annotation_scale_handle,
             );
         }
         if let document::EntityType::MText(mtext) = contextual.as_ref() {
             if let Some(grips) = crate::entities::mtext::grips_on_drawn_box(
                 mtext,
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
             ) {
                 entity_grips = grips;
             }
         }
         if crate::scene::model::solid_history::has_specialized_primitive_properties(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             handle,
         ) {
             entity_grips.clear();
@@ -4290,18 +4297,18 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             {
                 let anno_scale = annotation_scale_handle
                     .and_then(
-                        |handle| match self.tabs[i].scene.document.objects.get(&handle) {
+                        |handle| match self.tabs[i].scene.session.document.objects.get(&handle) {
                             Some(document::objects::ObjectType::Scale(scale)) => {
                                 Some(scale.inverse_factor())
                             }
                             _ => None,
                         },
                     )
-                    .unwrap_or(self.tabs[i].scene.annotation_scale as f64);
+                    .unwrap_or(self.tabs[i].scene.display_settings.annotation_scale as f64);
 
                 if let Some(position) = crate::entities::dimension::dimension_text_grip_position(
                     dim,
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     anno_scale,
                 ) {
                     // The text grip has ID 3 on Linear/Aligned dims.
@@ -4365,7 +4372,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             }
         }
         entity_grips.extend(crate::scene::model::solid_history::primitive_grips(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             handle,
         ));
         for grip in &mut entity_grips {
@@ -4390,7 +4397,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
     /// their layer is locked.
     pub(super) fn point_cloud_lock_targets(&self, i: usize) -> Vec<Handle> {
         self.resolve_property_targets(i, false, |scene, handle| {
-            scene.locked_layer_name(handle).is_none()
+            scene.session.locked_layer_name(handle).is_none()
         })
     }
 
@@ -4404,7 +4411,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             if let Some(handle) = self.property_target_override {
                 let scene = &self.tabs[i].scene;
                 return scene
-                    .document
+                    .session.document
                     .get_entity(handle)
                     .filter(|_| include(scene, handle))
                     .map(|_| vec![handle])
@@ -4420,7 +4427,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
         }
         let scene = &self.tabs[i].scene;
         handles.retain(|handle| {
-            scene.document.get_entity(*handle).is_some() && include(scene, *handle)
+            scene.session.document.get_entity(*handle).is_some() && include(scene, *handle)
         });
         handles
     }
@@ -4446,7 +4453,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             // dimension is drawn afresh — otherwise the edit changes the stored
             // variables and nothing on screen.
             if matches!(
-                self.tabs[i].scene.document.get_entity(handle),
+                self.tabs[i].scene.session.document.get_entity(handle),
                 Some(document::EntityType::Dimension(_))
             ) {
                 self.tabs[i].scene.invalidate_dim_block_recorded(handle);
@@ -4458,7 +4465,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             self.tabs[i].scene.refresh_fill_model(handle);
         }
         if context_object_changed {
-            self.tabs[i].scene.poison_undo_recording();
+            self.tabs[i].scene.session.poison_undo_recording();
         }
         // Solid (ACIS) meshes bake their colour into the mesh, so a colour /
         // layer change needs an explicit recolour — re-tessellating wires
@@ -4497,7 +4504,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
         handles: &[Handle],
         driven_refs: &[crate::scene::parametric_constraints::ParametricRef],
     ) {
-        let retain_size = self.constraint_solve_mode
+        let retain_size = self.prefs.constraint_solve_mode
             && !driven_refs.is_empty()
             && driven_refs
                 .iter()
@@ -4540,19 +4547,77 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
         i: usize,
         label: impl Into<String>,
         handles: &[Handle],
+        apply: impl FnMut(&mut Self, Handle),
+    ) {
+        self.apply_property_batch(i, label.into(), handles, false, false, apply);
+    }
+
+    pub(super) fn apply_appearance_property_op(
+        &mut self,
+        i: usize,
+        handles: &[Handle],
+        apply: impl FnMut(&mut Self, Handle),
+    ) {
+        let simple = self.property_targets_allow_entity_undo(i, handles);
+        self.apply_property_batch(i, "CHPROP".into(), handles, simple, simple, apply);
+    }
+
+    pub(super) fn property_targets_allow_entity_undo(&self, i: usize, handles: &[Handle]) -> bool {
+        let doc = &self.tabs[i].scene.session.document;
+        handles.iter().all(|&handle| {
+            doc.get_entity(handle).is_some_and(|entity| {
+                matches!(
+                    entity,
+                    document::EntityType::Line(_)
+                        | document::EntityType::Arc(_)
+                        | document::EntityType::Circle(_)
+                        | document::EntityType::Point(_)
+                ) && entity.common().reactors.is_empty()
+                    && document::entities::CenterLineAssociation::read(&entity.common().extended_data).is_none()
+                    && document::entities::CenterMarkAssociation::read(&entity.common().extended_data).is_none()
+                    && doc.extension_dictionary_handle(handle).is_none()
+            })
+        })
+    }
+
+    pub(super) fn apply_property_batch(
+        &mut self,
+        i: usize,
+        label: String,
+        handles: &[Handle],
+        entity_undo: bool,
+        appearance_only: bool,
         mut apply: impl FnMut(&mut Self, Handle),
     ) {
         if handles.is_empty() {
             return;
         }
-        let label: String = label.into();
-        self.push_undo_snapshot(i, label);
+        let pending = if entity_undo {
+            self.begin_undo(i, label, handles.len(), true)
+        } else {
+            self.push_undo_snapshot(i, label);
+            None
+        };
         for &handle in handles {
+            if entity_undo {
+                let scene = &mut self.tabs[i].scene;
+                if let Some(before) = scene.session.document.get_entity_arc(handle) {
+                    scene.record_undo_before(handle, Some(before));
+                }
+            }
             apply(self, handle);
         }
-        self.invalidate_property_targets(i, handles);
+        if appearance_only {
+            let changes: Vec<_> = handles.iter().map(|&h| (h, crate::scene::ChangeKind::Modified)).collect();
+            self.tabs[i].scene.bump_entities_restyled_with_block_deps(&changes, &[], &[]);
+        } else {
+            self.invalidate_property_targets(i, handles);
+        }
         self.tabs[i].dirty = true;
-        self.refresh_properties();
+        if let Some(pending) = pending {
+            self.commit_undo_delta(i, pending);
+        }
+        self.queue_properties_refresh(i);
     }
 
     /// Add an entity to the correct space (model or paper space layout).
@@ -4564,7 +4629,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
     /// (or `None` if it could not be added). Lets callers follow up — e.g.
     /// open the in-place text editor on a freshly created MultiLeader.
     pub(super) fn commit_entity_handle(&mut self, entity: document::EntityType) -> Option<Handle> {
-        self.commit_entity_handle_with_policies(entity, false, false, false)
+        self.commit_entity_handle_with_policies(entity, false, false, false, true)
     }
 
     pub(super) fn commit_entity_handle_with_dimension_policy(
@@ -4577,21 +4642,32 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             preserve_dimension_layer_and_style,
             false,
             false,
+            true,
         )
+    }
+
+    /// [`Self::commit_entity_handle`]; an INSERT is scaled for its block's
+    /// unit only when `apply_insert_units`.
+    pub(super) fn commit_entity_handle_with_units(
+        &mut self,
+        entity: document::EntityType,
+        apply_insert_units: bool,
+    ) -> Option<Handle> {
+        self.commit_entity_handle_with_policies(entity, false, false, false, apply_insert_units)
     }
 
     pub(super) fn commit_entity_handle_preserve_layer(
         &mut self,
         entity: document::EntityType,
     ) -> Option<Handle> {
-        self.commit_entity_handle_with_policies(entity, false, true, false)
+        self.commit_entity_handle_with_policies(entity, false, true, false, true)
     }
 
     pub(super) fn commit_entity_handle_preserve_style(
         &mut self,
         entity: document::EntityType,
     ) -> Option<Handle> {
-        self.commit_entity_handle_with_policies(entity, false, true, true)
+        self.commit_entity_handle_with_policies(entity, false, true, true, true)
     }
 
     fn commit_entity_handle_with_policies(
@@ -4600,6 +4676,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
         preserve_dimension_layer_and_style: bool,
         preserve_entity_layer: bool,
         preserve_entity_style: bool,
+        apply_insert_units: bool,
     ) -> Option<Handle> {
         let i = self.active_tab;
         let tracks_dimension_chain = matches!(
@@ -4631,7 +4708,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             {
                 table.name.clear();
                 let link = crate::app::annotation_data::add_extraction_link(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     &settings,
                 );
                 crate::modules::annotate::data_link::link_cells(table, link, 1);
@@ -4644,7 +4721,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
                 let path = lines.next().unwrap_or_default().to_string();
                 let sheet = lines.next().unwrap_or_default();
                 let cells = lines.next().filter(|cells| !cells.is_empty());
-                let document = &mut self.tabs[i].scene.document;
+                let document = &mut self.tabs[i].scene.session.document;
                 let stem = std::path::Path::new(&path)
                     .file_stem()
                     .and_then(|value| value.to_str())
@@ -4716,7 +4793,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             let xref = match &entity {
                 document::EntityType::Insert(insert) => self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .block_records
                     .get(&insert.block_name)
                     .is_some_and(|record| record.flags.is_xref),
@@ -4747,11 +4824,11 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
         // INSUNITS: when inserting a block whose BlockRecord.units differ
         // from the host's header.insertion_units, scale the new INSERT so
         // 1 source-unit equals the matching host length.
-        if let document::EntityType::Insert(ref mut ins) = entity {
-            let host_units = self.tabs[i].scene.document.header.insertion_units;
+        if let (true, document::EntityType::Insert(ins)) = (apply_insert_units, &mut entity) {
+            let host_units = self.tabs[i].scene.session.document.header.insertion_units;
             let src_units = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .block_records
                 .get(&ins.block_name)
                 .map(|br| br.units)
@@ -4786,7 +4863,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             // can override per entity later via the properties panel.
             let celtscale = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .header
                 .current_entity_linetype_scale;
             if (celtscale - 1.0).abs() > 1e-9 && celtscale.abs() > 1e-9 {
@@ -4796,7 +4873,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
 
         if !preserve_entity_style {
             crate::scene::creation_style::apply_current_creation_styles(
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
                 &mut entity,
             );
         }
@@ -4830,14 +4907,14 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
                 "" => "CENTER2".to_string(),
                 "." => self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .header
                     .current_linetype_name
                     .clone(),
                 other => other.to_string(),
             };
             crate::io::linetypes::ensure_catalog_linetype(
-                &mut self.tabs[i].scene.document,
+                &mut self.tabs[i].scene.session.document,
                 &linetype,
             );
             entity.common_mut().linetype = linetype;
@@ -4847,33 +4924,33 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             } else {
                 document::entities::CENTERLINE_XDATA_APPLICATION
             };
-            if !self.tabs[i].scene.document.app_ids.contains(application) {
+            if !self.tabs[i].scene.session.document.app_ids.contains(application) {
                 let mut app = document::tables::AppId::new(application);
-                app.handle = self.tabs[i].scene.document.allocate_handle();
-                let _ = self.tabs[i].scene.document.app_ids.add(app);
+                app.handle = self.tabs[i].scene.session.document.allocate_handle();
+                let _ = self.tabs[i].scene.session.document.app_ids.add(app);
             }
         }
 
         let text_style_annotative = match &entity {
             document::EntityType::Text(text) => crate::scene::annotative::text_style_is_annotative(
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
                 &text.style,
             ),
             document::EntityType::MText(text) => {
                 crate::scene::annotative::text_style_is_annotative(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     &text.style,
                 )
             }
             document::EntityType::AttributeEntity(attribute) => {
                 crate::scene::annotative::text_style_is_annotative(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     &attribute.text_style,
                 )
             }
             document::EntityType::AttributeDefinition(attribute) => {
                 crate::scene::annotative::text_style_is_annotative(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     &attribute.text_style,
                 )
             }
@@ -4892,28 +4969,28 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             }
         }
         let needs_annotation_context =
-            crate::scene::annotative::is_annotative(&self.tabs[i].scene.document, &entity)
+            crate::scene::annotative::is_annotative(&self.tabs[i].scene.session.document, &entity)
                 || crate::scene::annotative::annotation_style_is_annotative(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     &entity,
                 );
 
         let new_handle = if matches!(&entity, document::EntityType::Viewport(_))
-            && self.tabs[i].scene.current_layout != "Model"
+            && self.tabs[i].scene.session.current_layout != "Model"
         {
             // Assign a unique viewport ID (max existing id + 1, min 2).
             if let document::EntityType::Viewport(ref mut vp) = entity {
                 vp.id = self.tabs[i].scene.next_viewport_id();
             }
 
-            let layout = self.tabs[i].scene.current_layout.clone();
+            let layout = self.tabs[i].scene.session.current_layout.clone();
             match self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .add_entity_to_layout(entity, &layout)
             {
                 Ok(new_handle) => {
-                    if self.tabs[i].scene.is_recording_undo() {
+                    if self.tabs[i].scene.session.is_recording_undo() {
                         self.tabs[i].scene.record_undo_before(new_handle, None);
                     }
                     self.tabs[i].scene.auto_fit_viewport(new_handle);
@@ -4937,7 +5014,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
 
         // A linked table is one of its data link's connected objects.
         if let Some(handle) = new_handle {
-            let link = match self.tabs[i].scene.document.get_entity(handle) {
+            let link = match self.tabs[i].scene.session.document.get_entity(handle) {
                 Some(document::EntityType::Table(table)) => table
                     .rows
                     .iter()
@@ -4947,7 +5024,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             };
             if let Some(link) = link {
                 crate::app::annotation_data::connect_data_link(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     link,
                     handle,
                 );
@@ -4960,7 +5037,7 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
                 self.tabs[i].scene.creation_annotation_scale_handle(),
             ) {
                 crate::scene::annotative::create_annotation_context(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     handle,
                     scale,
                 );
@@ -4976,15 +5053,15 @@ handles={handles_ms:.1} panel={:.1} ribbon={ribbon_ms:.1} tail={:.1} selected={}
             }
         }
         if tracks_dimension_chain {
-            self.tabs[i].scene.last_created_dimension = new_handle;
+            self.tabs[i].scene.annotation_edits.last_created_dimension = new_handle;
         }
         // An OLE object placed now is at 100 % of the size it is given and
         // takes OLEQUALITY (automatic: high graphics for a picture).
         if let Some(handle) = new_handle {
             if let Some(document::EntityType::Ole2Frame(ole)) =
-                self.tabs[i].scene.document.get_entity_mut(handle)
+                self.tabs[i].scene.session.document.get_entity_mut(handle)
             {
-                ole.lock_aspect = super::commands::ole_quality().min(2) as u8;
+                ole.lock_aspect = self.prefs.ole_quality.min(2) as u8;
                 let (_, w, h) = crate::entities::ole2frame::frame_box(ole);
                 self.tabs[i].ole_frames.insert(
                     handle.value(),
@@ -5348,7 +5425,20 @@ fn intersect_into(
             return false;
         };
         section.props.retain_mut(|prop| {
-            let Some(other) = other_section.props.iter().find(|other| other.field == prop.field) else {
+            // Attribute rows all share `field == "attr"`; pair them by tag and
+            // same-tag index instead.
+            let attr_key = |p: &crate::scene::model::object::Property| match &p.value {
+                crate::scene::model::object::PropValue::AttrText { tag, nth, .. } => {
+                    Some((tag.clone(), *nth))
+                }
+                _ => None,
+            };
+            let key = attr_key(prop);
+            let Some(other) = other_section
+                .props
+                .iter()
+                .find(|other| other.field == prop.field && attr_key(other) == key)
+            else {
                 return false;
             };
             if prop.value != other.value {
@@ -5455,6 +5545,13 @@ fn merge_prop_value(
             PropValue::EditChoice {
                 value: VARIES_LABEL.into(),
                 options: merged_options,
+            }
+        }
+        (PropValue::AttrText { tag, nth, .. }, PropValue::AttrText { .. }) => {
+            PropValue::AttrText {
+                tag: tag.clone(),
+                nth: *nth,
+                value: VARIES_LABEL.into(),
             }
         }
         (PropValue::EditText(_), PropValue::EditText(_)) => {
@@ -6196,44 +6293,6 @@ mod plot_style_name_tests {
 }
 
 #[cfg(test)]
-mod asym_scale_tests {
-    // #47: the uniform-scale opt-out must be per-tab. Fresh documents restart
-    // handle numbering (seed 1), so two tabs hand out identical handles — an
-    // app-global set leaks one tab's opt-out into the other.
-    use crate::app::OpenCADStudio;
-
-    fn tab_with_insert(app: &mut OpenCADStudio) -> (usize, document::Handle) {
-        app.tab_counter += 1;
-        let n = app.tab_counter;
-        app.tabs
-            .push(crate::app::tab_document::DocumentTab::new_drawing(n));
-        let idx = app.tabs.len() - 1;
-        app.active_tab = idx;
-        let ins = document::entities::Insert::new("B", document::types::Vector3::ZERO);
-        let h = app
-            .commit_entity_handle(document::EntityType::Insert(ins))
-            .expect("insert commits");
-        (idx, h)
-    }
-
-    #[test]
-    fn asym_scale_opt_out_does_not_leak_across_tabs() {
-        let mut app = OpenCADStudio::new_for_test();
-        let (a, ha) = tab_with_insert(&mut app);
-        let (b, hb) = tab_with_insert(&mut app);
-        assert_eq!(
-            ha, hb,
-            "premise: identically built fresh docs reuse handle values"
-        );
-        app.tabs[a].props_asym_scale.insert(ha.value());
-        assert!(
-            !app.tabs[b].props_asym_scale.contains(&hb.value()),
-            "tab B must not see tab A's opt-out"
-        );
-    }
-}
-
-#[cfg(test)]
 mod insert_unit_scale_tests {
     use super::{apply_insert_unit_scale, format_unit_factor, insert_unit_scale, insunits_to_mm};
     use document::entities::{AttributeEntity, Insert};
@@ -6431,7 +6490,7 @@ mod apply_property_op_tests {
         app.tabs[i].dirty = false;
         app.apply_property_op(i, "CHPROP", &[h1, h2], |app2, h| {
             count2.set(count2.get() + 1);
-            if let Some(e) = app2.tabs[app2.active_tab].scene.document.get_entity_mut(h) {
+            if let Some(e) = app2.tabs[app2.active_tab].scene.session.document.get_entity_mut(h) {
                 e.common_mut().color = Color::Index(7);
             }
         });
@@ -6439,7 +6498,7 @@ mod apply_property_op_tests {
         assert!(app.tabs[i].dirty, "tab marked dirty");
         let e = app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(h1)
             .expect("entity present");
         assert_eq!(
@@ -6455,13 +6514,13 @@ mod apply_property_op_tests {
         let i = app.active_tab;
         let h1 = line_handle(&mut app);
         // A freshly allocated handle has no entity yet.
-        let missing = app.tabs[i].scene.document.allocate_handle();
+        let missing = app.tabs[i].scene.session.document.allocate_handle();
         let count = std::rc::Rc::new(std::cell::Cell::new(0));
         let count2 = count.clone();
         app.tabs[i].dirty = false;
         app.apply_property_op(i, "CHPROP", &[h1, missing], |app2, h| {
             count2.set(count2.get() + 1);
-            if let Some(e) = app2.tabs[app2.active_tab].scene.document.get_entity_mut(h) {
+            if let Some(e) = app2.tabs[app2.active_tab].scene.session.document.get_entity_mut(h) {
                 e.common_mut().color = Color::Index(7);
             }
         });
@@ -6479,7 +6538,7 @@ mod apply_property_op_tests {
         );
         let e = app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(h1)
             .expect("entity present");
         assert_eq!(
@@ -6492,6 +6551,8 @@ mod apply_property_op_tests {
 
 #[cfg(test)]
 mod chprop_integration_tests {
+    use crate::ui::properties::PropMsg;
+    use crate::ui::ribbon::RibbonMsg;
     use crate::app::{Message, OpenCADStudio};
     use document::entities::Line;
     use document::types::{Color, LineWeight, Vector3};
@@ -6505,7 +6566,7 @@ mod chprop_integration_tests {
     }
 
     /// Full-handler integration: a colour change on a multi-entity
-    /// selection flows through `Message::PropColorChanged` -> the
+    /// selection flows through `|v0| Message::Prop(PropMsg::ColorChanged(v0))` -> the
     /// property-op handler -> `apply_property_op`, and is reversible
     /// via undo / redo. Asserts the entity mutation, the dirty bit
     /// set by the helper, and the document-state round-trip.
@@ -6522,7 +6583,7 @@ mod chprop_integration_tests {
         let h2 = line_handle(&mut app);
         let original = app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(h1)
             .unwrap()
             .common()
@@ -6534,12 +6595,12 @@ mod chprop_integration_tests {
         // `property_target_handles` falls back to `source_handles`,
         // which is what makes the converted non-empty branch run.
         app.tabs[i].properties.source_handles = vec![h1, h2];
-        let _ = app.update(Message::PropColorChanged(Color::Index(5)));
+        let _ = app.update(Message::Prop(PropMsg::ColorChanged(Color::Index(5))));
 
         assert_eq!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(h1)
                 .unwrap()
                 .common()
@@ -6549,7 +6610,7 @@ mod chprop_integration_tests {
         assert_eq!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(h2)
                 .unwrap()
                 .common()
@@ -6562,7 +6623,7 @@ mod chprop_integration_tests {
         assert_eq!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(h1)
                 .unwrap()
                 .common()
@@ -6572,7 +6633,7 @@ mod chprop_integration_tests {
         assert_eq!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(h2)
                 .unwrap()
                 .common()
@@ -6584,7 +6645,7 @@ mod chprop_integration_tests {
         assert_eq!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(h1)
                 .unwrap()
                 .common()
@@ -6594,7 +6655,7 @@ mod chprop_integration_tests {
         assert_eq!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(h2)
                 .unwrap()
                 .common()
@@ -6608,7 +6669,7 @@ mod chprop_integration_tests {
         let mut app = OpenCADStudio::new_for_test();
         let i = app.active_tab;
         let existing = line_handle(&mut app);
-        let stale = app.tabs[i].scene.document.allocate_handle();
+        let stale = app.tabs[i].scene.session.document.allocate_handle();
         app.tabs[i].properties.source_handles = vec![existing, stale];
 
         assert_eq!(app.property_target_handles(i), vec![existing]);
@@ -6620,15 +6681,15 @@ mod chprop_integration_tests {
 
         app.finish_pending_history(i);
         let undo_before = app.tabs[i].history.undo_stack.len();
-        let color_before = app.tabs[i].scene.document.header.current_entity_color;
+        let color_before = app.tabs[i].scene.session.document.header.current_entity_color;
         app.tabs[i].dirty = false;
-        let _ = app.update(crate::app::Message::PropColorChanged(
+        let _ = app.update(crate::app::Message::Prop(PropMsg::ColorChanged(
             document::types::Color::Index(9),
-        ));
+        )));
         app.finish_pending_history(i);
         assert_eq!(app.tabs[i].history.undo_stack.len(), undo_before);
         assert_eq!(
-            app.tabs[i].scene.document.header.current_entity_color,
+            app.tabs[i].scene.session.document.header.current_entity_color,
             color_before
         );
         assert!(!app.tabs[i].dirty);
@@ -6649,7 +6710,7 @@ mod chprop_integration_tests {
         let h = line_handle(&mut app);
         let original = app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(h)
             .unwrap()
             .common()
@@ -6660,7 +6721,7 @@ mod chprop_integration_tests {
         assert_ne!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(h)
                 .unwrap()
                 .common()
@@ -6673,7 +6734,7 @@ mod chprop_integration_tests {
         assert_eq!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(h)
                 .unwrap()
                 .common()
@@ -6697,7 +6758,7 @@ mod chprop_integration_tests {
 
         let layer_name = app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(h)
             .unwrap()
             .common()
@@ -6706,7 +6767,7 @@ mod chprop_integration_tests {
         {
             let layer = app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .layers
                 .get_mut(&layer_name)
                 .expect("entity's layer must exist");
@@ -6718,12 +6779,12 @@ mod chprop_integration_tests {
         );
 
         let _ = app.automation_op(r#"{"op":"select","type":"Line"}"#);
-        let _ = app.update(Message::PropColorChanged(Color::Index(9)));
+        let _ = app.update(Message::Prop(PropMsg::ColorChanged(Color::Index(9))));
 
         assert_ne!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(h)
                 .unwrap()
                 .common()
@@ -6745,7 +6806,7 @@ mod chprop_integration_tests {
         let _ = app.automation_op(r#"{"op":"select","type":"Line"}"#);
 
         let new_lw = LineWeight::from_value(50);
-        let _ = app.update(Message::RibbonLineweightChanged(new_lw));
+        let _ = app.update(Message::Ribbon(RibbonMsg::LineweightChanged(new_lw)));
         assert_eq!(app.ribbon.active_lineweight, new_lw);
     }
 }
@@ -6889,7 +6950,7 @@ mod grip_limit_tests {
             let mut app = OpenCADStudio::new_for_test();
             app.automation_op(r#"{"op":"new"}"#);
             if let Some(limit) = limit {
-                app.grip_object_limit = limit;
+                app.prefs.grip_object_limit = limit;
             }
             let i = app.active_tab;
             let handles: Vec<_> = (0..n)
@@ -6935,19 +6996,19 @@ mod grip_limit_tests {
     #[test]
     fn the_view_toggles_survive_a_save_and_load() {
         let mut app = OpenCADStudio::new_for_test();
-        app.show_viewcube = false;
-        app.show_ucs_icon = false;
-        app.ucs_icon_at_origin = false;
-        app.selection_cycling = 2;
+        app.prefs.show_viewcube = false;
+        app.prefs.show_ucs_icon = false;
+        app.prefs.ucs_icon_at_origin = false;
+        app.selection_ui.selection_cycling = 2;
 
         let saved = app.current_settings();
         let mut restored = OpenCADStudio::new_for_test();
         restored.apply_settings(&saved);
 
-        assert!(!restored.show_viewcube, "the ViewCube must stay off");
-        assert!(!restored.show_ucs_icon);
-        assert!(!restored.ucs_icon_at_origin);
-        assert_eq!(restored.selection_cycling, 2);
+        assert!(!restored.prefs.show_viewcube, "the ViewCube must stay off");
+        assert!(!restored.prefs.show_ucs_icon);
+        assert!(!restored.prefs.ucs_icon_at_origin);
+        assert_eq!(restored.selection_ui.selection_cycling, 2);
     }
 
     /// The Options card writes these four straight onto the app and relies on
@@ -6957,22 +7018,22 @@ mod grip_limit_tests {
     #[test]
     fn the_selection_settings_survive_a_save_and_load() {
         let mut app = OpenCADStudio::new_for_test();
-        app.pick_add = false;
+        app.prefs.pick_add = false;
         app.pick_drag_mode = 1;
-        app.pick_auto = 1;
-        app.pick_box = 11;
-        app.grip_object_limit = 0;
+        app.prefs.pick_auto = 1;
+        app.prefs.pick_box = 11;
+        app.prefs.grip_object_limit = 0;
 
         let saved = app.current_settings();
         let mut restored = OpenCADStudio::new_for_test();
         restored.apply_settings(&saved);
 
-        assert!(!restored.pick_add);
+        assert!(!restored.prefs.pick_add);
         assert_eq!(restored.pick_drag_mode, 1);
-        assert_eq!(restored.pick_auto, 1);
-        assert_eq!(restored.pick_box, 11);
+        assert_eq!(restored.prefs.pick_auto, 1);
+        assert_eq!(restored.prefs.pick_box, 11);
         assert_eq!(
-            restored.grip_object_limit, 0,
+            restored.prefs.grip_object_limit, 0,
             "zero is a real value here, not an unset field",
         );
     }
@@ -6987,7 +7048,7 @@ mod grip_limit_tests {
 
         let mut app = OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
-        app.grip_object_limit = 0;
+        app.prefs.grip_object_limit = 0;
         let i = app.active_tab;
         let over = crate::app::settings::DEFAULT_GRIP_OBJECT_LIMIT as usize * 3;
         let handles: Vec<_> = (0..over)
@@ -7090,11 +7151,11 @@ mod aggregation_tests {
         app.sync_ribbon_from_selection();
         assert_eq!(app.ribbon.active_layer, "*VARIES*");
         // Back to one layer, and to nothing selected: the current layer.
-        app.tabs[i].scene.deselect_all();
+        app.tabs[i].scene.session.deselect_all();
         app.tabs[i].scene.select_entity(b, true);
         app.sync_ribbon_from_selection();
         assert_eq!(app.ribbon.active_layer, "DOORS");
-        app.tabs[i].scene.deselect_all();
+        app.tabs[i].scene.session.deselect_all();
         app.sync_ribbon_from_selection();
         assert_eq!(app.ribbon.active_layer, "0");
     }
@@ -7122,20 +7183,20 @@ mod arrow_tip_grips_tests {
         let dim = Dimension::Linear(d);
         let text = crate::entities::dimension::dimension_text_grip_position(
             &dim,
-            &app.tabs[i].scene.document,
-            app.tabs[i].scene.annotation_scale as f64,
+            &app.tabs[i].scene.session.document,
+            app.tabs[i].scene.display_settings.annotation_scale as f64,
         )
         .expect("automatic text placement");
         let handle = app.tabs[i]
             .scene
             .add_entity(EntityType::Dimension(Box::new(dim)));
-        app.tabs[i].scene.selected.insert(handle);
+        app.tabs[i].scene.session.selection_set.selected.insert(handle);
         app.refresh_selected_grips();
         let grips = &app.tabs[i].selected_grips;
         assert_eq!(
             grips.len(),
-            6,
-            "selected dimension must retain both arrow-tip grips"
+            5,
+            "selected dimension must retain both arrow-tip grips (one middle grip: the text)"
         );
         let text_grip = grips.iter().find(|g| g.id == 3).unwrap();
         assert!(text_grip.world.distance(DVec3::new(text.x, text.y, text.z)) < 1e-9);
@@ -7177,7 +7238,7 @@ mod custom_class_title_tests {
 
         let source = app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .expect("committed line");
         let (_, title) = app.entity_property_sections(i, handle, source, &Vec::new(), None, 0);

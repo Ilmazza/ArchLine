@@ -49,7 +49,7 @@ fn fresh_app() -> OpenCADStudio {
 /// Le entità nello spazio modello del tab attivo, con `INSUNITS` = `insunits`.
 fn load(app: &mut OpenCADStudio, entities: Vec<EntityType>, insunits: i16) {
     let i = app.active_tab;
-    app.tabs[i].scene.document.header.insertion_units = insunits;
+    app.tabs[i].scene.session.document.header.insertion_units = insunits;
     for entity in entities {
         app.tabs[i].scene.add_entity(entity);
     }
@@ -71,11 +71,11 @@ fn answer(app: &mut OpenCADStudio, text: &str) {
 }
 
 fn undo(app: &mut OpenCADStudio) {
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
 }
 
 fn doc(app: &OpenCADStudio) -> &Document {
-    &app.tabs[app.active_tab].scene.document
+    &app.tabs[app.active_tab].scene.session.document
 }
 
 fn history(app: &OpenCADStudio) -> String {
@@ -222,7 +222,7 @@ fn known_unit_from_the_record_is_not_asked_again() {
     load(&mut app, case_a(Form::Continua, DrawingUnit::Centimetri), 0);
     run(&mut app, "AL_DEMOLISCI");
     answer(&mut app, "CM");
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
 
     run(&mut app, "AL_NUOVO");
     assert_eq!(active_command(&app), Some("AL_NUOVO"));
@@ -236,7 +236,7 @@ fn unit_record_that_cannot_be_written_leaves_no_undo_step() {
     let mut app = fresh_app();
     load(&mut app, case_a(Form::Continua, DrawingUnit::Metri), 0);
     let i = app.active_tab;
-    app.tabs[i].scene.document.header.named_objects_dict_handle = Handle::NULL;
+    app.tabs[i].scene.session.document.header.named_objects_dict_handle = Handle::NULL;
     app.tabs[i].dirty = false;
     let steps = undo_steps(&app);
 
@@ -374,7 +374,7 @@ fn paper_space_is_refused() {
         );
         let i = app.active_tab;
         app.tabs[i].scene.set_current_layout("Layout1".to_string());
-        assert!(app.tabs[i].scene.active_viewport.is_none(), "spazio carta");
+        assert!(app.tabs[i].scene.session.active_viewport.is_none(), "spazio carta");
         let before = rilievo_snapshot(&app);
         let steps = undo_steps(&app);
         let name = command.split(' ').next().unwrap();
@@ -412,7 +412,7 @@ fn paper_space_is_refused() {
 /// Seleziona solo `handles`, come farebbe una selezione fatta a mano.
 fn select(app: &mut OpenCADStudio, handles: &[Handle]) {
     let i = app.active_tab;
-    app.tabs[i].scene.deselect_all();
+    app.tabs[i].scene.session.deselect_all();
     for &handle in handles {
         app.tabs[i].scene.select_entity(handle, false);
     }
@@ -481,7 +481,7 @@ fn stato_asks_for_objects_then_the_keyword() {
         "storia: {}",
         history(&app)
     );
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Escape));
     assert_eq!(active_command(&app), None);
 
     // Senza selezione raccoglie gli oggetti; poi la parola chiave vale per quelli.
@@ -654,7 +654,7 @@ fn stato_altezza_value() {
     );
     let steps = undo_steps(&app);
     let _ = app.update(Message::CommandInput("3,20".to_string()));
-    let task = app.update(Message::CommandSubmit);
+    let task = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Submit));
     app.drive_headless_task(task).expect("nessun dialogo");
     let i = app.active_tab;
     app.finish_pending_history(i);
@@ -836,6 +836,7 @@ fn stato_keeps_other_applications_xdata() {
     other.add_value(XDataValue::Integer16(7));
     app.tabs[i]
         .scene
+        .session
         .document
         .get_entity_mut(demolita)
         .unwrap()
@@ -866,6 +867,7 @@ fn stato_skips_zones_on_locked_layers() {
     let i = app.active_tab;
     app.tabs[i]
         .scene
+        .session
         .document
         .layers
         .get_mut(LAYER_DEMOLIZIONI)
@@ -896,7 +898,7 @@ fn stato_is_refused_outside_model_space() {
     let before = entity_of(&app, demolita);
     let steps = undo_steps(&app);
     app.tabs[i].scene.set_current_layout("Layout1".to_string());
-    assert!(app.tabs[i].scene.active_viewport.is_none(), "spazio carta");
+    assert!(app.tabs[i].scene.session.active_viewport.is_none(), "spazio carta");
 
     for command in ["AL_STATO N", "AL_STATO"] {
         select(&mut app, &[demolita]);
@@ -945,7 +947,7 @@ fn stato_survives_a_dwg_save_and_reload() {
     // Un'altra sessione apre quel DWG e cambia la zona.
     let mut app = fresh_app();
     let i = app.active_tab;
-    app.tabs[i].scene.document = loaded;
+    app.tabs[i].scene.session.document = loaded;
     app.tabs[i].scene.rebuild_derived_caches();
     select(&mut app, &[zone_handle]);
     run(&mut app, "AL_STATO N");
@@ -995,8 +997,8 @@ fn stato_recreates_a_purged_target_layer_in_the_same_undo_step() {
             ZoneState::Demolito => (nuova, demolita),
         };
         let i = app.active_tab;
-        app.tabs[i].scene.document.remove_entity(gone);
-        let _ = app.tabs[i].scene.document.layers.remove(purged);
+        app.tabs[i].scene.session.document.remove_entity(gone);
+        let _ = app.tabs[i].scene.session.document.layers.remove(purged);
         assert!(
             doc(&app).layers.get(purged).is_none(),
             "{command}: layer tolto"
@@ -1046,7 +1048,7 @@ fn stato_recreates_a_purged_target_layer_in_the_same_undo_step() {
 fn stato_without_a_change_does_not_create_layers() {
     let (mut app, demolita, _) = app_with_two_zones();
     let i = app.active_tab;
-    let _ = app.tabs[i].scene.document.layers.remove(LAYER_NUOVE);
+    let _ = app.tabs[i].scene.session.document.layers.remove(LAYER_NUOVE);
     select(&mut app, &[demolita]);
     let steps = undo_steps(&app);
 
@@ -1126,7 +1128,7 @@ fn stato_altezza_echo_metres() {
 fn stato_altezza_echo_unknown_unit_applies_and_notes() {
     let (mut app, demolita, _) = app_with_two_zones();
     let i = app.active_tab;
-    app.tabs[i].scene.document.header.insertion_units = 0;
+    app.tabs[i].scene.session.document.header.insertion_units = 0;
     assert_eq!(record::read(doc(&app)).unit, None);
     select(&mut app, &[demolita]);
     let steps = undo_steps(&app);
@@ -1590,7 +1592,7 @@ fn dialog_starts_in_the_drawing_folder() {
 /// Restituisce la parte finale, fissa, di quella riga.
 fn add_paper_space_line(app: &mut OpenCADStudio) -> String {
     let i = app.active_tab;
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
     let paper = doc.header.paper_space_block_handle;
     assert!(!paper.is_null(), "il disegno ha uno spazio carta");
     let mut note = Line::from_points(Vector3::ZERO, Vector3::UNIT_X);
@@ -1840,7 +1842,7 @@ fn extract_refuses_inches() {
 /// comandi (come in un disegno riaperto).
 fn remember_layer(app: &mut OpenCADStudio, layer: &str) {
     let i = app.active_tab;
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
     let mut rec = record::read(doc);
     rec.new_walls_layer = Some(layer.to_string());
     record::write(doc, &rec);
@@ -1982,6 +1984,7 @@ fn dialog_accepts_a_new_layer_for_the_new_walls() {
         let i = app.active_tab;
         let muri = app.tabs[i]
             .scene
+            .session
             .document
             .layers
             .get_mut(LAYER_MURI)
@@ -2139,7 +2142,7 @@ fn survey_line(app: &OpenCADStudio, a: [f64; 2], b: [f64; 2]) -> Handle {
 fn move_tramezzo_face(app: &mut OpenCADStudio) {
     let face = survey_line(app, [4.0, 0.0], [4.0, 3.0]);
     let i = app.active_tab;
-    let Some(EntityType::Line(line)) = app.tabs[i].scene.document.get_entity_mut(face) else {
+    let Some(EntityType::Line(line)) = app.tabs[i].scene.session.document.get_entity_mut(face) else {
         panic!("faccia del tramezzo")
     };
     line.start.x = 3.9;
@@ -2345,7 +2348,7 @@ fn app_with_a_moved_room_outline() -> (OpenCADStudio, Handle, Handle) {
     run(&mut app, "AL_LOCALE 2,1.5 A");
     let ((outline, _), (text, _)) = room_parts(&app);
     let i = app.active_tab;
-    let document = &mut app.tabs[i].scene.document;
+    let document = &mut app.tabs[i].scene.session.document;
     for handle in [outline, text] {
         move_to_layer(document, handle, "LOCALI");
     }
@@ -2512,7 +2515,7 @@ fn aggiorna_reports_fused_rooms() {
         .map(|e| e.common().handle)
         .expect("tramezzo");
     let i = app.active_tab;
-    if let Some(EntityType::LwPolyline(p)) = app.tabs[i].scene.document.get_entity_mut(tramezzo) {
+    if let Some(EntityType::LwPolyline(p)) = app.tabs[i].scene.session.document.get_entity_mut(tramezzo) {
         for v in &mut p.vertices {
             if (v.location.y - 3.0).abs() < 1e-9 {
                 v.location.y = 2.998;
@@ -2548,7 +2551,7 @@ fn locale_asks_the_unit_and_falls_back_on_the_text_height() {
     let mut app = fresh_app();
     load(&mut app, case_a(Form::Continua, DrawingUnit::Centimetri), 0);
     let i = app.active_tab;
-    app.tabs[i].scene.document.header.text_height = 0.0;
+    app.tabs[i].scene.session.document.header.text_height = 0.0;
 
     run(&mut app, "AL_LOCALE CM 200,150 A");
 
@@ -2575,7 +2578,7 @@ fn locale_in_metres_with_an_implausible_textsize_falls_back() {
     let mut app = fresh_app();
     load(&mut app, case_a(Form::Continua, DrawingUnit::Metri), 6);
     let i = app.active_tab;
-    app.tabs[i].scene.document.header.text_height = 2.5;
+    app.tabs[i].scene.session.document.header.text_height = 2.5;
 
     run(&mut app, "AL_LOCALE 2,1.5 A");
 
@@ -2603,6 +2606,7 @@ fn aggiorna_skips_rooms_on_locked_layers() {
     let i = app.active_tab;
     app.tabs[i]
         .scene
+        .session
         .document
         .layers
         .get_mut(LAYER_LOCALI)
@@ -2718,7 +2722,7 @@ fn aggiorna_with_hpgaptol_moves_the_outline_too() {
         .map(|e| e.common().handle)
         .expect("tramezzo");
     let i = app.active_tab;
-    if let Some(EntityType::LwPolyline(p)) = app.tabs[i].scene.document.get_entity_mut(tramezzo) {
+    if let Some(EntityType::LwPolyline(p)) = app.tabs[i].scene.session.document.get_entity_mut(tramezzo) {
         for v in &mut p.vertices {
             v.location.x += 0.004;
         }
@@ -2793,7 +2797,7 @@ fn aggiorna_keeps_true_arcs() {
     // La parete sud da y = -1 a y = -0,9: 1,8 + π/2 = 3,3708.
     let south = survey_line(&app, [-1.0, -1.0], [1.0, -1.0]);
     let i = app.active_tab;
-    if let Some(EntityType::Line(line)) = app.tabs[i].scene.document.get_entity_mut(south) {
+    if let Some(EntityType::Line(line)) = app.tabs[i].scene.session.document.get_entity_mut(south) {
         line.start.y = -0.9;
         line.end.y = -0.9;
     }
@@ -2825,6 +2829,7 @@ fn aggiorna_reports_the_net_area_with_a_pillar() {
     let i = app.active_tab;
     app.tabs[i]
         .scene
+        .session
         .document
         .layers
         .get_mut(crate::bim::fixtures::LAYER_PILASTRI)
@@ -2867,7 +2872,7 @@ fn aggiorna_drops_the_note_when_the_gap_closes() {
         .expect("tramezzo");
     let set_top = |app: &mut OpenCADStudio, from: f64, to: f64| {
         let i = app.active_tab;
-        if let Some(EntityType::LwPolyline(p)) = app.tabs[i].scene.document.get_entity_mut(tramezzo)
+        if let Some(EntityType::LwPolyline(p)) = app.tabs[i].scene.session.document.get_entity_mut(tramezzo)
         {
             for v in &mut p.vertices {
                 if (v.location.y - from).abs() < 1e-9 {
@@ -3252,7 +3257,7 @@ fn altezza_livello_in_cm_echoes_and_warns() {
         history(&app)
     );
     let _ = app.update(Message::CommandInput("275,5".to_string()));
-    let task = app.update(Message::CommandSubmit);
+    let task = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Submit));
     app.drive_headless_task(task).expect("nessun dialogo");
     let i = app.active_tab;
     app.finish_pending_history(i);
@@ -3496,7 +3501,7 @@ fn altezza_record_that_cannot_be_written_leaves_no_undo_step() {
     let mut app = fresh_app();
     load(&mut app, case_a(Form::Continua, DrawingUnit::Metri), 6);
     let i = app.active_tab;
-    app.tabs[i].scene.document.header.named_objects_dict_handle = Handle::NULL;
+    app.tabs[i].scene.session.document.header.named_objects_dict_handle = Handle::NULL;
     app.tabs[i].dirty = false;
     let steps = undo_steps(&app);
 
@@ -3620,7 +3625,7 @@ fn altezza_refuses_paper_space() {
         );
         let i = app.active_tab;
         app.tabs[i].scene.set_current_layout("Layout1".to_string());
-        assert!(app.tabs[i].scene.active_viewport.is_none(), "spazio carta");
+        assert!(app.tabs[i].scene.session.active_viewport.is_none(), "spazio carta");
         let before = rilievo_snapshot(&app);
         let steps = undo_steps(&app);
 
@@ -3995,7 +4000,7 @@ fn abaco_warns_that_tables_are_not_proven_in_r2000() {
     ] {
         let mut app = app_with_abaco_input();
         let i = app.active_tab;
-        app.tabs[i].scene.document.version = version;
+        app.tabs[i].scene.session.document.version = version;
         forget_history(&mut app);
 
         run(&mut app, "AL_ABACO 20,0");
@@ -4102,9 +4107,10 @@ fn abaco_skips_a_table_on_a_locked_layer_and_counts_it() {
     run(&mut app, "AL_ABACO 20,0");
     let (locali, _) = abaco_table(&app, TableKind::Locali);
     let i = app.active_tab;
-    move_to_layer(&mut app.tabs[i].scene.document, locali, "BLOCCATO");
+    move_to_layer(&mut app.tabs[i].scene.session.document, locali, "BLOCCATO");
     app.tabs[i]
         .scene
+        .session
         .document
         .layers
         .get_mut("BLOCCATO")
@@ -4223,7 +4229,7 @@ fn abaco_asks_the_unit_when_insunits_is_zero() {
         unit: None,
         ..record::read(doc(&app))
     };
-    record::write(&mut app.tabs[i].scene.document, &rec);
+    record::write(&mut app.tabs[i].scene.session.document, &rec);
     let steps = undo_steps(&app);
     forget_history(&mut app);
 
@@ -4321,12 +4327,12 @@ fn abaco_tables_take_the_current_table_style() {
     // tabella si riscrive.
     let (locali, _) = abaco_table(&app, TableKind::Locali);
     let i = app.active_tab;
-    let document = &mut app.tabs[i].scene.document;
+    let document = &mut app.tabs[i].scene.session.document;
     let mine = document.allocate_handle();
     let mut own = TableStyle::standard();
     own.name = "Mio".into();
     own.handle = mine;
-    document.objects.insert(mine, ObjectType::TableStyle(own));
+    document.objects.insert(mine, ObjectType::TableStyle(Box::new(own)));
     let Some(EntityType::Table(table)) = document.get_entity_mut(locali) else {
         panic!("tabella dei locali")
     };
@@ -4351,7 +4357,7 @@ fn abaco_tables_take_the_current_table_style() {
 fn abaco_without_a_current_table_style_leaves_none() {
     let mut app = app_with_abaco_input();
     let i = app.active_tab;
-    app.tabs[i].scene.document.header.current_table_style_name = "NESSUNO".into();
+    app.tabs[i].scene.session.document.header.current_table_style_name = "NESSUNO".into();
     let revision = app.command_line.error_revision;
     forget_history(&mut app);
 
@@ -4524,7 +4530,7 @@ fn abaco_csv_asks_the_unit_when_insunits_is_zero() {
         unit: None,
         ..record::read(doc(&app))
     };
-    record::write(&mut app.tabs[i].scene.document, &rec);
+    record::write(&mut app.tabs[i].scene.session.document, &rec);
     forget_history(&mut app);
 
     run(&mut app, &format!("AL_ABACO_CSV {}", path.display()));
@@ -4649,7 +4655,7 @@ fn abaco_refuses_paper_space() {
         );
         let i = app.active_tab;
         app.tabs[i].scene.set_current_layout("Layout1".to_string());
-        assert!(app.tabs[i].scene.active_viewport.is_none(), "spazio carta");
+        assert!(app.tabs[i].scene.session.active_viewport.is_none(), "spazio carta");
         let before = rilievo_snapshot(&app);
         let steps = undo_steps(&app);
 

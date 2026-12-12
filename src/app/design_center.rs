@@ -113,7 +113,7 @@ impl OpenCADStudio {
             .position(|(_, s)| matches!(s, Source::Tab(id) if *id == active))
             .unwrap_or(0);
         // Drawings browsed earlier stay listed.
-        if let Some(previous) = self.design_center.take() {
+        if let Some(previous) = self.dialogs.design_center.take() {
             sources.extend(
                 previous
                     .sources
@@ -129,7 +129,7 @@ impl OpenCADStudio {
             picked: Default::default(),
         };
         state.items = self.design_center_items(&state);
-        self.design_center = Some(state);
+        self.dialogs.design_center = Some(state);
         self.active_modal = Some(ModalKind::DesignCenter);
         self.reset_modal_geometry();
     }
@@ -140,7 +140,7 @@ impl OpenCADStudio {
                 .tabs
                 .iter()
                 .find(|t| t.id == *id)
-                .map(|t| &t.scene.document),
+                .map(|t| &t.scene.session.document),
             Source::File(doc) => Some(doc),
         }
     }
@@ -152,9 +152,10 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn on_design_center(&mut self, msg: DesignCenterMsg) -> Task<Message> {
-        let Some(mut state) = self.design_center.take() else {
+        let Some(mut state) = self.dialogs.design_center.take() else {
             return Task::none();
         };
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut task = Task::none();
         match msg {
             DesignCenterMsg::Source(index) => {
@@ -211,7 +212,7 @@ impl OpenCADStudio {
             },
             DesignCenterMsg::Add => self.design_center_add(&state),
         }
-        self.design_center = Some(state);
+        self.dialogs.design_center = Some(state);
         task
     }
 
@@ -234,7 +235,7 @@ impl OpenCADStudio {
             .filter_map(|name| probe(source, kind, name))
             .collect();
         let deps = crate::app::ClipboardDeps::capture(source, &probes);
-        let target = &self.tabs[i].scene.document;
+        let target = &self.tabs[i].scene.session.document;
         let existing = items(target, kind);
         let skipped = picked
             .iter()
@@ -243,9 +244,9 @@ impl OpenCADStudio {
 
         self.push_undo_snapshot(i, "ADCENTER");
         let scene = &mut self.tabs[i].scene;
-        let blocks_before = scene.document.block_records.len();
-        crate::app::command_driver::clipboard::merge_named_content(&mut scene.document, &deps);
-        if scene.document.block_records.len() > blocks_before {
+        let blocks_before = scene.session.document.block_records.len();
+        crate::app::command_driver::clipboard::merge_named_content(&mut scene.session.document, &deps);
+        if scene.session.document.block_records.len() > blocks_before {
             scene.populate_meshes_from_document();
             scene.bump_geometry();
         }

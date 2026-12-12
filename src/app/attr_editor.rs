@@ -12,6 +12,8 @@ use document::entities::{AttachmentPoint, HorizontalAlignment, VerticalAlignment
 use document::{EntityType, Handle};
 use iced::Task;
 use std::sync::{Arc, Mutex};
+use crate::ui::window::attribute_editor::AttrMsg;
+use crate::command::result::HostRequest;
 
 pub(crate) struct AttrEditorSession {
     /// The tab the edited block belongs to.
@@ -131,8 +133,10 @@ pub(crate) fn row_error(r: &AttrRow) -> Option<(&'static str, AttrField)> {
         .find_map(|&f| field_error(r, f).map(|e| (e, f)))
 }
 
-/// The value collected by the multi-line editor for the open window.
-static EDITOR_TEXT: Mutex<Option<String>> = Mutex::new(None);
+ocs_base::per_thread! {
+    /// The value collected by the multi-line editor for the open window.
+    static EDITOR_TEXT: Mutex<Option<String>> = Mutex::new(None);
+}
 
 /// The value box's "…": a multi-line value is typed in the text editor, then
 /// handed back to the window (`_EATTEDIT_VALUE`, or the ATTEDIT form's
@@ -149,7 +153,7 @@ impl AttrEditorValueCommand {
 
 /// The value the text editor collected, once.
 pub(crate) fn take_editor_text() -> Option<String> {
-    EDITOR_TEXT.lock().ok().and_then(|mut t| t.take())
+    EDITOR_TEXT.with(|value| *value).lock().ok().and_then(|mut t| t.take())
 }
 
 impl crate::command::CadCommand for AttrEditorValueCommand {
@@ -169,14 +173,24 @@ impl crate::command::CadCommand for AttrEditorValueCommand {
         crate::command::CmdResult::NeedPoint
     }
 
-    fn on_editor_text(&mut self, value: String) {
-        if let Ok(mut text) = EDITOR_TEXT.lock() {
-            *text = Some(value);
-        }
-    }
-
     fn on_editor_closed(&mut self, _committed: bool) -> crate::command::CmdResult {
         crate::command::CmdResult::Dispatch(self.back.into())
+    }
+
+    fn text_editing(&self) -> Option<&dyn crate::command::TextEditing> {
+        Some(self)
+    }
+
+    fn text_editing_mut(&mut self) -> Option<&mut dyn crate::command::TextEditing> {
+        Some(self)
+    }
+}
+
+impl crate::command::TextEditing for AttrEditorValueCommand {
+    fn on_editor_text(&mut self, value: String) {
+        if let Ok(mut text) = EDITOR_TEXT.with(|value| *value).lock() {
+            *text = Some(value);
+        }
     }
 }
 
@@ -185,7 +199,7 @@ impl OpenCADStudio {
     /// attribute but the constant ones. `None` when it is not a block
     /// reference.
     fn attr_editor_rows_of(&self, i: usize, handle: Handle) -> Option<(String, Vec<AttrRow>)> {
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let Some(EntityType::Insert(ins)) = doc.get_entity(handle) else {
             return None;
         };
@@ -223,7 +237,7 @@ impl OpenCADStudio {
             });
         }
         if !matches!(
-            self.tabs[i].scene.document.get_entity(handle),
+            self.tabs[i].scene.session.document.get_entity(handle),
             Some(EntityType::Insert(_))
         ) {
             return Some(match (classic, reselect) {
@@ -232,7 +246,7 @@ impl OpenCADStudio {
                 (false, false) => "",
             });
         }
-        if self.tabs[i].scene.locked_layer_name(handle).is_some() {
+        if self.tabs[i].scene.session.locked_layer_name(handle).is_some() {
             return Some(if classic {
                 "No object found."
             } else {
@@ -265,7 +279,7 @@ impl OpenCADStudio {
             .collect();
         if let [handle] = selected[..] {
             let is_insert = matches!(
-                self.tabs[i].scene.document.get_entity(handle),
+                self.tabs[i].scene.session.document.get_entity(handle),
                 Some(EntityType::Insert(_))
             );
             if is_insert {
@@ -305,16 +319,16 @@ impl OpenCADStudio {
         let Some((block, rows)) = self.attr_editor_rows_of(i, handle) else {
             return;
         };
-        let Some(applied) = self.tabs[i].scene.document.get_entity_arc(handle) else {
+        let Some(applied) = self.tabs[i].scene.session.document.get_entity_arc(handle) else {
             return;
         };
-        match self.attr_editor_session.as_mut() {
+        match self.attribute_editor.attr_editor_session.as_mut() {
             Some(session) if session.tab == i => {
                 session.applied = applied;
                 session.applied_rows = rows.clone();
             }
             _ => {
-                self.attr_editor_session = Some(AttrEditorSession {
+                self.attribute_editor.attr_editor_session = Some(AttrEditorSession {
                     tab: i,
                     applied,
                     applied_rows: rows.clone(),
@@ -323,33 +337,33 @@ impl OpenCADStudio {
                 });
             }
         }
-        self.attr_editor_block = block;
-        self.attr_editor_rows = rows;
-        self.attr_editor_selected = 0;
-        self.attr_editor_tab = AttrTab::Attribute;
-        self.attr_editor_handle = Some(handle);
-        self.attr_editor_error = None;
-        self.attr_editor_asking = false;
-        self.attr_editor_editing = None;
+        self.attribute_editor.attr_editor_block = block;
+        self.attribute_editor.attr_editor_rows = rows;
+        self.attribute_editor.attr_editor_selected = 0;
+        self.attribute_editor.attr_editor_tab = AttrTab::Attribute;
+        self.attribute_editor.attr_editor_handle = Some(handle);
+        self.attribute_editor.attr_editor_error = None;
+        self.attribute_editor.attr_editor_asking = false;
+        self.attribute_editor.attr_editor_editing = None;
         self.active_modal = Some(ModalKind::AttributeEditor);
-        self.modal_offset = iced::Vector::ZERO;
-        self.modal_resize = iced::Vector::ZERO;
+        self.modal_frame.modal_offset = iced::Vector::ZERO;
+        self.modal_frame.modal_resize = iced::Vector::ZERO;
     }
 
     /// There are changes Apply would write.
     pub(in crate::app) fn attr_editor_pending(&self) -> bool {
-        self.attr_editor_session
+        self.attribute_editor.attr_editor_session
             .as_ref()
-            .is_some_and(|s| s.applied_rows != self.attr_editor_rows)
+            .is_some_and(|s| s.applied_rows != self.attribute_editor.attr_editor_rows)
     }
 
     /// Show the working copy in the drawing: the block as last applied, with
     /// the rows written over it. A value the window refuses is not shown.
     pub(in crate::app) fn attr_editor_preview(&mut self) {
-        let Some(handle) = self.attr_editor_handle else {
+        let Some(handle) = self.attribute_editor.attr_editor_handle else {
             return;
         };
-        let Some(session) = self.attr_editor_session.as_mut() else {
+        let Some(session) = self.attribute_editor.attr_editor_session.as_mut() else {
             return;
         };
         let i = session.tab;
@@ -358,16 +372,16 @@ impl OpenCADStudio {
             if let Some(pending) = self.tabs[i].history.pending.as_mut() {
                 pending.held = true;
             }
-            if let Some(session) = self.attr_editor_session.as_mut() {
+            if let Some(session) = self.attribute_editor.attr_editor_session.as_mut() {
                 session.recording = true;
             }
         }
-        let Some(session) = self.attr_editor_session.as_ref() else {
+        let Some(session) = self.attribute_editor.attr_editor_session.as_ref() else {
             return;
         };
         let applied = Arc::clone(&session.applied);
-        let rows = self.attr_editor_rows.clone();
-        let doc = &mut self.tabs[i].scene.document;
+        let rows = self.attribute_editor.attr_editor_rows.clone();
+        let doc = &mut self.tabs[i].scene.session.document;
         doc.replace_entity_arc(handle, applied);
         let mut annotative = Vec::new();
         if let Some(EntityType::Insert(ins)) = doc.get_entity_mut(handle) {
@@ -393,56 +407,73 @@ impl OpenCADStudio {
     /// it), otherwise keep what the drawing shows.
     pub(in crate::app) fn attr_editor_apply(&mut self) -> bool {
         if let Some((idx, (msg, field))) = self
-            .attr_editor_rows
+            .attribute_editor.attr_editor_rows
             .iter()
             .enumerate()
             .find_map(|(idx, r)| row_error(r).map(|e| (idx, e)))
         {
-            self.attr_editor_error = Some(crate::t!(msg).into_owned());
-            self.attr_editor_selected = idx;
-            self.attr_editor_tab = AttrTab::TextOptions;
-            self.attr_editor_editing = Some(field);
+            self.attribute_editor.attr_editor_error = Some(crate::t!(msg).into_owned());
+            self.attribute_editor.attr_editor_selected = idx;
+            self.attribute_editor.attr_editor_tab = AttrTab::TextOptions;
+            self.attribute_editor.attr_editor_editing = Some(field);
             return false;
         }
-        self.attr_editor_error = None;
+        self.attribute_editor.attr_editor_error = None;
         if !self.attr_editor_pending() {
             return true;
         }
         self.attr_editor_preview();
-        let Some(handle) = self.attr_editor_handle else {
+        let Some(handle) = self.attribute_editor.attr_editor_handle else {
             return true;
         };
-        let Some(i) = self.attr_editor_session.as_ref().map(|s| s.tab) else {
+        let Some(i) = self.attribute_editor.attr_editor_session.as_ref().map(|s| s.tab) else {
             return true;
         };
+        let linetypes: Vec<String> = self
+            .attribute_editor.attr_editor_rows
+            .iter()
+            .filter(|r| !r.linetype.is_empty())
+            .map(|r| r.linetype.clone())
+            .collect();
+        let mut loaded_any = false;
+        for lt in &linetypes {
+            if self.ensure_tab_catalog_linetype(i, lt) {
+                loaded_any = true;
+            }
+        }
+        if loaded_any {
+            self.tabs[i]
+                .scene
+                .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
+        }
         // Fields picked in the Field dialog go onto their attributes.
         let fielded: Vec<(usize, Option<(String, Vec<Handle>)>, String)> = self
-            .attr_editor_rows
+            .attribute_editor.attr_editor_rows
             .iter()
             .filter(|r| r.field_changed)
             .map(|r| (r.index, r.field.clone(), r.value.clone()))
             .collect();
         for (index, field, value) in fielded {
-            let attr_handle = match self.tabs[i].scene.document.get_entity(handle) {
+            let attr_handle = match self.tabs[i].scene.session.document.get_entity(handle) {
                 Some(EntityType::Insert(ins)) => ins.attributes.get(index).map(|a| a.common.handle),
                 _ => None,
             };
             if let Some(attr_handle) = attr_handle.filter(|h| !h.is_null()) {
                 crate::entities::field::set_text_field(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     attr_handle,
                     field,
                     &value,
                 );
             }
         }
-        for row in &mut self.attr_editor_rows {
+        for row in &mut self.attribute_editor.attr_editor_rows {
             row.field_changed = false;
         }
-        let applied = self.tabs[i].scene.document.get_entity_arc(handle);
-        if let (Some(session), Some(applied)) = (self.attr_editor_session.as_mut(), applied) {
+        let applied = self.tabs[i].scene.session.document.get_entity_arc(handle);
+        if let (Some(session), Some(applied)) = (self.attribute_editor.attr_editor_session.as_mut(), applied) {
             session.applied = applied;
-            session.applied_rows = self.attr_editor_rows.clone();
+            session.applied_rows = self.attribute_editor.attr_editor_rows.clone();
         }
         self.refresh_properties();
         true
@@ -452,14 +483,14 @@ impl OpenCADStudio {
     /// block back as it was last applied. Either way the session's changes
     /// are one undo step.
     pub(in crate::app) fn attr_editor_end(&mut self, keep: bool) {
-        if let Some(session) = self.attr_editor_session.take() {
+        if let Some(session) = self.attribute_editor.attr_editor_session.take() {
             let i = session.tab;
             if !keep {
-                if let Some(handle) = self.attr_editor_handle {
+                if let Some(handle) = self.attribute_editor.attr_editor_handle {
                     if i < self.tabs.len() {
                         self.tabs[i]
                             .scene
-                            .document
+                            .session.document
                             .replace_entity_arc(handle, Arc::clone(&session.applied));
                         self.tabs[i]
                             .scene
@@ -472,8 +503,8 @@ impl OpenCADStudio {
                     pending.held = false;
                 }
                 let unchanged = self.tabs[i].history.pending.as_ref().is_some_and(|_| {
-                    self.attr_editor_handle.is_none_or(|h| {
-                        let now = self.tabs[i].scene.document.get_entity_arc(h);
+                    self.attribute_editor.attr_editor_handle.is_none_or(|h| {
+                        let now = self.tabs[i].scene.session.document.get_entity_arc(h);
                         now.is_some_and(|now| Arc::ptr_eq(&now, &session.applied))
                     })
                 });
@@ -487,21 +518,21 @@ impl OpenCADStudio {
             self.active_modal = None;
             self.reset_modal_geometry();
         }
-        self.attr_editor_handle = None;
-        self.attr_editor_block.clear();
-        self.attr_editor_rows.clear();
-        self.attr_editor_selected = 0;
-        self.attr_editor_tab = AttrTab::Attribute;
-        self.attr_editor_error = None;
-        self.attr_editor_asking = false;
-        self.attr_editor_editing = None;
+        self.attribute_editor.attr_editor_handle = None;
+        self.attribute_editor.attr_editor_block.clear();
+        self.attribute_editor.attr_editor_rows.clear();
+        self.attribute_editor.attr_editor_selected = 0;
+        self.attribute_editor.attr_editor_tab = AttrTab::Attribute;
+        self.attribute_editor.attr_editor_error = None;
+        self.attribute_editor.attr_editor_asking = false;
+        self.attribute_editor.attr_editor_editing = None;
         self.refresh_properties();
     }
 
     /// The tab or the drawing the window works on goes away: what was not
     /// applied is taken back.
     pub(in crate::app) fn cancel_attr_editor(&mut self) {
-        if self.attr_editor_session.is_some() || self.attr_editor_handle.is_some() {
+        if self.attribute_editor.attr_editor_session.is_some() || self.attribute_editor.attr_editor_handle.is_some() {
             self.attr_editor_end(false);
         }
     }
@@ -510,23 +541,23 @@ impl OpenCADStudio {
     fn attr_editor_select_block(&mut self, answer: Option<AttrAnswer>) {
         match answer {
             None if self.attr_editor_pending() => {
-                self.attr_editor_asking = true;
+                self.attribute_editor.attr_editor_asking = true;
                 return;
             }
             Some(AttrAnswer::Stay) => {
-                self.attr_editor_asking = false;
+                self.attribute_editor.attr_editor_asking = false;
                 return;
             }
             Some(AttrAnswer::Save) => {
-                self.attr_editor_asking = false;
+                self.attribute_editor.attr_editor_asking = false;
                 if !self.attr_editor_apply() {
                     return;
                 }
             }
             Some(AttrAnswer::Discard) => {
-                self.attr_editor_asking = false;
-                if let Some(rows) = self.attr_editor_session.as_ref().map(|s| s.applied_rows.clone()) {
-                    self.attr_editor_rows = rows;
+                self.attribute_editor.attr_editor_asking = false;
+                if let Some(rows) = self.attribute_editor.attr_editor_session.as_ref().map(|s| s.applied_rows.clone()) {
+                    self.attribute_editor.attr_editor_rows = rows;
                     self.attr_editor_preview();
                 }
             }
@@ -535,21 +566,21 @@ impl OpenCADStudio {
         // The window steps aside while the block is picked; the session
         // stays.
         self.active_modal = None;
-        let current = self.attr_editor_handle;
+        let current = self.attribute_editor.attr_editor_handle;
         self.start_attedit_pick(AtteditKind::Enhanced, current);
     }
 
     /// `_EATTEDIT_VALUE`: the multi-line editor closed.
     pub(in crate::app) fn attr_editor_value_back(&mut self) {
         if let Some(value) = take_editor_text() {
-            if let Some(r) = self.attr_editor_rows.get_mut(self.attr_editor_selected) {
+            if let Some(r) = self.attribute_editor.attr_editor_rows.get_mut(self.attribute_editor.attr_editor_selected) {
                 r.value = value;
                 r.field = None;
                 r.field_changed = true;
             }
             self.attr_editor_preview();
         }
-        if self.attr_editor_session.is_some() {
+        if self.attribute_editor.attr_editor_session.is_some() {
             self.active_modal = Some(ModalKind::AttributeEditor);
         }
     }
@@ -560,7 +591,7 @@ impl OpenCADStudio {
         field: Option<(String, Vec<Handle>)>,
         value: String,
     ) {
-        if let Some(r) = self.attr_editor_rows.get_mut(self.attr_editor_selected) {
+        if let Some(r) = self.attribute_editor.attr_editor_rows.get_mut(self.attribute_editor.attr_editor_selected) {
             r.value = value;
             r.field = field;
             r.field_changed = true;
@@ -572,70 +603,72 @@ impl OpenCADStudio {
     /// The window's own messages (the field edits are in `update`).
     pub(in crate::app) fn on_attr_editor_msg(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::AttrEditorApply => {
+            Message::Attr(AttrMsg::EditorApply) => {
                 self.attr_editor_apply();
             }
-            Message::AttrEditorOk => {
+            Message::Attr(AttrMsg::EditorOk) => {
                 if self.attr_editor_apply() {
                     self.attr_editor_end(true);
                 }
             }
-            Message::AttrEditorCancel => self.attr_editor_end(false),
-            Message::AttrEditorHelp => self.command_line.push_info(
+            Message::Attr(AttrMsg::EditorCancel) => self.attr_editor_end(false),
+            Message::Attr(AttrMsg::EditorHelp) => self.command_line.push_info(
                 crate::t!(
                     "Edits the values, text options and properties of the attributes of a block reference."
                 )
                 .as_ref(),
             ),
-            Message::AttrEditorSelectBlock => self.attr_editor_select_block(None),
-            Message::AttrEditorAnswer(answer) => self.attr_editor_select_block(Some(answer)),
-            Message::AttrEditorDismissError => self.attr_editor_error = None,
-            Message::AttrEditorEditValue => {
+            Message::Attr(AttrMsg::EditorSelectBlock) => self.attr_editor_select_block(None),
+            Message::Attr(AttrMsg::EditorAnswer(answer)) => {
+                self.attr_editor_select_block(Some(answer))
+            }
+            Message::Attr(AttrMsg::EditorDismissError) => self.attribute_editor.attr_editor_error = None,
+            Message::Attr(AttrMsg::EditorEditValue) => {
                 let i = self.active_tab;
-                let Some(row) = self.attr_editor_rows.get(self.attr_editor_selected) else {
+                let Some(row) = self.attribute_editor.attr_editor_rows.get(self.attribute_editor.attr_editor_selected) else {
                     return Task::none();
                 };
                 let initial = row.value.clone();
                 let height = row.height.trim().parse::<f64>().ok().filter(|h| *h > 0.0).unwrap_or(2.5);
                 let pos = self
-                    .attr_editor_handle
-                    .and_then(|h| match self.tabs[i].scene.document.get_entity(h) {
+                    .attribute_editor.attr_editor_handle
+                    .and_then(|h| match self.tabs[i].scene.session.document.get_entity(h) {
                         Some(EntityType::Insert(ins)) => ins.attributes.get(row.index).map(|a| {
                             glam::DVec3::new(a.insertion_point.x, a.insertion_point.y, a.insertion_point.z)
                         }),
                         _ => None,
                     })
-                    .unwrap_or_else(|| self.tabs[i].scene.camera.borrow().target);
+                    .unwrap_or_else(|| self.tabs[i].scene.view_state.camera.borrow().target);
                 self.active_modal = None;
-                if let Ok(mut text) = EDITOR_TEXT.lock() {
+                if let Ok(mut text) = EDITOR_TEXT.with(|value| *value).lock() {
                     *text = None;
                 }
                 self.tabs[i].active_cmd =
                     Some(Box::new(AttrEditorValueCommand::new("_EATTEDIT_VALUE")));
-                return self.apply_cmd_result(crate::command::CmdResult::SuspendForMTextInput {
+                return self.apply_cmd_result(crate::command::CmdResult::Request(HostRequest::SuspendForMTextInput {
                     pos,
                     initial,
                     height,
-                });
+                }));
             }
-            Message::AttrEditorInsertField => {
+            Message::Attr(AttrMsg::EditorInsertField) => {
                 self.active_modal = None;
                 self.open_field_dialog(crate::ui::window::field_dialog::FieldTarget::AttrEditor);
             }
-            Message::AttrEditorAnnotative(on) => {
+            Message::Attr(AttrMsg::EditorAnnotative(on)) => {
                 if let Some(r) = self.attr_row_selected_mut() {
                     r.annotative = on;
                 }
                 self.attr_editor_preview();
             }
-            Message::AttrEditorBoundary(s) => {
+            Message::Attr(AttrMsg::EditorBoundary(s)) => {
                 if let Some(r) = self.attr_row_selected_mut() {
                     r.boundary_width = s;
                 }
-                self.attr_editor_editing = Some(AttrField::Boundary);
+                self.attribute_editor.attr_editor_editing = Some(AttrField::Boundary);
                 self.attr_editor_preview();
             }
-            Message::AttrEditorColorValue(color) => {
+            Message::Attr(AttrMsg::EditorColorValue(color)) => {
                 if let Some(r) = self.attr_row_selected_mut() {
                     r.color = color;
                 }
@@ -651,65 +684,65 @@ impl OpenCADStudio {
     /// value it cannot keep is reported, the action does not happen, and the
     /// field takes the cursor back with its text selected.
     pub(in crate::app) fn attr_editor_leave_check(&mut self, msg: &Message) -> Option<Task<Message>> {
-        let field = self.attr_editor_editing?;
+        let field = self.attribute_editor.attr_editor_editing?;
         // Only the window's own actions leave the field; ticks, automation
         // envelopes and the rest of the app pass through untouched.
         let window_action = matches!(
             msg,
-            Message::AttrEditorTab(_)
-                | Message::AttrEditorSelect(_)
-                | Message::AttrEditorInput { .. }
-                | Message::AttrEditorTextStyle(_)
-                | Message::AttrEditorJustify(_)
-                | Message::AttrEditorHeight(_)
-                | Message::AttrEditorRotation(_)
-                | Message::AttrEditorWidth(_)
-                | Message::AttrEditorOblique(_)
-                | Message::AttrEditorBoundary(_)
-                | Message::AttrEditorBackwards(_)
-                | Message::AttrEditorUpsideDown(_)
-                | Message::AttrEditorAnnotative(_)
-                | Message::AttrEditorLayer(_)
-                | Message::AttrEditorLinetype(_)
-                | Message::AttrEditorColor(_)
-                | Message::AttrEditorColorValue(_)
-                | Message::AttrEditorLineweight(_)
-                | Message::AttrEditorApply
-                | Message::AttrEditorOk
-                | Message::AttrEditorSelectBlock
-                | Message::AttrEditorEditValue
-                | Message::AttrEditorInsertField
+            Message::Attr(AttrMsg::EditorTab(_))
+                | Message::Attr(AttrMsg::EditorSelect(_))
+                | Message::Attr(AttrMsg::EditorInput { .. })
+                | Message::Attr(AttrMsg::EditorTextStyle(_))
+                | Message::Attr(AttrMsg::EditorJustify(_))
+                | Message::Attr(AttrMsg::EditorHeight(_))
+                | Message::Attr(AttrMsg::EditorRotation(_))
+                | Message::Attr(AttrMsg::EditorWidth(_))
+                | Message::Attr(AttrMsg::EditorOblique(_))
+                | Message::Attr(AttrMsg::EditorBoundary(_))
+                | Message::Attr(AttrMsg::EditorBackwards(_))
+                | Message::Attr(AttrMsg::EditorUpsideDown(_))
+                | Message::Attr(AttrMsg::EditorAnnotative(_))
+                | Message::Attr(AttrMsg::EditorLayer(_))
+                | Message::Attr(AttrMsg::EditorLinetype(_))
+                | Message::Attr(AttrMsg::EditorColor(_))
+                | Message::Attr(AttrMsg::EditorColorValue(_))
+                | Message::Attr(AttrMsg::EditorLineweight(_))
+                | Message::Attr(AttrMsg::EditorApply)
+                | Message::Attr(AttrMsg::EditorOk)
+                | Message::Attr(AttrMsg::EditorSelectBlock)
+                | Message::Attr(AttrMsg::EditorEditValue)
+                | Message::Attr(AttrMsg::EditorInsertField)
         );
         if !window_action {
             return None;
         }
         let typing_same = matches!(
             (field, msg),
-            (AttrField::Height, Message::AttrEditorHeight(_))
-                | (AttrField::Rotation, Message::AttrEditorRotation(_))
-                | (AttrField::Width, Message::AttrEditorWidth(_))
-                | (AttrField::Oblique, Message::AttrEditorOblique(_))
-                | (AttrField::Boundary, Message::AttrEditorBoundary(_))
+            (AttrField::Height, Message::Attr(AttrMsg::EditorHeight(_)))
+                | (AttrField::Rotation, Message::Attr(AttrMsg::EditorRotation(_)))
+                | (AttrField::Width, Message::Attr(AttrMsg::EditorWidth(_)))
+                | (AttrField::Oblique, Message::Attr(AttrMsg::EditorOblique(_)))
+                | (AttrField::Boundary, Message::Attr(AttrMsg::EditorBoundary(_)))
         );
         if typing_same
             || matches!(
                 msg,
-                Message::AttrEditorCancel
-                    | Message::AttrEditorDismissError
-                    | Message::AttrEditorHelp
+                Message::Attr(AttrMsg::EditorCancel)
+                    | Message::Attr(AttrMsg::EditorDismissError)
+                    | Message::Attr(AttrMsg::EditorHelp)
             )
         {
             return None;
         }
-        let row = self.attr_editor_rows.get(self.attr_editor_selected)?;
+        let row = self.attribute_editor.attr_editor_rows.get(self.attribute_editor.attr_editor_selected)?;
         match field_error(row, field) {
             None => {
-                self.attr_editor_editing = None;
+                self.attribute_editor.attr_editor_editing = None;
                 None
             }
             Some(error) => {
-                self.attr_editor_error = Some(crate::t!(error).into_owned());
-                self.attr_editor_tab = AttrTab::TextOptions;
+                self.attribute_editor.attr_editor_error = Some(crate::t!(error).into_owned());
+                self.attribute_editor.attr_editor_tab = AttrTab::TextOptions;
                 let id = iced::widget::Id::new(crate::ui::window::attribute_editor::field_id(field));
                 Some(Task::batch([
                     iced::widget::operation::focus(id.clone()),

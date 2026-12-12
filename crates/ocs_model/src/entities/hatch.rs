@@ -857,6 +857,26 @@ fn set_predefined_pattern(h: &mut Hatch, name: &str) {
     h.gradient_color.enabled = false;
 }
 
+/// Give a scripted pattern hatch that names a pattern without listing its
+/// lines the lines of the catalogue, at the hatch's scale and angle. A hatch
+/// with lines, a solid or gradient one and a user-defined one stay as they are.
+pub fn normalize_scripted_hatch(h: &mut Hatch) -> Result<(), String> {
+    if h.is_solid
+        || h.gradient_color.enabled
+        || !h.pattern.lines.is_empty()
+        || h.pattern_type == document::entities::HatchPatternType::UserDefined
+    {
+        return Ok(());
+    }
+    let name = h.pattern.name.clone();
+    if !name.eq_ignore_ascii_case("SOLID") && crate::display::hatch_patterns::find(&name).is_none()
+    {
+        return Err(format!("hatch pattern {name:?} is not known"));
+    }
+    set_predefined_pattern(h, &name);
+    Ok(())
+}
+
 /// Apply what changed on the Hatch panel between `before` and `after` to an
 /// existing hatch (HATCHEDIT's OK). Fields the panel did not change keep
 /// the hatch's own values; colour, layer and transparency are set by the
@@ -1455,6 +1475,39 @@ fn set_boundary_point(hatch: &mut Hatch, point: BoundaryPoint, x: f64, y: f64) {
             }
         }
     }
+}
+
+/// Non-associative hatch boundary grip `(grip_id, world_pos)` entries in the
+/// exact order used by [`Hatch::grips`]. Empty when associative.
+pub fn stretch_boundary_vertices(hatch: &Hatch) -> Vec<(usize, glam::DVec3)> {
+    if hatch.is_associative {
+        return Vec::new();
+    }
+    let first = usize::from(!hatch.pattern.lines.is_empty());
+    let elev = hatch.elevation;
+    boundary_points(hatch)
+        .into_iter()
+        .enumerate()
+        .map(|(k, (_, [x, y]))| (first + k, glam::DVec3::new(x, y, elev)))
+        .collect()
+}
+
+/// Translate the non-associative hatch boundary vertices matching `ids`
+/// (in [`Hatch::grips`] coordinates). Returns `true` if any point moved.
+pub fn translate_boundary_vertices(hatch: &mut Hatch, ids: &[usize], delta: glam::DVec3) -> bool {
+    if hatch.is_associative || ids.is_empty() {
+        return false;
+    }
+    let first = usize::from(!hatch.pattern.lines.is_empty());
+    let pts = boundary_points(hatch);
+    let mut moved = false;
+    for (k, (point, [x, y])) in pts.into_iter().enumerate() {
+        if ids.contains(&(first + k)) {
+            set_boundary_point(hatch, point, x + delta.x, y + delta.y);
+            moved = true;
+        }
+    }
+    moved
 }
 
 /// The boundary vertex a grip stands for, when it is one that vertices can

@@ -294,7 +294,7 @@ impl RoomCommand {
                 self.snap.text_height,
             )],
         };
-        CmdResult::CommitEntitiesAndExit(entities)
+        CmdResult::Edit(crate::command::result::DocumentEdit::CommitEntitiesAndExit(entities))
     }
 }
 
@@ -344,13 +344,8 @@ fn inside_new_walls(rings: &[Vec<[f64; 2]>], p: [f64; 2], tol: f64) -> bool {
 }
 
 impl CadCommand for RoomCommand {
-    /// Contorno e testo nascono sui layer `AL-LOCALI*`, `ByLayer`.
-    fn preserve_commit_layer(&self) -> bool {
-        true
-    }
-
-    fn preserve_commit_style(&self) -> bool {
-        true
+    fn commit_preferences(&self) -> Option<&dyn crate::command::CommitPreferences> {
+        Some(self)
     }
 
     fn name(&self) -> &'static str {
@@ -448,6 +443,17 @@ impl CadCommand for RoomCommand {
     }
 }
 
+impl crate::command::CommitPreferences for RoomCommand {
+    /// Contorno e testo nascono sui layer `AL-LOCALI*`, `ByLayer`.
+    fn preserve_commit_layer(&self) -> bool {
+        true
+    }
+
+    fn preserve_commit_style(&self) -> bool {
+        true
+    }
+}
+
 fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
     (b[0] - a[0]).hypot(b[1] - a[1])
 }
@@ -471,7 +477,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn snap_of(scene: &Scene) -> RoomSnapshot {
-        room_snapshot(&scene.document, M, TOL).0
+        room_snapshot(&scene.session.document, M, TOL).0
     }
 
     pub(crate) fn pt(x: f64, y: f64) -> DVec3 {
@@ -494,7 +500,7 @@ pub(crate) mod test_support {
 
     #[track_caller]
     pub(crate) fn committed(result: CmdResult) -> Vec<EntityType> {
-        let CmdResult::CommitEntitiesAndExit(entities) = result else {
+        let CmdResult::Edit(crate::command::result::DocumentEdit::CommitEntitiesAndExit(entities)) = result else {
             panic!("nessun commit")
         };
         entities
@@ -552,6 +558,7 @@ mod tests {
     //! `AL_LOCALE` ([`RoomCommand`]) sui casi di prova, senza l'app.
     use super::test_support::*;
     use super::*;
+    use crate::command::CommitPreferences;
     use crate::bim::fixtures::{case_a, move_to_layer, pilastro, shift_tramezzo, Form};
     use crate::bim::rooms::decode;
     use crate::bim::rooms::RoomPart;
@@ -591,7 +598,7 @@ mod tests {
     ) -> EntityType {
         let rect = match state {
             ZoneState::Demolito => {
-                let walls = wall_set_without_rooms(&scene.document, TOL);
+                let walls = wall_set_without_rooms(&scene.session.document, TOL);
                 rect_from_axis(&walls.sources, p1, p2, MAX_WALL_THICKNESS_M, TOL).expect("muro")
             }
             ZoneState::Nuovo => rect_from_axis_thickness(p1, p2, thickness).expect("rettangolo"),
@@ -830,7 +837,7 @@ mod tests {
         let mut entities = case_a(Form::Continua, M);
         open_west_face(&mut entities);
         let scene = scene_of(entities);
-        let mut c = RoomCommand::new(room_snapshot(&scene.document, M, TOL).0);
+        let mut c = RoomCommand::new(room_snapshot(&scene.session.document, M, TOL).0);
         need(c.on_point(pt(2.0, 1.5)));
         assert!(
             c.prompt()
@@ -839,7 +846,7 @@ mod tests {
             c.prompt()
         );
         // Con HPGAPTOL a 5 mm si chiude: 12,00, ma solo per la tolleranza.
-        let mut c = RoomCommand::new(room_snapshot(&scene.document, M, 0.005).0);
+        let mut c = RoomCommand::new(room_snapshot(&scene.session.document, M, 0.005).0);
         need(c.on_point(pt(2.0, 1.5)));
         assert_eq!(c.prompt(), "Superficie netta 12,00 m². Nome del locale:");
         need_text(c.on_text_input("A"));
@@ -968,11 +975,11 @@ mod tests {
             let mut scene = scene_of(case_a(form, M));
             let (outline, text) = write_room(&mut scene, "A", [2.0, 1.5]);
             for handle in [outline, text] {
-                move_to_layer(&mut scene.document, handle, "LOCALI");
+                move_to_layer(&mut scene.session.document, handle, "LOCALI");
             }
-            shift_tramezzo(&mut scene.document, M, 0.2);
+            shift_tramezzo(&mut scene.session.document, M, 0.2);
 
-            let (snap, off_plane) = room_snapshot(&scene.document, M, TOL);
+            let (snap, off_plane) = room_snapshot(&scene.session.document, M, TOL);
             assert_eq!(off_plane, 0, "{form:?}");
             assert!(!snap.fatto.1.contains_key(&outline), "{form:?}: fatto");
             assert!(

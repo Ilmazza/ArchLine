@@ -7,6 +7,10 @@ use crate::app::{Message, OpenCADStudio};
 use crate::modules::draw::draw::hatch::{hpname, hpname_value, set_hpname};
 use iced::Task;
 
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["HPNAME"]));
+
 const NAME: &str = "HPNAME";
 
 impl OpenCADStudio {
@@ -25,7 +29,7 @@ impl OpenCADStudio {
             self.command_line.push_output(
                 crate::tf!("Enter new value for {name} <{current}>:", name = NAME).as_ref(),
             );
-            self.pending_setvar = Some(NAME.to_string());
+            self.pending.pending_setvar = Some(NAME.to_string());
             return Some(Task::none());
         }
         match hpname_value(value) {
@@ -39,3 +43,8 @@ impl OpenCADStudio {
         Some(Task::none())
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 50,
+    dispatch: |app, cmd, _i| app.dispatch_hatch_var(cmd),
+});

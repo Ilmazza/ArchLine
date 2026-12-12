@@ -14,6 +14,7 @@ use crate::ui::window::import_dialogs::{
     unsupported_reason, DgnImportState, DgnReadFrom, DgnWindowRead, ImportDialogMsg,
     ImportFileState, Support, FORMATS,
 };
+use crate::ui::messages::TabMsg;
 
 /// How many files the Import File window offers as recent.
 const RECENT: usize = 5;
@@ -217,12 +218,12 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn open_import_file_dialog(&mut self) {
         let path = self
-            .import_dialogs
+            .dialogs.import_dialogs
             .recent
             .first()
             .cloned()
             .unwrap_or_default();
-        self.import_dialogs.file = Some(ImportFileState {
+        self.dialogs.import_dialogs.file = Some(ImportFileState {
             path,
             format: 0,
             search: String::new(),
@@ -337,7 +338,7 @@ impl OpenCADStudio {
         let Some(result) = self.tabs[j]
             .active_cmd
             .as_mut()
-            .and_then(|command| command.on_dgn_import_read(path, read))
+            .and_then(|command| command.import_read_mut().and_then(|c| c.on_dgn_import_read(path, read)))
         else {
             return Task::none();
         };
@@ -394,7 +395,7 @@ impl OpenCADStudio {
         let Some(read) = read else {
             match from {
                 DgnReadFrom::ImportFileWindow(error) if import_file_open => {
-                    if let Some(s) = self.import_dialogs.file.as_mut() {
+                    if let Some(s) = self.dialogs.import_dialogs.file.as_mut() {
                         s.error = Some(error);
                     }
                 }
@@ -427,11 +428,11 @@ impl OpenCADStudio {
         let import = &read.import;
         // The options chosen last (DGNIMPORTMODE and the kept import
         // settings when the window opens) stay when the file is changed.
-        let previous = self.import_dialogs.dgn.take();
+        let previous = self.dialogs.import_dialogs.dgn.take();
         let saved = dgn_import::settings();
         let keep =
             |f: fn(&DgnImportState) -> bool, default: bool| previous.as_ref().map_or(default, f);
-        self.import_dialogs.dgn = Some(DgnImportState {
+        self.dialogs.import_dialogs.dgn = Some(DgnImportState {
             path: path.to_string(),
             version: if import.v7 { "V7" } else { "V8" },
             models: read.thumbs.clone(),
@@ -469,7 +470,7 @@ impl OpenCADStudio {
             Option<u16>,
         ) -> Option<crate::scene::model::underlay_vector::DgnImport>,
     ) -> Task<Message> {
-        let Some(s) = self.import_dialogs.dgn.as_ref() else {
+        let Some(s) = self.dialogs.import_dialogs.dgn.as_ref() else {
             return Task::none();
         };
         let Some(model) = s.models.get(s.model).map(|m| m.label.clone()) else {
@@ -497,7 +498,7 @@ impl OpenCADStudio {
         code_page: Option<u16>,
         import: Option<Arc<crate::scene::model::underlay_vector::DgnImport>>,
     ) {
-        let (Some(s), Some(import)) = (self.import_dialogs.dgn.as_mut(), import) else {
+        let (Some(s), Some(import)) = (self.dialogs.import_dialogs.dgn.as_mut(), import) else {
             return;
         };
         let current = s.path == path
@@ -510,7 +511,7 @@ impl OpenCADStudio {
     }
 
     fn remember_import(&mut self, path: &str) {
-        let recent = &mut self.import_dialogs.recent;
+        let recent = &mut self.dialogs.import_dialogs.recent;
         recent.retain(|p| p != path);
         recent.insert(0, path.to_string());
         recent.truncate(RECENT);
@@ -589,36 +590,36 @@ impl OpenCADStudio {
             }
             // ── Import File ──────────────────────────────────────────────
             ImportDialogMsg::Path(path) => {
-                if let Some(s) = self.import_dialogs.file.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.file.as_mut() {
                     s.path = path;
                     s.error = None;
                 }
             }
             ImportDialogMsg::Recent(n) => {
-                let path = self.import_dialogs.recent.get(n).cloned();
-                if let (Some(s), Some(path)) = (self.import_dialogs.file.as_mut(), path) {
+                let path = self.dialogs.import_dialogs.recent.get(n).cloned();
+                if let (Some(s), Some(path)) = (self.dialogs.import_dialogs.file.as_mut(), path) {
                     s.path = path;
                     s.error = None;
                 }
             }
             ImportDialogMsg::Format(k) => {
-                if let Some(s) = self.import_dialogs.file.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.file.as_mut() {
                     s.format = k.min(FORMATS.len() - 1);
                     s.error = None;
                 }
             }
             ImportDialogMsg::Search(text) => {
-                if let Some(s) = self.import_dialogs.file.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.file.as_mut() {
                     s.search = text;
                 }
             }
             ImportDialogMsg::OnlySupported(on) => {
-                if let Some(s) = self.import_dialogs.file.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.file.as_mut() {
                     s.only_supported = on;
                 }
             }
             ImportDialogMsg::Browse => {
-                let Some(s) = self.import_dialogs.file.as_ref() else {
+                let Some(s) = self.dialogs.import_dialogs.file.as_ref() else {
                     return Task::none();
                 };
                 let f = &FORMATS[s.format];
@@ -632,7 +633,7 @@ impl OpenCADStudio {
                 });
             }
             ImportDialogMsg::Picked(Some(path)) => {
-                if let Some(s) = self.import_dialogs.file.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.file.as_mut() {
                     s.path = path;
                     s.error = None;
                 }
@@ -640,7 +641,7 @@ impl OpenCADStudio {
             ImportDialogMsg::Picked(None) => {}
             ImportDialogMsg::IfcPlan(event) => return self.update_ifc_plan(event),
             ImportDialogMsg::ImportOk => {
-                let Some(s) = self.import_dialogs.file.as_ref() else {
+                let Some(s) = self.dialogs.import_dialogs.file.as_ref() else {
                     return Task::none();
                 };
                 let path = s.path.trim().trim_matches('"').to_string();
@@ -659,7 +660,7 @@ impl OpenCADStudio {
                 match routed {
                     Ok(Route::IfcPlan) => return self.read_ifc_plan(&path),
                     Err(error) => {
-                        if let Some(s) = self.import_dialogs.file.as_mut() {
+                        if let Some(s) = self.dialogs.import_dialogs.file.as_mut() {
                             s.error = Some(error);
                         }
                     }
@@ -720,7 +721,7 @@ impl OpenCADStudio {
             ImportDialogMsg::TdsPicked(None) => {}
             ImportDialogMsg::TdsCheck(k, on) => {
                 if let Some(c) = self
-                    .import_dialogs
+                    .dialogs.import_dialogs
                     .tds
                     .as_mut()
                     .and_then(|s| s.checked.get_mut(k))
@@ -730,36 +731,36 @@ impl OpenCADStudio {
             }
             ImportDialogMsg::TdsAll | ImportDialogMsg::TdsClear => {
                 let on = matches!(message, ImportDialogMsg::TdsAll);
-                if let Some(s) = self.import_dialogs.tds.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.tds.as_mut() {
                     s.checked.iter_mut().for_each(|c| *c = on);
                 }
             }
             ImportDialogMsg::TdsFilter(k) => {
-                if let Some(s) = self.import_dialogs.tds.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.tds.as_mut() {
                     s.filter = k.min(4);
                 }
             }
             ImportDialogMsg::TdsSearch(text) => {
-                if let Some(s) = self.import_dialogs.tds.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.tds.as_mut() {
                     s.search = text;
                 }
             }
             ImportDialogMsg::TdsLayers(k) => {
-                if let Some(s) = self.import_dialogs.tds.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.tds.as_mut() {
                     s.layers = k.min(3);
                 }
             }
             ImportDialogMsg::TdsMulti(k) => {
-                if let Some(s) = self.import_dialogs.tds.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.tds.as_mut() {
                     s.multi = k.min(3);
                 }
             }
             ImportDialogMsg::TdsOk => {
-                let Some(state) = self.import_dialogs.tds.take() else {
+                let Some(state) = self.dialogs.import_dialogs.tds.take() else {
                     return Task::none();
                 };
                 if !state.checked.iter().any(|c| *c) {
-                    self.import_dialogs.tds = Some(state);
+                    self.dialogs.import_dialogs.tds = Some(state);
                     return Task::none();
                 }
                 self.close_active_modal();
@@ -767,18 +768,18 @@ impl OpenCADStudio {
             }
             // ── Multiple-material mesh ──────────────────────────────────
             ImportDialogMsg::TdsMatChoice(k) => {
-                if let Some(s) = self.import_dialogs.tds_material.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.tds_material.as_mut() {
                     s.choice = k.min(2);
                     s.list_open = false;
                 }
             }
             ImportDialogMsg::TdsMatList(open) => {
-                if let Some(s) = self.import_dialogs.tds_material.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.tds_material.as_mut() {
                     s.list_open = open && s.choice == 2;
                 }
             }
             ImportDialogMsg::TdsMatPick(k) => {
-                if let Some(s) = self.import_dialogs.tds_material.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.tds_material.as_mut() {
                     let count = s.queue.first().map_or(0, |(_, m)| m.len());
                     s.choice = 2;
                     s.material = k.min(count);
@@ -786,7 +787,7 @@ impl OpenCADStudio {
                 }
             }
             ImportDialogMsg::TdsMatRemember(on) => {
-                if let Some(s) = self.import_dialogs.tds_material.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.tds_material.as_mut() {
                     s.remember = on;
                 }
             }
@@ -821,7 +822,7 @@ impl OpenCADStudio {
             }
             ImportDialogMsg::DgnPicked(None) => {}
             ImportDialogMsg::DgnModel(k) => {
-                if let Some(s) = self.import_dialogs.dgn.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.dgn.as_mut() {
                     if k < s.models.len() {
                         s.model = k;
                         // Re-decode the mapping rows for the page the window
@@ -831,27 +832,27 @@ impl OpenCADStudio {
                 }
             }
             ImportDialogMsg::DgnCurrent(on) => {
-                if let Some(s) = self.import_dialogs.dgn.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.dgn.as_mut() {
                     s.current_drawing = on;
                 }
             }
             ImportDialogMsg::DgnPrefix(on) => {
-                if let Some(s) = self.import_dialogs.dgn.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.dgn.as_mut() {
                     s.prefix_duplicates = on;
                 }
             }
             ImportDialogMsg::DgnSub(on) => {
-                if let Some(s) = self.import_dialogs.dgn.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.dgn.as_mut() {
                     s.sub_units = on;
                 }
             }
             ImportDialogMsg::DgnExplode(on) => {
-                if let Some(s) = self.import_dialogs.dgn.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.dgn.as_mut() {
                     s.explode_text_nodes = on;
                 }
             }
             ImportDialogMsg::DgnCodePage(label) => {
-                if let Some(s) = self.import_dialogs.dgn.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.dgn.as_mut() {
                     // The picker labels map to the page the parser takes; an
                     // unknown label keeps the dialog as it was.
                     let Some(code_page) =
@@ -867,22 +868,22 @@ impl OpenCADStudio {
                 }
             }
             ImportDialogMsg::DgnReferences(mode) => {
-                if let Some(s) = self.import_dialogs.dgn.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.dgn.as_mut() {
                     s.references = mode;
                 }
             }
             ImportDialogMsg::DgnExisting(choice) => {
-                if let Some(s) = self.import_dialogs.dgn.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.dgn.as_mut() {
                     s.existing_reference = choice;
                 }
             }
             ImportDialogMsg::DgnMappingTab(tab) => {
-                if let Some(s) = self.import_dialogs.dgn.as_mut() {
+                if let Some(s) = self.dialogs.import_dialogs.dgn.as_mut() {
                     s.mapping_tab = tab.min(3);
                 }
             }
             ImportDialogMsg::DgnOk => {
-                let Some(s) = self.import_dialogs.dgn.as_ref() else {
+                let Some(s) = self.dialogs.import_dialogs.dgn.as_ref() else {
                     return Task::none();
                 };
                 let request = DgnImportRequest {
@@ -915,6 +916,7 @@ impl OpenCADStudio {
                     existing_reference: s.existing_reference,
                     code_page: s.code_page,
                 });
+                self.prefs.dgn_import = dgn_import::settings();
                 self.save_config();
                 self.close_active_modal();
                 return self.run_dgn_import(i, request);
@@ -1034,7 +1036,7 @@ impl OpenCADStudio {
         let i = if request.current_drawing {
             i
         } else {
-            task = self.update(Message::TabNew);
+            task = self.update(Message::Tab(TabMsg::New));
             self.active_tab
         };
         self.push_undo_snapshot(i, "DGNIMPORT");
@@ -1109,7 +1111,7 @@ impl OpenCADStudio {
             let scene = &mut self.tabs[i].scene;
             for (page, mut entity) in placed.drain(..) {
                 let definition = crate::modules::insert::pdf_attach::ensure_underlay_definition(
-                    &mut scene.document,
+                    &mut scene.session.document,
                     document::entities::UnderlayType::Dgn,
                     &path,
                     &page,
@@ -1149,6 +1151,7 @@ impl OpenCADStudio {
             path: target.to_string_lossy().into_owned(),
             overlay: false,
             path_type: crate::io::xref_model::Pathtype::Relative,
+            ignore_units: false,
         };
         let name = dgn_import::symbol_name(&format!("{stem} - {model}"));
         let full = crate::modules::insert::xattach::resolve_xref_store_path(&xref.path, None);
@@ -1259,7 +1262,7 @@ fn write_reference_drawing(
 ) -> Result<(), String> {
     let mut scene = crate::scene::Scene::new();
     place_converted(&mut scene, converted, &Naming::Number);
-    crate::io::save(&scene.document, target)
+    crate::io::save(&scene.session.document, target)
 }
 
 /// Adds converted objects to a drawing under the naming rule; returns the
@@ -1271,28 +1274,28 @@ fn place_converted(
 ) -> HashMap<String, String> {
     let mut layers: HashMap<String, String> = HashMap::new();
     for (name, color) in &converted.layers {
-        let doc = &scene.document;
+        let doc = &scene.session.document;
         let taken = |n: &str| doc.layers.iter().any(|l| l.name.eq_ignore_ascii_case(n));
         let target = naming.name('l', name, &taken);
         if !scene
-            .document
+            .session.document
             .layers
             .iter()
             .any(|l| l.name.eq_ignore_ascii_case(&target))
         {
             let mut layer = document::tables::Layer::new(target.as_str());
-            layer.handle = scene.document.allocate_handle();
+            layer.handle = scene.session.document.allocate_handle();
             layer.color = *color;
             if converted.layers_off.contains(name) {
                 layer.flags.off = true;
             }
-            let _ = scene.document.layers.add(layer);
+            let _ = scene.session.document.layers.add(layer);
         }
         layers.insert(name.clone(), target);
     }
     let mut styles: HashMap<String, String> = HashMap::new();
     for (name, font) in &converted.styles {
-        let doc = &scene.document;
+        let doc = &scene.session.document;
         let taken = |n: &str| {
             doc.text_styles
                 .iter()
@@ -1300,15 +1303,15 @@ fn place_converted(
         };
         let target = naming.name('s', name, &taken);
         if !scene
-            .document
+            .session.document
             .text_styles
             .iter()
             .any(|s| s.name.eq_ignore_ascii_case(&target))
         {
             let mut style = document::tables::TextStyle::new(target.as_str());
-            style.handle = scene.document.allocate_handle();
+            style.handle = scene.session.document.allocate_handle();
             style.font_file = font.clone();
-            let _ = scene.document.text_styles.add(style);
+            let _ = scene.session.document.text_styles.add(style);
         }
         styles.insert(name.clone(), target);
     }
@@ -1317,7 +1320,7 @@ fn place_converted(
     // values, the drawing's style of the same name (else the current one).
     let mut dim_styles: HashMap<String, String> = HashMap::new();
     for (name, values) in &converted.dim_styles {
-        let doc = &scene.document;
+        let doc = &scene.session.document;
         let taken = |n: &str| {
             doc.dim_styles
                 .iter()
@@ -1325,12 +1328,12 @@ fn place_converted(
         };
         let target = naming.name('s', name, &taken);
         if !scene
-            .document
+            .session.document
             .dim_styles
             .iter()
             .any(|s| s.name.eq_ignore_ascii_case(&target))
         {
-            let doc = &scene.document;
+            let doc = &scene.session.document;
             let base = values.clone().or_else(|| {
                 doc.dim_styles
                     .iter()
@@ -1351,7 +1354,7 @@ fn place_converted(
                     .cloned()
                     .unwrap_or_else(|| style.dimtxsty.clone());
                 if let Some(t) = scene
-                    .document
+                    .session.document
                     .text_styles
                     .iter()
                     .find(|t| t.name.eq_ignore_ascii_case(&text))
@@ -1359,16 +1362,16 @@ fn place_converted(
                     style.dimtxsty = t.name.clone();
                     style.dimtxsty_handle = t.handle;
                 }
-                let arrow = crate::entities::arrowheads::resolve(&mut scene.document, "_Closed");
+                let arrow = crate::entities::arrowheads::resolve(&mut scene.session.document, "_Closed");
                 style.dimblk1 = arrow.unwrap_or(document::Handle::NULL);
                 style.dimblk2 = style.dimblk1;
                 style.dimldrblk =
-                    crate::entities::arrowheads::resolve(&mut scene.document, "_None")
+                    crate::entities::arrowheads::resolve(&mut scene.session.document, "_None")
                         .unwrap_or(document::Handle::NULL);
             }
             style.name = target.clone();
-            style.handle = scene.document.allocate_handle();
-            let _ = scene.document.dim_styles.add(style);
+            style.handle = scene.session.document.allocate_handle();
+            let _ = scene.session.document.dim_styles.add(style);
         }
         dim_styles.insert(name.clone(), target);
     }
@@ -1376,7 +1379,7 @@ fn place_converted(
     // Names the drawing has or this import gave, upper-cased: one lookup
     // each, however many blocks the file brings.
     let mut claimed: std::collections::HashSet<String> = scene
-        .document
+        .session.document
         .block_records
         .iter()
         .map(|b| b.name.to_ascii_uppercase())
@@ -1430,12 +1433,12 @@ fn place_converted(
     let mut names = Vec::new();
     for (name, entities) in converted.blocks {
         let target = &blocks[&name];
-        if scene.document.block_records.get(target).is_some() {
+        if scene.session.document.block_records.get(target).is_some() {
             continue;
         }
         let entities = entities
             .into_iter()
-            .map(|e| placed_dimension_text(&scene.document, fix(e)))
+            .map(|e| placed_dimension_text(&scene.session.document, fix(e)))
             .collect();
         if let Ok((record, handles)) =
             scene.define_block_from_owned_entities_unbumped(entities, target, glam::DVec3::ZERO)
@@ -1451,7 +1454,7 @@ fn place_converted(
     }
     let mut handles = Vec::new();
     for entity in converted.entities {
-        let entity = placed_dimension_text(&scene.document, fix(entity));
+        let entity = placed_dimension_text(&scene.session.document, fix(entity));
         handles.push(scene.add_entity(entity));
     }
     scene.bind_outline_hatches(&handles);
@@ -1515,13 +1518,13 @@ mod dgn_dialog_tests {
             code_page: Some(1250),
         });
         let mut app = OpenCADStudio::new_for_test();
-        app.import_dialogs.dgn = Some(stub_dialog());
+        app.dialogs.import_dialogs.dgn = Some(stub_dialog());
 
         let _ = app.update_import_dialog(ImportDialogMsg::DgnCodePage(
             crate::modules::insert::dgn_import::code_page_label(None),
         ));
         assert_eq!(
-            app.import_dialogs.dgn.as_ref().expect("dialog").code_page,
+            app.dialogs.import_dialogs.dgn.as_ref().expect("dialog").code_page,
             None
         );
 
@@ -1531,7 +1534,7 @@ mod dgn_dialog_tests {
         assert_eq!(dgn_import::settings().code_page, None);
 
         let mut app = OpenCADStudio::new_for_test();
-        app.import_dialogs.dgn = Some(stub_dialog());
+        app.dialogs.import_dialogs.dgn = Some(stub_dialog());
         let _ = app.update_import_dialog(ImportDialogMsg::DgnCodePage(
             crate::modules::insert::dgn_import::code_page_label(Some(1250)),
         ));
@@ -1606,7 +1609,7 @@ mod dgn_worker_tests {
     fn lines(app: &OpenCADStudio, i: usize) -> usize {
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|e| matches!(e, document::EntityType::Line(_)))
             .count()
@@ -1657,7 +1660,7 @@ mod dgn_worker_tests {
         assert_eq!(last_line(&app), format!("ⓘ Reading {path}…"));
         app.drive_headless_task(task).expect("the read task");
         assert_eq!(app.active_modal, Some(crate::app::ModalKind::DgnImport));
-        let s = app.import_dialogs.dgn.as_ref().expect("window state");
+        let s = app.dialogs.import_dialogs.dgn.as_ref().expect("window state");
         assert_eq!(s.path, path);
         assert_eq!(s.version, "V7");
         assert_eq!(s.units, ("m".to_string(), "mm".to_string()));
@@ -1687,7 +1690,7 @@ mod dgn_worker_tests {
         app.active_modal = Some(crate::app::ModalKind::About);
         app.drive_headless_task(task).expect("the read task");
         assert_eq!(app.active_modal, Some(crate::app::ModalKind::About));
-        assert!(app.import_dialogs.dgn.is_none());
+        assert!(app.dialogs.import_dialogs.dgn.is_none());
         assert!(app
             .command_line
             .last_error
@@ -1721,7 +1724,7 @@ mod dgn_worker_tests {
         app.drive_headless_task(newer).expect("the newer read");
         app.drive_headless_task(older).expect("the older read");
         assert_eq!(app.active_modal, Some(crate::app::ModalKind::DgnImport));
-        let s = app.import_dialogs.dgn.as_ref().expect("window state");
+        let s = app.dialogs.import_dialogs.dgn.as_ref().expect("window state");
         assert_eq!(s.path, newer_path);
     }
 
@@ -1733,7 +1736,7 @@ mod dgn_worker_tests {
         let mut app = app_with_new_drawing();
         for (path, dgn) in [(junk_file("import-junk"), false), (v7_file("import"), true)] {
             app.open_import_file_dialog();
-            let s = app.import_dialogs.file.as_mut().unwrap();
+            let s = app.dialogs.import_dialogs.file.as_mut().unwrap();
             s.path = path.clone();
             s.format = 1; // MicroStation DGN
             let task = app.update_import_dialog(ImportDialogMsg::ImportOk);
@@ -1741,14 +1744,14 @@ mod dgn_worker_tests {
             app.drive_headless_task(task).expect("the read task");
             if dgn {
                 assert_eq!(app.active_modal, Some(crate::app::ModalKind::DgnImport));
-                assert_eq!(app.import_dialogs.recent.first(), Some(&path));
+                assert_eq!(app.dialogs.import_dialogs.recent.first(), Some(&path));
             } else {
                 assert_eq!(app.active_modal, Some(crate::app::ModalKind::ImportFile));
                 assert_eq!(
-                    app.import_dialogs.file.as_ref().unwrap().error.as_deref(),
+                    app.dialogs.import_dialogs.file.as_ref().unwrap().error.as_deref(),
                     Some("Invalid or unsupported DGN file.")
                 );
-                assert!(!app.import_dialogs.recent.contains(&path));
+                assert!(!app.dialogs.import_dialogs.recent.contains(&path));
                 app.close_active_modal();
             }
         }
@@ -1771,7 +1774,7 @@ mod dgn_worker_tests {
             app.command_line.last_error.as_deref(),
             Some("not a DGN model")
         );
-        assert!(app.import_dialogs.file.as_ref().unwrap().error.is_none());
+        assert!(app.dialogs.import_dialogs.file.as_ref().unwrap().error.is_none());
 
         app.active_modal = None;
         let from = DgnReadFrom::ImportFileWindow("closed window".into());
@@ -1781,7 +1784,7 @@ mod dgn_worker_tests {
             app.command_line.last_error.as_deref(),
             Some("closed window")
         );
-        assert!(app.import_dialogs.file.as_ref().unwrap().error.is_none());
+        assert!(app.dialogs.import_dialogs.file.as_ref().unwrap().error.is_none());
     }
 
     /// A model number that the window does not list changes nothing and
@@ -1791,10 +1794,10 @@ mod dgn_worker_tests {
         let mut app = app_with_new_drawing();
         let path = v7_file("model-choice");
         window(&mut app, &path);
-        assert_eq!(app.import_dialogs.dgn.as_ref().unwrap().models.len(), 1);
+        assert_eq!(app.dialogs.import_dialogs.dgn.as_ref().unwrap().models.len(), 1);
         let task = app.update_import_dialog(ImportDialogMsg::DgnModel(1));
         assert_eq!(task.units(), 0);
-        assert_eq!(app.import_dialogs.dgn.as_ref().unwrap().model, 0);
+        assert_eq!(app.dialogs.import_dialogs.dgn.as_ref().unwrap().model, 0);
         let task = app.update_import_dialog(ImportDialogMsg::DgnModel(0));
         assert!(task.units() > 0, "the read runs as a task");
         app.drive_headless_task(task).expect("the decode task");
@@ -1826,7 +1829,7 @@ mod dgn_worker_tests {
             app.tabs[i].active_cmd.is_some(),
             "-DGNIMPORT asks for the model"
         );
-        assert_eq!(app.import_dialogs.recent.first(), Some(&path));
+        assert_eq!(app.dialogs.import_dialogs.recent.first(), Some(&path));
     }
 
     #[test]
@@ -1920,7 +1923,7 @@ mod dgn_worker_tests {
     fn window(app: &mut OpenCADStudio, path: &str) {
         let task = app.read_dgn_for_dialog(path, DgnReadFrom::DgnImport);
         app.drive_headless_task(task).expect("the read task");
-        assert!(app.import_dialogs.dgn.is_some());
+        assert!(app.dialogs.import_dialogs.dgn.is_some());
     }
 
     /// A model read again for the code page the window shows changes the
@@ -1932,9 +1935,9 @@ mod dgn_worker_tests {
         let path = v7_file("decode");
         window(&mut app, &path);
         let task = app.decode_dgn_model_with(feet_decoder);
-        app.import_dialogs.dgn.as_mut().unwrap().code_page = Some(1250);
+        app.dialogs.import_dialogs.dgn.as_mut().unwrap().code_page = Some(1250);
         app.drive_headless_task(task).expect("the decode task");
-        let units = &app.import_dialogs.dgn.as_ref().unwrap().units;
+        let units = &app.dialogs.import_dialogs.dgn.as_ref().unwrap().units;
         assert_eq!(
             units,
             &("m".to_string(), "mm".to_string()),
@@ -1943,7 +1946,7 @@ mod dgn_worker_tests {
 
         let task = app.decode_dgn_model_with(feet_decoder);
         app.drive_headless_task(task).expect("the decode task");
-        let units = &app.import_dialogs.dgn.as_ref().unwrap().units;
+        let units = &app.dialogs.import_dialogs.dgn.as_ref().unwrap().units;
         assert_eq!(units, &("ft".to_string(), "in".to_string()));
     }
 
@@ -1956,7 +1959,7 @@ mod dgn_worker_tests {
         let task = app.update_import_dialog(ImportDialogMsg::DgnCodePage(label));
         assert!(task.units() > 0, "the read runs as a task");
         assert_eq!(
-            app.import_dialogs.dgn.as_ref().unwrap().code_page,
+            app.dialogs.import_dialogs.dgn.as_ref().unwrap().code_page,
             Some(1250)
         );
         app.drive_headless_task(task).expect("the decode task");
@@ -2003,7 +2006,7 @@ mod dgn_worker_tests {
         translate.references = ReferenceMode::Translate;
         let _ = app.place_dgn_import(i, &translate, prepared);
         let written = folder.join("site-Default.dwg").is_file();
-        let document = &app.tabs[i].scene.document;
+        let document = &app.tabs[i].scene.session.document;
         let inserts: Vec<String> = document
             .entities()
             .filter_map(|e| match e {
@@ -2047,7 +2050,7 @@ mod dgn_worker_tests {
     fn reference_layers(app: &OpenCADStudio, i: usize) -> usize {
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .layers
             .iter()
             .filter(|layer| layer.name.starts_with("site - Default|"))
@@ -2076,7 +2079,7 @@ mod dgn_worker_tests {
         assert!(on_worker, "the worker writes the drawing");
         assert!(app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("site - Default")
             .is_some());
@@ -2102,7 +2105,7 @@ mod dgn_worker_tests {
         );
         assert!(app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("site - Default")
             .is_none());
@@ -2260,3 +2263,8 @@ mod dgn_prompt_read_tests {
         }
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 170,
+    dispatch: |app, cmd, i| app.dispatch_import(cmd, i),
+});

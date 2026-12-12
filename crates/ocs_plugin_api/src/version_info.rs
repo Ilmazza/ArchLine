@@ -147,16 +147,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_version_info_is_valid_json() {
-        let json = get_embedded_version_info_json();
-        assert!(!json.is_empty());
-        let value: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
-        assert!(value.get("ocs_version").is_some());
-        assert!(value.get("acadrust_source").is_some());
-        assert!(value.get("rustc_version").is_some());
-    }
-
-    #[test]
     fn embedded_version_info_has_expected_keys() {
         let value: serde_json::Value =
             serde_json::from_str(get_embedded_version_info_json()).expect("valid JSON");
@@ -291,4 +281,11 @@ mod tests {
         let b = "git+https://github.com/HakanSeven12/opencadcodec.git?rev=94df2c3#94DF2C3F87FA051B16FFC3923F80E9247C85C5FD";
         assert!(acadrust_sources_compatible(a, b));
     }
+}
+
+/// Whether a plugin's load error is its runner refusing a host of another
+/// wire schema (`runner::run_with_plugin`'s message, which plugins built
+/// against earlier hosts print too).
+pub fn is_wire_schema_mismatch(error: &str) -> bool {
+    error.contains("plugin reads codec types of wire schema") && error.contains("but the host writes")
 }
