@@ -443,6 +443,9 @@ fn a_crossing_box_inside_a_solid_fill_takes_it() {
         kind: crate::scene::model::hatch_model::GradientKind::Linear,
         invert: false,
         shift: 0.0,
+        // ArchLine: the one-colour gradient fields of the Hatch window.
+        one_color: false,
+        tint: 0.0,
     };
     for pattern in [HatchPattern::Solid, gradient] {
         let fills = [(1, fill([2.0, 1.0], 16.0, 8.0, pattern))];
