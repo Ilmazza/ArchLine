@@ -2642,11 +2642,6 @@ inventory::submit!(AppCommandFamily {
 });
 
 inventory::submit!(AppCommandFamily {
-    order: 412,
-    dispatch: |app, cmd, i| app.dispatch_hatchvars(cmd, i),
-});
-
-inventory::submit!(AppCommandFamily {
     order: 414,
     dispatch: |app, cmd, i| app.dispatch_table_export(cmd, i),
 });

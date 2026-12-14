@@ -552,10 +552,16 @@ fn space_runs_inline_top_match_and_arrow_selected_command() {
     use crate::ui::command_line::CommandHistoryMsg;
 
     let mut app = fresh_app();
+    // ArchLine: in AutoCAD Classic HATCH opens the Hatch and Gradient window; this
+    // checks upstream's command, the one of the ribbon workspace.
+    crate::workspace::set_classic(false);
     let _ = app.update(Message::CommandInput("ha ".to_string()));
     assert_eq!(active_command(&app), Some("HATCH"));
 
     let mut app = fresh_app();
+    // ArchLine: in AutoCAD Classic HATCH opens the Hatch and Gradient window; this
+    // checks upstream's command, the one of the ribbon workspace.
+    crate::workspace::set_classic(false);
     let _ = app.update(Message::CommandInput("ha".to_string()));
     let _ = app.update(Message::CommandHistory(CommandHistoryMsg::Next));
     let selected = app.command_line.input.clone();

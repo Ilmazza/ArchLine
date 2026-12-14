@@ -93,6 +93,9 @@ fn a_plugin_takes_the_double_click_on_its_entity_or_leaves_it_to_the_host() {
         ("OTHERAPP", true, false, Some("HATCHEDIT")),
     ] {
         let (mut app, handle, cursor) = app_with_owned_hatch(app_name);
+        // ArchLine: in AutoCAD Classic HATCH opens the Hatch and Gradient window; this
+        // checks upstream's command, the one of the ribbon workspace.
+        crate::workspace::set_classic(false);
         TEST_DOUBLE_CLICK_OWNER.with(|owner| {
             *owner.borrow_mut() = Some(("OWNERAPP".to_owned(), handled));
         });

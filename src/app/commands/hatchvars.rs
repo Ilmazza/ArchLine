@@ -1,22 +1,15 @@
 //! Hatch system variables. `HPGAPTOL` is the largest gap in a boundary that
 //! HATCH and GRADIENT still treat as closed (BOUNDARY has its own Tolerance
 //! option, the same mechanism). 0 means the objects must close exactly. The
-//! drawing's header has no slot for it, so it holds for the session. Typeable
-//! on its own (`HPGAPTOL 0.5`) and through `SETVAR`; a bare name prompts for
-//! the value.
+//! drawing's header has no slot for it: upstream keeps it in the settings
+//! (`prefs.hatch_gap_tolerance`) and reads it, with units and arithmetic, in
+//! `sysvars.rs`, which also updates the mirror here. This file keeps only the
+//! mirror, for the code with no `App` at hand (BIM, the Hatch window).
 
-use crate::app::{Message, OpenCADStudio};
-use iced::Task;
 use std::cell::Cell;
-
-/// The variables this family answers for, for the command registry and the
-/// `SETVAR ?` listing.
-pub(super) const HATCH_SYSVARS: &[&str] = &["HPGAPTOL"];
 
 /// What a boundary must close to when `HPGAPTOL` is 0.
 const EXACT: f64 = 1.0e-6;
-/// The reference's range for `HPGAPTOL`, in drawing units.
-const MAX_GAP: f64 = 5000.0;
 
 thread_local! {
     static HPGAPTOL: Cell<f64> = const { Cell::new(0.0) };
@@ -32,40 +25,6 @@ pub(crate) fn set_gap_tolerance(gap: f64) {
 pub(crate) fn gap_tolerance() -> f64 {
     let gap = HPGAPTOL.with(Cell::get);
     if gap > 0.0 { gap } else { EXACT }
-}
-
-impl OpenCADStudio {
-    pub(super) fn dispatch_hatchvars(&mut self, cmd: &str, _i: usize) -> Option<Task<Message>> {
-        let rest = cmd.strip_prefix("SETVAR ").map(str::trim).unwrap_or(cmd);
-        let mut parts = rest.splitn(2, char::is_whitespace);
-        let name = parts.next().unwrap_or("").to_ascii_uppercase();
-        if !HATCH_SYSVARS.contains(&name.as_str()) {
-            return None;
-        }
-        match parts.next().map(str::trim).filter(|v| !v.is_empty()) {
-            Some(v) => {
-                match v.replace(',', ".").parse::<f64>().ok().filter(|g| (0.0..=MAX_GAP).contains(g)) {
-                    Some(gap) => {
-                        set_gap_tolerance(gap);
-                        self.prefs.hatch_gap_tolerance = gap;
-                        self.persist_settings_if_changed();
-                        self.command_line.push_output(&format!("{name} = {gap}"));
-                    }
-                    None => self.command_line.push_error(
-                        crate::t!("SETVAR: HPGAPTOL requires a number from 0 to 5000.").as_ref(),
-                    ),
-                }
-            }
-            None => {
-                let current = self.prefs.hatch_gap_tolerance;
-                self.command_line.push_output(
-                    crate::tf!("Enter new value for {name} <{current}>:").as_ref(),
-                );
-                self.pending.pending_setvar = Some(name);
-            }
-        }
-        Some(Task::none())
-    }
 }
 
 #[cfg(test)]
@@ -144,7 +103,7 @@ mod tests {
         assert!(run(&mut app, "SETVAR HPGAPTOL 0.25").contains("HPGAPTOL = 0.25"));
         assert!(run(&mut app, "HPGAPTOL 3").contains("HPGAPTOL = 3"));
         let out = run(&mut app, "HPGAPTOL -1");
-        assert!(out.contains("0 to 5000"), "got: {out:?}");
+        assert!(out.contains("between 0 and 5000"), "got: {out:?}");
         let out = run(&mut app, "HPGAPTOL");
         assert!(out.contains("<3>"), "a rejected value leaves it unchanged; got: {out:?}");
     }
