@@ -826,6 +826,70 @@ pub(in crate::app) fn current_table_style(
     (current < styles.len()).then(|| styles.swap_remove(current))
 }
 
+/// A table at `point` sized by the current table style's text: a header
+/// row and `data_rows` rows as the TABLE command sizes them, the columns at
+/// `widths` (for the 0.18 default text, scaled with the style's), no title
+/// row and data rows centred, as COUNTTABLE writes them.
+pub(in crate::app) fn styled_grid_table(
+    doc: &Document,
+    point: [f64; 3],
+    data_rows: usize,
+    widths: &[f64],
+) -> document::entities::Table {
+    let style = current_table_style(doc);
+    let heights = crate::modules::annotate::table_cmd::row_heights_for(
+        style.as_ref().map(|c| &c.style),
+        ["Header", "Data", "Data"],
+        false,
+        true,
+        data_rows,
+        1,
+    );
+    let data_height = heights.last().copied().unwrap_or(0.36);
+    let k = (data_height / 0.36).max(1e-6);
+    let mut table = TableBuilder::new(data_rows + 1, widths.len())
+        .at(Vector3::new(point[0], point[1], point[2]))
+        .row_height(data_height)
+        .column_width(widths.first().copied().unwrap_or(1.0) * k)
+        .build();
+    for (column, width) in widths.iter().enumerate().skip(1) {
+        table.set_column_width(column, width * k);
+    }
+    for (row, h) in table.rows.iter_mut().zip(&heights) {
+        row.height = *h;
+    }
+    table.table_style_handle = style.map(|c| c.handle);
+    table.value_flags = 22;
+    table.legacy_style_override = Some(document::entities::table::LegacyTableStyleOverride {
+        flags: 0x10001,
+        title_suppressed: Some(true),
+        row_alignments: vec![5],
+        ..Default::default()
+    });
+    table
+}
+
+/// Marks a [`styled_grid_table`]'s cells as written: header cells without
+/// overrides, data cells centred.
+pub(in crate::app) fn finish_grid_cells(table: &mut document::entities::Table) {
+    for (r, row) in table.rows.iter_mut().enumerate() {
+        for cell in &mut row.cells {
+            if let Some(content) = cell.contents.first_mut().filter(|c| c.value.flags != 1) {
+                content.value.flags = 6;
+            }
+            if r == 0 {
+                cell.flag = 0x40000;
+            } else {
+                cell.flag = 0x40001;
+                let mut style = document::entities::CellStyle::new();
+                style.override_flags = 0x01;
+                style.alignment = 5;
+                cell.style = Some(style);
+            }
+        }
+    }
+}
+
 /// The table PASTESPEC places for `cells`: data rows in the current table
 /// style at the column width TABLE uses, as after typing the cells — text
 /// read as their data type, each row as high as its wrapped text needs.
@@ -2175,9 +2239,13 @@ impl OpenCADStudio {
                 .find(|choice| choice.name.eq_ignore_ascii_case(&self.table_edit_ui.table_insert.style))
         });
         if let Some(Some(style)) = template_style {
-            let (Ok(extra_columns), Ok(extra_rows)) = (
-                self.table_edit_ui.table_insert.extra_columns.trim().parse::<usize>(),
-                self.table_edit_ui.table_insert.extra_rows.trim().parse::<usize>(),
+            let count = |text: &str| {
+                crate::entities::common::parse_typed_count(text)
+                    .and_then(|n| usize::try_from(n).ok())
+            };
+            let (Some(extra_columns), Some(extra_rows)) = (
+                count(&self.table_edit_ui.table_insert.extra_columns),
+                count(&self.table_edit_ui.table_insert.extra_rows),
             ) else {
                 self.table_edit_ui.table_insert.error =
                     crate::t!("Additional rows and columns must be whole numbers.").into_owned();
@@ -2196,18 +2264,14 @@ impl OpenCADStudio {
             self.tabs[i].active_cmd = Some(Box::new(command));
             return Task::none();
         }
+        // Counts are whole numbers (`=2*3`); the column width is a length.
         let parse_usize = |value: &str| {
-            value
-                .trim()
-                .parse::<usize>()
-                .ok()
+            crate::entities::common::parse_typed_count(value)
+                .and_then(|n| usize::try_from(n).ok())
                 .filter(|value| *value > 0)
         };
         let parse_number = |value: &str| {
-            value
-                .trim()
-                .parse::<f64>()
-                .ok()
+            crate::entities::common::parse_typed_length(value)
                 .filter(|value| value.is_finite() && *value > 0.0)
         };
         let state = &self.table_edit_ui.table_insert;

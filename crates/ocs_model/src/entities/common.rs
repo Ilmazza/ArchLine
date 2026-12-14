@@ -9,7 +9,7 @@ pub const VARIES_LABEL: &str = "*VARIES*";
 /// Linear / angular unit format pulled from the document header so the
 /// per-thread properties pipeline can format values consistently without
 /// passing the document through every callsite.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct UnitContext {
     /// LUNITS — 1=Sci, 2=Decimal, 3=Engineering, 4=Architectural, 5=Fractional
     pub lunits: i16,
@@ -31,6 +31,14 @@ pub struct UnitContext {
     /// DIMZIN — zero suppression; its 8 bit drops the trailing zeros of a
     /// decimal length or angle (`3.5000` → `3.5`, `1.0000` → `1`).
     pub dimzin: i16,
+    /// INSUNITS — the unit a drawing unit stands for (0 = unitless).
+    pub insunits: i16,
+    /// MEASUREMENT — 0 imperial, 1 metric. Tells a unitless drawing which
+    /// system a bare number belongs to.
+    pub measurement: i16,
+    /// UNITMODE — 1 writes feet, inches and fractions in the form they are
+    /// typed (`1'5-1/2"`), 0 in the display form (`1'-5 1/2"`).
+    pub unitmode: i16,
 }
 
 impl UnitContext {
@@ -46,12 +54,17 @@ impl UnitContext {
             angbase: header.angle_base,
             angdir_cw: header.angle_direction != 0,
             dimzin: header.dim_zero_suppression,
+            insunits: header.insertion_units,
+            measurement: header.measurement,
+            unitmode: header.unit_mode,
         }
     }
 }
 
-thread_local! {
-    static UNIT_CTX: Cell<UnitContext> = const { Cell::new(UnitContext {
+impl UnitContext {
+    /// What a thread reads before any drawing seeds it, and what `default()`
+    /// gives: one value, so the two cannot disagree (MEASUREMENT 1, metric).
+    const DEFAULT: Self = Self {
         lunits: 2,
         luprec: 4,
         aunits: 0,
@@ -59,7 +72,20 @@ thread_local! {
         angbase: 0.0,
         angdir_cw: false,
         dimzin: 0,
-    }) };
+        insunits: 0,
+        measurement: 1,
+        unitmode: 0,
+    };
+}
+
+impl Default for UnitContext {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+thread_local! {
+    static UNIT_CTX: Cell<UnitContext> = const { Cell::new(UnitContext::DEFAULT) };
 }
 
 thread_local! {
@@ -124,10 +150,12 @@ pub fn set_unit_context(ctx: UnitContext) {
 
 /// Runs `f` with DIMZIN off: a command-line measurement shows every place
 /// LUPREC asks for (`Area = 5000.0000`); zero suppression is for the
-/// Properties palette.
+/// Properties palette. Feet and inches keep the form the command line has
+/// always written, no zero feet and the inches always (`6"`, `1'-0"`):
+/// DIMZIN 3, where 0 would drop the zero inches too.
 pub fn with_all_places<T>(f: impl FnOnce() -> T) -> T {
     let saved = unit_context();
-    set_unit_context(UnitContext { dimzin: 0, ..saved });
+    set_unit_context(UnitContext { dimzin: 3, ..saved });
     let out = f();
     set_unit_context(saved);
     out
@@ -137,11 +165,12 @@ pub fn unit_context() -> UnitContext {
     UNIT_CTX.with(|c| c.get())
 }
 
-/// Format a linear length using LUNITS / LUPREC. Architectural / fractional
-/// produce "n'-d/D"" style strings (1 unit = 1 inch); decimal / scientific /
-/// engineering / Windows-desktop fall back to plain decimal at LUPREC places.
+/// Format a linear length using LUNITS, LUPREC and DIMZIN, through the one
+/// length formatter ([`crate::entities::length_text`]). Architectural and
+/// fractional lengths count 1 unit as 1 inch.
 pub fn format_length(value: f64) -> String {
-    without_negative_zero(format_signed_length(value))
+    use crate::entities::length_text::{length_text, LengthStyle};
+    length_text(value, &LengthStyle::drawing(&unit_context()))
 }
 
 /// Drop the sign from a formatted number whose digits all rounded to zero. A
@@ -166,75 +195,17 @@ pub fn coordinate_text(value: f64, precision: i16) -> String {
     without_negative_zero(format!("{:.*}", precision, value))
 }
 
-fn format_signed_length(value: f64) -> String {
-    let ctx = unit_context();
-    let prec = ctx.luprec.max(0).min(15) as usize;
-    match ctx.lunits {
-        1 => format!("{:.*e}", prec, value),
-        3 => {
-            // Round before splitting so twelve inches carries into feet.
-            let sign = if value < 0.0 { "-" } else { "" };
-            let abs = value.abs();
-            let scale = 10f64.powi(prec.min(15) as i32);
-            let total = (abs * scale).round();
-            let per_foot = 12.0 * scale;
-            let feet = (total / per_foot).trunc();
-            let rem = (total - feet * per_foot) / scale;
-            if feet == 0.0 {
-                format!("{}{:.*}\"", sign, prec, rem)
-            } else {
-                format!("{}{:.0}'-{:.*}\"", sign, feet, prec, rem)
-            }
-        }
-        4 | 5 => {
-            // Architectural and fractional read LUPREC as the power of two
-            // of the smallest fraction: 4 rounds to 1/16, 8 to 1/256.
-            let sign = if value < 0.0 { "-" } else { "" };
-            let abs = value.abs();
-            let denom = 2f64.powi(ctx.luprec.clamp(0, 8) as i32);
-            let ticks = (abs * denom).round();
-            let (feet, rest) = if ctx.lunits == 4 {
-                let per_foot = 12.0 * denom;
-                (Some((ticks / per_foot).floor()), ticks.rem_euclid(per_foot))
-            } else {
-                (None, ticks)
-            };
-            let whole = (rest / denom).floor();
-            let mut n = (rest - whole * denom).round() as u64;
-            let mut d = denom as u64;
-            while d > 1 && n.is_multiple_of(2) && d.is_multiple_of(2) {
-                n /= 2;
-                d /= 2;
-            }
-            let frac_str = if n == 0 || d == 1 {
-                String::new()
-            } else {
-                format!(" {}/{}", n, d)
-            };
-            let unit_suffix = if ctx.lunits == 4 { "\"" } else { "" };
-            match feet {
-                Some(f) if f == 0.0 => {
-                    format!("{}{:.0}{}{}", sign, whole, frac_str, unit_suffix)
-                }
-                Some(f) => format!("{}{:.0}'-{:.0}{}{}", sign, f, whole, frac_str, unit_suffix),
-                None => format!("{}{:.0}{}", sign, whole, frac_str),
-            }
-        }
-        _ => trailing_zeros(fixed(value, prec), ctx.dimzin),
-    }
-}
-
 /// `value` at `precision` decimals, a tie rounding away from zero as the
 /// drawing's own readouts do (878.90625 → 878.9063); plain `{:.4}` rounds a
-/// tie to even.
+/// tie to even. A decimal tie stored a hair off (1.005 → 1.01) is settled
+/// the way the dimension text settles it.
 fn fixed(value: f64, precision: usize) -> String {
     let scale = 10f64.powi(precision as i32);
-    let rounded = (value * scale).round() / scale;
-    format!(
-        "{:.*}",
-        precision,
-        if rounded.is_finite() { rounded } else { value }
-    )
+    if (value * scale).is_finite() {
+        crate::entities::dimension::decimal_text(value, precision)
+    } else {
+        format!("{:.*}", precision, value)
+    }
 }
 
 /// Drop the trailing zeros of a decimal (and a bare point) when DIMZIN asks
@@ -260,7 +231,7 @@ pub fn format_area(value: f64) -> String {
     let ctx = unit_context();
     let precision = ctx.luprec.max(0).min(15) as usize;
     if ctx.lunits == 1 {
-        format!("{:.*e}", precision, value)
+        crate::entities::dimension::scientific_text(value, precision)
     } else {
         trailing_zeros(fixed(value, precision), ctx.dimzin)
     }
@@ -278,12 +249,12 @@ fn format_signed_angle(value_rad: f64) -> String {
         1 => dms(value_rad.to_degrees(), prec),
         2 => {
             let g = value_rad.to_degrees() / 0.9;
-            format!("{:.*}g", prec, g)
+            format!("{}g", fixed(g, prec))
         }
-        3 => format!("{:.*}r", prec, value_rad),
-        4 => surveyor(value_rad, prec),
+        3 => format!("{}r", fixed(value_rad, prec)),
+        4 => surveyor(value_rad, prec, ctx.unitmode & 1 != 0),
         // Decimal degrees carry no mark.
-        _ => trailing_zeros(format!("{:.*}", prec, value_rad.to_degrees()), ctx.dimzin),
+        _ => trailing_zeros(fixed(value_rad.to_degrees(), prec), ctx.dimzin),
     }
 }
 
@@ -326,12 +297,14 @@ fn dms_unit_seconds(prec: usize) -> f64 {
 }
 
 /// Surveyor's units: a bearing away from north or south, toward east or west,
-/// so the angle is never more than a quarter turn — `N 45d0'0" E`.
+/// so the angle is never more than a quarter turn — `N 45d0'0" E`. In the
+/// input form (UNITMODE 1) the parts have no spaces — `N45d0'0"E` — as the
+/// bearing is typed.
 ///
 /// Due north, south, east and west have no bearing to quote and are written as
 /// the single letter, which is also what keeps a 90° angle from reading as the
 /// contradictory `N 90d0'0" E`.
-fn surveyor(value_rad: f64, prec: usize) -> String {
+fn surveyor(value_rad: f64, prec: usize, input_form: bool) -> String {
     // Quantize as the bearing is written, before choosing a cardinal or
     // quadrant: steps per degree.
     let scale = 3600.0 / dms_unit_seconds(prec);
@@ -363,27 +336,29 @@ fn surveyor(value_rad: f64, prec: usize) -> String {
     } else {
         ("S", deg - 270.0, "E")
     };
-    format!("{pole} {} {side}", dms(bearing, prec))
+    let gap = if input_form { "" } else { " " };
+    format!("{pole}{gap}{}{gap}{side}", dms(bearing, prec))
 }
 
 // ── Reading numbers back ───────────────────────────────────────────────────
 //
 // The inverses of the formatters above, kept beside them so the pair cannot
 // drift: whatever the drawing writes, it can be handed back. Reading is the
-// looser of the two — it takes the shorthands people type as well as the full
-// forms — but it never accepts a form the drawing could not have produced.
+// looser of the two: `entry::parse_entry` reads each value, so it also takes
+// the shorthands people type, unit names and arithmetic.
 
-/// Read a length. Accepts plain decimals, feet-and-inches, and fractions.
+/// Read a length in drawing units: plain decimals, feet-and-inches,
+/// fractions, unit names (`2m`, `30cm`) and arithmetic, as
+/// [`parse_entry`](super::entry::parse_entry) reads them. In a feet-inch
+/// display (LUNITS 3 or 4) the marks `'` and `"` count one unit as one inch;
+/// in other displays they convert to the drawing's unit.
 ///
-/// Feet and inches separate with a dash, a space, or nothing, and the closing
-/// `"` is optional: `5'-9 1/2"`, `5' 9-1/2`, `5'9`, `9 1/2`, `1/2`, `60"` and
-/// `5'` all read. As with the architectural and engineering formats, the
-/// notation itself means one unit is one inch.
-///
-/// A leading `-` is a sign, but the `-` inside `5'-9"` is a separator — after
-/// feet there is nothing left to subtract from.
+/// A top-level comma is refused: some callers hand this text that may be a
+/// coordinate (`300,50`), where the comma separates the parts.
+/// [`parse_typed_length`] takes a decimal comma. On `None`,
+/// [`last_entry_error`](super::entry::last_entry_error) says why.
 pub fn parse_length(text: &str) -> Option<f64> {
-    parse_length_unbounded(text).filter(|value| typed_value_in_range(*value))
+    super::entry::parse_entry_without_comma(text, super::entry::LENGTH).ok()
 }
 
 /// Largest magnitude a typed length or angle may have. Rust's float parser
@@ -396,97 +371,17 @@ pub fn typed_value_in_range(value: f64) -> bool {
     value.is_finite() && value.abs() <= MAX_TYPED_MAGNITUDE
 }
 
-fn parse_length_unbounded(text: &str) -> Option<f64> {
-    let text = text.trim();
-    let (sign, rest) = match text.strip_prefix('-') {
-        Some(rest) => (-1.0, rest.trim_start()),
-        None => (1.0, text.strip_prefix('+').unwrap_or(text).trim_start()),
-    };
-    if rest.is_empty() {
-        return None;
-    }
-    let magnitude = match rest.split_once('\'') {
-        Some((feet, inches)) => {
-            let feet: f64 = feet.trim().parse().ok()?;
-            let inches = inches.trim().trim_end_matches('"').trim();
-            feet * 12.0 + parse_inches(inches.trim_start_matches('-').trim())?
-        }
-        None => parse_inches(rest.trim_end_matches('"').trim())?,
-    };
-    Some(sign * magnitude)
-}
-
-/// A count of inches: `9`, `9.5`, `1/2`, `9 1/2`, `9-1/2`, or nothing at all.
-fn parse_inches(text: &str) -> Option<f64> {
-    if text.is_empty() {
-        return Some(0.0);
-    }
-    let Some(slash) = text.find('/') else {
-        // No fraction, so any `-` left in here belongs to an exponent
-        // (`3.35E-01`) rather than to a separator.
-        return text.parse().ok();
-    };
-    let denominator: f64 = text[slash + 1..].trim().parse().ok()?;
-    if denominator == 0.0 {
-        return None;
-    }
-    // The numerator is the number nearest the slash; anything before the
-    // separator in front of it is a whole count of inches.
-    let head = text[..slash].trim();
-    let (whole, numerator) = match head.rfind([' ', '-']) {
-        Some(cut) => (head[..cut].trim(), head[cut + 1..].trim()),
-        None => ("", head),
-    };
-    let numerator: f64 = numerator.parse().ok()?;
-    let whole: f64 = if whole.is_empty() {
-        0.0
-    } else {
-        whole.parse().ok()?
-    };
-    Some(whole + numerator / denominator)
-}
-
-/// Read an angle, in radians.
+/// Read an angular size, in radians, as
+/// [`parse_entry`](super::entry::parse_entry) reads it.
 ///
 /// A mark decides the convention — `g` grads, `r` radians, `d`/`'`/`"`
-/// degrees-minutes-seconds, compass letters a surveyor's bearing. A bare
-/// number is read in whatever convention the drawing is set to, so what the
-/// readout shows can be typed straight back.
+/// degrees-minutes-seconds, compass letters a surveyor's bearing; unit names
+/// (`deg`, `rad`, `grad`) and arithmetic also read. A bare number is read in
+/// whatever convention the drawing is set to, so what the readout shows can
+/// be typed straight back. A top-level comma is refused, as in
+/// [`parse_length`].
 pub fn parse_angle(text: &str) -> Option<f64> {
-    parse_angle_unbounded(text).filter(|value| typed_value_in_range(*value))
-}
-
-fn parse_angle_unbounded(text: &str) -> Option<f64> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let upper = text.to_ascii_uppercase();
-    if upper.starts_with('N') || upper.starts_with('S') {
-        return parse_surveyor(&upper);
-    }
-    if let Some(body) = upper.strip_suffix('G') {
-        return Some((body.trim().parse::<f64>().ok()? * 0.9).to_radians());
-    }
-    if let Some(body) = upper.strip_suffix('R') {
-        return body.trim().parse().ok();
-    }
-    // Bare east/west read as the directions they name.
-    if upper == "E" {
-        return Some(0.0);
-    }
-    if upper == "W" {
-        return Some(std::f64::consts::PI);
-    }
-    if upper.contains('D') || upper.contains('°') || upper.contains('\'') {
-        return Some(parse_dms(&upper)?.to_radians());
-    }
-    let value: f64 = upper.parse().ok()?;
-    Some(match unit_context().aunits {
-        2 => (value * 0.9).to_radians(),
-        3 => value,
-        _ => value.to_radians(),
-    })
+    super::entry::parse_entry_without_comma(text, super::entry::EntryKind::Angle).ok()
 }
 
 /// Degrees, minutes and seconds, each part optional after the first:
@@ -515,6 +410,19 @@ fn parse_dms(upper: &str) -> Option<f64> {
         seconds => seconds.parse::<f64>().ok()?,
     };
     Some(sign * (degrees + minutes / 60.0 + seconds / 3600.0))
+}
+
+/// A bearing in radians: a surveyor's bearing (see [`parse_surveyor`]) or a
+/// lone `E` or `W`. `None` when `text` is not one. The typed-entry reader
+/// tries this before arithmetic, since a bearing takes none.
+pub(super) fn parse_bearing(text: &str) -> Option<f64> {
+    let upper = text.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "E" => Some(0.0),
+        "W" => Some(std::f64::consts::PI),
+        _ if upper.starts_with(['N', 'S']) => parse_surveyor(&upper),
+        _ => None,
+    }
 }
 
 /// A surveyor's bearing — `N45D20'6"E`, or a lone `N` / `S` for due north and
@@ -546,17 +454,28 @@ fn parse_surveyor(upper: &str) -> Option<f64> {
 /// Read a length typed at a command prompt.
 ///
 /// Same forms as [`parse_length`], plus the comma some keyboards put where a
-/// decimal point belongs. A prompt asking for one value has no other use for a
-/// comma, so taking it here is safe in a way it would not be inside a
-/// coordinate, where the comma separates the axes.
+/// decimal point belongs. A prompt asking for one value has no other
+/// use for a top-level comma, so taking it here is safe in a way it would not
+/// be inside a coordinate, where the comma separates the axes. A comma inside
+/// parentheses separates function arguments.
 pub fn parse_typed_length(text: &str) -> Option<f64> {
-    parse_length(&text.replace(',', "."))
+    super::entry::parse_entry(text, super::entry::LENGTH).ok()
 }
 
 /// Read an angle typed at a command prompt, in radians. Same forms as
 /// [`parse_angle`], with the same tolerance for a decimal comma.
 pub fn parse_typed_angle(text: &str) -> Option<f64> {
-    parse_angle(&text.replace(',', "."))
+    super::entry::parse_entry(text, super::entry::EntryKind::Angle).ok()
+}
+
+/// Read an angle typed in a box labelled in degrees, in degrees: a plain
+/// number stays degrees whatever the drawing's angle unit, arithmetic works
+/// (`=90/2`), and an angle unit name converts (`50g`).
+pub fn parse_typed_degrees(text: &str) -> Option<f64> {
+    super::entry::parse_entry(text, super::entry::EntryKind::Scalar)
+        .ok()
+        .or_else(|| parse_typed_angle(text).map(f64::to_degrees))
+        .filter(|value| value.is_finite())
 }
 
 // ── Directions ─────────────────────────────────────────────────────────────
@@ -575,17 +494,31 @@ pub fn format_direction(world_rad: f64) -> String {
 }
 
 /// Read a direction written the way this drawing counts them, as a world
-/// angle.
+/// angle. A top-level comma is refused, as in [`parse_length`].
 pub fn parse_direction(text: &str) -> Option<f64> {
+    super::entry::parse_entry_without_comma(text, super::entry::EntryKind::Direction).ok()
+}
+
+/// A typed direction angle, in radians, as a world angle: ANGDIR decides the
+/// sense, ANGBASE the zero.
+pub(super) fn direction_from_typed(typed: f64) -> f64 {
     let ctx = unit_context();
-    let typed = parse_angle(text)?;
     let relative = if ctx.angdir_cw { -typed } else { typed };
-    Some(relative + ctx.angbase)
+    relative + ctx.angbase
 }
 
 /// Read a direction typed at a command prompt, accepting a decimal comma.
 pub fn parse_typed_direction(text: &str) -> Option<f64> {
-    parse_direction(&text.replace(',', "."))
+    super::entry::parse_entry(text, super::entry::EntryKind::Direction).ok()
+}
+
+/// Read a count typed at a command prompt: a whole number, not negative.
+/// Arithmetic works (`2*4`); a unit name or a fraction does not.
+pub fn parse_typed_count(text: &str) -> Option<u64> {
+    super::entry::parse_entry(text, super::entry::EntryKind::Count)
+        .ok()
+        .filter(|n| *n >= 0.0)
+        .map(|n| n as u64)
 }
 
 /// Two interior triangles covering a quad (flat list, 6 vertices) — the
@@ -702,7 +635,7 @@ pub fn edit_angle_prop(label: &str, field: &'static str, value_deg: f64) -> Prop
     Property {
         label: label.into(),
         field,
-        value: PropValue::EditText(format_angle(value_deg.to_radians())),
+        value: PropValue::EditNumber(format_angle(value_deg.to_radians()), PropKind::Angle),
     }
 }
 
@@ -710,7 +643,18 @@ pub fn edit_prop(label: &str, field: &'static str, value: f64) -> Property {
     Property {
         label: label.into(),
         field,
-        value: PropValue::EditText(format_length(value)),
+        value: PropValue::EditNumber(format_length(value), PropKind::Length),
+    }
+}
+
+/// Editable factor (a scale, a width factor, a number of turns), read back with
+/// `PropKind::Factor`: a plain decimal at the drawing's linear precision, since
+/// the factor reader takes no feet, inches or fractions.
+pub fn edit_factor_prop(label: &str, field: &'static str, value: f64) -> Property {
+    Property {
+        label: label.into(),
+        field,
+        value: PropValue::EditNumber(format_decimal(value), PropKind::Factor),
     }
 }
 
@@ -720,7 +664,7 @@ pub fn edit_scalar_prop(label: &str, field: &'static str, value: f64) -> Propert
     Property {
         label: label.into(),
         field,
-        value: PropValue::EditText(value.to_string()),
+        value: PropValue::EditNumber(value.to_string(), PropKind::Factor),
     }
 }
 
@@ -821,11 +765,44 @@ pub fn stepper_prop(label: &str, field: &'static str, display: impl Into<String>
     }
 }
 
-pub fn parse_f64(value: &str) -> Option<f64> {
+/// What a value typed in a Properties row is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropKind {
+    /// A length or coordinate: unit names work, in the drawing's unit.
+    Length,
+    /// An angle: in the drawing's angle unit unless the text names one.
+    Angle,
+    /// A number with no unit (a scale, a ratio, an area): arithmetic only.
+    Factor,
+}
+
+impl PropKind {
+    /// The typed-entry kind that reads a row of this kind.
+    pub fn entry_kind(self) -> super::entry::EntryKind {
+        match self {
+            PropKind::Length => super::entry::LENGTH,
+            PropKind::Angle => super::entry::EntryKind::Angle,
+            PropKind::Factor => super::entry::EntryKind::Scalar,
+        }
+    }
+}
+
+/// A value typed in a Properties row, read with the row's kind. An angle
+/// comes back in degrees, as the rows hold it.
+pub fn parse_prop(value: &str, kind: PropKind) -> Option<f64> {
+    match kind {
+        PropKind::Length => parse_typed_length(value),
+        PropKind::Angle => parse_typed_angle(value).map(f64::to_degrees),
+        PropKind::Factor => super::entry::parse_entry(value, super::entry::EntryKind::Scalar).ok(),
+    }
+}
+
+/// A number as the Properties panel shows it, whatever its row: a length in
+/// the LUNITS form or an angle in the AUNITS form, in degrees. FILTER and
+/// QSELECT compare shown values with it. A typed value reads with its row's
+/// kind instead ([`parse_prop`]).
+pub fn parse_shown_number(value: &str) -> Option<f64> {
     let t = value.trim();
-    // Length rows display via LUNITS and angle rows via AUNITS. Accept both
-    // representations back so a value shown by Properties can always be
-    // committed unchanged.
     t.parse::<f64>()
         .ok()
         .or_else(|| parse_length(t))
@@ -1454,12 +1431,14 @@ mod typed_range_tests {
         for text in ["inf", "-inf", "nan", "1e400", "1e308"] {
             assert_eq!(parse_length(text), None, "length {text}");
             assert_eq!(parse_angle(text), None, "angle {text}");
-            assert_eq!(parse_f64(text), None, "property {text}");
+            assert_eq!(parse_shown_number(text), None, "property {text}");
             assert_eq!(parse_angle_deg(text), None, "angle degrees {text}");
         }
         assert_eq!(parse_length("1e16"), None);
         assert_eq!(parse_length("1e15"), Some(1e15));
-        assert_eq!(parse_length("-5'-6\""), Some(-66.0));
+        // Feet and inch marks convert to the drawing's unit: the default
+        // drawing (unitless, metric, decimal display) reads millimetres.
+        assert_eq!(parse_length("-5'-6\""), Some(-66.0 * 25.4));
     }
 }
 
@@ -1467,10 +1446,13 @@ mod typed_range_tests {
 mod length_format_tests {
     use super::*;
 
+    /// DIMZIN 3 keeps the zero inches (`1'-0"`), so these tests show the
+    /// carry; `dimzin_feet_inch_tests` covers the other DIMZIN values.
     fn with_units(lunits: i16, luprec: i16, value: f64) -> String {
         let mut ctx = unit_context();
         ctx.lunits = lunits;
         ctx.luprec = luprec;
+        ctx.dimzin = 3;
         set_unit_context(ctx);
         format_length(value)
     }
@@ -1507,6 +1489,27 @@ mod length_format_tests {
         assert_eq!(with_units(3, 1, 23.99), "2'-0.0\"");
         assert_eq!(with_units(3, 2, 11.999), "1'-0.00\"");
         assert_eq!(with_units(3, 1, 66.5), "5'-6.5\"");
+    }
+
+    /// A decimal halfway between two shown values reads the way it was
+    /// typed. The double nearest 1.005 lies a hair below it, so a length
+    /// drawn as 1.005 read 1.00 at LUPREC 2 while its dimension text read
+    /// 1.01.
+    #[test]
+    fn a_typed_decimal_tie_rounds_away_from_zero() {
+        assert_eq!(with_units(2, 2, 1.005), "1.01");
+        assert_eq!(with_units(2, 2, -1.005), "-1.01");
+        assert_eq!(with_units(2, 2, 0.285), "0.29");
+        for value in [1.005, 0.285, 8.575] {
+            assert_eq!(
+                with_units(2, 2, value),
+                crate::entities::dimension::decimal_text(value, 2)
+            );
+        }
+        assert_eq!(format_area(8.575), "8.58");
+        // Values that are not ties keep their reading.
+        assert_eq!(with_units(2, 2, 1.0049), "1.00");
+        assert_eq!(with_units(2, 4, 1.005), "1.0050");
     }
 
     #[test]
@@ -1575,6 +1578,23 @@ mod angle_format_tests {
         assert_eq!(shown(1, 2, 45.99999), "46d0'");
         assert_eq!(shown(1, 4, 45.5), "45d30'0\"");
         assert_eq!(shown(1, 6, 45.9999), "45d59'59.64\"");
+    }
+
+    /// An angle halfway between two values at AUPREC rounds away from zero,
+    /// as the drawing's lengths and areas do: 22.5° at no decimals reads 23,
+    /// not 22 beside a 2.5 length reading 3.
+    #[test]
+    fn decimal_angle_ties_round_away_from_zero() {
+        assert_eq!(shown(0, 0, 22.5), "23");
+        assert_eq!(shown(0, 0, -22.5), "-23");
+        assert_eq!(shown(0, 1, 200.25), "200.3");
+        // 20.25° is 22.5 grads.
+        assert_eq!(shown(2, 0, 20.25), "23g");
+        assert_eq!(shown(3, 1, 0.25f64.to_degrees()), "0.3r");
+        assert_eq!(shown(3, 0, 2.5f64.to_degrees()), "3r");
+        // Values that are not ties keep their reading.
+        assert_eq!(shown(0, 0, 22.4), "22");
+        assert_eq!(shown(0, 2, 26.565051177), "26.57");
     }
 
     #[test]
@@ -1739,4 +1759,44 @@ pub fn color_to_json(color: document::types::Color) -> serde_json::Value {
     } else {
         serde_json::json!(color.index())
     }
+}
+
+/// Set the properties named by `mask` to ByLayer, as SETBYLAYER does:
+/// 1 colour, 2 linetype, 4 lineweight, 8 material, 16 plot style,
+/// 128 transparency. A ByBlock property changes only with `change_byblock`.
+/// True when anything changed.
+pub fn set_by_layer(
+    common: &mut document::entities::EntityCommon,
+    mask: u8,
+    change_byblock: bool,
+) -> bool {
+    let before = common.clone();
+    if mask & 1 != 0 && (change_byblock || common.color != document::types::Color::ByBlock) {
+        common.color = document::types::Color::ByLayer;
+        common.color_name = None;
+        common.color_book_handle = None;
+    }
+    if mask & 2 != 0 && (change_byblock || !common.linetype.eq_ignore_ascii_case("ByBlock")) {
+        common.linetype = "ByLayer".to_string();
+        common.linetype_handle = None;
+    }
+    if mask & 4 != 0
+        && (change_byblock || common.line_weight != document::types::LineWeight::ByBlock)
+    {
+        common.line_weight = document::types::LineWeight::ByLayer;
+    }
+    if mask & 8 != 0 && (change_byblock || common.material_flags != 1) {
+        common.material_flags = 0;
+        common.material_handle = None;
+    }
+    if mask & 16 != 0 && (change_byblock || common.plotstyle_flags != 1) {
+        common.plotstyle_flags = 0;
+        common.plotstyle_handle = None;
+    }
+    if mask & 128 != 0
+        && (change_byblock || common.transparency != document::types::Transparency::BY_BLOCK)
+    {
+        common.transparency = document::types::Transparency::BY_LAYER;
+    }
+    *common != before
 }

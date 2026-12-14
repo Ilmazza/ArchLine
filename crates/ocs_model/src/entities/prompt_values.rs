@@ -83,6 +83,9 @@ mod tests {
             angbase: 0.0,
             angdir_cw: false,
             dimzin,
+            insunits: 0,
+            measurement: 1,
+            unitmode: 0,
         }
     }
 

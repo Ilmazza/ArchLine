@@ -20,10 +20,15 @@ pub mod dictionary_owners;
 pub mod dim_inspect;
 pub mod dim_override;
 pub mod dimension;
+#[cfg(test)]
+mod dimzin_feet_inch_tests;
 pub mod dispatch;
 pub mod drawing_vars;
 pub mod doc_edit;
 pub mod ellipse;
+pub mod entry;
+#[cfg(test)]
+mod entry_tests;
 pub mod expr_eval;
 pub mod extended;
 pub mod filer_fields;
@@ -38,9 +43,14 @@ pub mod hyperlink;
 pub mod insert;
 pub mod leader;
 pub mod layout_sheet;
+pub mod length_text;
+#[cfg(test)]
+mod length_text_tests;
 pub mod light;
 pub mod line;
 pub mod lwpolyline;
+#[cfg(test)]
+mod mass_props_z_tests;
 pub mod match_props;
 pub mod mesh;
 pub mod mesh_edit;
@@ -56,8 +66,12 @@ pub mod point;
 pub mod point_cloud;
 pub mod polyline;
 pub mod profile;
+#[cfg(test)]
+mod prop_kind_tests;
 pub mod properties;
+pub mod property_link;
 pub mod prompt_values;
+pub mod proxy_graphics;
 pub mod raster_image;
 pub mod ray;
 pub mod revcloud;
@@ -74,6 +88,8 @@ pub mod traits;
 pub mod transform;
 pub mod ucs_xform;
 pub mod underlay;
+#[cfg(test)]
+mod unitmode_tests;
 pub mod units;
 pub mod view_symbol;
 pub mod viewport;

@@ -106,7 +106,7 @@ impl CadCommand for TraceCommand {
 
     fn prompt(&self) -> String {
         if !self.width_set {
-            let w = format!("{:.4}", self.width);
+            let w = crate::entities::prompt_values::length(self.width);
             return t!("TRACE  Specify trace width <%{w}>:", w = w).into_owned();
         }
         match self.points.len() {
@@ -207,7 +207,10 @@ impl CadCommand for TraceCommand {
 // ── Autocomplete registry ─────────────────────────────────
 inventory::submit!(crate::command::CommandRegistration { names: &["TRACE"] }); // TraceCommand
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["TRACE"],
-    start: || Box::new(TraceCommand::new()),
-});
+inventory::submit!(crate::command::CommandStart::new(&["TRACE"], || Box::new(
+    TraceCommand::new()
+)));
+
+#[cfg(test)]
+#[path = "trace_prompt_units_tests.rs"]
+mod trace_prompt_units_tests;

@@ -402,8 +402,10 @@ pub fn dms_text(degrees: f64) -> String {
     format!("{sign}{}°{:02}'{:02}\"", total / 3600, total / 60 % 60, total % 60)
 }
 
+/// A distance, radius or arc length cell: a length in the drawing's unit
+/// (`2.5m`, `=10/4`).
 pub fn number(text: &str) -> Option<f64> {
-    text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+    crate::entities::common::parse_typed_length(text).filter(|v| v.is_finite())
 }
 
 fn at(p: [f64; 2], dir: f64, d: f64) -> [f64; 2] {
@@ -879,6 +881,10 @@ pub struct Leg {
     pub description: String,
     /// Arc legs: bulge from start to end.
     pub bulge: f64,
+    /// An arc adjusted at its PI: 1 its first tangent, 2 its second, 3 its
+    /// second extended along the line after it, 4 its first joined to the
+    /// line before it (0 otherwise).
+    pub part: u8,
 }
 
 impl Leg {
@@ -897,12 +903,20 @@ pub struct Traverse {
     /// The Point rows' descriptions, as `points`.
     pub descriptions: Vec<String>,
     pub legs: Vec<Leg>,
+    /// The legs as drawn, arcs as arcs (each from its row, side shots too):
+    /// the summary's arc figures.
+    pub drawn: Vec<Leg>,
 }
 
-pub fn traverse(rows: &[Row], solved: &[Option<RowResult>], curves: CurveMode) -> Traverse {
+/// `extend` (adjusting at the PI): a line straight on into an arc's first
+/// tangent, or from its second, joins it as one leg (measured: "Line-Arc1",
+/// "Arc2-Line"; the arc's ends are then not leg ends, so the sides between
+/// them adjust as the joined legs).
+pub fn traverse(rows: &[Row], solved: &[Option<RowResult>], curves: CurveMode, extend: bool) -> Traverse {
     let mut points = Vec::new();
     let mut descriptions = Vec::new();
     let mut legs = Vec::new();
+    let mut drawn = Vec::new();
     for (k, (row, r)) in rows.iter().zip(solved).enumerate() {
         let Some(Ok(s)) = r else { continue };
         let name = row.name.trim().to_string();
@@ -912,18 +926,60 @@ pub fn traverse(rows: &[Row], solved: &[Option<RowResult>], curves: CurveMode) -
                 descriptions.push(row.description.clone());
             }
             kind => {
+                drawn.push(Leg { side: k + 1, kind, start: s.start, end: s.end, name: name.clone(), description: String::new(), bulge: s.bulge, part: 0 });
                 if curves == CurveMode::AtPi && kind.is_arc() {
                     if let Some(pi) = arc_pi(s) {
-                        legs.push(Leg { side: k + 1, kind: Side::Line, start: s.start, end: pi, name: String::new(), description: String::new(), bulge: 0.0 });
-                        legs.push(Leg { side: k + 1, kind: Side::Line, start: pi, end: s.end, name, description: row.description.clone(), bulge: 0.0 });
+                        let joined = extend
+                            && legs.last_mut().is_some_and(|last: &mut Leg| {
+                                let on = last.part == 0 && last.kind == Side::Line && dist(last.end, s.start) < 1e-9 && straight(last.direction(), dir(s.start, pi));
+                                if on {
+                                    last.end = pi;
+                                    last.name.clear();
+                                    last.description.clear();
+                                    last.part = 4;
+                                }
+                                on
+                            });
+                        if !joined {
+                            legs.push(Leg { side: k + 1, kind: Side::Line, start: s.start, end: pi, name: String::new(), description: String::new(), bulge: 0.0, part: 1 });
+                        }
+                        legs.push(Leg { side: k + 1, kind: Side::Line, start: pi, end: s.end, name, description: row.description.clone(), bulge: 0.0, part: 2 });
                         continue;
                     }
                 }
-                legs.push(Leg { side: k + 1, kind, start: s.start, end: s.end, name, description: row.description.clone(), bulge: s.bulge });
+                if extend && kind == Side::Line {
+                    if let Some(last) = legs.last_mut().filter(|l| l.part == 2 && dist(l.end, s.start) < 1e-9) {
+                        if straight(last.direction(), dir(s.start, s.end)) {
+                            last.end = s.end;
+                            last.name = name;
+                            last.description = row.description.clone();
+                            last.part = 3;
+                            continue;
+                        }
+                    }
+                }
+                legs.push(Leg { side: k + 1, kind, start: s.start, end: s.end, name, description: row.description.clone(), bulge: s.bulge, part: 0 });
             }
         }
     }
-    Traverse { points, descriptions, legs }
+    Traverse { points, descriptions, legs, drawn }
+}
+
+/// Two directions (radians) the same way on.
+fn straight(a: f64, b: f64) -> bool {
+    ((b - a + PI).rem_euclid(2.0 * PI) - PI).abs() < 1e-9
+}
+
+/// A table row's side name (measured: "Arc1", "Arc2", "Arc2-Line" for an
+/// arc adjusted at its PI).
+pub fn leg_name(kind: Side, part: u8) -> String {
+    match part {
+        1 => "Arc1".into(),
+        2 => "Arc2".into(),
+        3 => "Arc2-Line".into(),
+        4 => "Line-Arc1".into(),
+        _ => tr(kind.name()),
+    }
 }
 
 /// Where an arc's tangents at its ends meet.
@@ -933,7 +989,9 @@ fn arc_pi(s: &Solved) -> Option<[f64; 2]> {
         return None;
     }
     let c = dist(s.start, s.end);
-    let d = dir(s.start, s.end) + half;
+    // A positive bulge turns left, so the start tangent is right of the
+    // chord by half the sweep.
+    let d = dir(s.start, s.end) - half;
     Some(at(s.start, d, c / 2.0 / half.cos()))
 }
 
@@ -963,13 +1021,19 @@ pub struct Summary {
     pub misclosure: f64,
     pub area: f64,
     pub perimeter: f64,
+    /// The input with arcs (measured): its precision, area and perimeter
+    /// along the arcs themselves, shown after the tangent or chord ones.
+    pub arcs: Option<[f64; 3]>,
 }
 
 /// One row of the adjustment table: a leg as input or as a method left it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableRow {
-    /// `Some((side, kind))` on a leg's input row.
+    /// `Some((number, kind))` on an input row, numbered in table order
+    /// (measured: an arc adjusted at its PI counts as two sides).
     pub side: Option<(usize, Side)>,
+    /// The leg's `part` (an arc's tangents at its PI).
+    pub part: u8,
     pub method: String,
     pub occupied: Option<[f64; 2]>,
     pub end: [f64; 2],
@@ -1082,11 +1146,13 @@ pub fn adjust(t: &Traverse, req: &Request, methods: &[Method]) -> Result<Adjustm
         name: "Input".into(),
         method: None,
         legs: t.legs.clone(),
-        summary: summary("Input", &t.legs[range.clone()], start_point, closure, false),
+        // Measured: the input is measured as written too (a chord of
+        // 14.1421 laid off as 14.142: 1 : 12,442, N 71°47'4" W).
+        summary: summary("Input", &t.legs[range.clone()], start_point, closure),
     };
     let angular = req.angular.then(|| {
         let legs = angular_balance(&t.legs, range.clone(), start_point, closure);
-        let summary = summary("Angular", &legs[range.clone()], start_point, closure, true);
+        let summary = summary("Angular", &legs[range.clone()], start_point, closure);
         Adjusted { name: "Angular".into(), method: None, legs, summary }
     });
     let base = angular.as_ref().map_or(&t.legs, |a| &a.legs);
@@ -1094,14 +1160,18 @@ pub fn adjust(t: &Traverse, req: &Request, methods: &[Method]) -> Result<Adjustm
         .iter()
         .map(|m| {
             let legs = apply(*m, base, range.clone(), start_point, closure);
-            let summary = summary(m.name(), &legs[range.clone()], start_point, closure, true);
+            let summary = summary(m.name(), &legs[range.clone()], start_point, closure);
             Adjusted { name: m.name().into(), method: Some(*m), legs, summary }
         })
         .collect();
     let mut a = Adjustment { input, angular, methods, range };
+    a.input.summary.arcs = arc_figures(t, &a.input.legs[a.range.clone()], start_point, a.input.summary.error);
     // Closing on a coordinate (measured): every row's angular misclosure is
     // the closure direction less the observed one, and there is no area.
-    if let (Some(_), Some((observed, closing))) = (parse_xy(&req.closure), req.directions) {
+    // A coordinate at the start closes the loop as a point would (measured:
+    // area and the closing side's misclosure, the directions shut).
+    let elsewhere = parse_xy(&req.closure).filter(|c| dist(*c, start_point) > 1e-9);
+    if let (Some(_), Some((observed, closing))) = (elsewhere, req.directions) {
         for r in std::iter::once(&mut a.input).chain(a.angular.iter_mut()).chain(a.methods.iter_mut()) {
             r.summary.misclosure = (closing - observed).to_degrees();
             r.summary.area = f64::NAN;
@@ -1234,23 +1304,20 @@ fn misclosure(legs: &[Leg], idx: &[usize], closure: [f64; 2]) -> f64 {
     a - b
 }
 
-/// The closure summary of a run of legs. An adjusted run is measured as the
-/// window shows it: its sides' bearings to whole seconds and lengths to
-/// three places, laid off from the start again (measured: this is where an
-/// adjusted traverse's small remaining error comes from).
-fn summary(name: &str, legs: &[Leg], start: [f64; 2], closure: [f64; 2], rounded: bool) -> Summary {
+/// The closure summary of a run of legs, measured as the window shows the
+/// sides: bearings to whole seconds and lengths to three places, laid off
+/// from the start again (measured: this is where an adjusted traverse's
+/// small remaining error comes from, and an input chord's).
+fn summary(name: &str, legs: &[Leg], start: [f64; 2], closure: [f64; 2]) -> Summary {
     let sides: Vec<&Leg> = legs.iter().filter(|l| l.kind != Side::SideShot).collect();
     let mut p = start;
     let mut perimeter = 0.0;
     for l in &sides {
-        let (d, len) = if rounded {
-            let az = (azimuth(l.direction()) * 3600.0).round() / 3600.0;
-            (norm((90.0 - az).to_radians()), (l.length() * 1000.0).round() / 1000.0)
-        } else {
-            (l.direction(), l.length())
-        };
-        p = if rounded { at(p, d, len) } else { l.end };
-        perimeter += len;
+        let az = (azimuth(l.direction()) * 3600.0).round() / 3600.0;
+        p = at(p, norm((90.0 - az).to_radians()), (l.length() * 1000.0).round() / 1000.0);
+        // Measured: the perimeter is the sides' own lengths (an adjusted
+        // run's lengths to millimetres summed 400.061 where it shows 400.060).
+        perimeter += l.length();
     }
     let e = sub(p, closure);
     let error = e[0].hypot(e[1]);
@@ -1276,7 +1343,37 @@ fn summary(name: &str, legs: &[Leg], start: [f64; 2], closure: [f64; 2], rounded
         misclosure,
         area: (a / 2.0).abs(),
         perimeter,
+        arcs: None,
     }
+}
+
+/// The precision, area and perimeter of the sides `legs` follow, along
+/// their rows' arcs (measured: the precision is that perimeter over the
+/// error to millimetres); `None` without an arc among them.
+fn arc_figures(t: &Traverse, legs: &[Leg], start: [f64; 2], error: f64) -> Option<[f64; 3]> {
+    let lo = legs.iter().map(|l| l.side).min()?;
+    let hi = legs.iter().map(|l| l.side).max()?;
+    let run: Vec<&Leg> = t.drawn.iter().filter(|l| (lo..=hi).contains(&l.side) && l.kind != Side::SideShot).collect();
+    if !run.iter().any(|l| l.kind.is_arc() && l.bulge != 0.0) {
+        return None;
+    }
+    let (mut area, mut perimeter, mut p) = (0.0, 0.0, start);
+    for l in &run {
+        let (c, sweep) = (l.length(), 4.0 * l.bulge.atan());
+        area += p[0] * l.end[1] - l.end[0] * p[1];
+        if l.bulge == 0.0 {
+            perimeter += c;
+        } else {
+            let r = c / (2.0 * (sweep / 2.0).sin().abs());
+            perimeter += r * sweep.abs();
+            // The segment between chord and arc, on the side it bulges.
+            area += sweep.signum() * r * r * (sweep.abs() - sweep.abs().sin());
+        }
+        p = l.end;
+    }
+    area += p[0] * start[1] - start[0] * p[1];
+    let rounded = (error * 1000.0).round() / 1000.0;
+    Some([perimeter / rounded, (area / 2.0).abs(), perimeter])
 }
 
 impl Adjustment {
@@ -1293,16 +1390,20 @@ impl Adjustment {
         let mut items: Vec<(usize, Option<usize>)> = points.iter().map(|p| (p.0, None)).collect();
         items.extend(self.input.legs.iter().enumerate().map(|(i, l)| (l.side, Some(i))));
         items.sort_by_key(|(side, leg)| (*side, leg.is_some()));
+        let mut seq = 0;
         for (side, leg) in items {
             let Some(i) = leg else {
                 if let Some(p) = points.iter().find(|p| p.0 == side) {
-                    rows.push(TableRow { side: Some((p.0, Side::Point)), method: "Input".into(), occupied: None, end: p.2, bearing: None, distance: None, deltas: None });
+                    seq += 1;
+                    rows.push(TableRow { side: Some((seq, Side::Point)), part: 0, method: "Input".into(), occupied: None, end: p.2, bearing: None, distance: None, deltas: None });
                 }
                 continue;
             };
             let l = &self.input.legs[i];
+            seq += 1;
             rows.push(TableRow {
-                side: Some((l.side, l.kind)),
+                side: Some((seq, l.kind)),
+                part: l.part,
                 method: "Input".into(),
                 occupied: Some(l.start),
                 end: l.end,
@@ -1327,6 +1428,7 @@ impl Adjustment {
                 };
                 rows.push(TableRow {
                     side: None,
+                    part: 0,
                     method: a.name.clone(),
                     occupied: Some(m.start),
                     end: m.end,
@@ -1445,7 +1547,7 @@ mod tests {
     fn closure_matches_the_reference() {
         let rows = closed();
         let solved = solve(&rows, AngleFormat::DecimalDms, &|_| None);
-        let t = traverse(&rows, &solved, CurveMode::AcrossChord);
+        let t = traverse(&rows, &solved, CurveMode::AcrossChord, true);
         let req = Request { start: "1".into(), end: "5".into(), closure: "1".into(), angular: false, curves: CurveMode::AcrossChord, directions: None };
         let a = adjust(&t, &req, &Method::ALL).unwrap();
         assert_eq!(precision_text(a.input.summary.precision), "1 : 31,884");
@@ -1462,6 +1564,55 @@ mod tests {
         assert_eq!(precision_text(a.angular.as_ref().unwrap().summary.precision), "1 : 28,814");
         assert_eq!(precision_text(a.methods[0].summary.precision), "1 : 353,283");
         assert_eq!(precision_text(a.methods[1].summary.precision), "1 : 1,219,139");
+    }
+
+    /// Measured: a line straight into a radial arc's first tangent and one
+    /// straight on from its second join them at the PI.
+    #[test]
+    fn tangents_extend_to_the_pi() {
+        let text = r#"TrvFileHeader,Version=2,UnitIsMetric=True,DirectionIsDecimalDms=True
+Point,,,1000	1000\1000	1000,,,,,,101,,
+Line,E\0,90\90,,,,,,,102,,
+Arc,,,,,N\1.5707963267948966,10\10,-90\-1.5707963267948966,15.708\15.707963267948966,103,,
+Line,N\1.5707963267948966,90.02\90.02,,,,,,,104,,
+"#;
+        let f = read_trv2(text).unwrap();
+        let solved = solve(&f.rows, f.format, &|_| None);
+        let t = traverse(&f.rows, &solved, CurveMode::AtPi, true);
+        let names: Vec<String> = t.legs.iter().map(|l| leg_name(l.kind, l.part)).collect();
+        assert_eq!(names, ["Line-Arc1", "Arc2-Line"]);
+        assert!(dist(t.legs[0].end, [1100.0, 1000.0]) < 1e-9);
+        assert!(dist(t.legs[1].end, [1100.0, 1100.02]) < 1e-9);
+        assert_eq!(traverse(&f.rows, &solved, CurveMode::AtPi, false).legs.len(), 4);
+    }
+
+    /// Measured: a loop closing on its start's coordinates has an area and
+    /// a misclosure; with an arc the input also shows its arc figures.
+    #[test]
+    fn closing_on_the_start_coordinates() {
+        let text = r#"TrvFileHeader,Version=2,UnitIsMetric=True,DirectionIsDecimalDms=True
+Point,,,1000	1000\1000	1000,,,,,,101,,
+Line,E\0,90\90,,,,,,,102,,
+Arc,,,,,N\1.5707963267948966,10\10,-90\-1.5707963267948966,15.708\15.707963267948966,103,,
+Line,N\1.5707963267948966,90.02\90.02,,,,,,,104,,
+Line,W\3.141592653589793,100.03\100.03,,,,,,,105,,
+Line,S\-1.5707963267948966,100.01\100.01,,,,,,,106,,
+"#;
+        let f = read_trv2(text).unwrap();
+        let solved = solve(&f.rows, f.format, &|_| None);
+        let t = traverse(&f.rows, &solved, CurveMode::AtPi, true);
+        let req = Request { start: "101".into(), end: "106".into(), closure: "1000,1000".into(), angular: false, curves: CurveMode::AtPi, directions: Some((0.0, 0.0)) };
+        let a = adjust(&t, &req, &Method::ALL).unwrap();
+        let [p, _, _, m, area, per] = summary_texts(&a.input.summary, true);
+        assert_eq!(p, "1 : 12,651 | 12367.7489");
+        assert_eq!(m, "0.0172 (d)");
+        assert_eq!(area, "10005.00sq.m | 9983.54sq.m");
+        assert_eq!(per, "400.060m | 395.768m");
+        assert_eq!(precision_text(a.methods[0].summary.precision), "1 : 837,169");
+        let t = traverse(&f.rows, &solved, CurveMode::AtPi, false);
+        let a = adjust(&t, &req, &Method::ALL).unwrap();
+        assert_eq!(precision_text(a.methods[0].summary.precision), "1 : 705,359");
+        assert_eq!(format!("{:.3}", a.methods[1].summary.perimeter), "400.060");
     }
 
     #[test]
@@ -1491,16 +1642,26 @@ pub struct ReportInfo {
     pub all: bool,
 }
 
-fn summary_texts(s: &Summary, metric: bool) -> [String; 6] {
+pub fn summary_texts(s: &Summary, metric: bool) -> [String; 6] {
     let (u, ar) = units(metric);
-    [
+    let mut texts = [
         precision_text(s.precision),
         format!("{:.3}{u}", s.error),
         if s.error > 0.0 { bearing_text(s.error_direction) } else { "S".into() },
         format!("{:.4} (d)", s.misclosure),
         area_text(s.area, ar),
         format!("{:.3}{u}", s.perimeter),
-    ]
+    ];
+    // Measured: "1 : 12,651 | 12367.7489", "10005.00sq.m | 9983.54sq.m"
+    // (no area: "N/A" alone), "400.060m | 395.768m".
+    if let Some([p, a, per]) = s.arcs {
+        texts[0] = format!("{} | {p:.4}", texts[0]);
+        if !s.area.is_nan() {
+            texts[4] = format!("{} | {}", texts[4], area_text(a, ar));
+        }
+        texts[5] = format!("{} | {per:.3}{u}", texts[5]);
+    }
+    texts
 }
 
 /// An area, "N/A" when there is none (closing on a coordinate).
@@ -1550,7 +1711,7 @@ fn report_side_rows(a: &Adjustment, points: &[(usize, String, [f64; 2])], names:
     let mut label = String::new();
     for row in a.table(points) {
         if let Some((n, k)) = row.side {
-            label = format!("{n} {}", tr(k.name()));
+            label = format!("{n} {}", leg_name(k, row.part));
         }
         if !names.contains(&row.method.as_str()) {
             continue;
@@ -1843,4 +2004,27 @@ pub fn report_pdf(a: &Adjustment, points: &[(usize, String, [f64; 2])], info: &R
     doc.with_pages(pages);
     let mut warnings = Vec::new();
     doc.save(&PdfSaveOptions::default(), &mut warnings)
+}
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::number;
+    use crate::entities::common::{set_unit_context, unit_context, UnitContext};
+
+    #[test]
+    fn a_distance_cell_is_a_length() {
+        let saved = unit_context();
+        // A metre drawing.
+        set_unit_context(UnitContext {
+            insunits: 6,
+            ..saved
+        });
+        let cm = number("250cm");
+        let sum = number("=10/4");
+        let angle = number("45d");
+        set_unit_context(saved);
+        assert!((cm.expect("250cm reads") - 2.5).abs() < 1e-12);
+        assert_eq!(sum, Some(2.5));
+        assert_eq!(angle, None, "an angle is not a distance");
+    }
 }

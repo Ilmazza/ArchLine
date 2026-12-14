@@ -7,8 +7,8 @@ use ocs_geom::geom2d::NurbsCurve;
 use std::f64::consts::TAU;
 
 use crate::entities::common::{
-    edit_prop as edit, format_area, format_length, parse_f64, ro_prop as ro, square_grip,
-    stepper_prop as stepper, VARIES_LABEL,
+    edit_prop as edit, format_area, format_length, parse_prop, ro_prop as ro, square_grip,
+    stepper_prop as stepper, PropKind, VARIES_LABEL,
 };
 use crate::entities::traits::{Grippable, PropertyEditable, RenderConvertible, Transformable};
 use crate::entities::transform::EntityTransform;
@@ -190,11 +190,17 @@ thread_local! {
     /// The drawing's SPLINESEGS, seeded with the Properties panel so its
     /// Fit/Smooth row samples a spline-fit 2D polyline as the drawing asks.
     static SPLINE_SEGMENTS: std::cell::Cell<i16> = const { std::cell::Cell::new(8) };
+    /// The drawing's SPLINETYPE (5 quadratic, 6 cubic), for PEDIT Spline.
+    static SPLINE_TYPE: std::cell::Cell<i16> = const { std::cell::Cell::new(6) };
 }
 
 // ponytail: a negative SPLINESEGS (arc-fit samples) is taken by its magnitude.
 pub fn set_spline_segments(segments: i16) {
     SPLINE_SEGMENTS.with(|c| c.set(segments));
+}
+
+pub fn set_spline_type(spline_type: i16) {
+    SPLINE_TYPE.with(|c| c.set(spline_type));
 }
 
 /// A Fit/Smooth list, shown in the panel's language; `selected` and
@@ -858,7 +864,7 @@ impl PropertyEditable for Polyline2D {
             None => Property {
                 label: t!("Global width").into_owned(),
                 field: "pl2_start_w",
-                value: PropValue::EditText(VARIES_LABEL.to_string()),
+                value: PropValue::EditNumber(VARIES_LABEL.to_string(), PropKind::Length),
             },
         };
 
@@ -965,12 +971,12 @@ impl PropertyEditable for Polyline2D {
                 }
             }
             "pl2_elevation" => {
-                if let Some(v) = parse_f64(value) {
+                if let Some(v) = parse_prop(value, PropKind::Length) {
                     self.elevation = v;
                 }
             }
             "pl2_start_w" => {
-                if let Some(v) = parse_f64(value) {
+                if let Some(v) = parse_prop(value, PropKind::Length) {
                     if v.is_finite() && v >= 0.0 {
                         self.start_width = v;
                         self.end_width = v;
@@ -982,7 +988,10 @@ impl PropertyEditable for Polyline2D {
                 }
             }
             "pl2_vertex_x" | "pl2_vertex_y" => {
-                if let (Some(v), Some(vert)) = (parse_f64(value), self.vertices.get_mut(vi)) {
+                if let (Some(v), Some(vert)) = (
+                    parse_prop(value, PropKind::Length),
+                    self.vertices.get_mut(vi),
+                ) {
                     if field == "pl2_vertex_x" {
                         vert.location.x = v;
                     } else {
@@ -992,7 +1001,7 @@ impl PropertyEditable for Polyline2D {
                 refit_spline_polyline2d(self);
             }
             "pl2_seg_start_w" => {
-                if let Some(v) = parse_f64(value) {
+                if let Some(v) = parse_prop(value, PropKind::Length) {
                     if v.is_finite() && v >= 0.0 {
                         if self.start_width > 1e-9 || self.end_width > 1e-9 {
                             let def_s = self.start_width;
@@ -1013,7 +1022,7 @@ impl PropertyEditable for Polyline2D {
                 }
             }
             "pl2_seg_end_w" => {
-                if let Some(v) = parse_f64(value) {
+                if let Some(v) = parse_prop(value, PropKind::Length) {
                     if v.is_finite() && v >= 0.0 {
                         if self.start_width > 1e-9 || self.end_width > 1e-9 {
                             let def_s = self.start_width;
@@ -1532,7 +1541,7 @@ impl PropertyEditable for Polyline3D {
                 let vi = crate::entities::dispatch::prop_current_vertex();
                 let raw_index = polyline3d_control_indices(self).get(vi).copied();
                 if let (Some(v), Some(vert)) = (
-                    parse_f64(value).filter(|value| value.is_finite()),
+                    parse_prop(value, PropKind::Length).filter(|value| value.is_finite()),
                     raw_index.and_then(|index| self.vertices.get_mut(index)),
                 ) {
                     vert.position.x = v;
@@ -1543,7 +1552,7 @@ impl PropertyEditable for Polyline3D {
                 let vi = crate::entities::dispatch::prop_current_vertex();
                 let raw_index = polyline3d_control_indices(self).get(vi).copied();
                 if let (Some(v), Some(vert)) = (
-                    parse_f64(value).filter(|value| value.is_finite()),
+                    parse_prop(value, PropKind::Length).filter(|value| value.is_finite()),
                     raw_index.and_then(|index| self.vertices.get_mut(index)),
                 ) {
                     vert.position.y = v;
@@ -1554,7 +1563,7 @@ impl PropertyEditable for Polyline3D {
                 let vi = crate::entities::dispatch::prop_current_vertex();
                 let raw_index = polyline3d_control_indices(self).get(vi).copied();
                 if let (Some(v), Some(vert)) = (
-                    parse_f64(value).filter(|value| value.is_finite()),
+                    parse_prop(value, PropKind::Length).filter(|value| value.is_finite()),
                     raw_index.and_then(|index| self.vertices.get_mut(index)),
                 ) {
                     vert.position.z = v;
@@ -1643,9 +1652,11 @@ pub fn wide_fills(pl: &document::entities::Polyline2D) -> ([f64; 2], Vec<Vec<[f3
     (origin, out)
 }
 
-pub fn fit_entity(entity: &EntityType, overrides: &[(usize, f64)]) -> Option<EntityType> {
-    use document::entities::{Polyline2D, PolylineFlags, Vertex2D, VertexFlags};
-    let mut polyline = match entity {
+/// A 2D polyline as a heavy one: a lightweight polyline carries its vertices,
+/// widths and flags over.
+fn as_polyline2d(entity: &EntityType) -> Option<document::entities::Polyline2D> {
+    use document::entities::{Polyline2D, PolylineFlags, Vertex2D};
+    Some(match entity {
         EntityType::Polyline2D(p) => p.clone(),
         EntityType::LwPolyline(p) => {
             let mut result = Polyline2D::new();
@@ -1678,7 +1689,12 @@ pub fn fit_entity(entity: &EntityType, overrides: &[(usize, f64)]) -> Option<Ent
             result
         }
         _ => return None,
-    };
+    })
+}
+
+pub fn fit_entity(entity: &EntityType, overrides: &[(usize, f64)]) -> Option<EntityType> {
+    use document::entities::{PolylineFlags, VertexFlags};
+    let mut polyline = as_polyline2d(entity)?;
     // Refit the defining vertices, never the previously inserted fit knees.
     let mut originals = defining_vertices(&polyline);
     for vertex in &mut originals {
@@ -1809,6 +1825,21 @@ pub fn spline_fit_polyline2d(
     true
 }
 
+/// PEDIT Spline: the polyline becomes a spline-fit 2D polyline whose frame is
+/// its defining vertices, of the drawing's SPLINETYPE and SPLINESEGS, so
+/// grips stay on the frame and Decurve gives the frame back.
+pub fn spline_entity(entity: &EntityType) -> Option<EntityType> {
+    let mut polyline = as_polyline2d(entity)?;
+    if let EntityType::LwPolyline(p) = entity {
+        polyline.start_width = p.constant_width;
+        polyline.end_width = p.constant_width;
+    }
+    let degree = if SPLINE_TYPE.with(|c| c.get()) == 5 { 2 } else { 3 };
+    let segments = SPLINE_SEGMENTS.with(|c| c.get()).unsigned_abs().max(1);
+    spline_fit_polyline2d(&mut polyline, degree, segments as usize)
+        .then_some(EntityType::Polyline2D(polyline))
+}
+
 /// The vertices the user placed: curve-fit knees (flag 1) and spline samples
 /// (flag 8) are generated, and a spline frame vertex (flag 16) is a defining
 /// vertex once the fit is taken off.
@@ -1866,8 +1897,10 @@ mod tests {
             .find(|p| p.field == "pl2_start_w")
             .unwrap();
         match &gw.value {
-            PropValue::EditText(val) => assert_eq!(parse_f64(val), Some(4.0)),
-            _ => panic!("expected EditText"),
+            PropValue::EditNumber(val, PropKind::Length) => {
+                assert_eq!(parse_prop(val, PropKind::Length), Some(4.0))
+            }
+            _ => panic!("expected a length row"),
         }
     }
 
@@ -1886,8 +1919,8 @@ mod tests {
             .find(|p| p.field == "pl2_start_w")
             .unwrap();
         match &gw.value {
-            PropValue::EditText(val) => assert_eq!(val, VARIES_LABEL),
-            _ => panic!("expected EditText with VARIES_LABEL"),
+            PropValue::EditNumber(val, _) => assert_eq!(val, VARIES_LABEL),
+            _ => panic!("expected a number row with VARIES_LABEL"),
         }
     }
 

@@ -187,6 +187,10 @@ impl OpenCADStudio {
                 self.dock_ui.dock_edge_menu_y = Some(self.dock_ui.dock_strip_pointer_y);
             }
             DockMsg::StripPointer(p) => self.dock_ui.dock_strip_pointer_y = p.y,
+            DockMsg::StripScroll(side, y) => match side {
+                crate::app::config::DockSide::Left => self.dock_ui.dock_strip_scroll.0 = y,
+                crate::app::config::DockSide::Right => self.dock_ui.dock_strip_scroll.1 = y,
+            },
             DockMsg::StripNames(names) => {
                 self.dock_ui.dock_edge_menu = None;
                 self.dock_ui.dock.strip_names = names;
@@ -227,6 +231,7 @@ impl OpenCADStudio {
                 }
             }
             DockMsg::Close(crate::ui::dock::PanelId::TraverseEditor) => return self.close_traverse_editor(),
+            DockMsg::Close(crate::ui::dock::PanelId::ParcelLayoutTools) => return self.close_parcel_layout(),
             DockMsg::Close(id) => return self.dock_set_open(id, false),
             DockMsg::Hover(_)
             | DockMsg::HoverEnd(_)
@@ -740,6 +745,7 @@ impl OpenCADStudio {
                     PanelId::PointCloudManager => self.palettes.pc_manager.show = true,
                     PanelId::Count => self.set_count_palette(true),
                     PanelId::GeometryCleanup => self.palettes.geometry_cleanup.show = true,
+                    PanelId::QuickProfile => self.palettes.quick_profile.show = true,
                     PanelId::NamedSelections => {
                         if !self.palettes.named_selections.show {
                             self.palettes.named_selections.show_hidden = false;
@@ -765,6 +771,8 @@ impl OpenCADStudio {
                     PanelId::Assistant => self.palettes.assistant.opened(),
                     PanelId::CreatePoints => self.palettes.points_menu.open = true,
                     PanelId::TraverseEditor => self.palettes.traverse.open = true,
+                    PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open = true,
+                    PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open = true,
                     PanelId::CommandHistory => {
                         self.panels_shown.show_command_history = true;
                         self.sync_command_history_panel();
@@ -848,6 +856,7 @@ impl OpenCADStudio {
                 self.ribbon.set_count_palette(false);
             }
             PanelId::GeometryCleanup => self.palettes.geometry_cleanup.show = false,
+            PanelId::QuickProfile => self.quick_profile_closed(),
             PanelId::NamedSelections => {
                 self.palettes.named_selections.show = false;
                 self.palettes.named_selections.close_boxes();
@@ -880,6 +889,8 @@ impl OpenCADStudio {
             PanelId::Assistant => self.palettes.assistant.show = false,
             PanelId::CreatePoints => self.palettes.points_menu.open = false,
             PanelId::TraverseEditor => self.palettes.traverse.open = false,
+            PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open = false,
+            PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open = false,
             PanelId::CommandHistory => {
                 self.panels_shown.show_command_history = false;
                 self.save_config();
@@ -981,6 +992,64 @@ impl OpenCADStudio {
         self.dock_panel_wanted(id)
     }
 
+    /// Pallets whose open state only `DockState::reopen` keeps (#4738).
+    /// The others have a setting of their own, need a drawing state to
+    /// open (Block Editor, a walk, a section), or start a process.
+    pub(crate) const DOCK_REOPENED: [crate::ui::dock::PanelId; 9] = {
+        use crate::ui::dock::PanelId;
+        [
+            PanelId::Browser,
+            PanelId::PointCloudManager,
+            PanelId::Count,
+            PanelId::GeometryCleanup,
+            PanelId::NamedSelections,
+            PanelId::SheetSetManager,
+            PanelId::QuickCalc,
+            PanelId::CreatePoints,
+            PanelId::TraverseEditor,
+        ]
+    };
+
+    /// The open state of the `DOCK_REOPENED` pallets, for the settings.
+    pub(crate) fn dock_reopen_state(&self) -> std::collections::BTreeMap<crate::ui::dock::PanelId, bool> {
+        Self::DOCK_REOPENED
+            .into_iter()
+            .filter(|id| self.dock_panel_wanted(*id))
+            .map(|id| (id, true))
+            .collect()
+    }
+
+    /// Open again the pallets the settings recorded as open, where the
+    /// layout still places them. Flags only: nothing is saved from here.
+    pub(crate) fn dock_restore_reopened(&mut self) {
+        use crate::ui::dock::PanelId;
+        let reopen: Vec<PanelId> = self
+            .dock_ui
+            .dock
+            .reopen
+            .iter()
+            .filter(|(id, on)| **on && Self::DOCK_REOPENED.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in reopen {
+            if !self.dock_ui.dock.is_placed(id) {
+                continue;
+            }
+            match id {
+                PanelId::Browser => self.panels_shown.show_browser = true,
+                PanelId::PointCloudManager => self.palettes.pc_manager.show = true,
+                PanelId::Count => self.set_count_palette(true),
+                PanelId::GeometryCleanup => self.palettes.geometry_cleanup.show = true,
+                PanelId::NamedSelections => self.palettes.named_selections.show = true,
+                PanelId::SheetSetManager => self.show_sheet_set_manager(true),
+                PanelId::QuickCalc => self.palettes.quick_calc.show = true,
+                PanelId::CreatePoints => self.palettes.points_menu.open = true,
+                PanelId::TraverseEditor => self.palettes.traverse.open = true,
+                _ => {}
+            }
+        }
+    }
+
     /// Whether pallet `id` is open, wherever it is shown: the main window
     /// hides pallets on the Start page and in clean screen, a window of its
     /// own does not.
@@ -1008,6 +1077,7 @@ impl OpenCADStudio {
             PanelId::PointCloudManager => self.palettes.pc_manager.show,
             PanelId::Count => self.palettes.count_palette.show,
             PanelId::GeometryCleanup => self.palettes.geometry_cleanup.show,
+            PanelId::QuickProfile => self.palettes.quick_profile.show,
             PanelId::NamedSelections => self.palettes.named_selections.show,
             PanelId::BricscadVisibility => self.palettes.bricscad_visibility.show,
             PanelId::SheetSetManager => self.sheet_sets.sheet_set.show,
@@ -1024,6 +1094,8 @@ impl OpenCADStudio {
             PanelId::Assistant => self.palettes.assistant.show,
             PanelId::CreatePoints => self.palettes.points_menu.open,
             PanelId::TraverseEditor => self.palettes.traverse.open,
+            PanelId::ParcelLayoutTools => self.palettes.parcel_layout.open,
+            PanelId::ParcelLayoutParameters => self.palettes.parcel_layout.parameters_open,
             PanelId::CommandHistory => self.panels_shown.show_command_history,
             PanelId::GraphicAttributes => self.panels_shown.show_graphic_attributes,
             PanelId::Plugin(num) => {
@@ -1187,11 +1259,20 @@ impl OpenCADStudio {
                 (gi, cells)
             })
             .collect();
-        let (layout, plus_top) = crate::ui::dock::strip_layout(&groups);
-        (
-            layout,
-            crate::ui::dock::strip_plus_top(plus_top, self.dock_workspace_size().1),
-        )
+        let (mut layout, natural) = crate::ui::dock::strip_layout(&groups);
+        let plus_top = crate::ui::dock::strip_plus_top(natural, self.dock_workspace_size().1);
+        // Tabs that overflow the strip scroll; hit tests and drop marks
+        // follow the scrolled place, kept within what can scroll.
+        let scroll = match side {
+            crate::app::config::DockSide::Left => self.dock_ui.dock_strip_scroll.0,
+            crate::app::config::DockSide::Right => self.dock_ui.dock_strip_scroll.1,
+        }
+        .min((natural - plus_top).max(0.0));
+        for g in &mut layout {
+            g.top -= scroll;
+            g.icons_top -= scroll;
+        }
+        (layout, plus_top)
     }
 
     /// The open pallets of `side`'s shown group, each as (position in the
@@ -1485,5 +1566,27 @@ mod ui_state_tests {
         assert!(again.panels_shown.show_external_references);
         assert_eq!(again.dock_ui.dock.location(PanelId::ExternalReferences), place);
         assert!(again.dock_panel_visible(PanelId::ExternalReferences));
+    }
+
+    /// #4738: pallets with no setting of their own come back open too.
+    #[test]
+    fn every_reopenable_pallet_survives_a_restart() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        for id in OpenCADStudio::DOCK_REOPENED {
+            // Picked in the + menu of the left strip, as a user would.
+            let _ = app.update(Message::Dock(crate::ui::dock::DockMsg::EdgeMenuToggle(
+                crate::app::config::DockSide::Left,
+                id,
+            )));
+            assert!(app.dock_panel_wanted(id), "{id:?} opens");
+        }
+        let saved = app.current_config();
+
+        let mut again = OpenCADStudio::new_for_test();
+        again.apply_config(saved);
+        for id in OpenCADStudio::DOCK_REOPENED {
+            assert!(again.dock_panel_wanted(id), "{id:?} comes back open");
+        }
     }
 }

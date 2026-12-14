@@ -307,6 +307,9 @@ impl Ribbon {
             };
         }
         if let Some((label, icon)) = crate::ui::menu_bar::entry_for_line(cmd) {
+            // A menu entry with no picture of its own (File > Close) takes
+            // the command's registered icon.
+            let icon = icon.or_else(|| crate::modules::registry::command_icon(cmd));
             return Face {
                 label: label.trim_end_matches('.').to_string(),
                 icon: icon.map_or(FaceIcon::Text, |icon| FaceIcon::Tool(IconKind::Svg(icon))),
@@ -587,6 +590,13 @@ impl Ribbon {
         } else {
             crate::tr!("ribbon-menu", "show-menu-bar")
         };
+        // The toolbar stays when the ribbon is closed, so it is where the
+        // ribbon comes back from (#4543).
+        let ribbon = if ribbon_closed {
+            crate::tr!("ribbon-menu", "show-ribbon")
+        } else {
+            crate::tr!("ribbon-menu", "close-ribbon")
+        };
         let below = self.layout.qat_position == super::QatPosition::BelowRibbon;
         let place = if below {
             crate::tr!("ribbon-menu", "show-above")
@@ -598,6 +608,7 @@ impl Ribbon {
             title.as_str(),
             more.as_str(),
             menu_bar.as_str(),
+            ribbon.as_str(),
             place.as_str(),
         ]));
         use crate::ui::dropdown_list::{DropdownList, DropdownRow};
@@ -643,6 +654,12 @@ impl Ribbon {
             check_row(menu_bar.clone(), false, Some(mb_msg.clone())),
             menu_bar,
             mb_msg,
+        ));
+        let ribbon_msg = Message::RibbonMenu(super::RibbonMenuMsg::ShowRibbon(ribbon_closed));
+        items.push(DropdownRow::item(
+            check_row(ribbon.clone(), false, Some(ribbon_msg.clone())),
+            ribbon,
+            ribbon_msg,
         ));
         let place_el = place_row(place.clone(), below, ribbon_closed);
         if ribbon_closed {
@@ -1271,6 +1288,8 @@ fn standard_items() -> Vec<(String, QatItem)> {
             crate::tr!("ribbon-menu", "qat-redo"),
             QatItem::Builtin(QatBuiltin::Redo),
         ),
+        // Closes the active drawing (#4419); off until ticked.
+        (crate::t!("Close").into_owned(), command("CLOSE")),
         (
             crate::tr!("ribbon-menu", "qat-measure"),
             command("MEASURE_MENU"),

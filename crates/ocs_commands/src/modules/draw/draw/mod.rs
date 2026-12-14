@@ -11,6 +11,7 @@ pub mod hatch;
 pub mod hatch_settings;
 pub mod hatch_edit_settings;
 pub mod hatch_flows;
+pub mod hatch_generate_boundary;
 pub mod hatchedit;
 pub mod helix;
 pub mod line;
@@ -28,3 +29,6 @@ pub mod solid2d;
 pub mod spline;
 pub mod trace;
 pub mod wipeout;
+
+#[cfg(test)]
+pub(crate) mod typed_units_tests;

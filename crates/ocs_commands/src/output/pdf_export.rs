@@ -172,6 +172,97 @@ fn clip_path(ops: &mut Vec<Op>, rings: Vec<Vec<[f32; 2]>>) {
     });
 }
 
+/// JPEG quality for photographs at a plot quality.
+fn photo_jpeg_quality(quality: PlotQuality) -> u8 {
+    match quality {
+        PlotQuality::Low => 75,
+        PlotQuality::Normal => 85,
+        PlotQuality::High => 92,
+    }
+}
+
+/// Whether 8-bit RGB pixels look like a photograph: many distinct colours
+/// in an even sample. Line art, scans of drawings and flat logos have few
+/// and stay lossless; so do small images, where JPEG gains little.
+fn looks_photographic(rgb: &[u8]) -> bool {
+    let count = rgb.len() / 3;
+    if count < 128 * 128 {
+        return false;
+    }
+    let samples = 16_384.min(count);
+    let step = count / samples;
+    let mut seen = std::collections::HashSet::with_capacity(samples);
+    for i in 0..samples {
+        let p = &rgb[i * step * 3..i * step * 3 + 3];
+        seen.insert(u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]));
+    }
+    seen.len() * 8 >= samples
+}
+
+/// Re-encode the photographic RGB images of `lo` as JPEG at `quality`, when
+/// that is smaller than their Flate stream. An image with a soft mask keeps
+/// it: the mask is its own stream and stays lossless.
+fn photos_as_jpeg(lo: &mut lopdf::Document, quality: u8) {
+    for object in lo.objects.values_mut() {
+        let Ok(stream) = object.as_stream_mut() else {
+            continue;
+        };
+        let dict = &stream.dict;
+        let name_is = |key: &[u8], value: &[u8]| {
+            dict.get(key)
+                .and_then(lopdf::Object::as_name)
+                .is_ok_and(|name| name == value)
+        };
+        let number = |key: &[u8]| dict.get(key).and_then(lopdf::Object::as_i64).ok();
+        if !name_is(b"Subtype", b"Image")
+            || !name_is(b"ColorSpace", b"DeviceRGB")
+            || !name_is(b"Filter", b"FlateDecode")
+            || number(b"BitsPerComponent") != Some(8)
+        {
+            continue;
+        }
+        let size = |key: &[u8]| number(key).and_then(|v| u32::try_from(v).ok());
+        let (Some(width), Some(height)) = (size(b"Width"), size(b"Height")) else {
+            continue;
+        };
+        let Ok(rgb) = stream.decompressed_content() else {
+            continue;
+        };
+        if rgb.len() != width as usize * height as usize * 3 || !looks_photographic(&rgb) {
+            continue;
+        }
+        let mut jpeg = Vec::new();
+        let encoded = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
+            .encode(&rgb, width, height, image::ExtendedColorType::Rgb8);
+        if encoded.is_err() || jpeg.len() >= stream.content.len() {
+            continue;
+        }
+        stream
+            .dict
+            .set("Filter", lopdf::Object::Name(b"DCTDecode".to_vec()));
+        stream.dict.remove(b"DecodeParms");
+        stream.set_content(jpeg);
+    }
+}
+
+/// RGBA pixels as opaque RGB, through the brightness/contrast table `lut`
+/// and blended `fade` percent toward paper white.
+fn opaque_rgb(rgba: &[u8], lut: Option<&[u8; 256]>, fade: u8) -> Vec<u8> {
+    let fade = u16::from(fade.min(100));
+    let mut out = Vec::with_capacity(rgba.len() / 4 * 3);
+    for pixel in rgba.chunks_exact(4) {
+        for &channel in &pixel[..3] {
+            let c = lut.map_or(channel, |lut| lut[usize::from(channel)]);
+            out.push(if fade == 0 {
+                c
+            } else {
+                ((u16::from(c) * (100 - fade) + 255 * fade + 50) / 100) as u8
+            });
+        }
+    }
+    out
+}
+
 /// Pixel dimensions that keep the image at most `target_dpi` when drawn at
 /// `effective_dpi`. Returns the input unchanged when already within target
 /// (or when a dimension would collapse), so native quality never resamples.
@@ -184,15 +275,266 @@ fn downsample_target(width: u32, height: u32, effective_dpi: f64, target_dpi: u3
     (scaled(width), scaled(height))
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct ImageResourceKey {
+    source: usize,
+    size: [u32; 2],
+    paper_fade: u8,
+    region: Option<[u32; 4]>,
+}
+
+type ImageResources = std::collections::HashMap<ImageResourceKey, printpdf::XObjectId>;
+
+/// One tile of a region-decoded image read again for a plot: the file pixels
+/// (`[x, y, w, h]`, top-left origin), the output size and the tile's quad in
+/// paper millimetres.
+struct RegionPrintTile {
+    source_rect: [u32; 4],
+    size: [u32; 2],
+    corners: [[f64; 2]; 4],
+}
+
+/// Longest side of one region print tile, in output pixels.
+const REGION_PRINT_TILE: u32 = 1024;
+/// Most output pixels of the box of one region-decoded placement on one sheet; past it
+/// the plot takes a lower resolution for that image.
+const REGION_PRINT_MAX_PIXELS: f64 = 256.0 * 1024.0 * 1024.0;
+
+/// Whether the axis-aligned box `[l, b, r, t]` and the triangle `tri` overlap
+/// (separating axes: the box's two and the triangle's three edge normals).
+fn box_meets_triangle([l, b, r, t]: [f64; 4], tri: [[f64; 2]; 3]) -> bool {
+    let corners = [[l, b], [r, b], [r, t], [l, t]];
+    let separated = |axis: [f64; 2]| {
+        let project = |p: &[f64; 2]| p[0] * axis[0] + p[1] * axis[1];
+        let (bmin, bmax) = corners
+            .iter()
+            .map(project)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            });
+        let (tmin, tmax) = tri
+            .iter()
+            .map(project)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                (lo.min(x), hi.max(x))
+            });
+        bmax < tmin || tmax < bmin
+    };
+    if separated([1.0, 0.0]) || separated([0.0, 1.0]) {
+        return false;
+    }
+    (0..3).all(|i| {
+        let (p, q) = (tri[i], tri[(i + 1) % 3]);
+        !separated([q[1] - p[1], p[0] - q[0]])
+    })
+}
+
+/// Whether the box `[l, b, r, t]` and the closed ring `ring` (any simple
+/// polygon, convex or not) share a point.
+fn box_meets_ring([l, b, r, t]: [f64; 4], ring: &[[f64; 2]]) -> bool {
+    let inside_box = |p: &[f64; 2]| p[0] >= l && p[0] <= r && p[1] >= b && p[1] <= t;
+    if ring.iter().any(inside_box) {
+        return true;
+    }
+    // A box corner inside the ring (even-odd rule): the box lies in it.
+    let (cx, cy) = (l, b);
+    let mut inside = false;
+    for i in 0..ring.len() {
+        let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
+        if (p[1] > cy) != (q[1] > cy) && cx < (q[0] - p[0]) * (cy - p[1]) / (q[1] - p[1]) + p[0] {
+            inside = !inside;
+        }
+    }
+    if inside {
+        return true;
+    }
+    // An edge of the ring crossing the box (Liang–Barsky).
+    (0..ring.len()).any(|i| {
+        let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+        for (den, num) in [(-dx, p[0] - l), (dx, r - p[0]), (-dy, p[1] - b), (dy, t - p[1])] {
+            if den == 0.0 {
+                if num < 0.0 {
+                    return false;
+                }
+            } else {
+                let k = num / den;
+                if den < 0.0 {
+                    t0 = t0.max(k);
+                } else {
+                    t1 = t1.min(k);
+                }
+            }
+        }
+        t0 <= t1
+    })
+}
+
+/// The tiles a region-decoded placement is read in for a plot at `target_dpi`: the part
+/// of the image inside its clip, the plot's clips and the plot window, at the
+/// plot resolution up to the file's own pixels, cut in tiles of at most
+/// [`REGION_PRINT_TILE`] pixels; tiles wholly outside the image's clip, a plot
+/// clip or the plot window are left out, so a clip along a diagonal route
+/// reads only the strip. `None` when
+/// the image has no region decoder or the plot needs no more pixels than it already has.
+fn region_print_tiles(
+    plot: &PlotImage,
+    paper_scale: f64,
+    target_dpi: u32,
+    plot_window: Option<[[f64; 2]; 4]>,
+) -> Option<Vec<RegionPrintTile>> {
+    plot.region_adjustments?;
+    let image = &plot.image;
+    let (file_width, file_height) =
+        ocs_model::media::region_decoder::region_decoder(&image.file_path)
+            .map(|(_, info)| (info.width, info.height))?;
+    let corner =
+        |i: usize| {
+            glam::DVec2::from_array([0, 1].map(|axis| {
+                f64::from(image.corners[i][axis]) + f64::from(image.corners_low[i][axis])
+            }))
+        };
+    let origin = corner(0);
+    let (u, v) = (corner(1) - origin, corner(3) - origin);
+    let det = u.perp_dot(v);
+    let max_span = u.length().max(v.length());
+    if !det.is_finite() || det == 0.0 || (corner(2) - origin - u - v).length() > max_span * 1e-5 {
+        return None;
+    }
+    let uv = |point: [f64; 2]| {
+        let p = glam::DVec2::from_array(point) - origin;
+        [p.perp_dot(v) / det, u.perp_dot(p) / det]
+    };
+    let bounds = |points: &mut dyn Iterator<Item = [f64; 2]>| {
+        points.fold([1.0_f64, 1.0, 0.0, 0.0], |[x0, y0, x1, y1], [x, y]| {
+            [x0.min(x), y0.min(y), x1.max(x), y1.max(y)]
+        })
+    };
+    let [mut x0, mut y0, mut x1, mut y1] = bounds(
+        &mut image
+            .verts
+            .iter()
+            .map(|v| [f64::from(v.uv[0]), 1.0 - f64::from(v.uv[1])]),
+    );
+    for clip in plot
+        .clips
+        .iter()
+        .map(Vec::as_slice)
+        .chain(plot_window.as_ref().map(|p| &p[..]))
+    {
+        let [l, b, r, t] = bounds(&mut clip.iter().copied().map(uv));
+        (x0, y0, x1, y1) = (x0.max(l), y0.max(b), x1.min(r), y1.min(t));
+    }
+    (x0, y0, x1, y1) = (x0.max(0.0), y0.max(0.0), x1.min(1.0), y1.min(1.0));
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    let (fw, fh) = (f64::from(file_width), f64::from(file_height));
+    let axis = |lo: f64, hi: f64, size: f64| {
+        // Include a source pixel on either side for filtering at a clip edge.
+        (
+            (lo.mul_add(size, -1.0).floor().max(0.0)) as u32,
+            (hi.mul_add(size, 1.0).ceil().min(size)) as u32,
+        )
+    };
+    let (left, right) = axis(x0, x1, fw);
+    let (top, bottom) = axis(1.0 - y1, 1.0 - y0, fh);
+    let (width, height) = (right - left, bottom - top);
+    let (fraction_x, fraction_y) = (f64::from(width) / fw, f64::from(height) / fh);
+    let pixels_per_mm = f64::from(target_dpi) * paper_scale / 25.4;
+    let out_width = (u.length() * fraction_x * pixels_per_mm)
+        .ceil()
+        .clamp(1.0, f64::from(width));
+    let out_height = (v.length() * fraction_y * pixels_per_mm)
+        .ceil()
+        .clamp(1.0, f64::from(height));
+    // A guard for a huge sheet at a high DPI, not a quality cap: tiles keep
+    // each decode small, and tiles outside the clip are not read.
+    let reduction = (REGION_PRINT_MAX_PIXELS / (out_width * out_height))
+        .sqrt()
+        .min(1.0);
+    let (out_w, out_h) = (
+        (out_width * reduction).floor().max(1.0) as u32,
+        (out_height * reduction).floor().max(1.0) as u32,
+    );
+    if f64::from(out_w) <= f64::from(image.width) * fraction_x * 1.05
+        && f64::from(out_h) <= f64::from(image.height) * fraction_y * 1.05
+    {
+        return None;
+    }
+    // The image's own clip, in picture UV (y up), to leave out empty tiles.
+    let triangles: Vec<[[f64; 2]; 3]> = image
+        .verts
+        .chunks_exact(3)
+        .map(|tri| {
+            std::array::from_fn(|i| [f64::from(tri[i].uv[0]), 1.0 - f64::from(tri[i].uv[1])])
+        })
+        .collect();
+    // The plot's clips and window in the same UV: a tile only inside their
+    // boxes but outside them (a diagonal strip in a sheet's viewport) is not
+    // read.
+    let rings: Vec<Vec<[f64; 2]>> = plot
+        .clips
+        .iter()
+        .map(Vec::as_slice)
+        .chain(plot_window.as_ref().map(|p| &p[..]))
+        .map(|ring| ring.iter().copied().map(uv).collect())
+        .collect();
+    // File pixels per output pixel along each axis.
+    let (step_x, step_y) = (
+        f64::from(width) / f64::from(out_w),
+        f64::from(height) / f64::from(out_h),
+    );
+    let edges = |out: u32, step: f64, start: u32, len: u32| -> Vec<(u32, u32, u32)> {
+        // (first file pixel, file pixels, output pixels) of each tile; one
+        // file pixel of overlap with the next tile hides seams between draws.
+        (0..out.div_ceil(REGION_PRINT_TILE))
+            .map(|i| {
+                let o0 = i * REGION_PRINT_TILE;
+                let o1 = (o0 + REGION_PRINT_TILE).min(out);
+                let s0 = (f64::from(o0) * step).floor() as u32;
+                let s1 = ((f64::from(o1) * step).ceil() as u32 + u32::from(o1 < out)).min(len);
+                let n = (f64::from(s1 - s0) / step).round().max(1.0) as u32;
+                (start + s0, s1 - s0, n)
+            })
+            .collect()
+    };
+    let columns = edges(out_w, step_x, left, width);
+    let rows = edges(out_h, step_y, top, height);
+    let mut tiles = Vec::new();
+    for &(y, h, oh) in &rows {
+        for &(x, w, ow) in &columns {
+            let (l, r) = (f64::from(x) / fw, f64::from(x + w) / fw);
+            let (b, t) = (1.0 - f64::from(y + h) / fh, 1.0 - f64::from(y) / fh);
+            if !triangles
+                .iter()
+                .any(|tri| box_meets_triangle([l, b, r, t], *tri))
+                || !rings.iter().all(|ring| box_meets_ring([l, b, r, t], ring))
+            {
+                continue;
+            }
+            tiles.push(RegionPrintTile {
+                source_rect: [x, y, w, h],
+                size: [ow, oh],
+                corners: [[l, b], [r, b], [r, t], [l, t]]
+                    .map(|[x, y]| (origin + u * x + v * y).to_array()),
+            });
+        }
+    }
+    Some(tiles)
+}
+
 fn emit_image(
     doc: &mut PdfDocument,
-    resources: &mut std::collections::HashMap<(usize, u32, u32), printpdf::XObjectId>,
+    resources: &mut ImageResources,
     ops: &mut Vec<Op>,
     plot: &PlotImage,
     ox: f64,
     oy: f64,
     scale: f32,
     options: PdfPlotOptions,
+    plot_window: Option<[[f64; 2]; 4]>,
 ) -> Result<(), String> {
     let image = &plot.image;
     let expected_byte_count = (image.width as usize)
@@ -235,8 +577,140 @@ fn emit_image(
     // / MM_TO_PT and × the page CTM `scale` give on-paper mm.
     let mut width = image.width;
     let mut height = image.height;
+    // With plot transparency on the existing image opacity supplies the fade.
+    // Otherwise blend only IMAGE fade toward paper white in the pixels.
+    let paper_fade = if options.transparency {
+        0
+    } else {
+        plot.raster_fade.min(100)
+    };
+    let source = std::sync::Arc::as_ptr(&image.pixels) as usize | usize::from(!image.use_alpha);
     let mut pixels: std::borrow::Cow<[u8]> = std::borrow::Cow::Borrowed(image.pixels.as_slice());
-    if let Some(target) = options.raster_dpi.or(options.quality.target_dpi()) {
+    let target_dpi = options.raster_dpi.or(options.quality.target_dpi());
+    let resource_key = |size, region| ImageResourceKey {
+        source,
+        size,
+        paper_fade,
+        region,
+    };
+    // An image with a region decoder is read again from its file at the plot resolution, in
+    // tiles; the image as shown is the fallback when a tile cannot be read.
+    let mut region_tiles: Vec<(printpdf::XObjectId, [[f32; 2]; 4])> = Vec::new();
+    if let Some([brightness, contrast]) = plot.region_adjustments {
+        let dpi = target_dpi.unwrap_or(if options.quality == PlotQuality::High {
+            600
+        } else {
+            300
+        });
+        if let Some(tiles) = region_print_tiles(plot, f64::from(scale), dpi, plot_window) {
+            let lut = ([brightness, contrast] != [50, 50]).then(|| {
+                ocs_model::media::image_source::brightness_contrast_lut(brightness, contrast)
+            });
+            for tile in &tiles {
+                let key = resource_key(tile.size, Some(tile.source_rect));
+                let id = match resources.get(&key) {
+                    Some(id) => id.clone(),
+                    None => {
+                        let Some(decoded) = ocs_model::media::region_decoder::decode_region(
+                            &image.file_path,
+                            tile.source_rect,
+                            (tile.size[0], tile.size[1]),
+                        ) else {
+                            region_tiles.clear();
+                            break;
+                        };
+                        let rgb = opaque_rgb(&decoded.pixels, lut.as_ref(), paper_fade);
+                        let id = printpdf::XObjectId::new();
+                        doc.resources.xobjects.map.insert(
+                            id.clone(),
+                            printpdf::XObject::Image(printpdf::RawImage {
+                                pixels: printpdf::RawImageData::U8(rgb),
+                                width: decoded.width as usize,
+                                height: decoded.height as usize,
+                                data_format: printpdf::RawImageFormat::RGB8,
+                                tag: Vec::new(),
+                            }),
+                        );
+                        resources.insert(key, id.clone());
+                        id
+                    }
+                };
+                let corners = tile.corners.map(|[x, y]| {
+                    [
+                        ((x + ox) * f64::from(MM_TO_PT)) as f32,
+                        ((y + oy) * f64::from(MM_TO_PT)) as f32,
+                    ]
+                });
+                region_tiles.push((id, corners));
+            }
+        }
+    }
+    if !region_tiles.is_empty() {
+        ops.push(Op::SaveGraphicsState);
+        if options.transparency && image.opacity < 1.0 {
+            let alpha = image.opacity.clamp(0.0, 1.0);
+            let gs = doc.add_graphics_state(
+                ExtendedGraphicsState::default()
+                    .with_current_fill_alpha(alpha)
+                    .with_current_stroke_alpha(alpha),
+            );
+            ops.push(Op::LoadGraphicsState { gs });
+        }
+        for clip in &plot.clips {
+            clip_path(
+                ops,
+                vec![clip
+                    .iter()
+                    .map(|p| {
+                        [
+                            ((p[0] + ox) * MM_TO_PT as f64) as f32,
+                            ((p[1] + oy) * MM_TO_PT as f64) as f32,
+                        ]
+                    })
+                    .collect()],
+            );
+        }
+        // The image's own clip, then every tile mapped onto its quad.
+        clip_path(
+            ops,
+            image
+                .verts
+                .chunks_exact(3)
+                .map(|tri| {
+                    tri.iter()
+                        .map(|vertex| to_page(vertex.pos, vertex.pos_low))
+                        .collect()
+                })
+                .collect(),
+        );
+        for (id, c) in region_tiles {
+            let (u, v) = (
+                [c[1][0] - c[0][0], c[1][1] - c[0][1]],
+                [c[3][0] - c[0][0], c[3][1] - c[0][1]],
+            );
+            ops.push(Op::SaveGraphicsState);
+            ops.push(Op::SetTransformationMatrix {
+                matrix: printpdf::CurTransMat::Raw([u[0], u[1], v[0], v[1], c[0][0], c[0][1]]),
+            });
+            let (w, h) = match doc.resources.xobjects.map.get(&id) {
+                Some(printpdf::XObject::Image(raw)) => (raw.width as f32, raw.height as f32),
+                _ => (1.0, 1.0),
+            };
+            ops.push(Op::UseXobject {
+                id,
+                transform: printpdf::XObjectTransform {
+                    dpi: Some(72.0),
+                    scale_x: Some(1.0 / w),
+                    scale_y: Some(1.0 / h),
+                    ..Default::default()
+                },
+            });
+            ops.push(Op::RestoreGraphicsState);
+        }
+        ops.push(Op::RestoreGraphicsState);
+        return Ok(());
+    }
+    if let Some(target) = target_dpi {
         let dist =
             |a: [f32; 2], b: [f32; 2]| ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
         let width_edge = dist(corners[0], corners[1]);
@@ -252,11 +726,8 @@ fn emit_image(
             // The same image placed repeatedly (a title block on every layout)
             // resamples once: an existing XObject at the target dims means
             // only the draw transform below is new work.
-            let already_embedded = resources.contains_key(&(
-                std::sync::Arc::as_ptr(&image.pixels) as usize | usize::from(!image.use_alpha),
-                w,
-                h,
-            ));
+            let already_embedded =
+                needs_resample && resources.contains_key(&resource_key([w, h], None));
             if needs_resample && !already_embedded {
                 if let Some(buffer) =
                     image::RgbaImage::from_raw(width, height, image.pixels.as_ref().clone())
@@ -280,28 +751,30 @@ fn emit_image(
     // The low bit (free: the pixel buffer is aligned) keeps the opaque copy
     // of a picture apart from its transparent one. Keyed on the final
     // (post-resample) dims: the same pixels placed at different effective
-    // DPIs embed one image each, matching their own draw transforms.
-    let key = (
-        std::sync::Arc::as_ptr(&image.pixels) as usize | usize::from(!image.use_alpha),
-        width,
-        height,
-    );
+    // DPIs or paper fades embed separate images.
+    let key = resource_key([width, height], None);
     let id = resources
         .entry(key)
         .or_insert_with(|| {
             let id = printpdf::XObjectId::new();
+            let mut rgba = pixels.into_owned();
+            if paper_fade != 0 {
+                let fade = u16::from(paper_fade);
+                for pixel in rgba.chunks_exact_mut(4) {
+                    for channel in &mut pixel[..3] {
+                        *channel =
+                            ((u16::from(*channel) * (100 - fade) + 255 * fade + 50) / 100) as u8;
+                    }
+                }
+            }
+            if !image.use_alpha {
+                rgba.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255);
+            }
             // add_image clones its argument; the public map accepts owned pixels.
             doc.resources.xobjects.map.insert(
                 id.clone(),
                 printpdf::XObject::Image(printpdf::RawImage {
-                    pixels: printpdf::RawImageData::U8(if image.use_alpha {
-                        pixels.into_owned()
-                    } else {
-                        // Transparency off: every pixel opaque in its colour.
-                        let mut opaque = pixels.into_owned();
-                        opaque.chunks_exact_mut(4).for_each(|px| px[3] = 255);
-                        opaque
-                    }),
+                    pixels: printpdf::RawImageData::U8(rgba),
                     width: width as usize,
                     height: height as usize,
                     data_format: printpdf::RawImageFormat::RGBA8,
@@ -356,10 +829,23 @@ fn emit_image(
     };
     let u = [corners[1][0] - corners[0][0], corners[1][1] - corners[0][1]];
     let v = [corners[3][0] - corners[0][0], corners[3][1] - corners[0][1]];
-    let affine = (0..2).all(|axis| {
-        (corners[2][axis] - corners[0][axis] - u[axis] - v[axis]).abs()
-            <= 1e-5 * (u[axis].abs() + v[axis].abs()).max(1.0)
-    });
+    let tolerance = 1e-5
+        * u[0]
+            .abs()
+            .max(u[1].abs())
+            .max(v[0].abs())
+            .max(v[1].abs())
+            .max(1.0);
+    let affine = (0..2)
+        .all(|axis| (corners[2][axis] - corners[0][axis] - u[axis] - v[axis]).abs() <= tolerance)
+        && image.verts.iter().all(|vertex| {
+            let point = to_page(vertex.pos, vertex.pos_low);
+            (0..2).all(|axis| {
+                let mapped =
+                    corners[0][axis] + u[axis] * vertex.uv[0] + v[axis] * (1.0 - vertex.uv[1]);
+                (point[axis] - mapped).abs() <= tolerance
+            })
+        });
     if affine {
         // A single draw preserves intrinsic IMAGE clipping without overlapping image draws.
         clip_path(
@@ -534,7 +1020,7 @@ fn render_pdf_bytes_impl(
     title: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let mut lo = render_pdf_document(pages, plot_style, FontEmbedding::Subset)?;
-    set_document_info(&mut lo, title, std::time::SystemTime::now());
+    set_document_info(&mut lo, title, ocs_base::sys::now());
     let precise = if include_geopdf {
         crate::output::geopdf_export::apply_metadata(&mut lo, pages)?
     } else {
@@ -641,9 +1127,10 @@ pub fn render_pdf_document(
     // One optional-content group per drawing layer, shared by every page.
     let mut layer_ids = std::collections::HashMap::new();
     let mut shadings = GradientShadings::default();
+    let mut tagged = Vec::with_capacity(pages.len());
     for (index, page) in pages.iter().enumerate() {
         shadings.page = index;
-        append_pdf_page(
+        let page_tags = append_pdf_page(
             &mut doc,
             &mut image_resources,
             &mut text_fonts,
@@ -654,6 +1141,7 @@ pub fn render_pdf_document(
             &fonts,
         )
         .map_err(|error| format!("Page {}: {error}", index + 1))?;
+        tagged.push(page_tags);
     }
     // Subset and embed the TrueType faces the text was drawn with, now that
     // every page has recorded which glyphs it uses.
@@ -678,6 +1166,33 @@ pub fn render_pdf_document(
         ..PdfSaveOptions::default()
     };
     let mut lo = printpdf::to_lopdf_doc(&doc, &save_options, &mut warnings);
+    // Photographs (orthophotos, site photos) are re-encoded as JPEG at the
+    // quality the plot asks for, keeping their pixels: unlike #3635 nothing
+    // is downsampled, and line art stays lossless.
+    let jpeg_quality = pages
+        .iter()
+        .map(|page| photo_jpeg_quality(page.options.quality))
+        .max()
+        .unwrap_or_else(|| photo_jpeg_quality(PlotQuality::default()));
+    photos_as_jpeg(&mut lo, jpeg_quality);
+    // Let PDF viewers interpolate photo pixels at zoom or print scales that
+    // differ from their native grid. Keep bilevel line art crisp.
+    for object in lo.objects.values_mut() {
+        if let Ok(stream) = object.as_stream_mut() {
+            let dict = &mut stream.dict;
+            if dict
+                .get(b"Subtype")
+                .and_then(lopdf::Object::as_name)
+                .is_ok_and(|name| name == b"Image")
+                && dict
+                    .get(b"BitsPerComponent")
+                    .and_then(lopdf::Object::as_i64)
+                    .is_ok_and(|bits| bits > 1)
+            {
+                dict.set("Interpolate", lopdf::Object::Boolean(true));
+            }
+        }
+    }
     // printpdf writes page boxes rounded to whole points (an A3 sheet came
     // out 1191 x 842 instead of 1190.55 x 841.89); write the exact size.
     for (page, id) in pages.iter().zip(lo.get_pages().into_values()) {
@@ -717,7 +1232,97 @@ pub fn render_pdf_document(
         .filter_map(|(index, page)| Some((index, page.content.destination.clone()?)))
         .collect();
     install_links(&mut lo, annotations, destinations);
+    install_object_data(&mut lo, pages, &tagged);
     Ok(lo)
+}
+
+/// List the data of the tagged block references in the structure tree, as
+/// ISO 32000-1 user properties (14.7.5.4): one `/Figure` element per object
+/// and page, its marked-content ids as kids and its properties as a
+/// `/UserProperties` attribute object. `tagged[page][mcid]` is the index of
+/// the object in that page's `object_data`.
+fn install_object_data(doc: &mut lopdf::Document, pages: &[PdfPageInput], tagged: &[Vec<usize>]) {
+    use lopdf::{Dictionary, Object};
+    if tagged.iter().all(Vec::is_empty) {
+        return;
+    }
+    let page_ids: Vec<lopdf::ObjectId> = doc.get_pages().into_values().collect();
+    let root_id = doc.new_object_id();
+    let mut kids = Vec::new();
+    let mut parent_tree = Vec::new();
+    let mut key = 0i64;
+    for ((page, tags), &page_id) in pages.iter().zip(tagged).zip(&page_ids) {
+        if tags.is_empty() {
+            continue;
+        }
+        // One element per object; its id for every marked content it owns.
+        let mut elements: std::collections::BTreeMap<usize, (lopdf::ObjectId, Vec<Object>)> =
+            std::collections::BTreeMap::new();
+        let mut by_mcid = Vec::with_capacity(tags.len());
+        for (mcid, &object) in tags.iter().enumerate() {
+            let entry = elements
+                .entry(object)
+                .or_insert_with(|| (doc.new_object_id(), Vec::new()));
+            entry.1.push(Object::Integer(mcid as i64));
+            by_mcid.push(Object::Reference(entry.0));
+        }
+        for (object, (id, mcids)) in elements {
+            let Some(data) = page.content.object_data.get(object) else {
+                continue;
+            };
+            let properties = data
+                .properties
+                .iter()
+                .map(|(name, value)| {
+                    Object::Dictionary(Dictionary::from_iter([
+                        ("N", pdf_text_string(name)),
+                        ("V", pdf_text_string(value)),
+                    ]))
+                })
+                .collect();
+            let attributes = Dictionary::from_iter([
+                ("O", Object::Name(b"UserProperties".to_vec())),
+                ("P", Object::Array(properties)),
+            ]);
+            let element = Dictionary::from_iter([
+                ("Type", Object::Name(b"StructElem".to_vec())),
+                ("S", Object::Name(b"Figure".to_vec())),
+                ("T", pdf_text_string(&data.name)),
+                ("P", Object::Reference(root_id)),
+                ("Pg", Object::Reference(page_id)),
+                ("K", Object::Array(mcids)),
+                ("A", Object::Dictionary(attributes)),
+            ]);
+            doc.objects.insert(id, Object::Dictionary(element));
+            kids.push(Object::Reference(id));
+        }
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("StructParents", Object::Integer(key));
+        }
+        parent_tree.push(Object::Integer(key));
+        parent_tree.push(Object::Array(by_mcid));
+        key += 1;
+    }
+    let root = Dictionary::from_iter([
+        ("Type", Object::Name(b"StructTreeRoot".to_vec())),
+        ("K", Object::Array(kids)),
+        (
+            "ParentTree",
+            Object::Dictionary(Dictionary::from_iter([("Nums", Object::Array(parent_tree))])),
+        ),
+        ("ParentTreeNextKey", Object::Integer(key)),
+    ]);
+    doc.objects.insert(root_id, Object::Dictionary(root));
+    if let Ok(catalog) = doc.catalog_mut() {
+        catalog.set(
+            "MarkInfo",
+            Dictionary::from_iter([
+                ("Marked", Object::Boolean(true)),
+                ("UserProperties", Object::Boolean(true)),
+            ]),
+        );
+        catalog.set("StructTreeRoot", Object::Reference(root_id));
+    }
 }
 
 /// printpdf embeds the font programs uncompressed, tens of kilobytes a face
@@ -1011,14 +1616,14 @@ pub fn link_annotation(rect: [f32; 4], action: &LinkAction) -> lopdf::Dictionary
 
 fn append_pdf_page(
     doc: &mut PdfDocument,
-    image_resources: &mut std::collections::HashMap<(usize, u32, u32), printpdf::XObjectId>,
+    image_resources: &mut ImageResources,
     text_fonts: &mut TextFonts,
     layer_ids: &mut std::collections::HashMap<String, printpdf::LayerInternalId>,
     shadings: &mut GradientShadings,
     page: &PdfPageInput,
     fallback_plot_style: Option<&PlotStyleTable>,
     fonts: &SearchableFontSet,
-) -> Result<(), String> {
+) -> Result<Vec<usize>, String> {
     // Paper dimensions are validated like the content coordinates below: a
     // NaN/inf/zero sheet (`width < MIN` compares false for NaN) would be
     // serialized verbatim into a MediaBox no conforming viewer can display,
@@ -1038,11 +1643,27 @@ fn append_pdf_page(
         group_splits,
         entity_layers,
         entity_plot_styles,
+        object_of,
         ..
     } = &page.content;
+    // The object each marked-content id of this page tags (`/MCID` = index).
+    let mut tagged: Vec<usize> = Vec::new();
     let (paper_w, paper_h) = (page.paper_w as f32, page.paper_h as f32);
     let (ox, oy) = (page.offset_x, page.offset_y);
     let (rotation_deg, scale, clip) = (page.rotation_deg, page.scale, page.clip);
+    let plot_window = (scale.is_finite() && scale > 0.0).then(|| {
+        let (w, h) = if matches!(rotation_deg, 90 | 270) {
+            (paper_h, paper_w)
+        } else {
+            (paper_w, paper_h)
+        };
+        let (x, y, w, h) = clip.unwrap_or((0.0, 0.0, w / scale, h / scale));
+        let (sin, cos) = page.content_rotation.sin_cos();
+        [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|[x, y]| {
+            let (x, y) = (f64::from(x), f64::from(y));
+            [cos * x + sin * y - ox, -sin * x + cos * y - oy]
+        })
+    });
     let plot_style = page.plot_style.as_ref().or(fallback_plot_style);
     let options = page.options;
     let line_step = vector_step(options, scale);
@@ -1281,6 +1902,13 @@ fn append_pdf_page(
         let mut alpha_states: std::collections::HashMap<u8, ExtendedGraphicsStateId> =
             std::collections::HashMap::new();
         let mut item_state_open = false;
+        // The viewport clip in force: consecutive objects of one viewport
+        // share one `q clip W* n … Q` instead of each restating the clip.
+        let mut open_clip: Option<std::sync::Arc<[[f32; 2]]>> = None;
+        // An item of a block reference with object data is its own
+        // marked-content sequence, inside the layer run and the viewport
+        // clip, so a viewer finds the reference's properties under it.
+        let mut item_tag_open = false;
 
         for (_, _, _, item) in draw_items {
             if item_state_open {
@@ -1294,6 +1922,10 @@ fn append_pdf_page(
                 last_join = None;
                 last_dash = None;
             }
+            if item_tag_open {
+                ops.push(Op::EndMarkedContent);
+                item_tag_open = false;
+            }
             let layer = match &item {
                 DrawItem::WireFill(wire) | DrawItem::Wire(wire) | DrawItem::Text(wire) => {
                     crate::output::plot::wire_layer(&wire.wire, entity_layers)
@@ -1305,7 +1937,7 @@ fn append_pdf_page(
             let style_key = match &item {
                 DrawItem::WireFill(wire) | DrawItem::Wire(wire) | DrawItem::Text(wire) => {
                     crate::scene::Scene::handle_from_wire_name(&wire.name)
-                        .map(|handle| (handle, wire.block_member))
+                        .map(|handle| (handle, wire.block_member_handle()))
                 }
                 DrawItem::Hatch(hatch) => hatch.entity.map(|handle| (handle, None)),
                 DrawItem::Image(_) => None,
@@ -1321,6 +1953,26 @@ fn append_pdf_page(
                 }
                 (table, _) => table,
             };
+            let viewport_clip = match &item {
+                DrawItem::WireFill(w) | DrawItem::Wire(w) | DrawItem::Text(w) => {
+                    w.plot_clip.clone()
+                }
+                _ => None,
+            };
+            let same_clip = match (&viewport_clip, &open_clip) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a[..] == b[..],
+                (None, None) => true,
+                _ => false,
+            };
+            if open_clip.is_some() && (!same_clip || layer != open_layer) {
+                ops.push(Op::RestoreGraphicsState);
+                open_clip = None;
+                last_color = None;
+                last_lw = None;
+                last_cap = None;
+                last_join = None;
+                last_dash = None;
+            }
             if layer != open_layer {
                 if open_layer.is_some() {
                     ops.push(Op::EndLayer);
@@ -1344,19 +1996,10 @@ fn append_pdf_page(
                 DrawItem::Hatch(h) if h.name != "WIPEOUT_FILL" => Some(h.color[3]),
                 _ => None,
             };
-            let viewport_clip = match &item {
-                DrawItem::WireFill(w) | DrawItem::Wire(w) | DrawItem::Text(w) => {
-                    w.plot_clip.as_deref()
-                }
-                _ => None,
-            };
             let alpha = object_alpha(alpha, options);
-            if viewport_clip.is_some() || alpha.is_some() {
+            if let (Some(ring), None) = (viewport_clip, &open_clip) {
                 ops.push(Op::SaveGraphicsState);
-                item_state_open = true;
-            }
-            if let Some(ring) = viewport_clip {
-                let ring = ring
+                let points = ring
                     .iter()
                     .map(|&[x, y]| {
                         [
@@ -1365,7 +2008,23 @@ fn append_pdf_page(
                         ]
                     })
                     .collect();
-                clip_path(&mut ops, vec![ring]);
+                clip_path(&mut ops, vec![points]);
+                open_clip = Some(ring);
+            }
+            if let Some(&object) = style_key.and_then(|(handle, _)| object_of.get(&handle)) {
+                let mcid = printpdf::DictItem::Int(tagged.len() as i64);
+                ops.push(Op::BeginMarkedContentWithProperties {
+                    tag: "Figure".into(),
+                    properties: printpdf::DictItem::Dict {
+                        map: std::collections::BTreeMap::from([("MCID".to_string(), mcid)]),
+                    },
+                });
+                tagged.push(object);
+                item_tag_open = true;
+            }
+            if alpha.is_some() {
+                ops.push(Op::SaveGraphicsState);
+                item_state_open = true;
             }
             if let Some(alpha) = alpha {
                 let gs = alpha_states
@@ -1462,6 +2121,7 @@ fn append_pdf_page(
                         oy,
                         scale,
                         options,
+                        plot_window,
                     )?;
                     continue;
                 }
@@ -1795,6 +2455,12 @@ fn append_pdf_page(
         if item_state_open {
             ops.push(Op::RestoreGraphicsState);
         }
+        if item_tag_open {
+            ops.push(Op::EndMarkedContent);
+        }
+        if open_clip.is_some() {
+            ops.push(Op::RestoreGraphicsState);
+        }
         if open_layer.is_some() {
             ops.push(Op::EndLayer);
         }
@@ -1812,7 +2478,7 @@ fn append_pdf_page(
 
     let page = PdfPage::new(Mm(paper_w), Mm(paper_h), ops);
     doc.pages.push(page);
-    Ok(())
+    Ok(tagged)
 }
 
 /// Slack around the export window, in sheet mm, so a stroke whose centreline
@@ -2250,7 +2916,7 @@ fn emit_wire_fills(
                     entity: None,
                     effective_layer: wire.effective_layer.clone(),
                     pattern_origin: None,
-                    render_instance: wire.render_instance,
+                    render_instance: wire.render_instance.as_deref().copied(),
                     world_origin: [0.0, 0.0],
                     boundary: std::sync::Arc::new(boundary),
                     boundary_wcs: None,
@@ -2302,7 +2968,7 @@ fn emit_wire_fills(
             let mut screening = 1.0;
             let mut color_overridden = false;
             if let Some(table) = plot_style {
-                if wire.aci > 0 {
+                if wire.aci > 0 || table.is_stb {
                     if let Some(color) = table.resolve_style_color(wire.aci) {
                         [r, g, b] = color;
                         color_overridden = true;
@@ -2348,14 +3014,10 @@ fn emit_wire_fills(
 }
 
 fn emit_plot_stamp(ops: &mut Vec<Op>) {
-    // `SystemTime::now` panics on wasm32-unknown-unknown.
-    #[cfg(not(target_arch = "wasm32"))]
-    let timestamp = std::time::SystemTime::now()
+    let timestamp = ocs_base::sys::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    #[cfg(target_arch = "wasm32")]
-    let timestamp = (js_sys::Date::now() / 1000.0) as u64;
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "user".into());
@@ -2616,7 +3278,7 @@ fn emit_hatch(
         && plot_style.is_some_and(|table| !table.is_stb);
     if !is_wipeout {
         if let Some(table) = plot_style {
-            if hatch.aci > 0 && !own_colors {
+            if (hatch.aci > 0 || table.is_stb) && !own_colors {
                 if let Some([cr, cg, cb]) = table.resolve_style_color(hatch.aci) {
                     r = cr;
                     g = cg;
@@ -2927,7 +3589,7 @@ fn emit_searchable_text(
         let mut ctb_color: Option<[f32; 3]> = None;
         let mut screening = 1.0;
         if let Some(ctb) = plot_style {
-            if wire.aci > 0 {
+            if wire.aci > 0 || ctb.is_stb {
                 ctb_color = ctb.resolve_style_color(wire.aci);
                 screening = ctb.resolve_style_screening(wire.aci);
             }
@@ -3262,7 +3924,7 @@ fn subset_family(
 
 /// Re-emit every wire's SDF text as vector geometry.
 ///
-/// Each visible glyph rides on `wire.text_verts` as one 6-vertex quad (two
+/// Each visible glyph rides on `wire.text_verts` as one 4-corner quad (two
 /// triangles) whose corners are the glyph's atlas `plane` rect run through the
 /// text transform. We recover the glyph's outline / fill from the atlas by the
 /// quad's `uv_min` and map it into that quad by affine interpolation of the
@@ -3318,7 +3980,7 @@ fn emit_text(
         let mut lw_override: Option<f32> = None;
         let mut screening = 1.0;
         if let Some(ctb) = plot_style {
-            if wire.aci > 0 {
+            if wire.aci > 0 || ctb.is_stb {
                 ctb_color = ctb.resolve_style_color(wire.aci);
                 lw_override = options
                     .object_lineweights
@@ -3336,7 +3998,7 @@ fn emit_text(
                 screening = ctb.resolve_style_screening(wire.aci);
             }
         }
-        for quad in verts.as_chunks::<6>().0 {
+        for quad in verts.as_chunks::<4>().0 {
             let a = quad[0].color[3];
             if a < 0.01 {
                 continue;
@@ -3477,7 +4139,7 @@ fn emit_text(
                 ops.push(Op::DrawPolygon {
                     polygon: Polygon {
                         rings: vec![PolygonRing {
-                            points: [corner(0), corner(1), corner(2), corner(5)]
+                            points: [corner(0), corner(1), corner(2), corner(3)]
                                 .iter()
                                 .map(|&c| LinePoint {
                                     p: point(c[0], c[1]),
@@ -3585,11 +4247,11 @@ impl TextFonts {
     ) -> bool {
         use crate::scene::text::sdf_atlas;
         let mut any = false;
-        for quad in verts.chunks_exact(6) {
+        for quad in verts.chunks_exact(4) {
             if quad[0].color[3] < 0.01 {
                 continue;
             }
-            let key = sdf_atlas::uv_key([quad[5].uv[0], quad[5].uv[1]]);
+            let key = sdf_atlas::uv_key([quad[3].uv[0], quad[3].uv[1]]);
             if key == solid_key {
                 continue;
             }
@@ -3834,6 +4496,81 @@ pub fn pdf_stream_text(bytes: &[u8]) -> String {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    /// A Flate RGB image stream of `rgb`, `width` × `height`.
+    fn rgb_image_stream(rgb: Vec<u8>, width: i64, height: i64) -> lopdf::Stream {
+        let mut dict = lopdf::Dictionary::new();
+        dict.set("Type", lopdf::Object::Name(b"XObject".to_vec()));
+        dict.set("Subtype", lopdf::Object::Name(b"Image".to_vec()));
+        dict.set("Width", lopdf::Object::Integer(width));
+        dict.set("Height", lopdf::Object::Integer(height));
+        dict.set("ColorSpace", lopdf::Object::Name(b"DeviceRGB".to_vec()));
+        dict.set("BitsPerComponent", lopdf::Object::Integer(8));
+        let mut stream = lopdf::Stream::new(dict, rgb);
+        stream.compress().unwrap();
+        stream
+    }
+
+    /// A photograph becomes JPEG with its size kept; line art and a small
+    /// image stay Flate.
+    #[test]
+    fn photographs_become_jpeg_and_line_art_stays_lossless() {
+        let (w, h) = (256_usize, 256_usize);
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let photo: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                // A smooth gradient with noise, like an aerial photograph.
+                let (x, y) = ((i % w) as u32, (i / w) as u32);
+                let n = (seed % 24) as u32;
+                [
+                    (x / 2 + n) as u8,
+                    (y / 2 + n) as u8,
+                    ((x + y) / 4 + n) as u8,
+                ]
+            })
+            .collect();
+        let line_art: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                if i % 97 == 0 {
+                    [0, 0, 0]
+                } else {
+                    [255, 255, 255]
+                }
+            })
+            .collect();
+        let small: Vec<u8> = photo[..64 * 64 * 3].to_vec();
+
+        let mut doc = lopdf::Document::with_version("1.7");
+        let photo_id = doc.add_object(rgb_image_stream(photo, w as i64, h as i64));
+        let art_id = doc.add_object(rgb_image_stream(line_art, w as i64, h as i64));
+        let small_id = doc.add_object(rgb_image_stream(small, 64, 64));
+        super::photos_as_jpeg(&mut doc, 85);
+
+        let filter = |id| {
+            let stream = doc.get_object(id).unwrap().as_stream().unwrap();
+            stream
+                .dict
+                .get(b"Filter")
+                .unwrap()
+                .as_name()
+                .unwrap()
+                .to_vec()
+        };
+        assert_eq!(filter(photo_id), b"DCTDecode");
+        assert_eq!(filter(art_id), b"FlateDecode");
+        assert_eq!(filter(small_id), b"FlateDecode");
+        let jpeg = &doc
+            .get_object(photo_id)
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .content;
+        let decoded = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (w as u32, h as u32));
+    }
+
     #[test]
     fn vector_step_is_one_dpi_step_on_paper_at_any_plot_scale() {
         let mut options = super::PdfPlotOptions::default();
@@ -4094,6 +4831,45 @@ mod tests {
             }
             assert!(render_plot_pdf_bytes(std::slice::from_ref(&page), None).is_err());
         }
+    }
+
+    /// Objects drawn through one viewport share one clip: the clip path is
+    /// written once for the run, not once per object, and a different clip
+    /// or no clip ends it.
+    #[test]
+    fn a_viewport_clip_is_written_once_for_its_objects() {
+        let clip: std::sync::Arc<[[f32; 2]]> =
+            std::sync::Arc::from(vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]);
+        let other: std::sync::Arc<[[f32; 2]]> =
+            std::sync::Arc::from(vec![[0.0, 0.0], [50.0, 0.0], [50.0, 50.0]]);
+        let wire = |y: f32, depth: f32, ring: Option<&std::sync::Arc<[[f32; 2]]>>| {
+            let mut wire = WireModel::solid(
+                "126".into(),
+                vec![[10.0, y, 0.0], [30.0, y, 0.0]],
+                WireModel::WHITE,
+                false,
+            );
+            wire.plot_clip = ring.cloned();
+            PlotWire {
+                wire,
+                draw_depth: depth,
+            }
+        };
+        let page = test_page(vec![
+            wire(10.0, 0.1, Some(&clip)),
+            wire(20.0, 0.2, Some(&clip)),
+            wire(30.0, 0.3, Some(&clip)),
+            wire(40.0, 0.4, Some(&other)),
+            wire(50.0, 0.5, None),
+        ]);
+        let text = pdf_stream_text(&render_pdf_bytes(&[page], None).unwrap());
+        let clips = text.split_whitespace().filter(|op| *op == "W*").count();
+        assert_eq!(clips, 2, "{text}");
+        let saves = text.split_whitespace().filter(|op| *op == "q").count();
+        let restores = text.split_whitespace().filter(|op| *op == "Q").count();
+        assert_eq!(saves, restores, "{text}");
+        let strokes = text.split_whitespace().filter(|op| *op == "S").count();
+        assert_eq!(strokes, 5, "{text}");
     }
 
     #[test]
@@ -4609,8 +5385,12 @@ mod tests {
         PlotWire {
             wire: WireModel {
                 geom: std::sync::Arc::new(crate::scene::WireGeom {
-                    text_verts: verts,
-                    ..crate::scene::WireGeom::default()
+                    extras: crate::scene::model::wire_model::WireExtras {
+                        text_verts: verts,
+                        ..Default::default()
+                    }
+                    .into_optional(),
+                    ..Default::default()
                 }),
                 ..WireModel::solid("t".into(), Vec::new(), WireModel::WHITE, false)
             },
@@ -4622,8 +5402,12 @@ mod tests {
     fn glyph_draw_ops(verts: &[crate::scene::pipeline::text_gpu::TextVertex]) -> usize {
         let wire = WireModel {
             geom: std::sync::Arc::new(crate::scene::WireGeom {
-                text_verts: verts.to_vec(),
-                ..crate::scene::WireGeom::default()
+                extras: crate::scene::model::wire_model::WireExtras {
+                    text_verts: verts.to_vec(),
+                    ..Default::default()
+                }
+                .into_optional(),
+                ..Default::default()
             }),
             ..WireModel::solid("t".into(), Vec::new(), WireModel::WHITE, false)
         };
@@ -4643,17 +5427,15 @@ mod tests {
             .count()
     }
 
-    // Each glyph is one 6-vertex quad. Every quad of a stroke-font run is
+    // Each glyph is one four-corner quad. Every quad of a stroke-font run is
     // drawn, the run draws exactly what its quads draw one at a time, and
-    // 1 to 5 stray vertices after the last whole quad are ignored, not drawn
+    // 1 to 3 stray vertices after the last whole quad are ignored, not drawn
     // and not a panic.
     #[test]
     fn every_glyph_quad_is_drawn_and_a_partial_trailing_quad_is_ignored() {
-        let verts =
-            std::sync::Arc::unwrap_or_clone(text_wire("HELLO", [20.0, 20.0, 0.0]).wire.geom)
-                .text_verts;
-        assert_eq!(verts.len() % 6, 0);
-        let per_quad: Vec<usize> = verts.chunks(6).map(glyph_draw_ops).collect();
+        let verts = text_wire("HELLO", [20.0, 20.0, 0.0]).wire.text_verts.clone();
+        assert_eq!(verts.len() % 4, 0);
+        let per_quad: Vec<usize> = verts.chunks(4).map(glyph_draw_ops).collect();
         assert_eq!(per_quad.len(), 5, "one quad per glyph");
         assert!(
             per_quad.iter().all(|&ops| ops > 0),
@@ -4661,7 +5443,7 @@ mod tests {
         );
         let whole = glyph_draw_ops(&verts);
         assert_eq!(whole, per_quad.iter().sum::<usize>());
-        for stray in 1..6 {
+        for stray in 1..4 {
             let mut padded = verts.clone();
             padded.extend_from_slice(&verts[..stray]);
             assert_eq!(glyph_draw_ops(&padded), whole, "{stray} stray vertices");
@@ -4692,17 +5474,21 @@ mod tests {
         PlotWire {
             wire: WireModel {
                 geom: std::sync::Arc::new(crate::scene::WireGeom {
-                    searchable_text: vec![SearchableTextRun {
-                        text: text.to_string(),
-                        origin,
-                        height: 10.0,
-                        rotation: 0.0,
-                        color: [0.0, 0.0, 0.0, 1.0],
-                        bold: false,
-                        font: "txt".into(),
-                        adv_width: 10.0 * text.chars().count().max(1) as f32,
-                    }],
-                    ..crate::scene::WireGeom::default()
+                    extras: crate::scene::model::wire_model::WireExtras {
+                        searchable_text: vec![SearchableTextRun {
+                            text: text.to_string(),
+                            origin,
+                            height: 10.0,
+                            rotation: 0.0,
+                            color: [0.0, 0.0, 0.0, 1.0],
+                            bold: false,
+                            font: "txt".into(),
+                            adv_width: 10.0 * text.chars().count().max(1) as f32,
+                        }],
+                        ..Default::default()
+                    }
+                    .into_optional(),
+                    ..Default::default()
                 }),
                 ..WireModel::solid("t".into(), Vec::new(), WireModel::WHITE, false)
             },
@@ -4761,10 +5547,8 @@ mod tests {
             let mut outline_only = text_wire("HELLO", [20.0, 20.0, 0.0]);
             outline_only.wire.searchable_text.clear();
             let mut searchable = text_wire("HELLO", [20.0, 20.0, 0.0]);
-            searchable.wire.searchable_text = std::sync::Arc::unwrap_or_clone(
-                searchable_wire("HELLO", [20.0, 20.0, 0.0]).wire.geom,
-            )
-            .searchable_text;
+            searchable.wire.searchable_text =
+                searchable_wire("HELLO", [20.0, 20.0, 0.0]).wire.searchable_text.clone();
 
             // Outlines are never suppressed: both wires keep their glyph quads.
             assert!(
@@ -5307,8 +6091,12 @@ mod tests {
                 let wire = PlotWire {
                     wire: WireModel {
                         geom: std::sync::Arc::new(crate::scene::WireGeom {
-                            text_verts: verts,
-                            ..crate::scene::WireGeom::default()
+                            extras: crate::scene::model::wire_model::WireExtras {
+                                text_verts: verts,
+                                ..Default::default()
+                            }
+                            .into_optional(),
+                            ..Default::default()
                         }),
                         ..WireModel::solid("t".into(), Vec::new(), WireModel::WHITE, false)
                     },
@@ -5388,17 +6176,21 @@ mod tests {
         fill_wire.color = pale_teal;
         fill_wire.fill_tris = vec![[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0]];
         fill_wire.geom = std::sync::Arc::new(crate::scene::WireGeom {
-            searchable_text: vec![crate::scene::model::wire_model::SearchableTextRun {
-                text: "TINT".to_string(),
-                origin: [5.0, 5.0, 0.0],
-                height: 3.0,
-                rotation: 0.0,
-                color: pale_teal,
-                bold: false,
-                font: "Helvetica".to_string(),
-                adv_width: 10.0,
-            }],
-            ..crate::scene::WireGeom::default()
+            extras: crate::scene::model::wire_model::WireExtras {
+                searchable_text: vec![crate::scene::model::wire_model::SearchableTextRun {
+                    text: "TINT".to_string(),
+                    origin: [5.0, 5.0, 0.0],
+                    height: 3.0,
+                    rotation: 0.0,
+                    color: pale_teal,
+                    bold: false,
+                    font: "Helvetica".to_string(),
+                    adv_width: 10.0,
+                }],
+                ..Default::default()
+            }
+            .into_optional(),
+            ..Default::default()
         });
         let pages = [test_page(vec![PlotWire {
             wire: fill_wire,

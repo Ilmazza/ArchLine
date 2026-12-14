@@ -4,7 +4,8 @@ use document::{Document, EntityType, Handle};
 use glam::Vec3;
 
 use crate::entities::common::{
-    edit_angle_prop as edit_angle, edit_prop as edit, parse_f64, ro_prop as ro, square_grip,
+    edit_angle_prop as edit_angle, edit_factor_prop as edit_factor, edit_prop as edit, parse_prop,
+    ro_prop as ro, square_grip, PropKind,
 };
 use crate::entities::traits::Grippable;
 use crate::entities::transform::EntityTransform;
@@ -283,9 +284,9 @@ pub fn properties(ins: &Insert) -> Vec<PropSection> {
                 edit("Position X", "ins_x", ins.insert_point.x),
                 edit("Position Y", "ins_y", ins.insert_point.y),
                 edit("Position Z", "ins_z", ins.insert_point.z),
-                edit("Scale X", "x_scale", ins.x_scale()),
-                edit("Scale Y", "y_scale", ins.y_scale()),
-                edit("Scale Z", "z_scale", ins.z_scale()),
+                edit_factor("Scale X", "x_scale", ins.x_scale()),
+                edit_factor("Scale Y", "y_scale", ins.y_scale()),
+                edit_factor("Scale Z", "z_scale", ins.z_scale()),
             ],
         },
         PropSection {
@@ -316,7 +317,12 @@ pub fn properties(ins: &Insert) -> Vec<PropSection> {
 }
 
 pub fn apply_geom_prop(ins: &mut Insert, field: &str, value: &str) {
-    let Some(v) = parse_f64(value) else {
+    let kind = match field {
+        "u_scale" | "x_scale" | "y_scale" | "z_scale" => PropKind::Factor,
+        "rotation" => PropKind::Angle,
+        _ => PropKind::Length,
+    };
+    let Some(v) = parse_prop(value, kind) else {
         return;
     };
     match field {

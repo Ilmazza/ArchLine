@@ -60,6 +60,8 @@ pub enum DockMsg {
     EdgeMenuAtPointer(DockSide),
     /// The pointer moved over the icon strip, at this point in it.
     StripPointer(iced::Point),
+    /// The icon strip of an edge scrolled to this offset (#4737).
+    StripScroll(DockSide, f32),
     /// Pallet menu pick: hide `panel` when it shows, else open it docked on
     /// the edge (as a new group unless it already has a group there).
     EdgeMenuToggle(DockSide, PanelId),
@@ -182,6 +184,8 @@ pub enum PanelId {
     Count,
     /// Gaps, overshoots and undershoots (GEOMETRYCLEANUPOPEN).
     GeometryCleanup,
+    /// A temporary section along a line (QUICKPROFILE).
+    QuickProfile,
     /// The selection sets saved by name (NAMEDSELOPEN).
     NamedSelections,
     /// Visibility states of a BricsCAD parametric block (VISIBILITYSTATESPANELOPEN).
@@ -204,13 +208,17 @@ pub enum PanelId {
     CreatePoints,
     /// The civil Traverse Editor (TRAVERSEEDITOR).
     TraverseEditor,
+    /// The Parcel Layout Tools of Parcel Creation Tools.
+    ParcelLayoutTools,
+    /// The layout tools' Sub-entity Editor (Parcel Layout Parameters).
+    ParcelLayoutParameters,
     /// Dynamic plugin dockable side panel / palette (identified by unique numeric ID).
     Plugin(u32),
 }
 
 impl PanelId {
     /// Every panel, in the order the pallet menu lists them.
-    pub const ALL: [PanelId; 23] = [
+    pub const ALL: [PanelId; 26] = [
         PanelId::Properties,
         PanelId::GraphicAttributes,
         PanelId::BlockPalette,
@@ -223,6 +231,7 @@ impl PanelId {
         PanelId::PointCloudManager,
         PanelId::Count,
         PanelId::GeometryCleanup,
+        PanelId::QuickProfile,
         PanelId::NamedSelections,
         PanelId::BricscadVisibility,
         PanelId::SheetSetManager,
@@ -234,6 +243,8 @@ impl PanelId {
         PanelId::Assistant,
         PanelId::CreatePoints,
         PanelId::TraverseEditor,
+        PanelId::ParcelLayoutTools,
+        PanelId::ParcelLayoutParameters,
     ];
 
     /// Localized-friendly display name used by the collapsed/edge chrome.
@@ -251,6 +262,7 @@ impl PanelId {
             PanelId::PointCloudManager => "Point Cloud Manager",
             PanelId::Count => "Count",
             PanelId::GeometryCleanup => "Geometry Cleanup",
+            PanelId::QuickProfile => "Quick Profile",
             PanelId::NamedSelections => "Selection Sets",
             PanelId::BricscadVisibility => "Visibility States",
             PanelId::SheetSetManager => "Sheet Set Manager",
@@ -262,6 +274,8 @@ impl PanelId {
             PanelId::Assistant => "Assistant",
             PanelId::CreatePoints => "Create Points",
             PanelId::TraverseEditor => "Traverse Editor",
+            PanelId::ParcelLayoutTools => "Parcel Layout Tools",
+            PanelId::ParcelLayoutParameters => "Parcel Layout Parameters",
             PanelId::Plugin(_) => "Plugin",
         }
     }
@@ -283,6 +297,7 @@ impl PanelId {
             PanelId::PointCloudManager => include_bytes!("../../../../assets/icons/pc_attach.svg"),
             PanelId::Count => include_bytes!("../../../../assets/icons/data_extract.svg"),
             PanelId::GeometryCleanup => crate::ui::window::geometry_cleanup::ICON,
+            PanelId::QuickProfile => crate::ui::window::quick_profile::ICON,
             PanelId::NamedSelections => {
                 include_bytes!("../../../../assets/icons/blocks/select_objects.svg")
             }
@@ -296,6 +311,8 @@ impl PanelId {
             PanelId::Assistant => crate::ui::window::assistant::ICON,
             PanelId::CreatePoints => include_bytes!("../../../../assets/icons/civil/points.svg"),
             PanelId::TraverseEditor => include_bytes!("../../../../assets/icons/civil/traverse/editor.svg"),
+            PanelId::ParcelLayoutTools => include_bytes!("../../../../assets/icons/civil/parcel.svg"),
+            PanelId::ParcelLayoutParameters => include_bytes!("../../../../assets/icons/civil/parcel/subeditor.svg"),
             PanelId::Plugin(_) => crate::ui::icons::PLUGIN_PANEL,
         }
     }
@@ -315,6 +332,7 @@ impl PanelId {
             PanelId::PointCloudManager => 280.0,
             PanelId::Count => 280.0,
             PanelId::GeometryCleanup => 280.0,
+            PanelId::QuickProfile => 420.0,
             PanelId::NamedSelections => 280.0,
             PanelId::BricscadVisibility => 280.0,
             PanelId::SheetSetManager => 280.0,
@@ -326,6 +344,8 @@ impl PanelId {
             PanelId::Assistant => 380.0,
             PanelId::CreatePoints => 280.0,
             PanelId::TraverseEditor => 1240.0,
+            PanelId::ParcelLayoutTools => 640.0,
+            PanelId::ParcelLayoutParameters => 300.0,
             PanelId::Plugin(_) => 280.0,
         }
     }
@@ -335,7 +355,7 @@ impl PanelId {
     fn max_width(self) -> f32 {
         match self {
             PanelId::ExternalReferences | PanelId::Layers => DOCK_MAX_W * 2.0,
-            PanelId::TraverseEditor => DOCK_MAX_W * 4.0,
+            PanelId::TraverseEditor | PanelId::ParcelLayoutTools => DOCK_MAX_W * 4.0,
             _ => DOCK_MAX_W,
         }
     }
@@ -658,6 +678,10 @@ pub struct DockState {
     /// as icons and names).
     #[serde(alias = "strip_labels", deserialize_with = "strip_names_compat")]
     pub strip_names: StripNames,
+    /// Pallets with no setting of their own that were open when the
+    /// settings were saved; they open again on the next start (#4738).
+    #[serde(with = "panel_keyed")]
+    pub reopen: BTreeMap<PanelId, bool>,
 }
 
 /// A map keyed by pallet, written with string keys: a plugin pallet's
@@ -755,6 +779,7 @@ impl Default for DockState {
             detached: BTreeMap::new(),
             tool_windows: BTreeMap::new(),
             strip_names: StripNames::Icons,
+            reopen: BTreeMap::new(),
         }
     }
 }

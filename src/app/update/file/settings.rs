@@ -140,6 +140,8 @@ impl OpenCADStudio {
                 v
             },
             command_history_height: self.command_line.history_height,
+            command_line_width: self.command_line.width,
+            command_line_tools_hidden: self.command_line.tools_hidden,
             osmode: crate::app::settings::osmode_from_snaps(
                 self.snapper.enabled.iter(),
                 self.snapper.snap_enabled,
@@ -153,6 +155,7 @@ impl OpenCADStudio {
             block_recent: self.block_dialogs.block_palette.recent.clone(),
             block_favorites: self.block_dialogs.block_palette.favorites.clone(),
             block_libraries: self.block_dialogs.block_palette.libraries.clone(),
+            xref_attach: self.xref_ui.xref_attach_defaults.clone(),
             block_palette_view: self.block_dialogs.block_palette.view as u8,
             block_palette_tab: self.block_dialogs.block_palette.tab.index(),
             block_library_folder: self
@@ -188,6 +191,7 @@ impl OpenCADStudio {
         *self.prefs = s.clone();
         self.set_dyn_input(s.dyn_input);
         crate::app::view::set_keypad_decimal_point(s.keypad_decimal_point);
+        crate::entities::entry::set_entry_conventions(s.typed_numbers);
         self.prefs.ui_scale_percent = crate::app::settings::clamp_ui_scale(s.ui_scale_percent);
         self.prefs.zoom_factor = crate::app::settings::clamp_zoom_factor(s.zoom_factor);
         // Like the drafting-rotation field below, the Options field edits a
@@ -235,6 +239,11 @@ impl OpenCADStudio {
         self.prefs.select_similar_mode = s.select_similar_mode & 255;
         self.prefs.right_click_hold_ms =
             crate::app::settings::clamp_right_click_hold_ms(s.right_click_hold_ms);
+        self.prefs.input_search_delay_ms = s.input_search_delay_ms.clamp(100, 10_000);
+        self.prefs.autocomplete = s.autocomplete;
+        self.command_line.set_suggest_commands(s.autocomplete);
+        self.prefs.command_descriptions = s.command_descriptions;
+        self.command_line.set_show_descriptions(s.command_descriptions);
         self.prefs.quad_width = crate::app::settings::clamp_quad_width(s.quad_width);
         self.prefs.quad_hover_delay_ms =
             crate::app::settings::clamp_quad_hover_delay_ms(s.quad_hover_delay_ms);
@@ -333,6 +342,15 @@ impl OpenCADStudio {
         } else {
             crate::ui::command_line::HISTORY_HEIGHT_DEFAULT
         };
+        self.command_line.width = if s.command_line_width.is_finite() {
+            s.command_line_width.clamp(
+                crate::ui::command_line::WIDTH_MIN,
+                crate::ui::command_line::WIDTH_MAX,
+            )
+        } else {
+            crate::ui::command_line::WIDTH_DEFAULT
+        };
+        self.command_line.tools_hidden = s.command_line_tools_hidden;
         let (modes, snap_enabled) = crate::app::settings::snaps_from_osmode(s.osmode);
         self.snapper.enabled = modes.into_iter().collect();
         self.snapper.snap_enabled = snap_enabled;
@@ -360,6 +378,10 @@ impl OpenCADStudio {
         };
         self.prefs.scale_pick_mode = s.scale_pick_mode.min(1);
         crate::modules::draw::defaults::set_scale_pick_mode(s.scale_pick_mode);
+        crate::modules::draw::defaults::set_insunits_def_source(s.insunits_def_source);
+        crate::modules::draw::defaults::set_insunits_def_target(s.insunits_def_target);
+        self.prefs.insunits_def_source = crate::modules::draw::defaults::get_insunits_def_source();
+        self.prefs.insunits_def_target = crate::modules::draw::defaults::get_insunits_def_target();
         self.quick_properties_pos = iced::Point::new(
             s.quick_properties_pos[0].max(0.0),
             s.quick_properties_pos[1].max(0.0),
@@ -410,6 +432,7 @@ impl OpenCADStudio {
         self.block_dialogs.block_palette.recent = s.block_recent.clone();
         self.block_dialogs.block_palette.favorites = s.block_favorites.clone();
         self.block_dialogs.block_palette.libraries = s.block_libraries.clone();
+        self.xref_ui.xref_attach_defaults = s.xref_attach.clone();
         self.block_dialogs.block_palette.view =
             crate::ui::window::block_palette::ViewMode::from_u8(s.block_palette_view);
         self.block_dialogs.block_palette.tab =
@@ -575,8 +598,10 @@ impl OpenCADStudio {
         tab.scene.display_settings.model_lineweight_scale = self.prefs.lineweight_display_scale as f32 / 100.0;
         tab.scene.display_settings.line_smoothing = self.prefs.line_smoothing;
         tab.scene.display_settings.selection_color = self.theme.model_space.resolve_selection_color();
+        ocs_render::scene::WireModel::set_hover(self.theme.model_space.resolve_hover_rgb());
         tab.scene.display_settings.selection_effect = self.theme.model_space.selection_effect;
         tab.scene.display_settings.selection_widen = f32::from(self.theme.model_space.selection_highlight_widen.min(6));
+        tab.scene.display_settings.selection_halo = f32::from(self.theme.model_space.selection_halo_width.clamp(1, 14));
         tab.scene.display_settings.selection_anno_display = self.prefs.selection_anno_display;
         tab.scene.display_settings.anno_monitor = self.prefs.anno_monitor;
         tab.scene.display_settings.pick_locked = self.prefs.pick_locked;
@@ -625,6 +650,11 @@ impl OpenCADStudio {
     pub(in crate::app) fn rebuild_ribbon_modules(&mut self) {
         let modules = crate::plugin::ribbon_modules_enabled(&self.plugin_ui.disabled_plugins);
         self.ribbon.set_modules(modules);
+        // Stage S07: with the tabs rebuilt, the declared commands' buttons
+        // take their selection state again (fresh modules start enabled;
+        // commands with `applies_to` kinds follow the live selection).
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::plugin::bindings::refresh_declared_command_tools(self);
         // Refresh the command-line autocomplete pool so a newly enabled plugin's
         // commands become typeable (and a disabled one's drop out). This runs on
         // startup load, settings reload, and every enable/disable toggle (#272).
@@ -639,6 +669,11 @@ impl OpenCADStudio {
             let id_u = state.def.id.to_uppercase();
             if !cmds.contains(&id_u) {
                 cmds.push(id_u);
+            }
+        }
+        for name in &self.command_line.registered_commands {
+            if !cmds.contains(name) {
+                cmds.push(name.clone());
             }
         }
         self.command_line.dynamic_commands = cmds;
@@ -811,6 +846,7 @@ impl OpenCADStudio {
             dock: {
                 let mut dock = self.dock_ui.dock.clone();
                 dock.ensure_settings();
+                dock.reopen = self.dock_reopen_state();
                 dock
             },
             toolbars: self.toolbars.clone(),
@@ -914,6 +950,7 @@ impl OpenCADStudio {
         crate::workspace::set_classic(
             self.workspaces.resolved().interface == crate::workspaces::Interface::Classic,
         );
+        self.dock_restore_reopened();
         self.panels_shown.show_graphic_attributes = cfg.show_graphic_attributes;
         self.panels_shown.show_tool_palettes = cfg.show_tool_palettes;
         self.ribbon.show_tool_palettes = self.panels_shown.show_tool_palettes;
@@ -1020,8 +1057,10 @@ impl OpenCADStudio {
         let paper_bg = self.theme.model_space.resolve_paper_bg();
         let desk_bg = self.theme.model_space.resolve_desk_bg();
         let sel_color = self.theme.model_space.resolve_selection_color();
+        ocs_render::scene::WireModel::set_hover(self.theme.model_space.resolve_hover_rgb());
         let sel_effect = self.theme.model_space.selection_effect;
         let sel_widen = f32::from(self.theme.model_space.selection_highlight_widen.min(6));
+        let sel_halo = f32::from(self.theme.model_space.selection_halo_width.clamp(1, 14));
         self.theme.default_bg_color = Some(model_bg);
         self.theme.default_paper_bg_color = Some(paper_bg);
 
@@ -1036,6 +1075,7 @@ impl OpenCADStudio {
             tab.scene.display_settings.selection_color = sel_color;
             tab.scene.display_settings.selection_effect = sel_effect;
             let old_sel_widen = std::mem::replace(&mut tab.scene.display_settings.selection_widen, sel_widen);
+            let old_sel_halo = std::mem::replace(&mut tab.scene.display_settings.selection_halo, sel_halo);
             tab.scene.display_settings.edge_color = self.theme.model_space.edge_color;
             tab.scene.display_settings.occluded_edges = self.theme.model_space.occluded_edges;
             tab.bg_color = Some(model_bg);
@@ -1044,6 +1084,7 @@ impl OpenCADStudio {
             if old_sel_color != sel_color
                 || old_sel_effect != sel_effect
                 || old_sel_widen != sel_widen
+                || old_sel_halo != sel_halo
             {
                 tab.scene.session.selection_set.selection_generation = tab.scene.session.selection_set.selection_generation.wrapping_add(1);
             }

@@ -222,6 +222,25 @@ fn msg(m: MlsMsg) -> Message {
     Message::MLeaderStyleDlg(m)
 }
 
+/// How the typed number of `field` reads: sizes in the drawing's unit
+/// (unit names convert), scales as factors, the point count as a whole
+/// number.
+pub fn field_kind(field: &str) -> crate::entities::entry::EntryKind {
+    use crate::entities::entry::{EntryKind, LENGTH};
+    match field {
+        "scale_factor" | "block_scale" => EntryKind::Scalar,
+        "max_points" => EntryKind::Count,
+        _ => LENGTH,
+    }
+}
+
+/// The typed number of `field`, read as [`field_kind`] says.
+pub fn read_number(field: &str, text: &str) -> Option<f64> {
+    crate::entities::entry::parse_entry(text, field_kind(field))
+        .ok()
+        .filter(|value| value.is_finite())
+}
+
 /// The text field each numeric value is typed into, focused when OK refuses
 /// its value.
 pub fn field_id(field: &str) -> iced::widget::Id {
@@ -733,6 +752,7 @@ fn editor_window<'a>(v: &View<'a>, sizing: crate::ui::modal::ModalSizing) -> Ele
         list: Some(style_list_pane(v)),
         extra_actions: Vec::new(),
         list_title: None,
+        count_label: None,
         editor,
     })
 }
@@ -1395,19 +1415,33 @@ fn number_field<'a>(
     field: &'static str,
     enabled: bool,
 ) -> Element<'a, Message> {
-    let mut input = text_input("", value)
+    let input = text_input("", value)
         .id(field_id(field))
         .size(11)
         .padding([4, 8])
-        .width(Length::Fixed(FIELD))
-        .style(input_style);
-    if enabled {
-        input = input.on_input(move |value| Message::MLeader(MLeaderMsg::StyleEdit { field, value }));
-    }
+        .width(Length::Fixed(FIELD));
+    let input: Element<'a, Message> = if enabled {
+        checked(
+            input.on_input(move |value| Message::MLeader(MLeaderMsg::StyleEdit { field, value })),
+            value,
+            field,
+        )
+    } else {
+        input.style(input_style).into()
+    };
     row![label(caption), input]
         .spacing(8)
         .align_y(iced::Center)
         .into()
+}
+
+/// An enabled number input with the check of the shared number field.
+fn checked<'a>(
+    input: text_input::TextInput<'a, Message>,
+    value: &str,
+    field: &str,
+) -> Element<'a, Message> {
+    crate::ui::style::panel_look::number_checked(input, value, field_kind(field), input_style)
 }
 
 fn choice_row<'a>(
@@ -1722,18 +1756,25 @@ fn structure_tab<'a>(
         .align_y(iced::Center)
         .into()
     };
-    let mut max_input = text_input("", v.max_points)
+    let max_input = text_input("", v.max_points)
         .id(field_id("max_points"))
         .size(11)
         .padding([4, 8])
-        .width(Length::Fixed(90.0))
-        .style(input_style);
-    if m.max_points_on {
-        max_input = max_input.on_input(|value| Message::MLeader(MLeaderMsg::StyleEdit {
-            field: "max_points",
-            value,
-        }));
-    }
+        .width(Length::Fixed(90.0));
+    let max_input: Element<'a, Message> = if m.max_points_on {
+        checked(
+            max_input.on_input(|value| {
+                Message::MLeader(MLeaderMsg::StyleEdit {
+                    field: "max_points",
+                    value,
+                })
+            }),
+            v.max_points,
+            "max_points",
+        )
+    } else {
+        max_input.style(input_style).into()
+    };
     let constraints = column![
         row![
             container(toggle(
@@ -1766,18 +1807,25 @@ fn structure_tab<'a>(
     ]
     .spacing(8);
     let distance_on = leader && style.enable_landing && style.enable_dogleg;
-    let mut distance = text_input("", v.landing_distance)
+    let distance = text_input("", v.landing_distance)
         .id(field_id("landing_distance"))
         .size(11)
         .padding([4, 8])
-        .width(Length::Fixed(110.0))
-        .style(input_style);
-    if distance_on {
-        distance = distance.on_input(|value| Message::MLeader(MLeaderMsg::StyleEdit {
-            field: "landing_distance",
-            value,
-        }));
-    }
+        .width(Length::Fixed(110.0));
+    let distance: Element<'a, Message> = if distance_on {
+        checked(
+            distance.on_input(|value| {
+                Message::MLeader(MLeaderMsg::StyleEdit {
+                    field: "landing_distance",
+                    value,
+                })
+            }),
+            v.landing_distance,
+            "landing_distance",
+        )
+    } else {
+        distance.style(input_style).into()
+    };
     let landing = column![
         style_toggle(
             tr!("mleader-style", "auto-landing"),
@@ -1800,18 +1848,25 @@ fn structure_tab<'a>(
     } else {
         v.scale_factor
     };
-    let mut scale_input = text_input("", shown_scale)
+    let scale_input = text_input("", shown_scale)
         .id(field_id("scale_factor"))
         .size(11)
         .padding([4, 8])
-        .width(Length::Fixed(110.0))
-        .style(input_style);
-    if !annotative && !m.scale_to_layout {
-        scale_input = scale_input.on_input(|value| Message::MLeader(MLeaderMsg::StyleEdit {
-            field: "scale_factor",
-            value,
-        }));
-    }
+        .width(Length::Fixed(110.0));
+    let scale_input: Element<'a, Message> = if !annotative && !m.scale_to_layout {
+        checked(
+            scale_input.on_input(|value| {
+                Message::MLeader(MLeaderMsg::StyleEdit {
+                    field: "scale_factor",
+                    value,
+                })
+            }),
+            shown_scale,
+            "scale_factor",
+        )
+    } else {
+        scale_input.style(input_style).into()
+    };
     let scale = column![
         row![
             style_toggle(
@@ -2204,13 +2259,11 @@ struct LeaderPreview {
     block_scale: f32,
 }
 
-/// A typed value, or the style's while the field holds no number.
-fn typed(value: &str, stored: f64) -> f32 {
-    value
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v >= 0.0)
+/// A typed value of `field`, or the style's while the field holds no
+/// value it takes.
+fn typed(field: &str, value: &str, stored: f64) -> f32 {
+    read_number(field, value)
+        .filter(|v| *v >= 0.0)
         .unwrap_or(stored) as f32
 }
 
@@ -2231,7 +2284,7 @@ impl LeaderPreview {
             landing: style.enable_landing,
             dogleg: style.enable_dogleg,
             text: if v.default_text.trim().is_empty() {
-                tr!("mleader-style", "default-text-sample")
+                tr!("mleader-style", "preview-text-sample")
             } else {
                 v.default_text.replace("\\P", " ").replace('\n', " ")
             },
@@ -2246,16 +2299,20 @@ impl LeaderPreview {
                 {
                     1.0
                 } else {
-                    typed(v.scale_factor, style.scale_factor)
+                    typed("scale_factor", v.scale_factor, style.scale_factor)
                 };
                 let scale = if scale > 0.0 { scale } else { 1.0 };
                 15.0 / v.unit.max(1e-9) as f32 * scale
             },
-            arrow_size: typed(v.arrowhead_size, style.arrowhead_size),
-            landing_distance: typed(v.landing_distance, style.landing_distance),
-            landing_gap: typed(v.landing_gap, style.landing_gap),
-            text_height: typed(v.text_height, style.text_height),
-            block_scale: typed(v.block_scale, style.block_content_scale_x),
+            arrow_size: typed("arrowhead_size", v.arrowhead_size, style.arrowhead_size),
+            landing_distance: typed(
+                "landing_distance",
+                v.landing_distance,
+                style.landing_distance,
+            ),
+            landing_gap: typed("landing_gap", v.landing_gap, style.landing_gap),
+            text_height: typed("text_height", v.text_height, style.text_height),
+            block_scale: typed("block_scale", v.block_scale, style.block_content_scale_x),
         }
     }
 }
@@ -2275,8 +2332,20 @@ impl canvas::Program<Message> for LeaderPreview {
         let ink = theme.palette().background.base.text;
         let line_color = aci_color(&self.line_color, ink);
         let width = (f32::from(self.line_weight.max(0)) / 35.0).clamp(1.0, 4.0);
-        let head = Point::new(18.0, bounds.height - 22.0);
-        let elbow = Point::new(bounds.width * 0.42, bounds.height * 0.32);
+        // The sample: a small part in the upper left, the leader falling from
+        // its corner to the landing and the content in the lower right.
+        let part = Rectangle::new(
+            Point::new(bounds.width * 0.08, bounds.height * 0.14),
+            Size::new(bounds.width * 0.16, bounds.height * 0.18),
+        );
+        frame.stroke(
+            &canvas::Path::rectangle(part.position(), part.size()),
+            canvas::Stroke::default()
+                .with_color(theme.palette().primary.base.color.scale_alpha(0.75))
+                .with_width(1.2),
+        );
+        let head = Point::new(part.x + part.width, part.y + part.height);
+        let elbow = Point::new(bounds.width * 0.46, bounds.height * 0.68);
         let px = |value: f32| value * self.px_per_unit;
         let tail = if self.landing && self.dogleg {
             Point::new(

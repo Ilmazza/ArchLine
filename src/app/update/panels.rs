@@ -326,12 +326,14 @@ impl OpenCADStudio {
             }
             StatusBarMsg::ToggleIsometricDrafting => {
                 self.prefs.isometric_drafting = !self.prefs.isometric_drafting;
+                self.sync_iso_axes();
                 self.persist_settings_if_changed();
                 Task::none()
             }
             StatusBarMsg::SetIsoPlane(plane) => {
                 self.prefs.isometric_drafting = true;
                 self.prefs.iso_plane = plane;
+                self.sync_iso_axes();
                 self.persist_settings_if_changed();
                 Task::none()
             }
@@ -344,6 +346,7 @@ impl OpenCADStudio {
                 self.command_line.push_output(
                     crate::tf!("Isometric plane: {}.", self.prefs.iso_plane.label()).as_ref(),
                 );
+                self.sync_iso_axes();
                 self.persist_settings_if_changed();
                 Task::none()
             }
@@ -755,7 +758,10 @@ impl OpenCADStudio {
                         || self.command_line.has_contextual_suggestions())
                     && self.command_line.autocomplete_prev()
                 {
-                    return Task::none();
+                    // The highlighted name is in the input now (#4695).
+                    return iced::widget::operation::move_cursor_to_end(iced::widget::Id::new(
+                        crate::ui::command_line::CMD_INPUT_ID,
+                    ));
                 }
                 self.command_line.history_prev();
                 iced::widget::operation::move_cursor_to_end(iced::widget::Id::new(
@@ -783,7 +789,10 @@ impl OpenCADStudio {
                         || self.command_line.has_contextual_suggestions())
                     && self.command_line.autocomplete_next()
                 {
-                    return Task::none();
+                    // The highlighted name is in the input now (#4695).
+                    return iced::widget::operation::move_cursor_to_end(iced::widget::Id::new(
+                        crate::ui::command_line::CMD_INPUT_ID,
+                    ));
                 }
                 self.command_line.history_next();
                 iced::widget::operation::move_cursor_to_end(iced::widget::Id::new(
@@ -951,6 +960,12 @@ impl OpenCADStudio {
                             .push_error(error["error"].as_str().unwrap_or("template")),
                     }
                 }
+                // Open on the drawing limits (ZOOM All), so the origin sits
+                // at the lower left as in a new drawing elsewhere (#4517).
+                self.tabs[idx].scene.fit_all_with_limits();
+                // The opening view is not an edit.
+                self.tabs[idx].scene.sync_camera_to_document();
+                self.tabs[idx].last_synced_camera_gen = self.tabs[idx].scene.epochs.camera_generation;
                 Task::none()
             }
             TabMsg::Switch(idx) => {
@@ -1402,7 +1417,9 @@ impl OpenCADStudio {
             }
             // A key tip, a search hit or `ribbon_press` reach a greyed tool
             // too; it does nothing, as its button does.
-            RibbonMsg::ToolClick { tool_id, .. } if !crate::ui::ribbon::tool_enabled(&tool_id) => {
+            RibbonMsg::ToolClick { tool_id, .. }
+                if self.tabs[self.active_tab].plugin_disabled_tools.contains(&tool_id) =>
+            {
                 Task::none()
             }
             RibbonMsg::ToolClick { tool_id, event } => {
@@ -1426,9 +1443,9 @@ impl OpenCADStudio {
             RibbonMsg::TextHeightSubmit => {
                 self.ribbon.text_height_editing = false;
                 let i = self.active_tab;
-                let typed = self.ribbon.text_height.trim().replace(',', ".");
-                match typed.parse::<f64>() {
-                    Ok(height) if height.is_finite() && height > 0.0 => {
+                // TEXTSIZE is a length in the drawing's unit (`2.5mm`, `=5/2`).
+                match crate::entities::common::parse_typed_length(&self.ribbon.text_height) {
+                    Some(height) if height.is_finite() && height > 0.0 => {
                         if (self.tabs[i].scene.session.document.header.text_height - height).abs() > 1e-12 {
                             self.tabs[i].scene.session.document.header.text_height = height;
                             self.tabs[i].dirty = true;

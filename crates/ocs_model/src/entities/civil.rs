@@ -15,7 +15,7 @@ use document::types::Handle;
 use std::sync::Arc;
 
 use crate::display::render_entity::{RenderEntity, RenderObject};
-use crate::display::proxy_graphics::{
+use crate::entities::proxy_graphics::{
     Decoded, LT_BYBLOCK, LT_BYLAYER, ProxyColor, ProxyPolyline, ProxyStyle, ProxyText,
 };
 use document::types::Vector2;
@@ -35,33 +35,41 @@ type PointGroup = (std::sync::Arc<Vec<u32>>, Vec<u64>, Option<document::classes:
 /// `Arc<_>`: a hit then hands out the shared buffer instead of a full copy,
 /// and every consumer between the cache and the wire pipeline reads it in
 /// place.
-// ponytail: never evicts; bound it if drawings are edited heavily in one session.
+/// Entry cap for the decode cache below: the LRU evicts least-recently-used
+/// decoded records (a miss rebuilds deterministically from the raw bytes).
+const CIVIL_CACHE_MAX_ENTRIES: usize = 256;
+
 fn cached<T: Clone + Default + Send + Sync + 'static>(
     data: &ArchEntityData,
     tag: u64,
     build: impl FnOnce(&ArchEntityData) -> Option<T>,
 ) -> T {
     use std::any::Any;
-    use std::collections::HashMap;
+    use std::num::NonZeroUsize;
     use std::sync::{Arc, Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<(Key, u64), Arc<dyn Any + Send + Sync>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<lru::LruCache<(Key, u64), Arc<dyn Any + Send + Sync>>>> =
+        OnceLock::new();
     let Some(raw) = data.raw_dwg_data.as_ref() else {
         return build(data).unwrap_or_default();
     };
     let key = {
         use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = rustc_hash::FxHasher::default();
         raw.hash(&mut hasher);
         ((hasher.finish() as usize, raw.len()), tag)
     };
-    let cache = CACHE.get_or_init(Default::default);
-    let hit = cache.lock().ok().and_then(|c| c.get(&key).cloned());
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new(lru::LruCache::new(
+            NonZeroUsize::new(CIVIL_CACHE_MAX_ENTRIES).expect("nonzero cache capacity"),
+        ))
+    });
+    let hit = cache.lock().ok().and_then(|mut c| c.get(&key).cloned());
     if let Some(value) = hit.and_then(|hit| hit.downcast_ref::<T>().cloned()) {
         return value;
     }
     let value = build(data).unwrap_or_default();
     if let Ok(mut c) = cache.lock() {
-        c.insert(key, Arc::new(value.clone()));
+        c.put(key, Arc::new(value.clone()));
     }
     value
 }
@@ -1007,7 +1015,7 @@ pub fn decoded(data: &ArchEntityData, handle: u64, document: &document::Document
         CivilKind::Other if data.dxf_name == "AECC_FEATURE_LINE" => feature_line(data, handle, document, &mut out)?,
         CivilKind::Other if data.dxf_name == "AECC_COGO_POINT" => cogo_point(data, document, &mut out)?,
         CivilKind::Other if data.dxf_name == "AECC_GRAPH_SECTION_VIEW" => section_view(data, &mut out)?,
-        CivilKind::Parcel => parcel(data, document, &mut out)?,
+        CivilKind::Parcel => parcel(data, handle, document, &mut out)?,
         CivilKind::Other if data.dxf_name == "AECC_PARCEL_SEGMENT" => lot_line(handle, document, &mut out)?,
         _ => return None,
     }
@@ -1015,8 +1023,12 @@ pub fn decoded(data: &ArchEntityData, handle: u64, document: &document::Document
 }
 
 /// A parcel without a drawn cache: the boundary of its face in its site's topology.
-fn parcel(data: &ArchEntityData, document: &document::Document, out: &mut Decoded) -> Option<()> {
-    let (_, face) = data.parcel_face()?;
+fn parcel(data: &ArchEntityData, handle: u64, document: &document::Document, out: &mut Decoded) -> Option<()> {
+    // A parcel union covers the faces of every parcel it joined.
+    let faces: Vec<i32> = match data.parcel_entries() {
+        Some((_, parts)) => parts.into_iter().flat_map(|e| e.faces).collect(),
+        None => vec![data.parcel_face()?.1],
+    };
     let site = data.parcel_site()?;
     // The site's container: the topology record that refers to the site.
     // W2: found once and memoized against a fingerprint of the object set
@@ -1025,10 +1037,69 @@ fn parcel(data: &ArchEntityData, document: &document::Document, out: &mut Decode
     let topology = site_topology(document, site)?;
     let components = style_components(document, &data.decode().handles, "AECC_PARCEL_STYLE");
     let style = component(document, components.as_deref(), 0).or(Some(ProxyStyle::default()));
-    for run in topology.face_polylines(face) {
+    for run in faces.iter().flat_map(|f| topology.face_polylines(*f)) {
         styled(out, style, run.into_iter().map(|p| [p.x, p.y, 0.0]).collect());
     }
+    // The area label: the parcel's name at its label point, in its area
+    // label style.
+    if let (Some(label), Some(at)) = (label_style(document, &data.decode().handles), data.parcel_label()) {
+        let name = document::classes::civil::parcel_name(document, Handle::new(handle)).unwrap_or_default();
+        let number = data.parcel_face().map(|f| f.0).or_else(|| data.parcel_entries().map(|(n, _)| n));
+        let value = |property: u32, _: &[u32]| match property {
+            PARCEL_NAME => Some(name.clone()),
+            PARCEL_NUMBER => number.map(|n| n.to_string()),
+            _ => None,
+        };
+        place(out, document, &label, at, 0.0, &value);
+    }
     Some(())
+}
+
+/// The parcel name field of a parcel area label.
+const PARCEL_NAME: u32 = 167_776_259;
+/// The parcel number field (labels in the "Style with parcel number" form).
+const PARCEL_NUMBER: u32 = 16_809_985;
+/// Fields of a parcel segment label: the segment's direction, length,
+/// radius and central angle.
+const SEGMENT_BEARING: u32 = 33_579_009;
+const SEGMENT_LENGTH: u32 = 33_595_393;
+const SEGMENT_RADIUS: u32 = 33_583_107;
+const SEGMENT_DELTA: u32 = 33_583_106;
+
+/// A direction (radians from east, counterclockwise) as a quadrant
+/// bearing: `N90° 00' 00.00"W`, seconds to `precision - 4` places.
+fn bearing(direction: f64, options: &[u32]) -> String {
+    let (dx, dy) = (direction.cos(), direction.sin());
+    let ns = if dy >= -1e-12 { 'N' } else { 'S' };
+    let ew = if dx >= -1e-12 { 'E' } else { 'W' };
+    // The angle from the north/south axis toward east/west.
+    let angle = dx.abs().atan2(dy.abs()).to_degrees();
+    format!("{ns}{}{ew}", dms(angle, options))
+}
+
+/// Degrees as `D°MM'SS.ss"`: the field's precision option counts the
+/// minutes' and seconds' digits (2 minutes, 4 seconds, more the seconds'
+/// decimals).
+fn dms(degrees: f64, options: &[u32]) -> String {
+    // The label format's precision options, 0 to 8 places.
+    const PRECISION_0: u32 = 2385;
+    let precision = options
+        .iter()
+        .find(|o| (PRECISION_0..=PRECISION_0 + 8).contains(*o))
+        .map_or(4, |o| (o - PRECISION_0) as usize);
+    let decimals = precision.saturating_sub(4);
+    let scale = 10f64.powi(decimals as i32);
+    let total = (degrees * 3600.0 * scale).round() / scale;
+    let (d, rest) = ((total / 3600.0).floor(), total - (total / 3600.0).floor() * 3600.0);
+    let (m, sec) = ((rest / 60.0).floor(), rest - (rest / 60.0).floor() * 60.0);
+    match precision {
+        0 => format!("{}°", degrees.round()),
+        1 | 2 | 3 => format!("{d}° {m:02}'"),
+        _ => {
+            let width = if decimals == 0 { 2 } else { 3 + decimals };
+            format!("{d}° {m:02}' {sec:0width$.decimals$}\"")
+        }
+    }
 }
 
 /// The sites' topologies, indexed for the whole document and memoized
@@ -1082,17 +1153,32 @@ fn site_topology(document: &document::Document, site: u64) -> Option<document::c
 }
 
 /// A lot line without a drawn cache: its edge in its site's topology.
-fn lot_line(handle: u64, document: &document::Document, out: &mut Decoded) -> Option<()> {
-    let (topology, index) = document.objects.values().find_map(|o| match o {
+/// A lot line's run in its site's topology: its nodes, the crossings
+/// with other lot lines among them.
+fn lot_line_vertices(handle: u64, document: &document::Document) -> Option<Vec<document::classes::civil::TopologyVertex>> {
+    // The lot line's edge: the one carrying its edge id (members also list
+    // the site's alignments and parcels, so their order is not the edges').
+    let edge = arch_of(document, handle, CivilKind::Other).and_then(|a| a.parcel_segment_edge());
+    document.objects.values().find_map(|o| match o {
         ObjectType::Arch(a) => {
             let members = a.site_members();
             let index = members.iter().position(|h| *h == handle)?;
-            // Members name the edges in order only when they match one to one.
-            Some((a.topology().filter(|t| t.edges.len() == members.len())?, index))
+            let topology = a.topology()?;
+            let index = match edge.and_then(|id| topology.edge_ids.iter().position(|e| *e == id)) {
+                Some(i) => i,
+                None if topology.edges.len() == members.len() => index,
+                None => return None,
+            };
+            topology.edges.get(index).cloned()
         }
         _ => None,
-    })?;
-    let points = topology.edge_points(index).into_iter().map(|p| [p.x, p.y, p.z]).collect();
+    })
+}
+
+fn lot_line(handle: u64, document: &document::Document, out: &mut Decoded) -> Option<()> {
+    let run = lot_line_vertices(handle, document)?;
+    let topology = document::classes::civil::Topology { edges: vec![run], ..Default::default() };
+    let points = topology.edge_points(0).into_iter().map(|p| [p.x, p.y, p.z]).collect();
     styled(out, Some(ProxyStyle::default()), points);
     Some(())
 }
@@ -1119,6 +1205,19 @@ pub fn cogo_point_position(entity: &EntityType, document: &document::Document) -
     }
     let p = cogo_point_of(data, document)?;
     Some(glam::DVec3::new(p.position.x, p.position.y, p.position.z))
+}
+
+/// A COGO point entity's number, position and raw description (empty when
+/// it has none), as a point table lists them.
+pub fn cogo_point_row(entity: &EntityType, document: &document::Document) -> Option<(u32, glam::DVec3, String)> {
+    let EntityType::Extended(x) = entity else { return None };
+    let ExtendedEntityData::Arch(data) = &x.data else { return None };
+    if data.dxf_name != "AECC_COGO_POINT" {
+        return None;
+    }
+    let p = cogo_point_of(data, document)?;
+    let position = glam::DVec3::new(p.position.x, p.position.y, p.position.z);
+    Some((p.number, position, p.description.unwrap_or_default()))
 }
 
 /// The point database entry a COGO point entity shows.
@@ -1207,24 +1306,29 @@ fn point_styles(point: &CogoPoint, document: &document::Document) -> (u64, u64) 
 }
 
 /// The point groups, indexed: each group's numbers, its style references
-/// and its overrides, memoized against the group records' bytes (was: a
-/// group-node and point-group decode per point entity).
+/// and its overrides, memoized against the group node's and the groups'
+/// own records' bytes (was: a group-node and point-group decode per point
+/// entity). The groups' records count: a point added to a group rewrites
+/// the group (its numbers) and leaves the node as it was, and a new
+/// drawing's node can match another drawing's byte for byte.
 fn point_group_index(document: &document::Document) -> std::sync::Arc<Vec<PointGroup>> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<std::collections::HashMap<u64, std::sync::Arc<Vec<PointGroup>>>>> = OnceLock::new();
-    let mut nodes: Vec<&ArchObject> = document
-        .objects
-        .values()
-        .filter_map(|o| match o {
-            ObjectType::Arch(a) if a.dxf_name == "AECC_POINT_GROUP_NODE" => Some(a),
-            _ => None,
-        })
-        .collect();
+    let mut nodes: Vec<&ArchObject> = Vec::new();
+    let mut groups: Vec<&ArchObject> = Vec::new();
+    for o in document.objects.values() {
+        match o {
+            ObjectType::Arch(a) if a.dxf_name == "AECC_POINT_GROUP_NODE" => nodes.push(a),
+            ObjectType::Arch(a) if a.dxf_name == "AECC_POINT_PG" => groups.push(a),
+            _ => {}
+        }
+    }
     nodes.sort_by_key(|n| n.handle.value());
+    groups.sort_by_key(|g| g.handle.value());
     let mut hasher = DefaultHasher::new();
-    for n in &nodes {
+    for n in nodes.iter().chain(&groups) {
         n.handle.value().hash(&mut hasher);
         n.raw_dwg_data.hash(&mut hasher);
     }
@@ -1316,11 +1420,138 @@ const POINT_DESCRIPTION_FIELD: u32 = 67_129_348;
 /// The Properties field of a COGO point's name, which the codec's point database keeps.
 pub const COGO_POINT_NAME: &str = "ext_civil_point_name";
 
+/// The Properties field of a pipe network part's name, which the part's record pins to a slot.
+pub const NETWORK_PART_NAME: &str = "ext_civil_part_name";
+
+/// The Properties fields of a parcel's address and tax id (measured: the
+/// Properties palette's Data rows, both editable).
+pub const PARCEL_ADDRESS: &str = "ext_civil_parcel_address";
+pub const PARCEL_TAX_ID: &str = "ext_civil_parcel_tax_id";
+/// The parcel's Information rows the palette writes (measured: Style,
+/// Parcel Area Label Style, Label Is Pinned, Name and Description).
+pub const PARCEL_STYLE: &str = "ext_civil_parcel_style";
+pub const PARCEL_AREA_LABEL_STYLE: &str = "ext_civil_parcel_area_label_style";
+pub const PARCEL_PINNED: &str = "ext_civil_parcel_pinned";
+pub const PARCEL_NAME_FIELD: &str = "ext_civil_parcel_name";
+pub const PARCEL_DESCRIPTION: &str = "ext_civil_parcel_description";
+pub const PARCEL_SHOW_TOOLTIPS: &str = "ext_civil_parcel_show_tooltips";
+/// The Data row Parcel Number (measured: editable; a number another parcel
+/// of the site has is refused).
+pub const PARCEL_NUMBER_FIELD: &str = "ext_civil_parcel_number";
+
+/// Whether `entity` is a parcel (a site's face, not the site itself).
+pub fn is_parcel(entity: &EntityType) -> bool {
+    matches!(entity, EntityType::Extended(e) if matches!(&e.data, ExtendedEntityData::Arch(a) if a.dxf_name == "AECC_PARCEL" && a.parcel_site().is_some()))
+}
+
+/// A parcel's Properties sections, as the palette shows them (measured):
+/// Information (Style, Parcel Area Label Style, Label Is Pinned, Name,
+/// Description) and Data (Parcel Site Name and Parcel Area read only;
+/// Parcel Perimeter shows an editor but does not take a value, so it is
+/// read only here too; Parcel Number, Parcel Address and Parcel Tax ID).
+fn parcel_sections(data: &ArchEntityData, handle: u64, document: &document::Document) -> Vec<crate::entities::object::PropSection> {
+    use crate::entities::common::ro_prop;
+    use crate::entities::object::{PropSection, PropValue, Property};
+    let h = Handle::new(handle);
+    let Some(p) = document::classes::civil::parcel_properties(document, h) else { return Vec::new() };
+    let info = document::classes::civil::parcel_info(document, h).unwrap_or_default();
+    let choices = document::classes::civil::parcel_style_choices(document, "AeccCreateParcelFromObjects");
+    let choice = |list: &[(String, Handle)], current: Handle| {
+        let mut options: Vec<String> = list.iter().map(|s| s.0.clone()).collect();
+        options.sort_by_key(|o| o.to_lowercase());
+        let selected = list.iter().find(|s| s.1 == current).map(|s| s.0.clone()).unwrap_or_default();
+        PropValue::Choice { selected, options }
+    };
+    let row = |label: &str, field: &'static str, value: PropValue| Property { label: crate::t!(label).into_owned(), field, value };
+    let name = document::classes::civil::parcel_name(document, h).unwrap_or_default();
+    let information = vec![
+        row("Style", PARCEL_STYLE, choice(&choices.parcel_styles, p.style)),
+        row("Parcel Area Label Style", PARCEL_AREA_LABEL_STYLE, choice(&choices.area_label_styles, p.area_label_style)),
+        row("Label Is Pinned", PARCEL_PINNED, PropValue::Choice { selected: if p.pinned { "True" } else { "False" }.into(), options: vec!["False".into(), "True".into()] }),
+        row("Name", PARCEL_NAME_FIELD, PropValue::PlainText(name)),
+        row("Description", PARCEL_DESCRIPTION, PropValue::PlainText(p.description)),
+        row("Show Tooltips", PARCEL_SHOW_TOOLTIPS, PropValue::Choice { selected: crate::t!(if p.show_tooltips { "Yes" } else { "No" }).into_owned(), options: vec![crate::t!("Yes").into_owned(), crate::t!("No").into_owned()] }),
+    ];
+    let site = data.parcel_site().and_then(|s| match document.get_entity(Handle::new(s)) {
+        Some(EntityType::Extended(x)) => match &x.data {
+            ExtendedEntityData::Arch(a) => a.face_name().map(|n| n.0),
+            _ => None,
+        },
+        _ => None,
+    });
+    let (area_unit, length_unit) = match document.header.insertion_units {
+        6 => ("sq.m", "m"),
+        2 => ("sq.ft", "'"),
+        _ => ("", ""),
+    };
+    let (area, perimeter) = parcel_measures(data, document).unwrap_or_default();
+    let number = data.parcel_face().map(|f| f.0).or_else(|| data.parcel_entries().map(|e| e.0)).unwrap_or_default();
+    let text = |label: &str, field: &'static str, value: String| row(label, field, PropValue::PlainText(value));
+    let mut data_rows = vec![
+        ro_prop(crate::t!("Parcel Site Name").as_ref(), "ext_civil_parcel_site", site.unwrap_or_default()),
+        ro_prop(crate::t!("Parcel Area").as_ref(), "ext_civil_parcel_area", format!("{area:.2}{area_unit}")),
+        ro_prop(crate::t!("Parcel Perimeter").as_ref(), "ext_civil_parcel_perimeter", format!("{perimeter:.3}{length_unit}")),
+        text("Parcel Number", PARCEL_NUMBER_FIELD, number.to_string()),
+    ];
+    // Measured: a parcel without an address or tax ID shows neither row.
+    if let Some(a) = info.address {
+        data_rows.push(text("Parcel Address", PARCEL_ADDRESS, a));
+    }
+    if let Some(t) = info.tax_id {
+        data_rows.push(text("Parcel Tax ID", PARCEL_TAX_ID, t.to_string()));
+    }
+    vec![
+        PropSection { title: crate::t!("Information").into_owned(), props: information },
+        PropSection { title: crate::t!("Data").into_owned(), props: data_rows },
+    ]
+}
+
+/// A parcel's area and perimeter from its site's topology: each face's
+/// outer loop less its holes, arcs exact.
+fn parcel_measures(data: &ArchEntityData, document: &document::Document) -> Option<(f64, f64)> {
+    let faces: Vec<i32> = match data.parcel_entries() {
+        Some((_, parts)) => parts.into_iter().flat_map(|e| e.faces).collect(),
+        None => vec![data.parcel_face()?.1],
+    };
+    let Some(EntityType::Extended(site)) = document.get_entity(Handle::new(data.parcel_site()?)) else { return None };
+    let ExtendedEntityData::Arch(sa) = &site.data else { return None };
+    let Some(ObjectType::Arch(o)) = document.objects.get(&Handle::new(sa.typed_handles().get(5)?.0)) else { return None };
+    let t = o.topology()?;
+    let (mut area, mut perimeter) = (0.0, 0.0);
+    for f in faces {
+        let mut areas = Vec::new();
+        for run in t.face_boundary(f) {
+            let (mut a, mut len) = (0.0, 0.0);
+            for w in run.windows(2) {
+                let ((p, bulge), (q, _)) = (w[0], w[1]);
+                a += (p.x * q.y - q.x * p.y) / 2.0;
+                let chord = ((q.x - p.x).powi(2) + (q.y - p.y).powi(2)).sqrt();
+                if bulge.abs() < 1e-12 {
+                    len += chord;
+                } else {
+                    let sweep = 4.0 * bulge.abs().atan();
+                    let r = chord / (2.0 * (sweep / 2.0).sin());
+                    len += r * sweep;
+                    a += bulge.signum() * r * r / 2.0 * (sweep - sweep.sin());
+                }
+            }
+            areas.push(a.abs());
+            perimeter += len;
+        }
+        let outer = areas.iter().cloned().fold(0.0, f64::max);
+        area += outer - (areas.iter().sum::<f64>() - outer);
+    }
+    Some((area, perimeter))
+}
+
 /// Number, name, description and position of a selected COGO point.
 pub fn properties(entity: &EntityType, document: &document::Document) -> Vec<crate::entities::object::PropSection> {
     use crate::entities::common::ro_prop;
     let EntityType::Extended(e) = entity else { return Vec::new() };
     let ExtendedEntityData::Arch(data) = &e.data else { return Vec::new() };
+    if data.dxf_name == "AECC_PARCEL" && data.parcel_site().is_some() {
+        return parcel_sections(data, e.common.handle.value(), document);
+    }
     let Some(point) = cogo_point_of(data, document) else { return other_properties(data, e.common.handle.value(), document) };
     vec![crate::entities::object::PropSection {
         title: crate::t!("Class").into_owned(),
@@ -1345,7 +1576,7 @@ pub fn properties(entity: &EntityType, document: &document::Document) -> Vec<cra
 
 /// Read-only rows of the civil records the codec names: sample lines, view frames, match
 /// lines, survey figures and networks, superelevation views.
-fn other_properties(data: &ArchEntityData, handle: u64, document: &document::Document) -> Vec<crate::entities::object::PropSection> {
+fn other_properties(data: &ArchEntityData, _handle: u64, document: &document::Document) -> Vec<crate::entities::object::PropSection> {
     use crate::entities::common::ro_prop;
     // The name of the civil record `h` (its third text, an alignment's fourth).
     let name_of = |h: u64| match document.get_entity(Handle::new(h)) {
@@ -1357,22 +1588,6 @@ fn other_properties(data: &ArchEntityData, handle: u64, document: &document::Doc
     };
     let row = |label: &str, field: &'static str, value: String| ro_prop(crate::t!(label).as_ref(), field, value);
     let rows = match data.dxf_name.as_str() {
-        // A parcel's name: the stored one, else its style's name template
-        // resolves it from the style's name and the parcel's number — a
-        // document-level read, so parcels whose record stores no name
-        // (Parcel-2C's) still name themselves here.
-        "AECC_PARCEL" => {
-            let mut rows = document::classes::civil::parcel_name(document, Handle::new(handle))
-                .filter(|name| !name.is_empty())
-                .map(|name| vec![row("Name", "ext_civil_name", name)])
-                .unwrap_or_default();
-            if let Some((_, description)) = data.face_name() {
-                if !description.is_empty() {
-                    rows.push(row("Description", "ext_civil_description", description));
-                }
-            }
-            rows
-        }
         "AECC_SAMPLE_LINE" => vec![
             row("Name", "ext_civil_name", data.decode().strings.get(2).cloned().unwrap_or_default()),
             row("Station", "ext_civil_station", data.sample_line_station().map(|s| format!("{s:.3}")).unwrap_or_default()),
@@ -1773,6 +1988,11 @@ fn place(
 ) {
     let scale = drawing_scale(document);
     let (fs, fc) = frame.sin_cos();
+    // A label on its own layer is a block on that layer: a ByBlock component
+    // takes the layer's colour, not the labelled object's (measured: a COGO
+    // point's ByBlock elevation draws in its label layer's colour, like its
+    // ByLayer number).
+    let by_block = if style.layer.is_some() { ProxyColor::ByLayer } else { ProxyColor::ByBlock };
     for (k, component) in style.components.iter().enumerate() {
         let Some(lines) = component_lines(component, value) else {
             continue;
@@ -1817,7 +2037,10 @@ fn place(
                 font: style.font.clone().unwrap_or_else(|| label_font(document)),
                 style: ProxyStyle {
                     layer: style.layer,
-                    color: style.colors.get(k).copied().unwrap_or(ProxyColor::ByBlock),
+                    color: match style.colors.get(k).copied().unwrap_or(ProxyColor::ByBlock) {
+                        ProxyColor::ByBlock => by_block,
+                        color => color,
+                    },
                     ..ProxyStyle::default()
                 },
                 align: [column, 1.0],
@@ -2123,6 +2346,12 @@ fn unit2(v: Vector2) -> Option<Vector2> {
     (l > 1e-12).then(|| Vector2::new(v.x / l, v.y / l))
 }
 
+/// The middle of a straight or arc piece `(start, end, bulge)`.
+fn piece_middle((a, b, bulge): (Vector2, Vector2, f64)) -> Vector2 {
+    let chord = b - a;
+    (a + b) * 0.5 + Vector2::new(chord.y, -chord.x) * (bulge / 2.0)
+}
+
 /// Point and unit direction at `distance` along a polyline.
 fn point_at(run: &[Vector2], distance: f64) -> Option<(Vector2, Vector2)> {
     // A station measured along the curves passes the end of their chords
@@ -2307,6 +2536,47 @@ fn label_group(data: &ArchEntityData, handle: u64, document: &document::Document
                 _ => None,
             };
             place(out, document, &style, at, 0.0, &value);
+        }
+        "AECC_PARCEL_SEGMENT_LABEL" => {
+            // The label of a lot line's piece (between two of its nodes):
+            // the piece whose middle is nearest the label's anchor.
+            let label = data.segment_label()?;
+            let at = data.parcel_segment_label_place()?.anchor;
+            let run = lot_line_vertices(label.labeled, document)?;
+            let (a, b, bulge) = run
+                .windows(2)
+                .map(|w| (w[0].point, w[1].point, w[0].bulge))
+                .min_by(|x, y| piece_middle(*x).distance(&at).total_cmp(&piece_middle(*y).distance(&at)))?;
+            let chord = b - a;
+            let length = chord.length();
+            // ponytail: an arc piece's direction at its middle is its
+            // chord's; a label anchored elsewhere on an arc reads it too.
+            let direction = chord.y.atan2(chord.x);
+            let sweep = 4.0 * bulge.atan();
+            let (style, radius, arc) = if bulge.abs() > 1e-12 {
+                let radius = length / (2.0 * (sweep / 2.0).sin().abs());
+                (label.label_style, radius, radius * sweep.abs())
+            } else {
+                (label.alt_label_style, 0.0, length)
+            };
+            let style = collector(document, object_arch(document, style)?);
+            // A length field's unit option: 2097 feet, 2098 metres
+            // (measured: the curve style's "L=724.06" on a 220.69 m arc).
+            let drawing_mm = crate::entities::units::insunits_to_mm(document.header.insertion_units).unwrap_or(1000.0);
+            let unit = |options: &[u32], v: f64| match () {
+                _ if options.contains(&2097) => v * drawing_mm / 304.8,
+                _ if options.contains(&2098) => v * drawing_mm / 1000.0,
+                _ => v,
+            };
+            let value = |property: u32, options: &[u32]| match property {
+                SEGMENT_BEARING => Some(bearing(direction, options)),
+                SEGMENT_LENGTH => Some(LabelPart::format_value(options, unit(options, arc))),
+                SEGMENT_RADIUS if radius > 0.0 => Some(LabelPart::format_value(options, unit(options, radius))),
+                // Measured: decimal degrees ("Δ=87.21").
+                SEGMENT_DELTA if radius > 0.0 => Some(LabelPart::format_value(options, sweep.abs().to_degrees())),
+                _ => None,
+            };
+            place(out, document, &style, at, direction, &value);
         }
         "AECC_PROFILE_PROJECTION_LABEL" => {
             // An object projected into a profile view, labelled at its

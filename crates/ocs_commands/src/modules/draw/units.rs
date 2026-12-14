@@ -22,11 +22,11 @@ pub use crate::entities::units::conversion_factor;
 /// status-bar button, and a sample of the format so the choice can be
 /// recognised rather than remembered.
 const LINEAR_FORMATS: &[(i16, &str, &str, &str)] = &[
-    (4, "Architectural", "Arch", "2'9 1/2\""),
-    (2, "Decimal", "Dec", "33.5000"),
-    (3, "Engineering", "Eng", "2'-9.5000\""),
-    (5, "Fractional", "Frac", "33 1/2"),
-    (1, "Scientific", "Sci", "3.3500E+01"),
+    (4, "Architectural", "Arch", "1'6 3/4\""),
+    (2, "Decimal", "Dec", "18.7500"),
+    (3, "Engineering", "Eng", "1'-6.7500\""),
+    (5, "Fractional", "Frac", "18 3/4"),
+    (1, "Scientific", "Sci", "1.8750E+01"),
 ];
 
 /// Every linear format, in picker order: code, name, sample.
@@ -62,11 +62,11 @@ pub fn linear_format_short(code: i16) -> &'static str {
 /// is: `g` for grads, `r` for radians, `d`/`'`/`"` for degrees-minutes-seconds,
 /// and a bearing between two compass letters for surveyor's units.
 const ANGULAR_FORMATS: &[(i16, &str, &str)] = &[
-    (0, "Decimal Degrees", "45.0000"),
-    (1, "Deg/Min/Sec", "45d0'0\""),
-    (2, "Grads", "50.0000g"),
-    (3, "Radians", "0.7854r"),
-    (4, "Surveyor's Units", "N 45d0'0\" E"),
+    (0, "Decimal Degrees", "30.0000"),
+    (1, "Deg/Min/Sec", "30d0'0\""),
+    (2, "Grads", "33.3333g"),
+    (3, "Radians", "0.5236r"),
+    (4, "Surveyor's Units", "N 60d0'0\" E"),
 ];
 
 /// Every angular format, in picker order: code, name, sample.
@@ -79,7 +79,7 @@ pub fn angular_formats() -> impl Iterator<Item = (i16, &'static str, &'static st
 /// INSUNITS code and the names it is offered under: the units of the picker
 /// and of DWGUNITS. What one unit measures is not here: it comes from
 /// `insunits_to_mm`, the one table of all INSUNITS codes, so a drawing in a
-/// unit that the picker does not offer (decimeters, US survey feet) converts
+/// unit that the picker does not offer (decimeters, microns) converts
 /// too.
 const UNITS: &[(i16, &str, &str)] = &[
     (0, "Unitless", "Unitless"),
@@ -89,6 +89,7 @@ const UNITS: &[(i16, &str, &str)] = &[
     (7, "Kilometers", "km"),
     (1, "Inches", "in"),
     (2, "Feet", "ft"),
+    (21, "US Survey Feet", "usft"),
     (3, "Miles", "mi"),
     (10, "Yards", "yd"),
 ];

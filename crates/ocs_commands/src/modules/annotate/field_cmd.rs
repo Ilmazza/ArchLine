@@ -55,11 +55,6 @@ impl FieldPlaceCommand {
     }
 }
 
-fn short(v: f64) -> String {
-    let t = format!("{v:.4}");
-    t.trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
 impl CadCommand for FieldPlaceCommand {
     fn name(&self) -> &'static str {
         self.name
@@ -72,7 +67,10 @@ impl CadCommand for FieldPlaceCommand {
     fn prompt(&self) -> String {
         match self.step {
             Step::Point => "Specify start point or [Height/Justify]:".into(),
-            Step::Height => format!("Specify height <{}>:", short(self.height)),
+            Step::Height => format!(
+                "Specify height <{}>:",
+                crate::entities::prompt_values::length(self.height)
+            ),
             Step::Justify => "Enter justification [TL/TC/TR/ML/MC/MR/BL/BC/BR] <TL>:".into(),
         }
     }
@@ -110,17 +108,17 @@ impl CadCommand for FieldPlaceCommand {
                     self.step = Step::Point;
                     return Some(CmdResult::NeedPoint);
                 }
-                match word.parse::<f64>() {
-                    Ok(v) if v > 0.0 => {
+                match crate::entities::common::parse_typed_length(&word) {
+                    Some(v) if v > 0.0 => {
                         self.height = v;
                         self.step = Step::Point;
                     }
-                    Ok(_) => {
+                    Some(_) => {
                         return Some(CmdResult::ReportError(
                             "Value must be positive and nonzero.".into(),
                         ))
                     }
-                    Err(_) => {
+                    None => {
                         return Some(CmdResult::ReportError(
                             "Requires numeric distance or two points.".into(),
                         ))
@@ -320,3 +318,7 @@ impl crate::command::EntityPickOptions for FieldTablePickCommand {
 }
 
 inventory::submit!(crate::command::CommandRegistration { names: &["FIELD"] });
+
+#[cfg(test)]
+#[path = "field_cmd_prompt_units_tests.rs"]
+mod field_cmd_prompt_units_tests;

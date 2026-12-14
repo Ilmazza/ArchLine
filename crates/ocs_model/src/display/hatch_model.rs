@@ -552,6 +552,24 @@ impl HatchModel {
         self.pattern_segments_with_dot_length(Some(0.0))
     }
 
+    /// Whether a stroke of the pattern runs inside `region`, a closed polygon
+    /// in the frame of [`Self::pattern_segments`] (absolute WCS XY) that lies
+    /// inside the boundary. The pattern is clipped to `region` alone, so the
+    /// cost follows the region's size, not the whole fill's.
+    pub fn pattern_strokes_within(&self, region: &[[f64; 2]]) -> bool {
+        let [ox, oy] = self.world_origin;
+        let probe = HatchModel {
+            boundary: Arc::new(
+                region
+                    .iter()
+                    .map(|&[x, y]| [(x - ox) as f32, (y - oy) as f32])
+                    .collect(),
+            ),
+            ..self.clone()
+        };
+        !probe.pattern_segments().is_empty()
+    }
+
     fn pattern_segments_with_dot_length(&self, plot_dot_length: Option<f64>) -> Vec<[[f64; 2]; 2]> {
         let HatchPattern::Pattern(families) = &self.pattern else {
             return Vec::new();
@@ -1162,14 +1180,16 @@ impl<'a> EdgeQuery<'a> {
         if self.cuts.is_empty() {
             return Vec::new();
         }
-        self.cuts.sort_by(f64::total_cmp);
+        // total_cmp is a total order (equal keys are bit-identical), so the
+        // sorted sequence is unique and stability is unobservable.
+        self.cuts.sort_unstable_by(f64::total_cmp);
         // The direction is unit, so a parameter is a distance and the merge
         // window is the tolerance itself — the same conversion the kernel
         // makes by dividing by the curve's speed.
         let merge = tolerance.linear();
         self.cuts.dedup_by(|a, b| (*a - *b).abs() <= merge);
 
-        let mut spans: Vec<[f64; 2]> = Vec::new();
+        let mut spans: Vec<[f64; 2]> = Vec::with_capacity(self.cuts.len().saturating_sub(1));
         // By index rather than windows(2): the containment test below needs
         // &mut self, and a windows borrow would hold the cuts slice across it.
         for window in 0..self.cuts.len().saturating_sub(1) {

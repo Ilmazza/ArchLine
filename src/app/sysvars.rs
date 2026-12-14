@@ -24,12 +24,20 @@ pub(crate) const APP_VARS: &[AppVar] = &[
         run: setvar_dynmode,
     },
     AppVar {
-        names: &["DYNPIFORMAT", "DYNPICOORDS", "DYNPIVIS"],
+        names: &["DYNPIFORMAT", "DYNPICOORDS", "DYNPIVIS", "DYNPROMPT"],
         run: setvar_dynpiformat,
     },
     AppVar {
         names: &["ZOOMWHEEL"],
         run: setvar_zoomwheel,
+    },
+    AppVar {
+        names: &["PLANLOCK"],
+        run: setvar_planlock,
+    },
+    AppVar {
+        names: &["MBUTTONPAN"],
+        run: setvar_mbuttonpan,
     },
     AppVar {
         names: &["ZOOMFACTOR"],
@@ -42,6 +50,18 @@ pub(crate) const APP_VARS: &[AppVar] = &[
     AppVar {
         names: &["SHORTCUTMENUDURATION"],
         run: setvar_shortcutmenuduration,
+    },
+    AppVar {
+        names: &["INPUTSEARCHDELAY"],
+        run: setvar_inputsearchdelay,
+    },
+    AppVar {
+        names: &["AUTOCOMPLETEMODE"],
+        run: setvar_autocompletemode,
+    },
+    AppVar {
+        names: &["CMDDESCRIPTIONS"],
+        run: setvar_cmddescriptions,
     },
     AppVar {
         names: &["QUAD"],
@@ -70,6 +90,10 @@ pub(crate) const APP_VARS: &[AppVar] = &[
     AppVar {
         names: &["SCALEPICKMODE"],
         run: setvar_scalepickmode,
+    },
+    AppVar {
+        names: &["INSUNITSDEFSOURCE", "INSUNITSDEFTARGET"],
+        run: setvar_insunitsdef,
     },
     AppVar {
         names: &["PICKBOX"],
@@ -332,9 +356,11 @@ fn setvar_dynpiformat(
         let flag = match name.as_str() {
             "DYNPIFORMAT" => &mut app.prefs.dyn_pointer_cartesian,
             "DYNPICOORDS" => &mut app.prefs.dyn_pointer_absolute,
+            "DYNPROMPT" => &mut app.prefs.dyn_prompt,
             _ => &mut app.prefs.dyn_pointer_on_type,
         };
-        // DYNPIVIS is 1 by default, so its flag reads inverted.
+        // DYNPIVIS is 1 by default, so its flag reads inverted; DYNPROMPT
+        // is 1 by default too, but its flag reads as it is.
         let inverted = name == "DYNPIVIS";
         match &value {
             Some(v) => match v.trim() {
@@ -370,6 +396,46 @@ fn setvar_zoomwheel(
         },
         None => Ok((
             format!("ZOOMWHEEL = {}", app.prefs.zoom_wheel_reversed as i32),
+            false,
+        )),
+    }
+}
+
+/// PLANLOCK.
+fn setvar_planlock(
+    app: &mut OpenCADStudio,
+    _i: usize,
+    _name: &String,
+    value: &Option<String>,
+) -> Outcome {
+    match &value {
+        Some(v) => match parse_bool(v) {
+            Some(on) => {
+                app.set_plan_lock(on);
+                Ok((format!("PLANLOCK = {}", on as i32), true))
+            }
+            None => Err("SETVAR: 0 or 1 required.".into()),
+        },
+        None => Ok((format!("PLANLOCK = {}", app.prefs.plan_lock as i32), false)),
+    }
+}
+
+fn setvar_mbuttonpan(
+    app: &mut OpenCADStudio,
+    _i: usize,
+    _name: &String,
+    value: &Option<String>,
+) -> Outcome {
+    match &value {
+        Some(v) => match parse_bool(v) {
+            Some(pan) => {
+                app.prefs.mbutton_pan = pan;
+                Ok((format!("MBUTTONPAN = {}", pan as i32), true))
+            }
+            None => Err("SETVAR: 0 or 1 required.".into()),
+        },
+        None => Ok((
+            format!("MBUTTONPAN = {}", app.prefs.mbutton_pan as i32),
             false,
         )),
     }
@@ -470,6 +536,77 @@ fn setvar_shortcutmenuduration(
         },
         None => Ok((
             format!("SHORTCUTMENUDURATION = {}", app.prefs.right_click_hold_ms),
+            false,
+        )),
+    }
+}
+
+fn setvar_inputsearchdelay(
+    app: &mut OpenCADStudio,
+    _i: usize,
+    _name: &String,
+    value: &Option<String>,
+) -> Outcome {
+    match value {
+        Some(v) => match v.parse::<u64>() {
+            Ok(ms) if (100..=10_000).contains(&ms) => {
+                app.prefs.input_search_delay_ms = ms;
+                Ok((format!("INPUTSEARCHDELAY = {ms}"), true))
+            }
+            _ => Err("SETVAR: integer from 100 to 10000 required.".into()),
+        },
+        None => Ok((
+            format!("INPUTSEARCHDELAY = {}", app.prefs.input_search_delay_ms),
+            false,
+        )),
+    }
+}
+
+/// AUTOCOMPLETEMODE: bit 1 turns the command-line search on and bit 4
+/// shows its list; the list shows when both are set. The other bits are
+/// accepted and not stored.
+fn setvar_autocompletemode(
+    app: &mut OpenCADStudio,
+    _i: usize,
+    _name: &String,
+    value: &Option<String>,
+) -> Outcome {
+    match value {
+        Some(v) => match v.parse::<u8>() {
+            Ok(bits) => {
+                let on = bits & 5 == 5;
+                app.prefs.autocomplete = on;
+                app.command_line.set_suggest_commands(on);
+                Ok((format!("AUTOCOMPLETEMODE = {}", if on { 5 } else { 0 }), true))
+            }
+            _ => Err("SETVAR: integer from 0 to 255 required.".into()),
+        },
+        None => Ok((
+            format!("AUTOCOMPLETEMODE = {}", if app.prefs.autocomplete { 5 } else { 0 }),
+            false,
+        )),
+    }
+}
+
+/// CMDDESCRIPTIONS: 1 shows each command's description beside its name in
+/// the command line's suggestion list, 0 shows the names only.
+fn setvar_cmddescriptions(
+    app: &mut OpenCADStudio,
+    _i: usize,
+    _name: &String,
+    value: &Option<String>,
+) -> Outcome {
+    match value {
+        Some(v) => match parse_bool(v) {
+            Some(on) => {
+                app.prefs.command_descriptions = on;
+                app.command_line.set_show_descriptions(on);
+                Ok((format!("CMDDESCRIPTIONS = {}", on as i32), true))
+            }
+            None => Err("SETVAR: 0 or 1 required.".into()),
+        },
+        None => Ok((
+            format!("CMDDESCRIPTIONS = {}", app.prefs.command_descriptions as i32),
             false,
         )),
     }
@@ -611,6 +748,45 @@ fn setvar_pickadd(
                     "{name}: integer from 0 to {max} required."
                 )),
             },
+        }
+    }
+}
+
+/// INSUNITSDEFSOURCE and INSUNITSDEFTARGET: the units that inserted content
+/// (SOURCE) and the current drawing (TARGET) are taken to have when their
+/// INSUNITS is 0. 0 = no scale.
+fn setvar_insunitsdef(
+    app: &mut OpenCADStudio,
+    _i: usize,
+    name: &String,
+    value: &Option<String>,
+) -> Outcome {
+    use crate::modules::draw::defaults;
+    let source = name == "INSUNITSDEFSOURCE";
+    match &value {
+        Some(v) => match v.trim().parse::<i16>() {
+            Ok(code) if (0..=defaults::INSUNITS_DEF_MAX).contains(&code) => {
+                if source {
+                    app.prefs.insunits_def_source = code;
+                    defaults::set_insunits_def_source(code);
+                } else {
+                    app.prefs.insunits_def_target = code;
+                    defaults::set_insunits_def_target(code);
+                }
+                Ok((format!("{name} = {code}"), true))
+            }
+            _ => Err(format!(
+                "{name}: integer from 0 to {} required.",
+                defaults::INSUNITS_DEF_MAX
+            )),
+        },
+        None => {
+            let code = if source {
+                defaults::get_insunits_def_source()
+            } else {
+                defaults::get_insunits_def_target()
+            };
+            Ok((format!("{name} = {code}"), false))
         }
     }
 }
@@ -1090,6 +1266,7 @@ fn setvar_selectioneffectcolor(
             Some(v) => match v.parse::<u8>() {
                 Ok(color) => {
                     app.theme.model_space.selection_highlight_color = color;
+                    app.theme.model_space.selection_highlight_rgb = None;
                     app.sync_model_space_theme(false);
                     Ok((format!("SELECTIONEFFECTCOLOR = {color}"), true))
                 }
@@ -1404,6 +1581,7 @@ fn setvar_gripcolor(
             Some(v) => match v.parse::<u8>() {
                 Ok(color) => {
                     app.theme.model_space.grip_color = color;
+                    app.theme.model_space.grip_rgb = None;
                     app.sync_model_space_theme(false);
                     Ok((format!("GRIPCOLOR = {color}"), true))
                 }
@@ -1430,6 +1608,7 @@ fn setvar_griphot(
             match v.parse::<u8>() {
                 Ok(color) => {
                     app.theme.model_space.grip_hot = color;
+                    app.theme.model_space.grip_hot_rgb = None;
                     app.sync_model_space_theme(false);
                     Ok((format!("GRIPHOT = {color}"), true))
                 }
@@ -1455,6 +1634,7 @@ fn setvar_griphover(
             Some(v) => match v.parse::<u8>() {
                 Ok(color) => {
                     app.theme.model_space.grip_hover = color;
+                    app.theme.model_space.grip_hover_rgb = None;
                     app.sync_model_space_theme(false);
                     Ok((format!("GRIPHOVER = {color}"), true))
                 }
@@ -1741,6 +1921,10 @@ pub(crate) const COMMAND_VARS: &[CommandVar] = &[
         run: setvar_donutid,
     },
     CommandVar {
+        names: &["PLINEWID"],
+        run: setvar_plinewid,
+    },
+    CommandVar {
         names: &[
             "FRAME",
             "IMAGEFRAME",
@@ -1814,6 +1998,10 @@ pub(crate) const COMMAND_VARS: &[CommandVar] = &[
         run: setvar_layout_switches,
     },
     CommandVar {
+        names: &["XREFOVERRIDE"],
+        run: setvar_xref_override,
+    },
+    CommandVar {
         names: &[
             "TXT2MTXTCOMBINEMTEXT",
             "TXT2MTXTTEXTORDER",
@@ -1853,6 +2041,32 @@ pub(crate) const COMMAND_VARS: &[CommandVar] = &[
         run: setvar_colorscheme,
     },
 ];
+
+/// A value typed for SETVAR, read once for the handlers that read a plain
+/// number: arithmetic works (`=2*4`). HPGAPTOL, DONUTID, DONUTOD and
+/// CENTEREXE are lengths: unit names work. ANGBASE and SNAPANG are in degrees,
+/// so a plain number stays degrees and an angle unit name converts
+/// (`100g`). The header table reads its own values with their kinds, and
+/// text that is not a number (a name, a path) passes through unchanged.
+pub(crate) fn typed_value(name: &str, value: &str) -> String {
+    use crate::entities::entry::{parse_entry, EntryKind};
+    // A comma or semicolon separates the parts of a point (GRIDUNIT 10,10):
+    // read as a decimal comma, `1,2` would become one number.
+    if crate::entities::header_vars::find(name).is_some() || value.contains([',', ';']) {
+        return value.to_string();
+    }
+    let number = parse_entry(value, EntryKind::Scalar).ok();
+    let number = match name {
+        "ANGBASE" | "SNAPANG" => number
+            .or_else(|| crate::entities::common::parse_typed_angle(value).map(f64::to_degrees)),
+        // Lengths kept outside the header table, in drawing units.
+        "HPGAPTOL" | "DONUTID" | "DONUTOD" | "PLINEWID" | "CENTEREXE" => {
+            crate::entities::common::parse_typed_length(value)
+        }
+        _ => number,
+    };
+    number.map_or_else(|| value.to_string(), |n| n.to_string())
+}
 
 /// The variable with a handler of its own called `name`, if it is one.
 pub(crate) fn command_var(name: &str) -> Option<&'static CommandVar> {
@@ -2928,6 +3142,31 @@ fn setvar_constraintsolvemode(
     Some(app.finish_dispatch(cmd))
 }
 
+/// PLINEWID: the width PLINE starts with. PLINE's Width option sets it too.
+fn setvar_plinewid(
+    app: &mut OpenCADStudio,
+    _i: usize,
+    name: &String,
+    value: &Option<String>,
+    cmd: &str,
+) -> Option<Task<Message>> {
+    use crate::modules::draw::defaults::{get_pline_width, set_pline_width};
+    match value.as_deref().map(|v| v.trim().replace(',', ".").parse::<f64>()) {
+        Some(Ok(number)) if number.is_finite() && number >= 0.0 => {
+            set_pline_width(number);
+            app.command_line.push_output(&crate::tf!("{name} = {number}"));
+        }
+        Some(_) => app.command_line.push_rejection(crate::t!("Requires a number.").as_ref()),
+        None => {
+            let current = get_pline_width();
+            app.command_line
+                .push_output(crate::tf!("Enter new value for {name} <{current}>:").as_ref());
+            app.pending.pending_setvar = Some(name.clone());
+        }
+    }
+    Some(app.finish_dispatch(cmd))
+}
+
 /// DONUTID / DONUTOD.
 fn setvar_donutid(
     app: &mut OpenCADStudio,
@@ -3483,22 +3722,21 @@ fn setvar_frame(
         match &value {
             Some(value) => match value.parse::<i16>() {
                 Ok(mode @ 0..=2) => {
-                    if current != mode {
-                        let changed_kinds: Vec<_> = frame_kind.map_or_else(
-                            || {
-                                crate::scene::frame::ALL_KINDS
-                                    .into_iter()
-                                    .filter(|kind| {
-                                        crate::scene::frame::mode(
-                                            &app.tabs[i].scene.session.document,
-                                            *kind,
-                                            app.prefs.image_frame,
-                                        ) != mode
-                                    })
-                                    .collect()
-                            },
-                            |kind| vec![kind],
-                        );
+                    // A value equal to the profile's still lands in a drawing
+                    // that has none of its own, so the file carries it.
+                    let changed_kinds: Vec<_> = frame_kind
+                        .map_or_else(|| crate::scene::frame::ALL_KINDS.to_vec(), |kind| vec![kind])
+                        .into_iter()
+                        .filter(|kind| {
+                            crate::scene::frame::needs_write(
+                                &app.tabs[i].scene.session.document,
+                                *kind,
+                                mode,
+                                app.prefs.image_frame,
+                            )
+                        })
+                        .collect();
+                    if !changed_kinds.is_empty() {
                         app.push_undo_snapshot(i, name);
                         if let Some(kind) = frame_kind {
                             crate::scene::frame::set_mode(
@@ -3740,6 +3978,52 @@ fn setvar_layout_switches(
     Some(app.finish_dispatch(cmd))
 }
 
+/// XREFOVERRIDE, kept with the drawing: 1 draws every object of an xref
+/// with the properties of its layer, as if they were ByLayer.
+fn setvar_xref_override(
+    app: &mut OpenCADStudio,
+    i: usize,
+    name: &String,
+    value: &Option<String>,
+    cmd: &str,
+) -> Option<Task<Message>> {
+    let name = name.clone();
+    let document = &app.tabs[i].scene.session.document;
+    let current = if crate::io::drawing_variable(document, "XREFOVERRIDE")
+        .is_some_and(|value| value.trim() == "1")
+    {
+        "1"
+    } else {
+        "0"
+    };
+    match value.as_deref().map(str::trim) {
+        Some(new @ ("0" | "1")) => {
+            if new != current {
+                crate::io::set_drawing_variable(
+                    &mut app.tabs[i].scene.session.document,
+                    "XREFOVERRIDE",
+                    new,
+                );
+                app.tabs[i].scene.bump_geometry();
+                app.tabs[i].dirty = true;
+            }
+        }
+        Some(_) => {
+            app.command_line
+                .push_rejection(crate::t!("Requires 0 or 1 only, or option keyword.").as_ref());
+            app.command_line
+                .push_output(&crate::ui::command_line::value_prompt(&name, &current));
+            app.pending.pending_setvar = Some(name);
+        }
+        None => {
+            app.command_line
+                .push_output(&crate::ui::command_line::value_prompt(&name, &current));
+            app.pending.pending_setvar = Some(name);
+        }
+    }
+    Some(app.finish_dispatch(cmd))
+}
+
 /// TXT2MTXT's settings, kept in the user profile.
 fn setvar_txt2mtxt(
     app: &mut OpenCADStudio,
@@ -3932,14 +4216,12 @@ fn setvar_view_grid(
         "GRIDMODE" => (app.panels_shown.show_grid as i32).to_string(),
         "QPMODE" => (app.prefs.quick_properties as i32).to_string(),
         "QPLOCATION" => (app.prefs.quick_properties_float as i32).to_string(),
+        // A prompt default, so the prompt helper: every place, and the
+        // inches kept whatever DIMZIN says (`<1'-0",6">`).
         _ => format!(
             "{},{}",
-            crate::ui::window::drafting_settings::format_snap_spacing(
-                app.prefs.grid_spacing_x
-            ),
-            crate::ui::window::drafting_settings::format_snap_spacing(
-                app.prefs.grid_spacing_y
-            ),
+            crate::entities::prompt_values::length(f64::from(app.prefs.grid_spacing_x)),
+            crate::entities::prompt_values::length(f64::from(app.prefs.grid_spacing_y)),
         ),
     };
     let Some(value) = value else {

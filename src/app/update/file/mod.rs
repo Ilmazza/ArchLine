@@ -110,7 +110,8 @@ pub(in crate::app) fn raster_page(
     Ok(bytes)
 }
 
-/// Run `work` on a worker thread and map its result into a `Message`.
+/// Run `work` on a worker thread, its parallel iterators on the background
+/// pool ([`crate::par::background`]), and map its result into a `Message`.
 ///
 /// `context` names the operation for error reporting. A worker panic never
 /// reaches the UI thread: it is caught on the worker and re-surfaced as
@@ -126,17 +127,45 @@ where
     F: FnOnce() -> T + Send + 'static,
     M: FnOnce(T) -> Message + Send + 'static,
 {
+    background_task_with_progress(context, None, work, map)
+}
+
+/// [`background_task`] for work that reports how far it has got: `progress`
+/// is the percent done (0 to 100), written by `work` and shown in the
+/// status bar while this is the only job running.
+pub(in crate::app) fn background_task_with_progress<T, F, M>(
+    context: impl Into<String>,
+    progress: Option<std::sync::Arc<std::sync::atomic::AtomicU16>>,
+    work: F,
+    map: M,
+) -> Task<Message>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    M: FnOnce(T) -> Message + Send + 'static,
+{
     #[cfg(not(target_arch = "wasm32"))]
     {
         let context = context.into();
+        // Listed in the status bar until the result is produced. The guard
+        // lives in the future below, so it is released on every arm and also
+        // if the task is dropped before it ends.
+        let job = crate::app::background_jobs::register(context.clone(), progress);
         let (tx, rx) = iced::futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            // Its parallel work runs apart from the UI thread's, which would
+            // otherwise wait for it (a frame stalled for seconds behind an
+            // open's sheet preparation).
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::par::background(work)
+            }));
             let _ = tx.send(result);
         });
         Task::perform(
             async move {
-                match rx.await {
+                let result = rx.await;
+                drop(job);
+                match result {
                     Ok(Ok(value)) => map(value),
                     Ok(Err(payload)) => Message::Background(BackgroundMsg::BackgroundTaskFailed {
                         context,
@@ -153,7 +182,7 @@ where
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = context;
+        let _ = (context, progress);
         Task::perform(async move { work() }, map)
     }
 }
@@ -329,6 +358,9 @@ mod plot_link_tests;
 
 #[cfg(test)]
 mod plot_device_persistence_tests;
+
+#[cfg(test)]
+mod plot_missing_style_tests;
 
 #[cfg(test)]
 mod background_task_tests;

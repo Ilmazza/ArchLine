@@ -3,6 +3,7 @@
 //! and the properties the hatch takes — floating over the drawing so
 //! boundaries can still be picked.
 
+use crate::entities::entry::{EntryKind, LENGTH};
 use crate::ui::message::Message;
 use crate::modules::draw::draw::hatch::{HatchFill, HatchSettings};
 use crate::scene::model::hatch_model::GradientKind;
@@ -136,19 +137,20 @@ fn number(value: f64) -> String {
 
 fn field<'a>(
     label: String,
+    kind: EntryKind,
     value: String,
     on_input: fn(String) -> HatchPanelMsg,
 ) -> Element<'a, Message> {
+    let input = text_input("", &value)
+        .on_input(move |typed| Message::HatchPanel(on_input(typed)))
+        .size(12)
+        .width(Length::Fill);
     row![
         text(label)
             .size(11)
             .style(crate::ui::style::common::muted_style)
             .width(LABEL_WIDTH),
-        text_input("", &value)
-            .on_input(move |typed| Message::HatchPanel(on_input(typed)))
-            .style(form::field_style)
-            .size(12)
-            .width(Length::Fill),
+        crate::ui::style::panel_look::number_checked(input, &value, kind, form::field_style),
     ]
     .spacing(8)
     .align_y(iced::Center)
@@ -246,6 +248,7 @@ pub fn view<'a>(
     settings: HatchSettings,
     drafts: &'a Drafts,
     layers: Vec<String>,
+    max_height: f32,
 ) -> Element<'a, Message> {
     let tr = |key: &str| crate::i18n::loader().get_attr("hatch-panel", key);
     let kinds = choices(&["solid", "gradient", "pattern", "user-defined"]);
@@ -312,6 +315,8 @@ pub fn view<'a>(
     }
     fill = fill.push(field(
         tr("angle"),
+        // The box shows degrees: `common::parse_typed_degrees` reads it.
+        EntryKind::Angle,
         drafts
             .angle
             .clone()
@@ -322,6 +327,7 @@ pub fn view<'a>(
         HatchFill::Pattern(_) => {
             fill = fill.push(field(
                 tr("scale"),
+                EntryKind::Scalar,
                 drafts
                     .scale
                     .clone()
@@ -333,6 +339,7 @@ pub fn view<'a>(
             fill = fill
                 .push(field(
                     tr("spacing"),
+                    LENGTH,
                     drafts.spacing.clone().unwrap_or_else(|| number(spacing)),
                     HatchPanelMsg::Spacing,
                 ))
@@ -353,6 +360,7 @@ pub fn view<'a>(
         fill = fill
             .push(field(
                 tr("origin-x"),
+                LENGTH,
                 drafts
                     .origin_x
                     .clone()
@@ -361,6 +369,7 @@ pub fn view<'a>(
             ))
             .push(field(
                 tr("origin-y"),
+                LENGTH,
                 drafts
                     .origin_y
                     .clone()
@@ -403,6 +412,7 @@ pub fn view<'a>(
     };
     let gap = field(
         tr("gap-tolerance"),
+        LENGTH,
         drafts
             .gap
             .clone()
@@ -433,6 +443,7 @@ pub fn view<'a>(
     );
     let transparency = field(
         tr("transparency"),
+        EntryKind::Count,
         drafts.transparency.clone().unwrap_or_else(|| {
             settings
                 .transparency
@@ -455,7 +466,7 @@ pub fn view<'a>(
         ),
     ]
     .spacing(6);
-    let body = column![
+    let fields = column![
         text(crate::tr!("hatch-panel", "title")).size(13),
         fill,
         form::hdivider(Length::Fill),
@@ -484,12 +495,22 @@ pub fn view<'a>(
         draw_order,
         layer,
         transparency,
-        buttons,
     ]
     .spacing(7)
-    .padding(10)
-    .width(Length::Fixed(WIDTH));
+    .padding(iced::Padding { right: 8.0, ..Default::default() });
+    // The settings scroll when the drawing area is too short for them (a
+    // raised UI scale); OK and Cancel stay below them, always on screen.
+    let fields = iced::widget::scrollable(fields)
+        .direction(iced::widget::scrollable::Direction::Vertical(
+            iced::widget::scrollable::Scrollbar::new().width(4).scroller_width(4),
+        ))
+        .height(Length::Fluid(iced_core::length::Constraint::Max));
+    let body = column![fields, buttons]
+        .spacing(7)
+        .padding(10)
+        .width(Length::Fixed(WIDTH));
     container(body)
+        .height(Length::Shrink.max(max_height.max(120.0)))
         .style(|theme: &Theme| container::Style {
             background: Some(Background::Color(theme.palette().background.base.color)),
             border: Border {

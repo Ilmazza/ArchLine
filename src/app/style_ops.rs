@@ -27,6 +27,39 @@ pub(crate) use crate::scene::clipboard::kernel::sync_mleaderstyle_dictionary;
 pub(crate) use crate::scene::clipboard::kernel::MLEADERSTYLE_DICT_NAME;
 pub use crate::ui::messages::StyleKind;
 
+/// Lists a table or multiline style under `name` in its named-object
+/// dictionary and returns that dictionary, the style's owner. The file keeps
+/// only the styles a dictionary lists, and the reader names them by their key.
+fn add_to_style_dictionary(
+    doc: &mut document::Document,
+    kind: StyleKind,
+    name: &str,
+    handle: Handle,
+) -> Handle {
+    let key = match kind {
+        StyleKind::Table => "ACAD_TABLESTYLE",
+        StyleKind::MLine => "ACAD_MLINESTYLE",
+        _ => return Handle::NULL,
+    };
+    let dict_h = match doc.objects.get(&doc.header.named_objects_dict_handle) {
+        Some(ObjectType::Dictionary(root)) => root
+            .entries
+            .iter()
+            .find(|(entry, _)| entry.eq_ignore_ascii_case(key))
+            .map(|(_, handle)| *handle),
+        _ => None,
+    };
+    let Some(dict_h) = dict_h else {
+        return Handle::NULL;
+    };
+    let Some(ObjectType::Dictionary(dict)) = doc.objects.get_mut(&dict_h) else {
+        return Handle::NULL;
+    };
+    dict.entries.retain(|(_, entry)| *entry != handle);
+    dict.add_entry(name, handle);
+    dict_h
+}
+
 fn mleaderstyle_dict_handle(doc: &document::Document) -> Option<Handle> {
     let root_h = doc.header.named_objects_dict_handle;
 
@@ -252,7 +285,7 @@ impl OpenCADStudio {
         }
     }
 
-    fn insert_default_style(&mut self, kind: StyleKind, name: &str, handle: Handle) {
+    pub(crate) fn insert_default_style(&mut self, kind: StyleKind, name: &str, handle: Handle) {
         let doc = &mut self.tabs[self.active_tab].scene.session.document;
         match kind {
             StyleKind::Text => {
@@ -269,6 +302,7 @@ impl OpenCADStudio {
                 let mut s = TableStyle::standard();
                 s.name = name.to_string();
                 s.handle = handle;
+                s.owner_handle = add_to_style_dictionary(doc, kind, name, handle);
                 doc.objects.insert(handle, ObjectType::TableStyle(Box::new(s)));
             }
             StyleKind::MLeader => {
@@ -282,6 +316,7 @@ impl OpenCADStudio {
                 let mut s = MLineStyle::standard();
                 s.name = name.to_string();
                 s.handle = handle;
+                s.owner = add_to_style_dictionary(doc, kind, name, handle);
                 doc.objects.insert(handle, ObjectType::MLineStyle(s));
             }
             StyleKind::Linetype => {
@@ -354,6 +389,7 @@ impl OpenCADStudio {
                         doc.objects.insert(copy, ObjectType::TableTemplate(table));
                         s.modern_cell_style_handle = copy;
                     }
+                    s.owner_handle = add_to_style_dictionary(doc, kind, name, handle);
                     doc.objects.insert(handle, ObjectType::TableStyle(s));
                     return true;
                 }
@@ -378,6 +414,7 @@ impl OpenCADStudio {
                 }) {
                     s.name = name.to_string();
                     s.handle = handle;
+                    s.owner = add_to_style_dictionary(doc, kind, name, handle);
                     doc.objects.insert(handle, ObjectType::MLineStyle(s));
                     return true;
                 }
@@ -568,8 +605,10 @@ impl OpenCADStudio {
             StyleKind::Table => {
                 let doc = &mut self.tabs[i].scene.session.document;
                 if let Some(h) = object_handle(doc, old, kind) {
+                    let owner = add_to_style_dictionary(doc, kind, new, h);
                     if let Some(ObjectType::TableStyle(s)) = doc.objects.get_mut(&h) {
                         s.name = new.to_string();
+                        s.owner_handle = owner;
                     }
                 }
                 if self.ribbon.active_table_style.eq_ignore_ascii_case(old) {
@@ -613,8 +652,10 @@ impl OpenCADStudio {
             StyleKind::MLine => {
                 let doc = &mut self.tabs[i].scene.session.document;
                 if let Some(h) = object_handle(doc, old, kind) {
+                    let owner = add_to_style_dictionary(doc, kind, new, h);
                     if let Some(ObjectType::MLineStyle(s)) = doc.objects.get_mut(&h) {
                         s.name = new.to_string();
+                        s.owner = owner;
                     }
                 }
                 if doc.header.multiline_style.eq_ignore_ascii_case(old) {
@@ -1656,6 +1697,10 @@ pub(super) struct ScaleSnapshot {
     scales: Vec<(Handle, ObjectType)>,
     scalelist: Option<(Handle, ObjectType)>,
     current: String,
+    /// The scale each viewport keeps: deleting a scale moves the viewports
+    /// that kept it, a sheet's among them, and that scale decides what the
+    /// sheet shows.
+    viewport_scales: Vec<(Handle, Option<Handle>)>,
 }
 
 /// An in-progress scale-manager transaction (baseline restored on discard).
@@ -1683,10 +1728,21 @@ impl OpenCADStudio {
         let scalelist_h = self.tabs[i].scene.scalelist_dict_handle();
         let scalelist = scalelist_h.and_then(|h| doc.objects.get(&h).map(|o| (h, o.clone())));
         let current = doc.header.current_annotation_scale.clone();
+        let viewport_scales = doc
+            .entities()
+            .filter_map(|entity| match entity {
+                document::EntityType::Viewport(viewport) => Some((
+                    viewport.common.handle,
+                    doc.viewport_annotation_scale(viewport.common.handle),
+                )),
+                _ => None,
+            })
+            .collect();
         ScaleSnapshot {
             scales,
             scalelist,
             current,
+            viewport_scales,
         }
     }
 
@@ -1713,6 +1769,22 @@ impl OpenCADStudio {
             root.entries.retain(|(k, _)| k != "ACAD_SCALELIST");
             if let Some(h) = baseline_scalelist_h {
                 root.entries.push(("ACAD_SCALELIST".to_string(), h));
+            }
+        }
+        for &(viewport, scale) in &snap.viewport_scales {
+            if doc.viewport_annotation_scale(viewport) == scale {
+                continue;
+            }
+            match scale {
+                Some(scale) => doc.set_viewport_annotation_scale(viewport, scale),
+                None => {
+                    if let Some(record) =
+                        doc.xrecord_mut(viewport, "ASDK_XREC_ANNOTATION_SCALE_INFO")
+                    {
+                        // Also drops the record's DWG reference to the scale.
+                        record.remove_by_code(340);
+                    }
+                }
             }
         }
         // Repair a dangling current-scale pointer. A staged rename/delete of the

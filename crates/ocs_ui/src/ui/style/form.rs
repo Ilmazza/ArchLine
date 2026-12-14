@@ -113,6 +113,40 @@ pub fn field_style(theme: &Theme, status: text_input::Status) -> text_input::Sty
     field_style_with_radius(theme, status, 3.0)
 }
 
+/// [`field_style`] that greys the field out while it takes no input.
+pub fn dimmable_field_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let mut style = field_style(theme, status);
+    if matches!(status, text_input::Status::Disabled) {
+        style.value = style.value.scale_alpha(0.7);
+        style.background = Background::Color(theme.palette().background.weak.color);
+    }
+    style
+}
+
+/// A multi-line text editor drawn as the dialog text fields are.
+pub fn editor_field_style(
+    theme: &Theme,
+    status: iced::widget::text_editor::Status,
+) -> iced::widget::text_editor::Style {
+    use iced::widget::text_editor::Status;
+    let field = field_style(
+        theme,
+        match status {
+            Status::Active => text_input::Status::Active,
+            Status::Hovered => text_input::Status::Hovered,
+            Status::Focused { is_hovered } => text_input::Status::Focused { is_hovered },
+            Status::Disabled => text_input::Status::Disabled,
+        },
+    );
+    iced::widget::text_editor::Style {
+        background: field.background,
+        border: field.border,
+        placeholder: field.placeholder,
+        value: field.value,
+        selection: field.selection,
+    }
+}
+
 /// Shared text-field styling with a caller-selected corner radius.
 ///
 /// The default dialog radius is 3px. A small number of compact dialogs use
@@ -295,6 +329,58 @@ pub fn labeled_field_enabled<'a>(
         crate::ui::read_only::field(value, 12.0, Length::Fixed(width)),
     ]
     .spacing(8)
+    .align_y(iced::Center)
+    .into()
+}
+
+/// [`labeled_field_enabled`] for a number: the field reads its text as
+/// `kind` and, while enabled, shows the check of
+/// [`number_checked`](crate::ui::style::panel_look::number_checked).
+pub fn labeled_number_field_enabled<'a>(
+    label: Cow<'static, str>,
+    value: &'a str,
+    kind: crate::entities::entry::EntryKind,
+    on_input: impl Fn(String) -> Message + 'a,
+    width: f32,
+    enabled: bool,
+) -> Element<'a, Message> {
+    if !enabled {
+        return labeled_field_enabled(label, value, on_input, width, false);
+    }
+    let field = text_input("", value)
+        .on_input(on_input)
+        .size(12)
+        .width(width);
+    row![
+        row_label(label),
+        crate::ui::style::panel_look::number_checked(field, value, kind, field_style),
+    ]
+    .spacing(8)
+    .align_y(iced::Center)
+    .into()
+}
+
+/// [`labeled_field_compact`] for a number: the field reads its text as
+/// `kind` and shows the check of
+/// [`number_checked`](crate::ui::style::panel_look::number_checked).
+pub fn labeled_number_compact<'a>(
+    label: Cow<'static, str>,
+    value: &'a str,
+    kind: crate::entities::entry::EntryKind,
+    on_input: impl Fn(String) -> Message + 'a,
+    label_width: f32,
+    field_width: f32,
+) -> Element<'a, Message> {
+    let field = text_input("", value)
+        .on_input(on_input)
+        .size(12)
+        .padding([3, 6])
+        .width(field_width);
+    row![
+        text(label).size(11).style(muted_style).width(label_width),
+        crate::ui::style::panel_look::number_checked(field, value, kind, field_style),
+    ]
+    .spacing(6)
     .align_y(iced::Center)
     .into()
 }

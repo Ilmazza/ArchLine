@@ -457,7 +457,7 @@ impl CadCommand for MLeaderAlignCommand {
             AlignStep::Spacing => crate::tr!(
                 "mleader-align",
                 "spacing",
-                value = format!("{:.6}", self.spacing)
+                value = crate::entities::prompt_values::length(self.spacing)
             ),
             AlignStep::Options => {
                 let current = match self.mode {
@@ -779,11 +779,10 @@ impl CadCommand for MLeaderCollectCommand {
             CollectStep::WrapWidth => {
                 let current = match self.layout {
                     MLeaderCollectLayout::WrapNumber(_) => crate::tr!("mleader-collect", "number"),
-                    MLeaderCollectLayout::Wrap(width) => format!("{width:.6}"),
-                    _ => format!(
-                        "{:.6}",
-                        f64::from_bits(COLLECT_WRAP.get())
-                    ),
+                    MLeaderCollectLayout::Wrap(width) => {
+                        crate::entities::prompt_values::length(width)
+                    }
+                    _ => crate::entities::prompt_values::length(f64::from_bits(COLLECT_WRAP.get())),
                 };
                 crate::tr!("mleader-collect", "wrap-width", value = current)
             }
@@ -840,7 +839,13 @@ impl CadCommand for MLeaderCollectCommand {
                 Some(CmdResult::NeedPoint)
             }
             CollectStep::WrapNumber => {
-                let count = text.trim().parse::<u32>().ok().filter(|n| *n >= 1)?;
+                let count = crate::entities::entry::parse_entry(
+                    text,
+                    crate::entities::entry::EntryKind::Count,
+                )
+                .ok()
+                .filter(|n| (1.0..=f64::from(u32::MAX)).contains(n))?;
+                let count = count as u32;
                 self.layout = MLeaderCollectLayout::WrapNumber(count);
                 store_collect_layout(self.layout);
                 self.step = CollectStep::Location;
@@ -962,7 +967,6 @@ fn preview_wire(pts: &[Vec3]) -> WireModel {
         plot_visible: true,
         fill_is_3d: false,
         fill_is_2d_solid: false,
-        solid_normal: None,
         render_instance: None,
         dash_from_start: false,
         name: "mleader_edit_preview".into(),
@@ -975,15 +979,12 @@ fn preview_wire(pts: &[Vec3]) -> WireModel {
         aabb: WireModel::UNBOUNDED_AABB,
         plinegen: true,
         geom: std::sync::Arc::new(crate::scene::WireGeom {
-            taper_widths: Vec::new(),
-            pattern_stations: Vec::new(),
-            text_verts: Vec::new(),
             points: pts.iter().map(|p| [p.x, p.y, p.z]).collect(),
             points_low: Default::default(),
             snap_pts: vec![],
             tangent_geoms: vec![],
             key_vertices: vec![],
-            ..crate::scene::WireGeom::default()
+            ..Default::default()
         }),
         ..Default::default()
     }
@@ -1046,12 +1047,38 @@ inventory::submit!(crate::command::CommandRegistration {
     names: &["MLEADERCOLLECT"]
 }); // MLeaderCollectCommand
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["MLEADERALIGN"],
-    start: || Box::new(MLeaderAlignCommand::new()),
-});
+inventory::submit!(crate::command::CommandStart::new(&["MLEADERALIGN"], || {
+    Box::new(MLeaderAlignCommand::new())
+}));
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["MLEADERCOLLECT"],
-    start: || Box::new(MLeaderCollectCommand::new()),
-});
+inventory::submit!(crate::command::CommandStart::new(
+    &["MLEADERCOLLECT"],
+    || Box::new(MLeaderCollectCommand::new())
+));
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+
+    /// MLEADERCOLLECT reads its wrap number as a count.
+    #[test]
+    fn mleadercollect_reads_its_wrap_number() {
+        let mut command = MLeaderCollectCommand::new();
+        command.step = CollectStep::WrapNumber;
+        let _ = command.on_text_input("=2*3");
+        assert!(matches!(
+            command.layout,
+            MLeaderCollectLayout::WrapNumber(6)
+        ));
+        command.step = CollectStep::WrapNumber;
+        let _ = command.on_text_input("2.5");
+        assert!(
+            matches!(command.layout, MLeaderCollectLayout::WrapNumber(6)),
+            "not a whole number"
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "mleader_edit_prompt_units_tests.rs"]
+mod mleader_edit_prompt_units_tests;

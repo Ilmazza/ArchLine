@@ -51,6 +51,11 @@ impl OpenCADStudio {
             Some(K::Options) => crate::tr!("action", "options"),
             Some(K::FindReplace) => crate::tr!("modal", "find-replace"),
             Some(K::Overkill) => crate::t!("Delete Duplicate Objects").into_owned(),
+            Some(K::ConformSurface) => crate::t!("Surface Conformance").into_owned(),
+            Some(K::ConformString) => crate::t!("String Conformance").into_owned(),
+            Some(K::ConformDrainage) => crate::t!("Drainage Conformance").into_owned(),
+            Some(K::McExport) => crate::t!("Machine Control Export").into_owned(),
+            Some(K::ConformPoint) => crate::t!("Point Conformance").into_owned(),
             Some(K::GeometryCleanupSettings) => crate::t!("Geometry Cleanup Settings").into_owned(),
             Some(K::PluginManager) => crate::tr!("modal", "plugin-manager"),
             Some(K::PluginConsent) => crate::t!("Approve Native Plugins").into_owned(),
@@ -99,6 +104,29 @@ impl OpenCADStudio {
             Some(K::GradingGroupSelect) => crate::t!("Select Grading Group").into_owned(),
             Some(K::CorridorSurfaces) => crate::t!("Create Corridor Surfaces").into_owned(),
             Some(K::CropSurface) => crate::t!("Create Cropped Surface").into_owned(),
+            // The window's title follows the page it shows over Create
+            // Parcels (measured: each is its own window there).
+            Some(K::ParcelCreate) if self.dialogs.parcel_dialogs.create.as_ref().is_some_and(|w| w.site_props.is_some()) => {
+                format!("{} - {}", crate::t!("Site Properties"), self.dialogs.parcel_dialogs.create.as_ref().and_then(|w| w.site_props.as_ref()).map_or("", |p| p.name.as_str()))
+            }
+            Some(K::ParcelCreate) if self.dialogs.parcel_dialogs.create.as_ref().is_some_and(|w| w.style_detail.is_some()) => crate::t!("Style Detail").into_owned(),
+            Some(K::ParcelCreate) if self.dialogs.parcel_dialogs.create.as_ref().is_some_and(|w| w.marker_edit.is_some()) => {
+                format!("{} - {}", crate::t!("Marker Style"), self.dialogs.parcel_dialogs.create.as_ref().and_then(|w| w.marker_edit.as_ref()).map_or("", |e| e.title.as_str()))
+            }
+            Some(K::ParcelCreate) if self.dialogs.parcel_dialogs.create.as_ref().and_then(|w| w.style_edit.as_ref()).and_then(|e| e.design.as_ref()).is_some_and(|d| d.template_edit.is_some()) => {
+                crate::t!("Name Template").into_owned()
+            }
+            Some(K::ParcelCreate) if self.dialogs.parcel_dialogs.create.as_ref().is_some_and(|w| w.style_edit.is_some()) => {
+                format!("{} - {}", crate::t!("Parcel Style"), self.dialogs.parcel_dialogs.create.as_ref().and_then(|w| w.style_edit.as_ref()).map_or("", |e| e.title.as_str()))
+            }
+            Some(K::ParcelCreate) if self.dialogs.parcel_dialogs.create.as_ref().is_some_and(|w| w.form == crate::ui::window::parcel_dialogs::ParcelForm::Layout) => crate::t!("Create Parcels - Layout").into_owned(),
+            Some(K::ParcelCreate) => crate::t!("Create Parcels - From objects").into_owned(),
+            Some(K::ParcelRow) => crate::t!("Create Right Of Way").into_owned(),
+            Some(K::ParcelMisc) if self.dialogs.parcel_dialogs.site_edit.is_some() => {
+                format!("{} - {}", crate::t!("Site Properties"), self.dialogs.parcel_dialogs.site_edit.as_ref().map_or("", |(_, p, _)| p.name.as_str()))
+            }
+            Some(K::ParcelMisc) if self.dialogs.parcel_dialogs.renumber.as_ref().is_some_and(|w| w.site_only) => crate::t!("Site").into_owned(),
+            Some(K::ParcelMisc) => crate::t!("Renumber/Rename Parcels").into_owned(),
             Some(K::PointBlocks) => crate::t!("Create Blocks from COGO Points").into_owned(),
             Some(K::BlockDuplicate) => crate::t!("Point Blocks with Duplicate Point Numbers Found").into_owned(),
             Some(K::DuplicatePoint) => crate::t!("Duplicate Point Number").into_owned(),
@@ -141,6 +169,8 @@ impl OpenCADStudio {
             Some(K::PdfImportFile) => crate::t!("Import PDF").into_owned(),
             #[cfg(not(target_arch = "wasm32"))]
             Some(K::DocxDrop) => crate::tr!("docx-drop", "title"),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(K::SpreadsheetDrop) => crate::tr!("spreadsheet-drop", "title"),
             Some(K::ImportFile) => crate::t!("Import File").into_owned(),
             Some(K::IfcPlan) => crate::tr!("ifc2plan", "title"),
             Some(K::DgnImport) => crate::t!("DGN Import").into_owned(),
@@ -298,6 +328,7 @@ impl OpenCADStudio {
                 sized_flow(ex, 820, 520, |flow| {
                     crate::ui::window::named_parameters::view_window(
                         &self.named_parameter_editor_rows,
+                        self.named_parameter_editor_error.as_deref(),
                         scene,
                         flow,
                     )
@@ -351,11 +382,19 @@ impl OpenCADStudio {
                             savetime_min: self.prefs.savetime_min,
                             backup_on_save: self.prefs.backup_on_save,
                             check_missing_fonts: self.prefs.check_missing_fonts,
+                            check_updates_at_startup: self.prefs.check_updates_at_startup,
+                            app_menu_recent: self.prefs.app_menu_recent,
+                            start_recent: self.prefs.start_recent,
+                            start_recent_centre: self.prefs.start_recent_centre,
+                            start_tutorials: self.prefs.start_tutorials,
+                            start_discussions: self.prefs.start_discussions,
                             transmittal_layout: self.prefs.transmittal_layout,
                             page_setup_on_new_layout: self.plot_ui.plot_dialog.page_setup_on_new_layout,
                             textfill: self.prefs.textfill,
                             cliprompt_lines: self.prefs.cliprompt_lines,
                             commandline_fade_ms: self.prefs.commandline_fade_ms,
+                            autocomplete: self.prefs.autocomplete,
+                            command_descriptions: self.prefs.command_descriptions,
                             command_line_opacity: self.command_line.opacity_percent(),
                             command_line_font: self.command_line.font_family().to_owned(),
                             command_line_font_size: self.command_line.font_size(),
@@ -367,10 +406,14 @@ impl OpenCADStudio {
                             ribbon_centered: self.ribbon.layout().centered,
                             ribbon_wheel_tabs: self.ribbon.layout().wheel_switches_tabs,
                             hatch_associative: self.prefs.hatch_associative,
+                            insunits_def_source: self.prefs.insunits_def_source,
+                            insunits_def_target: self.prefs.insunits_def_target,
                             zoom_wheel_reversed: self.prefs.zoom_wheel_reversed,
+                            plan_lock: self.prefs.plan_lock,
                             navigation_style: self.prefs.navigation_style,
                             touchpad_pan: self.prefs.touchpad_pan,
                             keypad_decimal_point: self.prefs.keypad_decimal_point,
+                            typed_numbers: self.prefs.typed_numbers,
                             ui_scale_percent: self.prefs.ui_scale_percent,
                             zoom_factor: self.prefs.zoom_factor,
                             texteditmode: self.prefs.texteditmode,
@@ -384,6 +427,7 @@ impl OpenCADStudio {
                             ucs_icon_at_origin: self.prefs.ucs_icon_at_origin,
                             right_click_mode: self.prefs.right_click_mode,
                             right_click_hold_ms: self.prefs.right_click_hold_ms,
+                            context_submenus_beside: self.prefs.context_submenus_beside,
                             // Quad display options (docs/quad-menu.md §3.7);
                             // wired in update/context_menu.rs.
                             quad_on: self.prefs.quad,
@@ -516,6 +560,36 @@ impl OpenCADStudio {
                     crate::ui::window::overkill::view_window(state, flow)
                 })
             }
+            super::super::ModalKind::ConformSurface => {
+                let state = self.dialogs.conform_surface_dialog.as_ref()?;
+                automatic_flow(ex, |flow| {
+                    crate::ui::window::conform_surface::view_window(state, flow)
+                })
+            }
+            super::super::ModalKind::ConformString => {
+                let state = self.dialogs.conform_string_dialog.as_ref()?;
+                automatic_flow(ex, |flow| {
+                    crate::ui::window::conform_string::view_window(state, flow)
+                })
+            }
+            super::super::ModalKind::McExport => {
+                let state = self.dialogs.mc_export_dialog.as_ref()?;
+                automatic_flow(ex, |flow| {
+                    crate::ui::window::mc_export::view_window(state, flow)
+                })
+            }
+            super::super::ModalKind::ConformPoint => {
+                let state = self.dialogs.conform_point_dialog.as_ref()?;
+                automatic_flow(ex, |flow| {
+                    crate::ui::window::conform_point::view_window(state, flow)
+                })
+            }
+            super::super::ModalKind::ConformDrainage => {
+                let state = self.dialogs.conform_drainage_dialog.as_ref()?;
+                automatic_flow(ex, |flow| {
+                    crate::ui::window::conform_drainage::view_window(state, flow)
+                })
+            }
             super::super::ModalKind::GeometryCleanupSettings => {
                 let dialog = self.palettes.geometry_cleanup.dialog.as_ref()?;
                 let rescan = self.geometry_cleanup_scan_here(self.active_tab).is_some();
@@ -588,7 +662,12 @@ impl OpenCADStudio {
                 let latest = self.lifecycle.update_notice_version.as_deref().unwrap_or("?");
                 let body = self.lifecycle.update_notice_body.as_deref().unwrap_or("");
                 sized_flow(ex, 560, 460, |flow| {
-                    crate::ui::window::update_notice::view_window(latest, body, flow)
+                    crate::ui::window::update_notice::view_window(
+                        latest,
+                        body,
+                        self.lifecycle.update_notice_asset.is_some(),
+                        flow,
+                    )
                 })
             }
             super::super::ModalKind::LayerTranslator => {
@@ -606,6 +685,7 @@ impl OpenCADStudio {
                 let panels = self.ribbon.custom_panels();
                 let suggestions = crate::ui::window::ribbon_customize::suggestions(
                     &state.draft,
+                    self.command_line.command_names,
                     &self.command_line.dynamic_commands,
                     &self.command_aliases,
                 );
@@ -848,6 +928,35 @@ impl OpenCADStudio {
                 let state = self.dialogs.surface_dialogs.corridor.as_ref()?;
                 sized_flow(ex, 520, 380, |flow| crate::ui::window::surface_dialogs::view_corridor(state, flow))
             }
+            super::super::ModalKind::ParcelCreate => {
+                let state = self.dialogs.parcel_dialogs.create.as_ref()?;
+                // The style windows over Create Parcels list their pages on
+                // the left: they open wider.
+                let (w, h) = if state.site_props.is_some() || state.layer_pick.is_some() {
+                    (460, 560)
+                } else if state.style_detail.is_some() {
+                    (820, 560)
+                } else if state.marker_edit.is_some() || state.style_edit.is_some() {
+                    // Name Template shows in the parcel style's window.
+                    (900, 640)
+                } else {
+                    (460, 560)
+                };
+                sized_flow(ex, w, h, |flow| crate::ui::window::parcel_dialogs::view_create(state, flow))
+            }
+            super::super::ModalKind::ParcelRow => {
+                let state = self.dialogs.parcel_dialogs.row.as_ref()?;
+                sized_flow(ex, 480, 400, |flow| crate::ui::window::parcel_dialogs::view_row(state, flow))
+            }
+            super::super::ModalKind::ParcelMisc => {
+                let d = &self.dialogs.parcel_dialogs;
+                if let Some((_, state, layers)) = d.site_edit.as_ref() {
+                    sized_flow(ex, 460, 520, |flow| crate::ui::window::parcel_dialogs::view_site_edit(state, layers, flow))
+                } else {
+                    let state = d.renumber.as_ref()?;
+                    sized_flow(ex, 420, if state.site_only { 260 } else { 380 }, |flow| crate::ui::window::parcel_dialogs::view_renumber(state, flow))
+                }
+            }
             super::super::ModalKind::CropSurface => {
                 let state = self.dialogs.surface_dialogs.crop.as_ref()?;
                 sized_flow(ex, 560, 560, |flow| crate::ui::window::surface_dialogs::view_crop(state, flow))
@@ -1015,6 +1124,39 @@ impl OpenCADStudio {
                         .into()
                 })
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            super::super::ModalKind::SpreadsheetDrop => {
+                use crate::ui::messages::FileImportMsg;
+                let state = self.dialogs.import_dialogs.spreadsheet_drop.as_ref()?;
+                let name = state.path.file_name()?.to_string_lossy().into_owned();
+                sized_flow(ex, 540, 230, |flow| {
+                    let content = column![
+                        text(name.clone()).size(17),
+                        text(crate::tr!("spreadsheet-drop", "table-detail")).size(14),
+                        text(crate::tr!("spreadsheet-drop", "embed-detail")).size(14),
+                    ]
+                    .spacing(12);
+                    let actions = row![
+                        dialog_button(t!("Cancel"), Message::CloseModal, button::secondary),
+                        dialog_button(
+                            crate::tr!("spreadsheet-drop", "embed"),
+                            Message::FileImport(FileImportMsg::SpreadsheetDropEmbed),
+                            button::secondary,
+                        ),
+                        dialog_button(
+                            crate::tr!("spreadsheet-drop", "table"),
+                            Message::FileImport(FileImportMsg::SpreadsheetDropTable),
+                            button::primary,
+                        ),
+                    ]
+                    .spacing(8);
+                    container(content.push(actions))
+                        .padding(20)
+                        .width(flow.width)
+                        .height(flow.height)
+                        .into()
+                })
+            }
             super::super::ModalKind::ImportFile => {
                 let state = self.dialogs.import_dialogs.file.as_ref()?;
                 let recent = &self.dialogs.import_dialogs.recent;
@@ -1062,9 +1204,12 @@ impl OpenCADStudio {
             }
             super::super::ModalKind::IfcPlan => {
                 let state = self.dialogs.import_dialogs.ifc_plan.as_ref()?;
-                sized_flow(ex, 430, 285, |flow| {
-                    crate::ui::window::ifc_plan::view(state, flow)
-                })
+                sized_flow(
+                    ex,
+                    430,
+                    285,
+                    |flow| crate::ui::window::ifc_plan::view(state, flow),
+                )
             }
             super::super::ModalKind::DgnImport => {
                 let state = self.dialogs.import_dialogs.dgn.as_ref()?;
@@ -1475,6 +1620,7 @@ impl OpenCADStudio {
                             comparison_sections: comparison_sections.clone(),
                             read_only,
                             usage: usage.clone(),
+                            usage_open: self.text_style_manager.textstyle_usage_open,
                             font_buf: &draft.style.font_file,
                             width_buf: &draft.width.text,
                             oblique_buf: &draft.oblique.text,
@@ -1753,6 +1899,38 @@ impl OpenCADStudio {
                 let manage_in_use = self.table_style_dialog.ts_cards.manage.as_ref().is_some_and(|manage| {
                     self.table_cell_style_in_use(self.active_tab, &manage.selected)
                 });
+                let cell_in_use = self.table_cell_style_in_use(self.active_tab, &self.table_style_dialog.ts_cell);
+                // Each listed style's table count.
+                let table_rows: Vec<crate::ui::style::style_manager::StyleRow> = {
+                    let doc = &tab.scene.session.document;
+                    let handles: Vec<Option<document::Handle>> = styles
+                        .iter()
+                        .map(|name| {
+                            doc.objects.iter().find_map(|(handle, object)| match object {
+                                ObjectType::TableStyle(s) if s.name == *name => Some(*handle),
+                                _ => None,
+                            })
+                        })
+                        .collect();
+                    let mut counts = vec![0usize; styles.len()];
+                    for entity in doc.entities() {
+                        if let document::entities::EntityType::Table(table) = entity {
+                            if let Some(at) = handles
+                                .iter()
+                                .position(|handle| handle.is_some() && *handle == table.table_style_handle)
+                            {
+                                counts[at] += 1;
+                            }
+                        }
+                    }
+                    counts
+                        .into_iter()
+                        .map(|count| crate::ui::style::style_manager::StyleRow {
+                            count,
+                            ..Default::default()
+                        })
+                        .collect()
+                };
                 sized_flow(ex, 1240, 760, |flow| {
                     crate::ui::style::tablestyle::view_window(
                         crate::ui::style::tablestyle::TableStyleView {
@@ -1808,6 +1986,8 @@ impl OpenCADStudio {
                             color_open: self.table_style_dialog.ts_color_open,
                             format_sample: format_sample.clone(),
                             manage_in_use,
+                            cell_in_use,
+                            rows: table_rows.clone(),
                         },
                         flow,
                     )
@@ -2218,9 +2398,9 @@ impl OpenCADStudio {
         );
         // Commands the dispatcher can't run: not a registered command,
         // plugin command, alias, user command, or input action.
-        let valid: rustc_hash::FxHashSet<String> = crate::command::all_registered_command_names()
-            .into_iter()
-            .map(str::to_uppercase)
+        let valid: rustc_hash::FxHashSet<String> = crate::app::commands::command_names()
+            .iter()
+            .map(|name| name.to_uppercase())
             .chain(
                 self.command_line
                     .dynamic_commands
@@ -2257,6 +2437,7 @@ impl OpenCADStudio {
         let suggestions = suggest_row.map_or_else(Vec::new, |idx| {
             crate::ui::window::shortcuts::suggestions(
                 &self.shortcut_editor.shortcut_editor_rows[idx].1,
+                self.command_line.command_names,
                 &self.command_line.dynamic_commands,
                 &self.command_aliases,
             )
@@ -2305,15 +2486,16 @@ impl OpenCADStudio {
             unknown_commands,
             import_report: &self.alias_editor.alias_import_report,
             dirty: self.alias_editor_dirty(),
+            sort: self.alias_editor.alias_sort,
         }
     }
 
     /// Commands of the alias editor's rows the dispatcher can't run: not a
     /// registered command, plugin command, or input action.
     fn unknown_alias_commands(&self) -> rustc_hash::FxHashSet<String> {
-        let valid: rustc_hash::FxHashSet<String> = crate::command::all_registered_command_names()
-            .into_iter()
-            .map(str::to_uppercase)
+        let valid: rustc_hash::FxHashSet<String> = crate::app::commands::command_names()
+            .iter()
+            .map(|name| name.to_uppercase())
             .chain(
                 self.command_line
                     .dynamic_commands
@@ -2389,9 +2571,9 @@ impl OpenCADStudio {
             duplicate_rows(&self.alias_editor.alias_editor_rows, |alias| alias.trim().to_uppercase());
         // Commands the dispatcher can't run: not a registered command,
         // plugin command, or input action.
-        let valid: rustc_hash::FxHashSet<String> = crate::command::all_registered_command_names()
-            .into_iter()
-            .map(str::to_uppercase)
+        let valid: rustc_hash::FxHashSet<String> = crate::app::commands::command_names()
+            .iter()
+            .map(|name| name.to_uppercase())
             .chain(
                 self.command_line
                     .dynamic_commands

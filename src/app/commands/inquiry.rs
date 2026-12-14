@@ -1,7 +1,9 @@
 use super::*;
 use crate::app::update::qselect::QSelectMsg;
 use crate::command::result::DocumentEdit;
+use crate::command::WorkingPlane;
 use crate::ui::window::find_replace::FindMsg;
+use glam::DVec3;
 
 impl OpenCADStudio {
     /// Align every selected object or complete group by one edge or center.
@@ -254,12 +256,15 @@ impl OpenCADStudio {
     /// object as the currently-selected one, adopting its general properties
     /// (layer, colour, linetype, lineweight, linetype scale) as the current
     /// defaults so the new object is drawn to match. Issue #239.
+    /// With nothing selected it asks for the object first.
     pub(super) fn cmd_add_selected(&mut self, i: usize) -> Task<Message> {
         // Use the first selected object as the template.
         let Some(handle) = self.tabs[i].scene.session.selection_set.selected.iter().next().copied() else {
-            self.command_line.push_info(
-                crate::t!("ADDSELECTED: select an object first, then run ADDSELECTED to draw a new one like it.").as_ref(),
-            );
+            // Nothing preselected: ask for the object, then start again with it
+            // selected (#1794).
+            let cmd = crate::modules::draw::select::SelectObjectsCommand::instant("ADDSELECTED");
+            self.command_line.push_info(&cmd.prompt());
+            self.tabs[i].active_cmd = Some(Box::new(cmd));
             return Task::none();
         };
         // Pull the template's type + general properties into owned values, then
@@ -537,89 +542,113 @@ fn add_selected_verb(entity: &document::EntityType) -> Option<&'static str> {
     })
 }
 
-fn entity_list_details(entity: &document::EntityType) -> String {
+/// The details LIST and DBLIST print for one object: points in the current
+/// UCS, as ID reports them, and numbers in the drawing's units with every
+/// place LUPREC and AUPREC ask for, as a prompt default shows them.
+fn entity_list_details(entity: &document::EntityType, plane: WorkingPlane) -> String {
+    use crate::entities::prompt_values::{angle, area, decimal, length};
     use std::f64::consts::PI;
+    let xyz = |world: DVec3| {
+        let p = plane.to_local(world);
+        [length(p.x), length(p.y), length(p.z)]
+    };
+    // A direction in the UCS XY plane, counted as DIST counts its angle.
+    let direction = |from: DVec3, to: DVec3| {
+        angle(crate::modules::draw::inquiry::dist::measure(plane, from, to).angle_xy)
+    };
     match entity {
-        document::EntityType::Line(l) => format!(
-            "{}  {}={}",
-            crate::tf!(
-                "from ({:.4},{:.4},{:.4}) to ({:.4},{:.4},{:.4})  len={:.4}",
-                l.start.x,
-                l.start.y,
-                l.start.z,
-                l.end.x,
-                l.end.y,
-                l.end.z,
-                ((l.end.x - l.start.x).powi(2)
-                    + (l.end.y - l.start.y).powi(2)
-                    + (l.end.z - l.start.z).powi(2))
-                .sqrt()
-            ),
-            crate::t!("Angle"),
-            crate::entities::common::format_direction(
-                (l.end.y - l.start.y).atan2(l.end.x - l.start.x)
+        document::EntityType::Line(l) => {
+            let (start, end) = (world_point(l.start), world_point(l.end));
+            let ([x1, y1, z1], [x2, y2, z2]) = (xyz(start), xyz(end));
+            format!(
+                "{}  {}={}",
+                crate::tf!(
+                    "from ({},{},{}) to ({},{},{})  len={}",
+                    x1,
+                    y1,
+                    z1,
+                    x2,
+                    y2,
+                    z2,
+                    length(start.distance(end))
+                ),
+                crate::t!("Angle"),
+                direction(start, end)
             )
-        ),
-        document::EntityType::Circle(c) => crate::tf!(
-            "center ({:.4},{:.4},{:.4})  r={:.4}  area={:.4}",
-            c.center.x,
-            c.center.y,
-            c.center.z,
-            c.radius,
-            PI * c.radius * c.radius
-        )
-        .into_owned(),
-        document::EntityType::Arc(a) => crate::tf!(
-            "center ({:.4},{:.4},{:.4})  r={:.4}  start={:.2}° end={:.2}°",
-            a.center.x,
-            a.center.y,
-            a.center.z,
-            a.radius,
-            a.start_angle.to_degrees(),
-            a.end_angle.to_degrees()
-        )
-        .into_owned(),
+        }
+        document::EntityType::Circle(c) => {
+            let [x, y, z] = xyz(ocs_point(c.center, c.normal));
+            crate::tf!(
+                "center ({},{},{})  r={}  area={}",
+                x,
+                y,
+                z,
+                length(c.radius),
+                area(PI * c.radius * c.radius)
+            )
+            .into_owned()
+        }
+        document::EntityType::Arc(a) => {
+            let center = ocs_point(a.center, a.normal);
+            let [x, y, z] = xyz(center);
+            crate::tf!(
+                "center ({},{},{})  r={}  start={} end={}",
+                x,
+                y,
+                z,
+                length(a.radius),
+                direction(center, center + ocs_direction(a.start_angle, a.normal)),
+                direction(center, center + ocs_direction(a.end_angle, a.normal))
+            )
+            .into_owned()
+        }
         document::EntityType::LwPolyline(p) => {
             let mut details = crate::tf!(
-                "{} vertices  closed={}  elevation={:.4}",
+                "{} vertices  closed={}  elevation={}",
                 p.vertices.len(),
                 p.is_closed,
-                p.elevation
+                length(p.elevation)
             )
             .into_owned();
             for v in &p.vertices {
-                details.push_str(&format!("\n    ({:.4},{:.4})", v.location.x, v.location.y));
+                let vertex = document::types::Vector3::new(v.location.x, v.location.y, p.elevation);
+                let [x, y, _] = xyz(ocs_point(vertex, p.normal));
+                details.push_str(&format!("\n    ({x},{y})"));
             }
             details
         }
-        document::EntityType::Text(t) => crate::tf!(
-            "\"{}\"  h={:.4}  at ({:.4},{:.4})",
-            t.value,
-            t.height,
-            t.insertion_point.x,
-            t.insertion_point.y
-        )
-        .into_owned(),
-        document::EntityType::MText(t) => crate::tf!(
-            "\"{}\"  h={:.4}  at ({:.4},{:.4})",
-            t.value.chars().take(40).collect::<String>(),
-            t.height,
-            t.insertion_point.x,
-            t.insertion_point.y
-        )
-        .into_owned(),
-        document::EntityType::Insert(ins) => crate::tf!(
-            "block=\"{}\"  at ({:.4},{:.4},{:.4})  scale=({:.4},{:.4},{:.4})  rot={:.2}°",
-            ins.block_name,
-            ins.insert_point.x,
-            ins.insert_point.y,
-            ins.insert_point.z,
-            ins.x_scale(),
-            ins.y_scale(),
-            ins.z_scale(),
-            ins.rotation.to_degrees()
-        )
-        .into_owned(),
+        document::EntityType::Text(t) => {
+            let [x, y, _] = xyz(ocs_point(t.insertion_point, t.normal));
+            crate::tf!("\"{}\"  h={}  at ({},{})", t.value, length(t.height), x, y).into_owned()
+        }
+        // MTEXT stores its insertion point in world coordinates.
+        document::EntityType::MText(t) => {
+            let [x, y, _] = xyz(world_point(t.insertion_point));
+            crate::tf!(
+                "\"{}\"  h={}  at ({},{})",
+                t.value.chars().take(40).collect::<String>(),
+                length(t.height),
+                x,
+                y
+            )
+            .into_owned()
+        }
+        document::EntityType::Insert(ins) => {
+            let base = ocs_point(ins.insert_point, ins.normal);
+            let [x, y, z] = xyz(base);
+            crate::tf!(
+                "block=\"{}\"  at ({},{},{})  scale=({},{},{})  rot={}",
+                ins.block_name,
+                x,
+                y,
+                z,
+                decimal(ins.x_scale()),
+                decimal(ins.y_scale()),
+                decimal(ins.z_scale()),
+                direction(base, base + ocs_direction(ins.rotation, ins.normal))
+            )
+            .into_owned()
+        }
         document::EntityType::Spline(s) => crate::tf!(
             "{} ctrl pts  degree={}  closed={}",
             s.control_points.len(),
@@ -627,16 +656,41 @@ fn entity_list_details(entity: &document::EntityType) -> String {
             s.flags.closed
         )
         .into_owned(),
-        document::EntityType::Ellipse(e) => crate::tf!(
-            "center ({:.4},{:.4})  major_len={:.4}  ratio={:.4}",
-            e.center.x,
-            e.center.y,
-            e.major_axis_length(),
-            e.minor_axis_ratio
-        )
-        .into_owned(),
+        // An ellipse stores its center in world coordinates.
+        document::EntityType::Ellipse(e) => {
+            let [x, y, _] = xyz(world_point(e.center));
+            crate::tf!(
+                "center ({},{})  major_len={}  ratio={}",
+                x,
+                y,
+                length(e.major_axis_length()),
+                decimal(e.minor_axis_ratio)
+            )
+            .into_owned()
+        }
         _ => String::new(),
     }
+}
+
+fn world_point(p: document::types::Vector3) -> DVec3 {
+    DVec3::new(p.x, p.y, p.z)
+}
+
+/// A point stored in the object coordinate system of `normal`, in world
+/// coordinates.
+fn ocs_point(p: document::types::Vector3, normal: document::types::Vector3) -> DVec3 {
+    let (x, y, z) = crate::entities::transform::ocs_point_to_wcs(
+        (p.x, p.y, p.z),
+        (normal.x, normal.y, normal.z),
+    );
+    DVec3::new(x, y, z)
+}
+
+/// The world direction at `angle` in the object coordinate plane of `normal`.
+fn ocs_direction(angle: f64, normal: document::types::Vector3) -> DVec3 {
+    let (ax, ay) = crate::entities::transform::ocs_axes((normal.x, normal.y, normal.z));
+    let (cos, sin) = (angle.cos(), angle.sin());
+    DVec3::new(ax.0, ax.1, ax.2) * cos + DVec3::new(ay.0, ay.1, ay.2) * sin
 }
 
 #[cfg(test)]
@@ -944,15 +998,18 @@ mod select_similar_clipboard_tests {
 }
 
 fn start_3dorbit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    if app.plan_lock_holds_orbit(i) {
+        return Some(app.finish_dispatch(command_text));
+    }
     app.tabs[i].orbit_mode = true;
     app.clear_navigation_hover(i);
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["3DORBIT"],
-    start: start_3dorbit,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["3DORBIT"],
+    start_3dorbit
+));
 
 fn start_deselect(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     app.tabs[i].scene.session.deselect_all();
@@ -962,10 +1019,10 @@ fn start_deselect(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DESELECT", "DESELALL"],
-    start: start_deselect,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DESELECT", "DESELALL"],
+    start_deselect
+));
 
 fn start_selectprevious(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     match app.tabs[i].scene.select_previous() {
@@ -980,10 +1037,10 @@ fn start_selectprevious(app: &mut OpenCADStudio, command_text: &str, i: usize) -
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SELECTPREVIOUS"],
-    start: start_selectprevious,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SELECTPREVIOUS"],
+    start_selectprevious
+));
 
 /// ADDSELECTED — draw a new object of the same type as the selected
 /// one, inheriting its general properties. (#239)
@@ -991,10 +1048,10 @@ fn start_addselected(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> 
     Some(app.cmd_add_selected(i))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ADDSELECTED"],
-    start: start_addselected,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ADDSELECTED"],
+    start_addselected
+));
 
 /// QSELECT builds a selection set from one or a few conditions;
 /// FILTER is the advanced one, with groups and NOT (#2611).
@@ -1002,10 +1059,10 @@ fn start_qselect(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Op
     Some(Task::done(Message::QSelect(QSelectMsg::Open)))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["QSELECT"],
-    start: start_qselect,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["QSELECT"],
+    start_qselect
+));
 
 /// COMMANDHISTORY (and TEXTSCR, the text window) shows or hides the
 /// Command History pallet.
@@ -1018,10 +1075,10 @@ fn start_commandhistory(app: &mut OpenCADStudio, _command_text: &str, _i: usize)
     Some(app.dock_set_open(id, open))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["COMMANDHISTORY", "TEXTSCR"],
-    start: start_commandhistory,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["COMMANDHISTORY", "TEXTSCR"],
+    start_commandhistory
+));
 
 /// SELHANDLES — report the current selection for diagnostics: the
 /// active space (Model / which paper layout), a per-type and
@@ -1080,16 +1137,17 @@ fn start_selhandles(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Op
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SELHANDLES", "SELH"],
-    start: start_selhandles,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SELHANDLES", "SELH"],
+    start_selhandles
+));
 
 /// DBLIST — list data for every entity in the drawing (LIST over the
 /// whole database rather than the current selection).
 fn start_dblist(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     // Format every entity first so the immutable document borrow is
     // released before writing to the command line.
+    let plane = app.tabs[i].ucs_xform().working_plane();
     let lines: Vec<String> = app.tabs[i]
         .scene
         .session.document
@@ -1108,7 +1166,7 @@ fn start_dblist(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
             } else {
                 common.linetype.clone()
             };
-            let details = entity_list_details(entity);
+            let details = entity_list_details(entity, plane);
             format!(
                 "{type_name}  {}:{:X}  {}:{}  {}:{}  LT:{}{}",
                 crate::t!("Handle"),
@@ -1140,18 +1198,19 @@ fn start_dblist(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DBLIST"],
-    start: start_dblist,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DBLIST"],
+    start_dblist
+));
 
 /// ── Break / Join ─────────────────────────────────────────────────
 fn start_join(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::modify::join::JoinCommand;
     // Pickfirst: with objects already selected, join them right
     // away instead of asking for a selection again.
-    let selected: Vec<document::Handle> =
-        app.tabs[i].scene.session.selection_set.selected.iter().copied().collect();
+    // In pick order: the first object picked gives the result its layer and
+    // other properties (#4862).
+    let selected: Vec<document::Handle> = app.tabs[i].scene.selected_handles_in_order();
     if selected.len() >= 2 {
         let task =
             app.apply_cmd_result(crate::command::CmdResult::Edit(DocumentEdit::JoinEntities(selected)));
@@ -1168,10 +1227,10 @@ fn start_join(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["JOIN"],
-    start: start_join,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["JOIN"],
+    start_join
+));
 
 fn start_pedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::modify::pedit::{PeditCommand, PeditTarget};
@@ -1235,10 +1294,10 @@ fn start_pedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["PEDIT"],
-    start: start_pedit,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PEDIT"],
+    start_pedit
+));
 
 fn start_mledit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::modify::mledit::{MlineEditCommand, MlineEditTarget};
@@ -1267,10 +1326,10 @@ fn start_mledit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["MLEDIT"],
-    start: start_mledit,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MLEDIT"],
+    start_mledit
+));
 
 fn start_splinedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::modify::splinedit::SplineditCommand;
@@ -1293,10 +1352,10 @@ fn start_splinedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SPLINEDIT"],
-    start: start_splinedit,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SPLINEDIT"],
+    start_splinedit
+));
 
 /// Bare ATTEDIT (and the ATE/EATTEDIT forms) open the attribute
 /// editor dialog. If a single block with attributes is already
@@ -1307,10 +1366,10 @@ fn start_eattedit(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["EATTEDIT"],
-    start: start_eattedit,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["EATTEDIT"],
+    start_eattedit
+));
 
 /// ATTEDIT edits the values in the attribute value form.
 fn start_attedit(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
@@ -1321,10 +1380,10 @@ fn start_attedit(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ATTEDIT"],
-    start: start_attedit,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ATTEDIT"],
+    start_attedit
+));
 
 fn start_eattedit_value(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     app.tabs[i].active_cmd = None;
@@ -1332,10 +1391,10 @@ fn start_eattedit_value(app: &mut OpenCADStudio, command_text: &str, i: usize) -
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["_EATTEDIT_VALUE"],
-    start: start_eattedit_value,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["_EATTEDIT_VALUE"],
+    start_eattedit_value
+));
 
 fn start_attedit_form_value(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     app.tabs[i].active_cmd = None;
@@ -1343,10 +1402,10 @@ fn start_attedit_form_value(app: &mut OpenCADStudio, command_text: &str, i: usiz
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["_ATTEDIT_FORM_VALUE"],
-    start: start_attedit_form_value,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["_ATTEDIT_FORM_VALUE"],
+    start_attedit_form_value
+));
 
 fn start_bedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     if app.tabs[i].refedit_session.is_some() {
@@ -1372,10 +1431,10 @@ fn start_bedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BEDIT"],
-    start: start_bedit,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BEDIT"],
+    start_bedit
+));
 
 fn start_bsave(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     // The saved block reaches the recovery copy now rather than at
@@ -1400,10 +1459,10 @@ fn start_bsave(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BSAVE"],
-    start: start_bsave,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BSAVE"],
+    start_bsave
+));
 
 fn start_bclose(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     if app.tabs[i].active_block_edit.is_none() {
@@ -1418,10 +1477,10 @@ fn start_bclose(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BCLOSE"],
-    start: start_bclose,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BCLOSE"],
+    start_bclose
+));
 
 fn start_bedit_save(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     if app.save_block_edit(i) {
@@ -1430,10 +1489,10 @@ fn start_bedit_save(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Op
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BEDIT_SAVE"],
-    start: start_bedit_save,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BEDIT_SAVE"],
+    start_bedit_save
+));
 
 fn start_bedit_discard(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     if app.tabs[i].active_block_edit.is_none() {
@@ -1445,10 +1504,10 @@ fn start_bedit_discard(app: &mut OpenCADStudio, command_text: &str, i: usize) ->
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BEDIT_DISCARD"],
-    start: start_bedit_discard,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BEDIT_DISCARD"],
+    start_bedit_discard
+));
 
 fn start_alignleft(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -1456,10 +1515,17 @@ fn start_alignleft(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ALIGNLEFT", "ALIGNHCENTER", "ALIGNRIGHT", "ALIGNTOP", "ALIGNVCENTER", "ALIGNBOTTOM"],
-    start: start_alignleft,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &[
+        "ALIGNLEFT",
+        "ALIGNHCENTER",
+        "ALIGNRIGHT",
+        "ALIGNTOP",
+        "ALIGNVCENTER",
+        "ALIGNBOTTOM"
+    ],
+    start_alignleft
+));
 
 fn start_divide(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::inquiry::divide::DivideCommand;
@@ -1469,10 +1535,10 @@ fn start_divide(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DIVIDE"],
-    start: start_divide,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DIVIDE"],
+    start_divide
+));
 
 fn start_measure(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::inquiry::divide::MeasureCommand;
@@ -1483,10 +1549,10 @@ fn start_measure(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["MEASURE"],
-    start: start_measure,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MEASURE"],
+    start_measure
+));
 
 /// ── FLATTEN — move selected (or all) entities to Z=0 ─────────────
 fn start_flatten(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
@@ -1538,10 +1604,10 @@ fn start_flatten(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["FLATTEN"],
-    start: start_flatten,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["FLATTEN"],
+    start_flatten
+));
 
 /// -DATAEXTRACTION: run a saved extraction from the command line.
 fn start_dataextraction(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
@@ -1557,20 +1623,20 @@ fn start_dataextraction(app: &mut OpenCADStudio, command_text: &str, i: usize) -
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["-DATAEXTRACTION"],
-    start: start_dataextraction,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["-DATAEXTRACTION"],
+    start_dataextraction
+));
 
 fn start_find_objects_gathered(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     app.find_objects_gathered(i);
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["FIND_OBJECTS_GATHERED"],
-    start: start_find_objects_gathered,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["FIND_OBJECTS_GATHERED"],
+    start_find_objects_gathered
+));
 
 /// FILTER <name>: a saved filter, applied without the dialog.
 fn start_filter_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
@@ -1851,10 +1917,10 @@ fn start_selectsimilar_settings(app: &mut OpenCADStudio, command_text: &str, _i:
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SELECTSIMILAR SETTINGS", "SELECTSIMILAR SE"],
-    start: start_selectsimilar_settings,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SELECTSIMILAR SETTINGS", "SELECTSIMILAR SE"],
+    start_selectsimilar_settings
+));
 
 fn start_selectsimilar(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     if app.tabs[i].scene.session.selection_set.selected.is_empty() {
@@ -1882,10 +1948,10 @@ fn start_selectsimilar(app: &mut OpenCADStudio, command_text: &str, i: usize) ->
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SELECTSIMILAR", "SELSIM"],
-    start: start_selectsimilar,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SELECTSIMILAR", "SELSIM"],
+    start_selectsimilar
+));
 
 fn start_filter(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
     Some(Task::done(Message::FilterDialog(
@@ -1893,24 +1959,30 @@ fn start_filter(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Opt
     )))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["FILTER"],
-    start: start_filter,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["FILTER"],
+    start_filter
+));
 
 fn start_bsaveas(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     app.open_block_save_as_dialog(i);
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BSAVEAS"],
-    start: start_bsaveas,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BSAVEAS"],
+    start_bsaveas
+));
 
 /// ── MASSPROP — area, perimeter, centroid of selected entities ────
+///
+/// The values are in the current UCS, as the Reference Application measures
+/// them, and in the drawing's units with every place LUPREC asks for, as LIST
+/// writes them.
 fn start_massprop(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    use crate::entities::prompt_values::{area, decimal, length};
     let selected = app.tabs[i].scene.selected_entities();
+    let plane = app.tabs[i].ucs_xform().working_plane();
     if selected.is_empty() {
         // Without a selection, ask for the objects first.
         use crate::modules::draw::select::SelectObjectsCommand;
@@ -1932,10 +2004,12 @@ fn start_massprop(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
                     _ => None,
                 };
                 if let Some(acis) = acis {
-                    let properties =
-                        crate::scene::convert::solid3d_tess::acis_record(acis)
-                            .and_then(|body| ocs_solid::model::mass_properties(&body).ok())
-                            .map(|estimate| crate::scene::model::mass::MassProperties::from_estimate(&estimate));
+                    let properties = crate::scene::convert::solid3d_tess::acis_record(acis)
+                        .and_then(|body| ocs_solid::model::mass_properties(&body).ok())
+                        .map(|estimate| {
+                            crate::scene::model::mass::MassProperties::from_estimate(&estimate)
+                                .in_frame(plane)
+                        });
                     let Some(p) = properties else {
                         app.command_line.push_error(
                             crate::tf!(
@@ -1946,16 +2020,18 @@ fn start_massprop(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
                         );
                         continue;
                     };
-                    let [x, y, z] = p.centroid;
-                    let [ix, iy, iz] = p.moment_of_inertia;
-                    let [pxy, pyz, pzx] = p.product_of_inertia;
-                    let [rx, ry, rz] = p.radii_of_gyration;
-                    let [i1, i2, i3] = p.principal_moments;
+                    // Volume and moments are not lengths: they keep the
+                    // decimal form at LUPREC in every LUNITS mode.
+                    let [x, y, z] = p.centroid.map(length);
+                    let [ix, iy, iz] = p.moment_of_inertia.map(decimal);
+                    let [pxy, pyz, pzx] = p.product_of_inertia.map(decimal);
+                    let [rx, ry, rz] = p.radii_of_gyration.map(length);
+                    let [i1, i2, i3] = p.principal_moments.map(decimal);
                     app.command_line.push_output(
                         crate::tf!(
-                            "{}  Volume={:.4}  Centroid=({:.4},{:.4},{:.4})",
+                            "{}  Volume={}  Centroid=({},{},{})",
                             crate::entities::names::dxf_name(entity),
-                            p.volume,
+                            decimal(p.volume),
                             x,
                             y,
                             z,
@@ -1963,55 +2039,52 @@ fn start_massprop(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
                         .as_ref(),
                     );
                     app.command_line.push_output(
-                        crate::tf!(
-                            "Moments of inertia  X={:.4}  Y={:.4}  Z={:.4}",
-                            ix,
-                            iy,
-                            iz,
-                        )
-                        .as_ref(),
+                        crate::tf!("Moments of inertia  X={}  Y={}  Z={}", ix, iy, iz,).as_ref(),
+                    );
+                    app.command_line.push_output(
+                        crate::tf!("Products of inertia  XY={}  YZ={}  ZX={}", pxy, pyz, pzx,)
+                            .as_ref(),
+                    );
+                    app.command_line.push_output(
+                        crate::tf!("Radii of gyration  X={}  Y={}  Z={}", rx, ry, rz,).as_ref(),
                     );
                     app.command_line.push_output(
                         crate::tf!(
-                            "Products of inertia  XY={:.4}  YZ={:.4}  ZX={:.4}",
-                            pxy,
-                            pyz,
-                            pzx,
+                            "Principal moments about centroid  I={}  J={}  K={}",
+                            i1,
+                            i2,
+                            i3,
                         )
-                        .as_ref(),
-                    );
-                    app.command_line.push_output(
-                        crate::tf!(
-                            "Radii of gyration  X={:.4}  Y={:.4}  Z={:.4}",
-                            rx,
-                            ry,
-                            rz,
-                        )
-                        .as_ref(),
-                    );
-                    app.command_line.push_output(
-                        crate::tf!(
-                        "Principal moments about centroid  I={:.4}  J={:.4}  K={:.4}",
-                        i1,
-                        i2,
-                        i3,
-                    )
                         .as_ref(),
                     );
                     continue;
                 }
                 if let Some(props) = entity.mass_props() {
-                    app.command_line.push_output(
+                    let world = DVec3::new(props.cx, props.cy, props.cz);
+                    let centroid = plane.to_local(world);
+                    // An object in the UCS XY plane has a 2D centroid; any
+                    // other a 3D one, as the Reference Application gives a region's.
+                    let text = if lies_in_xy_plane(entity, plane, world) {
                         crate::tf!(
-                            "{}  Area={:.4}  Perimeter={:.4}  Centroid=({:.4},{:.4})",
+                            "{}  Area={}  Perimeter={}  Centroid=({},{})",
                             crate::entities::names::dxf_name(entity),
-                            props.area,
-                            props.perimeter,
-                            props.cx,
-                            props.cy,
+                            area(props.area),
+                            length(props.perimeter),
+                            length(centroid.x),
+                            length(centroid.y),
                         )
-                        .as_ref(),
-                    );
+                    } else {
+                        crate::tf!(
+                            "{}  Area={}  Perimeter={}  Centroid=({},{},{})",
+                            crate::entities::names::dxf_name(entity),
+                            area(props.area),
+                            length(props.perimeter),
+                            length(centroid.x),
+                            length(centroid.y),
+                            length(centroid.z),
+                        )
+                    };
+                    app.command_line.push_output(text.as_ref());
                 }
             }
         }
@@ -2030,20 +2103,42 @@ fn start_massprop(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     ]))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["MASSPROP"],
-    start: start_massprop,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MASSPROP"],
+    start_massprop
+));
+
+/// Whether a curve or region lies in the XY plane of `plane` (the current
+/// UCS): its plane is parallel to it and its `centroid` at Z 0. A line lies in
+/// it when both ends do. An object with no plane to read uses its centroid.
+fn lies_in_xy_plane(entity: &document::EntityType, plane: WorkingPlane, centroid: DVec3) -> bool {
+    const TOLERANCE: f64 = 1e-9;
+    // The tolerance grows with the distance from the world origin, so rounding
+    // in survey coordinates does not lift an object out of the plane.
+    let at_zero =
+        |world: DVec3| plane.to_local(world).z.abs() <= TOLERANCE * (1.0 + world.length());
+    if let document::EntityType::Line(line) = entity {
+        return at_zero(world_point(line.start)) && at_zero(world_point(line.end));
+    }
+    // A parallel plane puts every point at the centroid's Z.
+    let parallel = match crate::entities::profile::profile_geometry(entity) {
+        Some((profile, _, _)) => profile
+            .normal()
+            .is_some_and(|normal| DVec3::from_array(normal).cross(plane.z).length() <= TOLERANCE),
+        None => true,
+    };
+    parallel && at_zero(centroid)
+}
 
 fn start_dataextraction_2(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
     app.open_data_extraction();
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DATAEXTRACTION", "EATTEXT"],
-    start: start_dataextraction_2,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DATAEXTRACTION", "EATTEXT"],
+    start_dataextraction_2
+));
 
 /// ATTEXT works on an unsaved drawing: it keeps its settings in memory
 /// instead of writing a `.dxex` file next to the drawing.
@@ -2052,10 +2147,10 @@ fn start_attext(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Optio
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ATTEXT"],
-    start: start_attext,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ATTEXT"],
+    start_attext
+));
 
 fn start_findall(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
     use crate::command::ValuePromptCommand;
@@ -2068,10 +2163,10 @@ fn start_findall(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["FINDALL"],
-    start: start_findall,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["FINDALL"],
+    start_findall
+));
 
 /// ── QSELECT — quick-select entities by property ───────────────────
 /// QSELECT TYPE <type>            — select all entities of a type
@@ -2128,10 +2223,10 @@ fn start_selectall(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Op
     Some(app.unfocus_widgets())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SELECTALL"],
-    start: start_selectall,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SELECTALL"],
+    start_selectall
+));
 
 /// ── SELECT — a selection set for the next command ─────────────
 /// Objects already selected are taken as they are; otherwise the
@@ -2160,10 +2255,14 @@ fn start_select(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SELECT", "PSELECT", "_SELECT_DONE"],
-    start: start_select,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SELECT", "PSELECT"],
+    start_select
+));
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["_SELECT_DONE"],
+    start_select
+));
 
 /// ── LIST — entity info ────────────────────────────────────────
 fn start_list(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
@@ -2176,6 +2275,7 @@ fn start_list(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
         app.tabs[i].active_cmd = Some(Box::new(cmd));
         return Some(Task::none());
     } else {
+        let plane = app.tabs[i].ucs_xform().working_plane();
         for (handle, _) in &selected {
             if let Some(entity) = app.tabs[i].scene.session.document.get_entity(*handle) {
                 let type_name = crate::entities::names::dxf_name(entity);
@@ -2192,7 +2292,7 @@ fn start_list(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
                         common.linetype.clone()
                     };
                 // Entity-specific details
-                let details = entity_list_details(entity);
+                let details = entity_list_details(entity, plane);
                 app.command_line.push_output(
                     crate::tf!(
                         "{type_name}  Handle:{:X}  Layer:{}  Color:{}  LT:{}{}",
@@ -2214,10 +2314,10 @@ fn start_list(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["LIST"],
-    start: start_list,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["LIST"],
+    start_list
+));
 
 fn start_align(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::modify::align::AlignCommand;
@@ -2232,10 +2332,26 @@ fn start_align(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ALIGN"],
-    start: start_align,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ALIGN"],
+    start_align
+));
+
+fn start_fit_transform(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    use crate::modules::draw::modify::fit_transform::FitTransformCommand;
+
+    let selected: Vec<document::Handle> =
+        app.tabs[i].scene.session.selection_set.selected.iter().copied().collect();
+    let cmd = FitTransformCommand::with_selection(selected);
+    app.command_line.push_info(&cmd.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(cmd));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["TRANSFORM"],
+    start_fit_transform
+));
 
 /// ── Find / Replace ────────────────────────────────────────────────
 /// FIND <search>              — list all Text/MText/Dimension containing <search>
@@ -2245,10 +2361,10 @@ fn start_find(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Optio
     Some(Task::done(Message::Find(FindMsg::Open)))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["FIND"],
-    start: start_find,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["FIND"],
+    start_find
+));
 
 fn start_cal(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
     use crate::command::FreeTextValuePromptCommand;
@@ -2258,10 +2374,10 @@ fn start_cal(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<T
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CAL"],
-    start: start_cal,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CAL"],
+    start_cal
+));
 
 /// CAL <expression> — evaluate an expression on the
 /// shared calculator engine (`calc`): arithmetic, points,
@@ -2272,38 +2388,38 @@ fn start_quickcalc(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> O
     Some(app.toggle_quick_calc())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["QUICKCALC", "QC"],
-    start: start_quickcalc,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["QUICKCALC", "QC"],
+    start_quickcalc
+));
 
 /// ASSISTANT shows or hides the Assistant pallet.
 fn start_assistant(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
     Some(app.toggle_assistant())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ASSISTANT"],
-    start: start_assistant,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ASSISTANT"],
+    start_assistant
+));
 
 fn start_btestblock(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
     Some(app.open_block_test(i))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BTESTBLOCK"],
-    start: start_btestblock,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BTESTBLOCK"],
+    start_btestblock
+));
 
 fn start_bclosetestblock(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
     Some(app.close_block_test(i))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BCLOSETESTBLOCK"],
-    start: start_bclosetestblock,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BCLOSETESTBLOCK"],
+    start_bclosetestblock
+));
 
 fn start_cal_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;

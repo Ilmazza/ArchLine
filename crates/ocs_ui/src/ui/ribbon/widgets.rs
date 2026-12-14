@@ -117,18 +117,17 @@ thread_local! {
 }
 
 thread_local! {
-    /// Tool ids a plugin greyed out (`HostApi::set_ribbon_enabled`).
+    /// Tool ids a plugin greyed out in the active drawing
+    /// (`HostApi::set_ribbon_enabled`), set before each ribbon draw.
     static DISABLED_TOOLS: RefCell<std::collections::HashSet<String>> = RefCell::default();
 }
 
-/// Grey ribbon tool `id` out, or enable it again.
-pub fn set_tool_enabled(id: &str, enabled: bool) {
-    DISABLED_TOOLS.with(|tools| {
-        let mut tools = tools.borrow_mut();
-        if enabled {
-            tools.remove(id);
-        } else {
-            tools.insert(id.to_owned());
+/// The tools greyed out in the drawing the ribbon is drawn for.
+pub fn set_disabled_tools(tools: &std::collections::HashSet<String>) {
+    DISABLED_TOOLS.with(|cur| {
+        let mut cur = cur.borrow_mut();
+        if *cur != *tools {
+            cur.clone_from(tools);
         }
     });
 }
@@ -1891,6 +1890,13 @@ fn text_height_box<'a>(value: &str) -> Element<'a, Message> {
         .size(ui_text::UI)
         .padding([3, 6])
         .width(Fill);
+    // TEXTSIZE is a length: the box shows the check of the shared number field.
+    let input = crate::ui::style::panel_look::number_checked(
+        input,
+        value,
+        crate::entities::entry::LENGTH,
+        iced::widget::text_input::default,
+    );
     let input = crate::ui::kit::tooltip(
         input,
         format!("{}\n{} TEXTSIZE", t!("Text Height"), t!("Command:")),

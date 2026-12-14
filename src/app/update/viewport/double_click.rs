@@ -100,6 +100,11 @@ impl OpenCADStudio {
             );
             return Some(Task::none());
         }
+        // An entity a plugin owns: the plugin takes it first (API v53).
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.plugin_double_click(i, handle, click_world.to_array()) {
+            return Some(Task::none());
+        }
         // An embedded document opens in its own program.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(task) = self.ask_open_ole_package(i, handle) {
@@ -147,15 +152,18 @@ impl OpenCADStudio {
         // default double-click action for a hatch is Quick
         // Properties, but Properties already follows a single
         // click here, so the double-click edits.)
-        if matches!(
-            self.tabs[i].scene.session.document.get_entity(handle),
-            Some(AcadEntityType::Hatch(_))
-        ) {
+        // A polyline starts PEDIT the same way (#4322).
+        let edit_command = match self.tabs[i].scene.session.document.get_entity(handle) {
+            Some(AcadEntityType::Hatch(_)) => Some("HATCHEDIT"),
+            Some(AcadEntityType::LwPolyline(_) | AcadEntityType::Polyline2D(_)) => Some("PEDIT"),
+            _ => None,
+        };
+        if let Some(command) = edit_command {
             self.tabs[i].scene.session.deselect_all();
             self.tabs[i].scene.select_entity(handle, true);
             self.tabs[i].selected_handle = Some(handle);
             self.refresh_properties();
-            return Some(self.dispatch_command("HATCHEDIT"));
+            return Some(self.dispatch_command(command));
         }
         // Double-clicking a block with attributes opens the
         // attribute editor (edit its values). For blocks without
@@ -169,7 +177,12 @@ impl OpenCADStudio {
             && self.prefs.double_click_block_attedit
             && self.tabs[i].active_block_edit.is_none()
         {
-            return Some(Task::done(Message::Attr(AttrMsg::EditorOpen(handle))));
+            let open = Task::done(Message::Attr(AttrMsg::EditorOpen(handle)));
+            // The list opens on the attribute that was double-clicked (#4518).
+            return Some(match self.attr_row_near(i, handle, click_world) {
+                Some(row) => open.chain(Task::done(Message::Attr(AttrMsg::EditorSelect(row)))),
+                None => open,
+            });
         }
         let is_insert = matches!(
             self.tabs[i].scene.session.document.get_entity(handle),
@@ -193,6 +206,23 @@ impl OpenCADStudio {
                 command,
                 handle.value()
             ))));
+        }
+        // The double-click resolved this entity and took none of the
+        // editors above: no command started and no table cell was edited,
+        // the double-click's own result stays untouched. The plugins are
+        // told the entity was activated (best-effort, never merged or
+        // dropped between qualifying double-clicks), so one of them can
+        // open its own editor for it: the kind id is the registry's id of
+        // the object (`unknown` when the registry holds no kind for it).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let kind = crate::plugin::reads::kind_of_handle(
+                &self.tabs[i].scene.session.document,
+                handle,
+            )
+            .map(|kind| kind.id.to_owned())
+            .unwrap_or_else(|| "unknown".to_owned());
+            crate::plugin::v4_support::publish_entity_activated(self.tabs[i].id, handle, kind);
         }
         None
     }
@@ -237,4 +267,36 @@ impl OpenCADStudio {
         }
     }
 
+}
+
+impl OpenCADStudio {
+    /// The attribute editor row (editable attributes, in order) whose text
+    /// lies nearest `click`: each text is taken as its baseline run from the
+    /// insertion point, about 0.7 of a height per character, at mid height.
+    fn attr_row_near(&self, i: usize, handle: document::Handle, click: glam::DVec3) -> Option<usize> {
+        let doc = &self.tabs[i].scene.session.document;
+        let Some(AcadEntityType::Insert(ins)) = doc.get_entity(handle) else {
+            return None;
+        };
+        let meta = crate::app::update::command::block_attr_meta(doc, &ins.block_name);
+        let distance = |a: &document::entities::AttributeEntity| {
+            let (sin, cos) = a.rotation.sin_cos();
+            let dx = click.x - a.insertion_point.x;
+            let dy = click.y - a.insertion_point.y;
+            let along = dx * cos + dy * sin;
+            let across = -dx * sin + dy * cos - 0.5 * a.height;
+            let chars = a.get_value().chars().count().max(1) as f64;
+            let run = 0.7 * a.height * a.width_factor.abs().max(0.01) * chars;
+            let off = (along - along.clamp(0.0, run)).abs();
+            off.hypot(across)
+        };
+        ins.attributes
+            .iter()
+            .filter(|a| {
+                !(a.flags.constant || meta.get(&a.tag).is_some_and(|m| m.constant))
+            })
+            .enumerate()
+            .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
+            .map(|(row, _)| row)
+    }
 }

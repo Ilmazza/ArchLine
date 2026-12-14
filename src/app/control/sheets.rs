@@ -484,9 +484,12 @@ impl OpenCADStudio {
                 .filter(|m| m.is_finite() && *m >= 0.0)
                 .unwrap_or(20.0);
             let block_handle = self.tabs[i].scene.layout_block_handle(&layout);
+            // Measured as that layout shows it: the annotative objects on its
+            // sheet follow its own ANNOALLVISIBLE and its sheet's scale, not
+            // the current layout's.
             let content_len = self.tabs[i]
                 .scene
-                .visible_block_bounds(block_handle)
+                .with_transient_layout(&layout, |scene| scene.visible_block_bounds(block_handle))
                 .map(|(min, max)| {
                     let dx = (max.x - min.x).abs();
                     let dy = (max.y - min.y).abs();
@@ -914,6 +917,12 @@ impl OpenCADStudio {
                 }
                 None => PasteSpace::Model,
             };
+            // As in an interactive paste, the scales the copied objects keep
+            // are matched by name: a drawing that owns none gets its standard
+            // set first.
+            if deps.keeps_annotation_scales() {
+                scene.ensure_real_scale_list();
+            }
             let first_new_handle = scene.session.document.next_handle();
             let records_before = scene.session.document.block_records.len();
             let (by_index, handle_map) =
@@ -1266,11 +1275,11 @@ fn read_sysvar(scene: &crate::scene::Scene, name: &str, selection_cycling: i16) 
         "clayer" => json!(header.current_layer_name),
         "ctextstyle" => json!(header.current_text_style_name),
         "extmin" => {
-            let (min, _) = scene.model_space_extents()?;
+            let (min, _) = scene.model_space_extents_exact()?;
             json!([min.x, min.y, min.z])
         }
         "extmax" => {
-            let (_, max) = scene.model_space_extents()?;
+            let (_, max) = scene.model_space_extents_exact()?;
             json!([max.x, max.y, max.z])
         }
         // Constraint state per active space: the scope the solver is working

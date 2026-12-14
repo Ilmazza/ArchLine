@@ -111,6 +111,9 @@ mod trim_extend_history_tests;
 #[cfg(test)]
 mod parametric_constraint_undo_tests;
 
+#[cfg(test)]
+mod offset_appearance_tests;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod delobj_tests {
     use super::super::*;
@@ -196,6 +199,9 @@ mod bedit_characterization_tests;
 
 #[cfg(test)]
 mod block_base_point_tests;
+
+#[cfg(test)]
+mod annotative_insert_tests;
 
 #[cfg(test)]
 mod sweep_path_end_tests;
@@ -925,6 +931,34 @@ mod table_style_tests {
             .expect("the style exists"))
     }
 
+    /// A style read from a DXF file keeps the groups it was read with, and
+    /// the writer repeats them for as long as the style holds them.
+    #[test]
+    fn tablestyle_set_on_a_style_read_from_dxf_survives_a_dxf_save() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = |name: &str| dir.path().join(name).to_string_lossy().to_string();
+        let save = |app: &mut OpenCADStudio, path: &str| {
+            let saved = app.automation_op(&serde_json::json!({"op":"save","path":path}).to_string());
+            assert_eq!(saved["ok"], true, "the save reported success: {saved}");
+        };
+        let open = |path: &str| {
+            let mut app = OpenCADStudio::new_for_test();
+            let opened = app.automation_op(&serde_json::json!({"op":"open","path":path}).to_string());
+            assert_eq!(opened["ok"], true, "the open reported success: {opened}");
+            app
+        };
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        save(&mut app, &file("first.dxf"));
+
+        let mut app = open(&file("first.dxf"));
+        let _ = app.run_command_line("TABLESTYLE SET Standard HMARGIN 0.25");
+        assert_eq!(style(&app, "Standard").horizontal_margin, 0.25);
+        save(&mut app, &file("second.dxf"));
+
+        assert_eq!(style(&open(&file("second.dxf")), "Standard").horizontal_margin, 0.25);
+    }
+
     /// TABLESTYLE could create a style and make it current but every style it
     /// created kept the standard margins and text height: SET took the name and
     /// ignored the rest, so a style could not be authored from the command
@@ -1024,12 +1058,11 @@ mod layer_tool_tests {
             .expect("the layer exists")
     }
 
-    /// LAYOFF and LAYFRZ pick the layers of the selection; the layer new
-    /// objects are drawn on has to survive, exactly as `-LAYER OFF` and
-    /// `-LAYER FREEZE` refuse the current layer. The plain commands used to
-    /// hide it like any other, leaving no visible layer for the next line.
+    /// LAYOFF and LAYFRZ pick the layers of the selection. The current layer
+    /// cannot be frozen, as `-LAYER FREEZE` refuses it; it can be turned off,
+    /// as `-LAYER OFF` and the layer manager allow, with a warning.
     #[test]
-    fn layer_tools_leave_the_current_layer_alone() {
+    fn layer_tools_freeze_spares_the_current_layer_off_does_not() {
         let mut app = OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let _ = app.run_command_line("-LAYER NEW WALLS");
@@ -1054,17 +1087,17 @@ mod layer_tool_tests {
         app.tabs[i].scene.select_entities(&[current, other]);
         let _ = app.run_command_line("LAYOFF");
         assert!(
-            !layer(&app, "WALLS").flags.off,
-            "the current layer must stay on"
+            layer(&app, "WALLS").flags.off,
+            "the current layer turns off too"
         );
         assert!(layer(&app, "DIMS").flags.off, "the picked layer still turns off");
 
-        // The one-at-a-time pick path refuses the same layer.
-        let _ = app.run_command_line("-LAYER ON DIMS");
+        // The one-at-a-time pick path turns it off the same way.
+        let _ = app.run_command_line("-LAYER ON WALLS");
         app.set_layer_on_from_command(i, "WALLS", false);
         assert!(
-            !layer(&app, "WALLS").flags.off,
-            "a pick on the current layer must leave it on"
+            layer(&app, "WALLS").flags.off,
+            "a pick on the current layer turns it off"
         );
     }
 }

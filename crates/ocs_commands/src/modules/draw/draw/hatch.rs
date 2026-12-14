@@ -51,10 +51,7 @@ pub const MAX_GAP_TOLERANCE: f64 = 5000.0;
 
 /// A typed gap tolerance, if it is a number in `0..=MAX_GAP_TOLERANCE`.
 fn parse_gap_tolerance(text: &str) -> Option<f64> {
-    text.trim()
-        .replace(',', ".")
-        .parse::<f64>()
-        .ok()
+    crate::entities::common::parse_typed_length(text)
         .filter(|value| (0.0..=MAX_GAP_TOLERANCE).contains(value))
 }
 
@@ -411,12 +408,9 @@ fn method_code(mode: HatchMode) -> u8 {
     }
 }
 
+/// A typed length of the path hatch (width, segment length), in drawing units.
 fn parse_number(text: &str) -> Option<f64> {
-    text.trim()
-        .replace(',', ".")
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite())
+    crate::entities::common::parse_typed_length(text)
 }
 
 /// A colour as the fill renders it.
@@ -439,7 +433,12 @@ pub fn fill_pattern(
     match fill {
         HatchFill::Solid => ("SOLID".into(), HatchPattern::Solid),
         HatchFill::Pattern(name) => crate::scene::model::hatch_patterns::find(name)
-            .map(|entry| (entry.name.clone(), entry.gpu.clone()))
+            .map(|entry| {
+                (
+                    entry.name.clone(),
+                    crate::scene::model::hatch_patterns::drawing_pattern(entry),
+                )
+            })
             .unwrap_or_else(|| ("SOLID".into(), HatchPattern::Solid)),
         HatchFill::User { spacing, double } => {
             let family = |angle_deg: f32| PatFamily {
@@ -1760,7 +1759,7 @@ impl CadCommand for HatchCommand {
                 HatchStep::Width => crate::tr!(
                     "hatch-cmd",
                     "width",
-                    width = format!("{:.4}", self.prefs.width)
+                    width = crate::entities::prompt_values::length(self.prefs.width)
                 ),
                 HatchStep::Length => crate::tr!("hatch-cmd", "length"),
                 HatchStep::Main => match self.mode {
@@ -4579,3 +4578,23 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+    use crate::modules::draw::draw::typed_units_tests::in_units;
+
+    /// HATCH reads its gap tolerance and its path width and length as lengths.
+    #[test]
+    fn hatch_reads_its_lengths_with_units() {
+        in_units(4, || {
+            assert_eq!(parse_gap_tolerance("1cm"), Some(10.0));
+            assert_eq!(parse_gap_tolerance("6m"), None, "past the largest gap");
+            assert_eq!(parse_number("2m+5cm"), Some(2050.0));
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "hatch_prompt_units_tests.rs"]
+mod hatch_prompt_units_tests;

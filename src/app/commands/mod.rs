@@ -19,13 +19,26 @@ mod bim_strati;
 mod bim_taglio;
 mod block_cmdline;
 mod blocks;
+mod bscale;
 pub(crate) mod blockvars;
 #[cfg(test)]
 mod celweight_tests;
 pub(crate) mod center_vars;
 pub(crate) mod purge;
 #[cfg(test)]
+mod hatch_panel_typed_tests;
+#[cfg(test)]
 mod linetype_cmd_tests;
+#[cfg(test)]
+mod linetype_imperial_tests;
+#[cfg(test)]
+mod typed_args_tests;
+#[cfg(test)]
+mod typed_prompt_args_tests;
+#[cfg(test)]
+mod typed_setvar_tests;
+#[cfg(test)]
+mod unitmode_setvar_tests;
 
 /// The library folder and the catalog are one per process.
 #[cfg(test)]
@@ -47,11 +60,19 @@ mod cutbase_tests;
 mod dash;
 mod dgn_import;
 mod geometry_cleanup;
+mod quick_profile;
+#[cfg(test)]
+mod quick_profile_tests;
 #[cfg(test)]
 mod geometry_cleanup_tests;
 mod ifc_plan;
+mod ifc_xref_actions;
 #[cfg(test)]
 mod layer_variable_tests;
+#[cfg(test)]
+mod list_units_tests;
+#[cfg(test)]
+mod massprop_units_tests;
 #[cfg(test)]
 mod named_selection_reveal_tests;
 #[cfg(test)]
@@ -93,9 +114,22 @@ pub(crate) use log_file::{
 };
 mod anno_scale_prompt;
 mod surface_list;
+mod adjust_network;
+mod point_status;
+mod import_fxl;
+mod conform_surface;
+mod conform_drainage;
+mod conform_string;
+mod mc_export;
+mod conform_point;
+mod import_jobxml;
 mod import_points;
+mod process_linework;
 pub(super) mod point_tools;
-pub(super) mod surfaces;
+mod point_table;
+mod parcel_table;
+pub(crate) mod surfaces;
+pub(crate) mod parcels;
 mod dem_files;
 mod hyperlink;
 mod inquiry;
@@ -157,10 +191,84 @@ use crate::ui::messages::FileOpenMsg;
 /// recording the command (`finish_dispatch`) unless it returns early.
 pub(crate) struct AppCommandStart {
     pub names: &'static [&'static str],
-    pub start: fn(&mut OpenCADStudio, &str, usize) -> Option<Task<Message>>,
+    pub start: AppStartFn,
+    /// A step that another command or a button sends, not a command that a
+    /// user types: it is not in [`command_names`].
+    pub internal: bool,
+}
+
+type AppStartFn = fn(&mut OpenCADStudio, &str, usize) -> Option<Task<Message>>;
+
+impl AppCommandStart {
+    /// A command that a user types.
+    pub(crate) const fn new(names: &'static [&'static str], start: AppStartFn) -> Self {
+        Self {
+            names,
+            start,
+            internal: false,
+        }
+    }
+
+    /// A step that another command or a button sends.
+    pub(crate) const fn internal(names: &'static [&'static str], start: AppStartFn) -> Self {
+        Self {
+            names,
+            start,
+            internal: true,
+        }
+    }
 }
 
 inventory::collect!(AppCommandStart);
+
+/// Every command name that a user can type, built in: the names of the
+/// start registrations ([`crate::command::CommandStart`], [`AppCommandStart`])
+/// that are not internal, and the names of [`crate::command::CommandRegistration`].
+/// A registration with more words (`ZOOM EXTENTS`) is a command and its
+/// option, so only its first word is a name. Autocomplete, HELP, the alias
+/// and shortcut checks and the `commands` automation request read this list,
+/// so a command that runs is offered without a second entry.
+pub(crate) fn command_names() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let commands = inventory::iter::<crate::command::CommandStart>
+            .into_iter()
+            .filter(|start| !start.internal)
+            .flat_map(|start| start.names.iter().copied());
+        let app_commands = inventory::iter::<AppCommandStart>
+            .into_iter()
+            .filter(|start| !start.internal)
+            .flat_map(|start| start.names.iter().copied());
+        let mut names: Vec<&'static str> = commands
+            .chain(app_commands)
+            .filter(|name| !name.contains(' '))
+            .chain(crate::command::all_registered_command_names())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    })
+}
+
+/// Whether `name` is a step that another command or a button sends: a start
+/// registration marked internal. Typed input and scripts refuse it.
+pub(crate) fn is_internal_step(name: &str) -> bool {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            let commands = inventory::iter::<crate::command::CommandStart>
+                .into_iter()
+                .filter(|start| start.internal)
+                .flat_map(|start| start.names.iter().copied());
+            let app_commands = inventory::iter::<AppCommandStart>
+                .into_iter()
+                .filter(|start| start.internal)
+                .flat_map(|start| start.names.iter().copied());
+            commands.chain(app_commands).collect()
+        })
+        .iter()
+        .any(|step| step.eq_ignore_ascii_case(name))
+}
 
 /// An application command written with its arguments on the line, such as
 /// `VSCURRENT FLAT` or `DRAWORDER FRONT`: registered by the text it starts
@@ -192,6 +300,25 @@ pub(crate) struct AppCommandFamily {
 }
 
 inventory::collect!(AppCommandFamily);
+
+/// A family answered inside a running command: a setting or a command that
+/// must not end the command it is typed in (the annotation scaling and Block
+/// Editor variables; BCONSTRUCTION, which outside the Block Editor only says
+/// why). Tried before the running command ends and before the registered
+/// names; answers `None` for a line that is not its own. The families do not
+/// share a name, so their order does not matter.
+pub(crate) struct AppTransparentFamily {
+    pub dispatch: fn(&mut OpenCADStudio, &str, usize) -> Option<Task<Message>>,
+}
+
+inventory::collect!(AppTransparentFamily);
+
+/// Retain archive units whose application-command inventory is otherwise only
+/// reachable through their constructors on Wasm.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn retain_web_registrations() {
+    blocks::retain_web_registrations();
+}
 
 /// The registered families in their order.
 fn families() -> &'static [&'static AppCommandFamily] {
@@ -401,10 +528,44 @@ impl OpenCADStudio {
     /// callers (ribbon, plugins, headless automation) use `dispatch_command`
     /// and never get silent substitution.
     pub(super) fn dispatch_command_or_suggest(&mut self, cmd: &str) -> Task<Message> {
+        if self.refuse_typed_internal_step(cmd) {
+            return Task::none();
+        }
         let task = self.dispatch_command_inner(cmd, true);
         self.ask_annotation_scale_if_first();
         self.clear_idle_tool_highlight();
         task
+    }
+
+    /// The internal step that the typed line `line` names, if any: its first
+    /// word, also without the `'`, `_` and `.` prefixes (dispatch tries a name
+    /// without them when it does not know it), or the command its alias
+    /// stands for.
+    pub(in crate::app) fn typed_internal_step(&self, line: &str) -> Option<String> {
+        let word = line.split_whitespace().next()?;
+        let bare = word.trim_start_matches('\'');
+        let names_step = |name: &str| {
+            is_internal_step(name) || is_internal_step(name.trim_start_matches(['_', '.']))
+        };
+        let alias_names_step = || {
+            self.resolve_alias(bare)
+                .as_deref()
+                .and_then(|command| command.split_whitespace().next())
+                .is_some_and(names_step)
+        };
+        (names_step(bare) || alias_names_step()).then(|| word.to_uppercase())
+    }
+
+    /// Refuse a typed line that names an internal step, as an unknown
+    /// command: the step is for the command or button that sends it.
+    pub(in crate::app) fn refuse_typed_internal_step(&mut self, line: &str) -> bool {
+        let Some(cmd) = self.typed_internal_step(line) else {
+            return false;
+        };
+        self.command_line
+            .push_error(crate::tf!("Unknown command: {cmd}").as_ref());
+        self.stop_user_commands();
+        true
     }
 
     fn dispatch_command_inner(&mut self, cmd: &str, allow_suggest: bool) -> Task<Message> {
@@ -511,6 +672,19 @@ impl OpenCADStudio {
         if self.plugin_run_refuses(cmd) {
             return Some(Task::none());
         }
+        // A placed declared command (stage S07): the ribbon buttons, the
+        // quad entries and typed input all arrive here with the
+        // `plugincommand:` scheme, and one route runs the declared command
+        // through the checks the bridge run applies (identity, liveness,
+        // the applies_to kinds). The scheme is matched in any letter case:
+        // the command line uppercases a typed verb, and the ids ride their
+        // own case-insensitive laws. No plugin surface on the web build.
+        #[cfg(not(target_arch = "wasm32"))]
+        if cmd.get(..crate::plugin::bindings::PLUGIN_COMMAND_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(crate::plugin::bindings::PLUGIN_COMMAND_PREFIX))
+        {
+            return Some(self.plugin_command_ui_run(cmd));
+        }
         if self.table_edit_ui.table_cell_editor.is_some()
             && self.field_dialogs.field_dialog.is_none()
             && !self.commit_table_cell_editor()
@@ -538,23 +712,12 @@ impl OpenCADStudio {
         // AutoCAD names ArchLine has under another one (commands/autocad_names.rs).
         let renamed = autocad_names::rename(cmd);
         let cmd = renamed.as_deref().unwrap_or(cmd);
-        if let Some(task) = self.dispatch_anno_scaling(cmd, i) {
-            return Some(task);
-        }
-        if let Some(task) = self.dispatch_block_editor_vars(cmd, i) {
-            return Some(task);
-        }
-        if cmd.trim_start_matches(['_', '.']) == "BGRIPSET" {
-            return Some(self.start_block_grip_set());
-        }
-        let construction = cmd.trim_start_matches(['_', '.']);
-        if construction == "BCONSTRUCTION" || construction.starts_with("BCONSTRUCTION ") {
-            return Some(self.start_block_construction(
-                construction.strip_prefix("BCONSTRUCTION").unwrap().trim(),
-            ));
-        }
-        if cmd.trim_start_matches(['_', '.']) == "BCYCLEORDER" {
-            return Some(self.open_block_cycle_order());
+        // A transparent family answers before anything below can end the
+        // running command.
+        for family in inventory::iter::<AppTransparentFamily> {
+            if let Some(task) = (family.dispatch)(self, cmd, i) {
+                return Some(task);
+            }
         }
         let verb = cmd
             .split([' ', ':'])
@@ -839,7 +1002,7 @@ impl OpenCADStudio {
                 return Some(task);
             }
             if let Some(task) = self.begin_plugin_run(i, cmd, frame_drawn) {
-                self.tabs[i].last_cmd = Some(cmd.to_string());
+                self.tabs[i].remember_command(cmd);
                 self.command_line.record_recent(cmd);
                 return Some(task);
             }
@@ -850,7 +1013,7 @@ impl OpenCADStudio {
             // tool was a one-shot and we must turn the ribbon highlight off here —
             // normally apply_cmd_result does that, but plugin dispatch can return
             // without producing a CmdResult.
-            self.tabs[i].last_cmd = Some(cmd.to_string());
+            self.tabs[i].remember_command(cmd);
             self.command_line.record_recent(cmd);
             if self.tabs[i].active_cmd.is_none() {
                 self.ribbon.deactivate_tool();
@@ -894,7 +1057,7 @@ impl OpenCADStudio {
                 if toggled {
                     self.command_line
                         .push_info(&format!("{title} palette toggled."));
-                    self.tabs[i].last_cmd = Some(cmd.to_string());
+                    self.tabs[i].remember_command(cmd);
                     self.command_line.record_recent(cmd);
                     return Some(self.finish_dispatch(cmd));
                 }
@@ -931,13 +1094,7 @@ impl OpenCADStudio {
         // command completes on Enter (`BAC` → `BACKGROUND`). The verb's own
         // input was already cleared, so rank against `cmd` directly.
         if allow_suggest {
-            if let Some(top) = crate::ui::command_line::ranked_matches(
-                cmd,
-                &self.command_line.dynamic_commands,
-                &self.command_line.command_aliases,
-            )
-            .into_iter()
-            .next()
+            if let Some(top) = self.command_line.ranked(cmd).into_iter().next()
             {
                 if !top.eq_ignore_ascii_case(cmd) {
                     return self.try_dispatch_command(&top, false);
@@ -1009,7 +1166,7 @@ impl OpenCADStudio {
         crate::ui::ribbon::keytip_note_command_finished();
         let i = self.active_tab;
         if self.tabs[i].active_cmd.is_some() {
-            self.tabs[i].last_cmd = Some(cmd.to_string());
+            self.tabs[i].remember_command(cmd);
             self.sync_dyn_fields();
             self.focus_cmd_input()
         } else {
@@ -1377,6 +1534,8 @@ inventory::submit!(crate::command::CommandRegistration {
         "QPMODE",
         "QPLOCATION",
         "ZOOMWHEEL",
+        "PLANLOCK",
+        "MBUTTONPAN",
         "ZOOMFACTOR",
         "SHORTCUTMENU",
         "SHORTCUTMENUDURATION",
@@ -1419,6 +1578,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "BACKGROUNDPLOT",
         "CTAB",
         "TILEMODE",
+        "CVPORT",
         "PSETUPIN",
         "-PSETUPIN",
         "DISPSILH",
@@ -1429,9 +1589,13 @@ inventory::submit!(crate::command::CommandRegistration {
         "LUPREC",
         "AUNITS",
         "AUPREC",
+        "UNITMODE",
+        "MEASUREMENT",
         "THICKNESS",
         "ELEVATION",
         "INSUNITS",
+        "INSUNITSDEFSOURCE",
+        "INSUNITSDEFTARGET",
         "SPLINETYPE",
         "ISOLINES",
         "DIMASO",
@@ -1635,6 +1799,7 @@ inventory::submit!(crate::command::CommandRegistration {
         "JPGOUT",
         "BMPOUT",
         "TIFOUT",
+        "SVGOUT",
         "EXTERNALREFERENCES",
         "EXTERNALREFERENCESCLOSE",
         "ERSTATE",
@@ -1722,6 +1887,8 @@ inventory::submit!(crate::command::CommandRegistration {
         "SAVEAS",
         "DXFOUT",
         "SCALETEXT",
+        // Set or multiply the X, Y and Z scale of block references.
+        "BSCALE",
         "SELECTALL",
         "SELECTSIMILAR",
         "SELSIM",

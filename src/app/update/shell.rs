@@ -52,6 +52,24 @@ impl OpenCADStudio {
             WindowMsg::Opened(id, w, h) => {
                 if Some(id) == self.windows.main_window {
                     let resized = self.update(Message::Window(WindowMsg::Resized(w, h)));
+                    // No size the drawing surface cannot take (a resize by a
+                    // program the system scales for its DPI came out 65535
+                    // pixels high, and configuring that surface panicked).
+                    #[cfg(target_os = "windows")]
+                    let resized = {
+                        use iced::window::raw_window_handle::RawWindowHandle;
+                        let guard = iced::window::run(id, |window| {
+                            if let Ok(handle) = window.window_handle() {
+                                if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+                                    if !crate::ui::title_bar::windows::guard_size(handle.hwnd.get()) {
+                                        log::warn!("window: limiting the main window's size failed");
+                                    }
+                                }
+                            }
+                        })
+                        .discard();
+                        Task::batch([resized, guard])
+                    };
                     // The drawn maximize button answers as the system's own,
                     // for the Snap Layouts flyout.
                     #[cfg(target_os = "windows")]
@@ -473,6 +491,7 @@ impl OpenCADStudio {
                 };
                 self.lifecycle.update_notice_version = Some(info.version);
                 self.lifecycle.update_notice_body = Some(info.body);
+                self.lifecycle.update_notice_asset = info.asset_url;
                 self.pending.pending_startup_modals
                     .push_back(super::super::ModalKind::UpdateNotice);
                 Task::none()
@@ -488,6 +507,7 @@ impl OpenCADStudio {
                 };
                 self.lifecycle.update_notice_version = Some(info.version);
                 self.lifecycle.update_notice_body = Some(info.body);
+                self.lifecycle.update_notice_asset = info.asset_url;
                 self.active_modal = Some(super::super::ModalKind::UpdateNotice);
                 self.reset_modal_geometry();
                 Task::none()
@@ -501,6 +521,37 @@ impl OpenCADStudio {
                     crate::sys::open_url(crate::io::update_check::DOWNLOAD_PAGE, self.windows.main_window);
                 self.close_active_modal();
                 open
+            }
+            UpdateMsg::NoticeInstall => {
+                self.close_active_modal();
+                let Some(url) = self.lifecycle.update_notice_asset.clone() else {
+                    return Task::none();
+                };
+                let version = self.lifecycle.update_notice_version.clone().unwrap_or_default();
+                self.command_line
+                    .push_info(&crate::tr!("view", "downloading-update", version = version));
+                Task::perform(crate::io::update_check::install_update(url), |r| {
+                    Message::Update(UpdateMsg::Installed(r))
+                })
+            }
+            UpdateMsg::Installed(result) => {
+                let version = self.lifecycle.update_notice_version.clone().unwrap_or_default();
+                match result {
+                    Ok(true) => self.command_line.push_output(&crate::tr!(
+                        "view",
+                        "update-installer-started",
+                        version = version
+                    )),
+                    Ok(false) => self.command_line.push_output(&crate::tr!(
+                        "view",
+                        "update-installed",
+                        version = version
+                    )),
+                    Err(error) => self
+                        .command_line
+                        .push_warning(&crate::tr!("view", "update-failed", error = error)),
+                }
+                Task::none()
             }
         }
     }
@@ -651,7 +702,15 @@ impl OpenCADStudio {
             // user-generated message. Desktop only.
             #[cfg(not(target_arch = "wasm32"))]
             PlatformMsg::DrainPluginRequests => {
-                for tab in 0..self.tabs.len() {
+                // The active tab first: a request without a tab id is served
+                // by the first session, and it means the drawing in front
+                // (the one `DrawingOpen` just moved to, #4106).
+                let active = self.active_tab.min(self.tabs.len().saturating_sub(1));
+                let order = std::iter::once(active)
+                    .chain((0..self.tabs.len()).filter(|&tab| tab != active))
+                    .take(self.tabs.len())
+                    .collect::<Vec<_>>();
+                for tab in order {
                     let mut host = crate::app::plugin_host::HostSession::new(self, tab);
                     crate::plugin::external::with_manager(|mgr| {
                         mgr.drain_requests(&mut host, &mut |_| {});
@@ -1226,27 +1285,22 @@ impl OpenCADStudio {
                 self.report_plot_result(result, reopen_plot);
                 Task::none()
             }
+            BackgroundMsg::JobsPulse => Task::none(),
             BackgroundMsg::BackgroundTaskFailed { context, detail } => {
                 self.command_line
                     .push_error(crate::tf!("{context} failed: {detail}").as_ref());
                 if context == crate::app::commands::GEOMETRY_CLEANUP_SCAN_TASK {
                     self.geometry_cleanup_stop_scan();
+                } else if context == crate::app::update::documents::IMAGE_ATTACH_TASK
+                    || context == crate::app::update::documents::IMAGE_EMBED_TASK
+                {
+                    self.file_jobs.pending_image_reads =
+                        self.file_jobs.pending_image_reads.saturating_sub(1);
                 }
                 Task::none()
             }
             BackgroundMsg::UnderlayRastersDrawn(tab_id, generation, done) => {
                 self.finish_underlay_reseed(tab_id, generation, *done);
-                Task::none()
-            }
-            BackgroundMsg::SheetPrewarmed(done) => {
-                let (tab_id, generation, prepared, epoch, block_epoch) = *done;
-                if let Some(tab) = self
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.id == tab_id && tab.document_generation == generation)
-                {
-                    tab.scene.install_prepared_sheet(prepared, epoch, block_epoch);
-                }
                 Task::none()
             }
             BackgroundMsg::PointCloudRead(done) => {
@@ -1256,6 +1310,11 @@ impl OpenCADStudio {
             #[cfg(not(target_arch = "wasm32"))]
             BackgroundMsg::EmbedImageRead(tab_id, generation, read) => {
                 self.finish_control_embed_image(tab_id, generation, *read);
+                Task::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            BackgroundMsg::PluginEmbedPictureRead(read) => {
+                self.finish_plugin_embed_picture(*read);
                 Task::none()
             }
 

@@ -586,10 +586,17 @@ impl OpenCADStudio {
         .width(Length::Fixed(DOCK_STRIP_W - km::line()))
         .height(Length::Fixed(STRIP_PLUS_H))
         .padding(0);
-        // The tabs clip above the +, so overflowing ones never push it away.
-        let tabs = container(column(items))
-            .height(Length::Fixed(plus_top - STRIP_PLUS_GAP))
-            .clip(true);
+        // The tabs end above the +, so overflowing ones never push it away;
+        // they scroll instead, with a thin bar (#4737).
+        let tabs = iced::widget::scrollable(column(items))
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                iced::widget::scrollable::Scrollbar::new()
+                    .width(STRIP_SCROLLBAR_W)
+                    .scroller_width(STRIP_SCROLLBAR_W),
+            ))
+            .on_scroll(move |v| Message::Dock(DockMsg::StripScroll(side, v.absolute_offset().y)))
+            .width(Length::Fixed(DOCK_STRIP_W))
+            .height(Length::Fixed(plus_top - STRIP_PLUS_GAP));
         let strip = column![
             tabs,
             Space::new().height(STRIP_PLUS_GAP),
@@ -743,6 +750,9 @@ impl OpenCADStudio {
                 width,
                 chrome,
             ),
+            crate::ui::dock::PanelId::QuickProfile => {
+                crate::ui::window::quick_profile::view(&self.palettes.quick_profile, tab.id, width, chrome)
+            }
             crate::ui::dock::PanelId::NamedSelections => {
                 crate::ui::window::named_selections::view(&self.palettes.named_selections, width, chrome)
             }
@@ -783,6 +793,8 @@ impl OpenCADStudio {
                 crate::ui::points_menu::view(&self.palettes.points_menu, &groups, width, chrome)
             }
             crate::ui::dock::PanelId::TraverseEditor => crate::ui::traverse_editor::view(&self.palettes.traverse, width, chrome),
+            crate::ui::dock::PanelId::ParcelLayoutTools => crate::ui::window::parcel_dialogs::view_layout_panel(&self.palettes.parcel_layout, width, chrome),
+            crate::ui::dock::PanelId::ParcelLayoutParameters => crate::ui::window::parcel_dialogs::view_layout_parameters(&self.palettes.parcel_layout, width, chrome),
             crate::ui::dock::PanelId::CommandHistory => {
                 self.command_line
                     .history_panel(&self.command_line_ui.history_content, width, chrome)
@@ -1578,6 +1590,8 @@ fn dock_divider(
 
 /// Opacity of the accent on a lit group grip.
 const GRIP_LIT: f32 = 0.55;
+/// Width of the bar an overflowing icon strip scrolls by.
+const STRIP_SCROLLBAR_W: f32 = 3.0;
 
 /// The pallet menu of an edge's + button and of a right-click on the strip:
 /// one item per pallet with its icon, its name and a check mark when it is

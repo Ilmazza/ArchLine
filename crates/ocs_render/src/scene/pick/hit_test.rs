@@ -10,10 +10,10 @@ use document::Handle;
 use glam::Mat4;
 use iced::{Point, Rectangle};
 
-use crate::scene::model::hatch_model::HatchModel;
+use crate::scene::model::hatch_model::{HatchModel, HatchPattern};
 use crate::scene::model::mesh_model::MeshModel;
 use crate::scene::model::wire_model::WireModel;
-use crate::scene::pick::interaction_index::{SegmentRef, WireSource};
+use crate::snap::wire_source::{SegmentRef, WireSource};
 use crate::scene::view::projection;
 use crate::par::prelude::*;
 
@@ -184,12 +184,11 @@ fn text_quad_hit_area(
     bounds: Rectangle,
 ) -> Option<f32> {
     let mut best = f32::MAX;
-    for quad in verts.chunks_exact(6) {
-        // push_glyph_vertices emits BL, BR, TR, BL, TR, TL.
+    for quad in verts.chunks_exact(4) {
+        // push_glyph_vertices emits BL, BR, TR, TL.
         let mut screen = [Point::ORIGIN; 4];
         let mut visible = true;
-        for (dst, src) in screen.iter_mut().zip([0usize, 1, 2, 5]) {
-            let v = quad[src];
+        for (dst, v) in screen.iter_mut().zip(quad) {
             let world = glam::DVec3::new(
                 v.pos[0] as f64 + v.pos_low[0] as f64,
                 v.pos[1] as f64 + v.pos_low[1] as f64,
@@ -537,7 +536,7 @@ pub fn click_hit<'a, W: WireSource + Sync + ?Sized>(
                 continue;
             }
             let start = glyph.start as usize;
-            let Some(vertices) = wire.text_verts.get(start..start + 6) else {
+            let Some(vertices) = wire.text_verts.get(start..start + 4) else {
                 continue;
             };
             if let Some(area) = text_quad_hit_area(cursor, vertices, view_rot, eye, bounds) {
@@ -918,7 +917,7 @@ pub fn click_hits_all<W: WireSource + ?Sized>(
                 continue;
             }
             let start = glyph.start as usize;
-            let Some(vertices) = wire.text_verts.get(start..start + 6) else {
+            let Some(vertices) = wire.text_verts.get(start..start + 4) else {
                 continue;
             };
             if text_quad_hit_area(cursor, vertices, view_rot, eye, bounds).is_some() {
@@ -1690,9 +1689,9 @@ fn projected_text_quad(
     eye: glam::DVec3,
     bounds: Rectangle,
 ) -> Option<[Point; 6]> {
-    let vertices = wire.text_verts.get(start..start + 6)?;
+    let vertices = wire.text_verts.get(start..start + 4)?;
     let mut screen = [Point::ORIGIN; 6];
-    for (offset, dst) in screen.iter_mut().enumerate() {
+    for (dst, offset) in screen.iter_mut().zip([0, 1, 2, 0, 2, 3]) {
         let vertex = vertices[offset];
         *dst = projection::project_screen(
             view_rot,
@@ -2339,7 +2338,7 @@ pub fn box_hit<W: WireSource + ?Sized>(
                 }));
 
             let mut glyph_crosses = false;
-            for start in (0..wire.text_verts.len()).step_by(6) {
+            for start in (0..wire.text_verts.len()).step_by(4) {
                 let Some(screen) = projected_text_quad(wire, start, view_rot, eye, bounds) else {
                     continue;
                 };
@@ -2428,7 +2427,7 @@ pub fn box_hit<W: WireSource + ?Sized>(
             let glyphs_present = !wire.text_verts.is_empty();
             let mut glyphs_inside = true;
             if all_inside && glyphs_present {
-                for start in (0..wire.text_verts.len()).step_by(6) {
+                for start in (0..wire.text_verts.len()).step_by(4) {
                     let Some(screen) = projected_text_quad(wire, start, view_rot, eye, bounds)
                     else {
                         glyphs_inside = false;
@@ -2548,7 +2547,7 @@ pub fn poly_hit<'a, W: WireSource + ?Sized>(
             }
 
             let mut glyph_crosses = false;
-            for start in (0..wire.text_verts.len()).step_by(6) {
+            for start in (0..wire.text_verts.len()).step_by(4) {
                 let Some(screen) = projected_text_quad(wire, start, view_rot, eye, bounds) else {
                     continue;
                 };
@@ -2631,7 +2630,7 @@ pub fn poly_hit<'a, W: WireSource + ?Sized>(
             let glyphs_present = !wire.text_verts.is_empty();
             let mut glyphs_inside = true;
             if all_inside && glyphs_present {
-                for start in (0..wire.text_verts.len()).step_by(6) {
+                for start in (0..wire.text_verts.len()).step_by(4) {
                     let Some(screen) = projected_text_quad(wire, start, view_rot, eye, bounds)
                     else {
                         glyphs_inside = false;
@@ -3105,23 +3104,60 @@ fn hatch_box_hit(
         Point::new(min_x, max_y),
     ];
     screen.iter().copied().any(inside)
-        || screen
-            .windows(2)
-            .filter(|edge| {
-                edge[0].x.is_finite()
-                    && edge[0].y.is_finite()
-                    && edge[1].x.is_finite()
-                    && edge[1].y.is_finite()
+        || boundary_edges(&screen).into_iter().any(|(start, end)| {
+            (0..4).any(|side| {
+                segments_intersect(start, end, corners[side], corners[(side + 1) % 4])
             })
-            .any(|edge| {
-                (0..4).any(|side| {
-                    segments_intersect(edge[0], edge[1], corners[side], corners[(side + 1) % 4])
-                })
-            })
-        || corners
+        })
+        || (corners
             .iter()
             .copied()
             .any(|corner| point_in_polygon(corner, &screen))
+            && hatch_shows_stroke_in(hatch, &corners, view_rot, eye, bounds))
+}
+
+/// The edges of a fill's projected boundary. Each NaN-separated ring of three or
+/// more vertices is closed back to its first vertex, as `point_in_polygon`
+/// reads it; a two-vertex run is an explicit edge and stays as it is.
+fn boundary_edges(screen: &[Point]) -> Vec<(Point, Point)> {
+    let mut edges = Vec::with_capacity(screen.len() + 1);
+    for ring in screen.split(|point| !point.x.is_finite() || !point.y.is_finite()) {
+        edges.extend(ring.windows(2).map(|edge| (edge[0], edge[1])));
+        if let [first, .., last] = ring {
+            if ring.len() >= 3 && first != last {
+                edges.push((*last, *first));
+            }
+        }
+    }
+    edges
+}
+
+/// Whether the fill draws something inside the screen polygon `region`, which
+/// lies wholly inside the fill's boundary (no boundary vertex or edge reaches
+/// it). A pattern draws only its lines, so a region between two of them holds
+/// nothing of the fill, as for a click there. A solid or gradient fill, a
+/// sloped one, or a pattern with no line to measure fills the whole region.
+fn hatch_shows_stroke_in(
+    hatch: &HatchModel,
+    region: &[Point],
+    view_rot: Mat4,
+    eye: glam::DVec3,
+    bounds: Rectangle,
+) -> bool {
+    if !matches!(hatch.pattern, HatchPattern::Pattern(_)) || !hatch.lies_level() {
+        return true;
+    }
+    let mut world = Vec::with_capacity(region.len());
+    for &corner in region {
+        let Some((point, _)) = ground_point_under(hatch, corner, view_rot, eye, bounds) else {
+            return true;
+        };
+        world.push(point);
+    }
+    if world.len() < 3 || hatch.pattern_distance(world[0]).is_none() {
+        return true;
+    }
+    hatch.pattern_strokes_within(&world)
 }
 
 pub fn box_hit_hatch(
@@ -3229,19 +3265,14 @@ fn hatch_polygon_hit(
             .iter()
             .copied()
             .any(|point| point_in_polygon(point, poly))
-            || screen
-                .windows(2)
-                .filter(|edge| {
-                    edge[0].x.is_finite()
-                        && edge[0].y.is_finite()
-                        && edge[1].x.is_finite()
-                        && edge[1].y.is_finite()
-                })
-                .any(|edge| segment_crosses_polygon(edge[0], edge[1], poly))
-            || poly
+            || boundary_edges(&screen)
+                .into_iter()
+                .any(|(start, end)| segment_crosses_polygon(start, end, poly))
+            || (poly
                 .iter()
                 .copied()
                 .any(|point| point_in_polygon(point, &screen))
+                && hatch_shows_stroke_in(hatch, poly, view_rot, eye, bounds))
     } else {
         screen
             .iter()
@@ -3458,8 +3489,6 @@ mod aabb_reject_tests {
         block.text_verts = vec![
             vertex(-0.1, -0.1),
             vertex(0.1, -0.1),
-            vertex(0.1, 0.1),
-            vertex(-0.1, -0.1),
             vertex(0.1, 0.1),
             vertex(-0.1, 0.1),
         ];
@@ -3969,20 +3998,22 @@ mod behind_eye_tests {
             pen: 0.0,
             bg_rule: 0.0,
         };
-        let quad = |z: f32| -> [TextVertex; 6] {
+        let quad = |z: f32| -> [TextVertex; 4] {
             [
                 tv([-5.0, -5.0, z]),
                 tv([5.0, -5.0, z]),
                 tv([5.0, 5.0, z]),
-                tv([-5.0, -5.0, z]),
-                tv([5.0, 5.0, z]),
                 tv([-5.0, 5.0, z]),
             ]
         };
-        let make_text_wire = |name: &str, quads: Vec<[TextVertex; 6]>| WireModel {
+        let make_text_wire = |name: &str, quads: Vec<[TextVertex; 4]>| WireModel {
             name: name.to_string().into(),
             geom: std::sync::Arc::new(crate::scene::WireGeom {
-                text_verts: quads.into_iter().flatten().collect(),
+                extras: crate::display::wire_model::WireExtras {
+                    text_verts: quads.into_iter().flatten().collect(),
+                    ..Default::default()
+                }
+                .into_optional(),
                 ..Default::default()
             }),
             ..Default::default()

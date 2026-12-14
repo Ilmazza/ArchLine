@@ -5,8 +5,8 @@ use super::*;
 use crate::io::xref_model::Pathtype;
 use crate::modules::insert::pdf_import::{self, PdfFileImport};
 use crate::ui::window::pdf_dialogs::{
-    click_page, item_thumbs, page_thumbs, LayerTarget, PdfAttachState, PdfDialogMsg,
-    PdfImportFileRead, PdfImportFileState, PointCloudAttachState, RotationChoice,
+    click_page, item_thumbs, page_thumbs, sharp_preview, LayerTarget, PdfAttachState, PdfDialogMsg,
+    PdfImportFileRead, PdfImportFileState, PointCloudAttachState, RotationChoice, SharpPreviews,
     UnderlayAttachRead, UnderlayLayersState,
 };
 use crate::ui::messages::PdfMsg;
@@ -496,14 +496,22 @@ impl OpenCADStudio {
         let Some(state) = self.point_ui.point_cloud_attach.as_ref() else {
             return Task::none();
         };
-        let number = |s: &str| s.trim().parse::<f64>().ok();
+        // An insertion point is a length, a scale a factor, the rotation an angle
+        // (kept in degrees).
+        let length = |s: &str| crate::entities::common::parse_typed_length(s);
+        let factor = |s: &str| {
+            crate::entities::common::parse_prop(s, crate::entities::common::PropKind::Factor)
+        };
+        let angle = |s: &str| {
+            crate::entities::common::parse_prop(s, crate::entities::common::PropKind::Angle)
+        };
         let insertion = if state.insert_on_screen {
             None
         } else {
             match (
-                number(&state.insert[0]),
-                number(&state.insert[1]),
-                number(&state.insert[2]),
+                length(&state.insert[0]),
+                length(&state.insert[1]),
+                length(&state.insert[2]),
             ) {
                 (Some(x), Some(y), Some(z)) => Some(glam::DVec3::new(x, y, z)),
                 _ => {
@@ -515,7 +523,7 @@ impl OpenCADStudio {
         let scale = if state.scale_on_screen {
             None
         } else {
-            match number(&state.scale).filter(|v| *v > 0.0) {
+            match factor(&state.scale).filter(|v| *v > 0.0) {
                 Some(v) => Some(v),
                 None => {
                     self.command_line
@@ -527,7 +535,7 @@ impl OpenCADStudio {
         let rotation = if state.rotation_on_screen {
             None
         } else {
-            match number(&state.rotation) {
+            match angle(&state.rotation) {
                 Some(v) => Some(v),
                 None => {
                     self.command_line.push_rejection("Requires numeric value.");
@@ -850,6 +858,7 @@ impl OpenCADStudio {
                     pages: pages.clone(),
                     page_sizes: page_sizes.clone(),
                     selected: 0,
+                    sharp: SharpPreviews::new(path),
                     page_text: "1".into(),
                     insert_on_screen: false,
                     scale: "1".into(),
@@ -858,9 +867,29 @@ impl OpenCADStudio {
                     settings: pdf_import::import_settings(),
                 });
                 self.active_modal = Some(crate::app::ModalKind::PdfImportFile);
-                Task::none()
+                self.request_sharp_preview()
             }
         }
+    }
+
+    /// Renders the chosen page of the Import PDF window at preview size off
+    /// the UI thread, unless it is rendered or being rendered. The result
+    /// comes back as [`PdfDialogMsg::ImportSharp`].
+    fn request_sharp_preview(&mut self) -> Task<Message> {
+        let Some(s) = self.pdf_dialogs.pdf_import_file.as_mut() else {
+            return Task::none();
+        };
+        let page = s.selected;
+        if page >= s.pages.len() || !s.sharp.want(page) {
+            return Task::none();
+        }
+        let path = s.path.clone();
+        let worker_path = path.clone();
+        crate::app::update::background_task(
+            "PDFIMPORT preview",
+            move || sharp_preview(&worker_path, page),
+            move |image| Message::PdfDialog(PdfDialogMsg::ImportSharp(path, page, image)),
+        )
     }
 
     /// Writes the layers each underlay turns off, as one undo step.
@@ -1236,6 +1265,7 @@ impl OpenCADStudio {
             | PdfDialogMsg::Fills(_)
             | PdfDialogMsg::Text(_)
             | PdfDialogMsg::Raster(_)
+            | PdfDialogMsg::EmbedImages(_)
             | PdfDialogMsg::Layers(_)
             | PdfDialogMsg::AsBlock(_)
             | PdfDialogMsg::Join(_)
@@ -1253,6 +1283,7 @@ impl OpenCADStudio {
                         PdfDialogMsg::Fills(v) => s.fills = v,
                         PdfDialogMsg::Text(v) => s.text = v,
                         PdfDialogMsg::Raster(v) => s.raster = v,
+                        PdfDialogMsg::EmbedImages(v) => s.embed_images = v,
                         PdfDialogMsg::Layers(v) => s.layers = v,
                         PdfDialogMsg::AsBlock(v) => s.as_block = v,
                         PdfDialogMsg::Join(v) => s.join = v,
@@ -1344,6 +1375,7 @@ impl OpenCADStudio {
                     s.page_text = (page + 1).to_string();
                     s.page_size = s.page_sizes.get(page).cloned().unwrap_or_default();
                 }
+                return self.request_sharp_preview();
             }
             PdfDialogMsg::ImportPageText(text) => {
                 if let Some(s) = self.pdf_dialogs.pdf_import_file.as_mut() {
@@ -1357,6 +1389,13 @@ impl OpenCADStudio {
                         s.page_size = s.page_sizes.get(n - 1).cloned().unwrap_or_default();
                     }
                     s.page_text = text;
+                }
+                return self.request_sharp_preview();
+            }
+            PdfDialogMsg::ImportSharp(path, page, image) => {
+                if let Some(s) = self.pdf_dialogs.pdf_import_file.as_mut() {
+                    let chosen = s.selected;
+                    s.sharp.accept(&path, page, chosen, image);
                 }
             }
             PdfDialogMsg::ImportInsertOnScreen(on) => {
@@ -1378,8 +1417,11 @@ impl OpenCADStudio {
                 let Some(state) = self.pdf_dialogs.pdf_import_file.as_ref() else {
                     return Task::none();
                 };
-                let Some(scale) = state.scale.trim().parse::<f64>().ok().filter(|v| *v > 0.0)
-                else {
+                let Some(scale) = crate::entities::common::parse_prop(
+                    &state.scale,
+                    crate::entities::common::PropKind::Factor,
+                )
+                .filter(|v| *v > 0.0) else {
                     self.command_line
                         .push_rejection("Value must be positive and nonzero.");
                     return Task::none();
@@ -1500,16 +1542,24 @@ impl OpenCADStudio {
         let Some(state) = self.pdf_dialogs.pdf_attach.as_ref() else {
             return Task::none();
         };
-        let number = |s: &str| s.trim().parse::<f64>().ok();
+        // An insertion point is a length, a scale a factor, the rotation an angle
+        // (kept in degrees).
+        let length = |s: &str| crate::entities::common::parse_typed_length(s);
+        let factor = |s: &str| {
+            crate::entities::common::parse_prop(s, crate::entities::common::PropKind::Factor)
+        };
+        let angle = |s: &str| {
+            crate::entities::common::parse_prop(s, crate::entities::common::PropKind::Angle)
+        };
         let insertion = if automatic.is_some() {
             None
         } else if state.insert_on_screen {
             None
         } else {
             match (
-                number(&state.insert[0]),
-                number(&state.insert[1]),
-                number(&state.insert[2]),
+                length(&state.insert[0]),
+                length(&state.insert[1]),
+                length(&state.insert[2]),
             ) {
                 (Some(x), Some(y), Some(z)) => Some(glam::DVec3::new(x, y, z)),
                 _ => {
@@ -1523,7 +1573,7 @@ impl OpenCADStudio {
         } else if state.scale_on_screen {
             None
         } else {
-            match number(&state.scale).filter(|v| *v > 0.0) {
+            match factor(&state.scale).filter(|v| *v > 0.0) {
                 Some(v) => Some(v),
                 None => {
                     self.command_line
@@ -1537,7 +1587,7 @@ impl OpenCADStudio {
         } else if state.rotation_on_screen {
             None
         } else {
-            match number(&state.rotation) {
+            match angle(&state.rotation) {
                 Some(v) => Some(v),
                 None => {
                     self.command_line.push_rejection("Requires numeric value.");
@@ -1818,6 +1868,39 @@ mod import_window_tests {
         let _ = app.update(Message::PdfDialog(PdfDialogMsg::ImportPageText("2".into())));
         assert_eq!(size(&app), "51 × 25 mm");
         assert_eq!(page(&app), (1, "2".to_string()));
+    }
+
+    /// The large preview gets a sharp image of the chosen page, rendered
+    /// off the UI thread; a page is rendered once.
+    #[test]
+    fn the_window_renders_the_chosen_page_sharp() {
+        let mut app = new_app();
+        let path = two_sizes("pdf-window-sharp.pdf");
+        let task = app.open_pdf_import_file(&path);
+        app.drive_headless_task(task).expect("the read task");
+        let has = |app: &OpenCADStudio, page: usize| {
+            app.pdf_dialogs
+                .pdf_import_file
+                .as_ref()
+                .unwrap()
+                .sharp
+                .get(page)
+                .is_some()
+        };
+        assert!(
+            has(&app, 0),
+            "the first page is sharp when the window opens"
+        );
+        assert!(!has(&app, 1));
+        let task = app.update(Message::PdfDialog(PdfDialogMsg::ImportPage(1)));
+        app.drive_headless_task(task).expect("the preview task");
+        assert!(has(&app, 1));
+        // Back on page 1: cached, nothing to render. (`update` always
+        // batches other work, so ask the preview request itself.)
+        let task = app.update(Message::PdfDialog(PdfDialogMsg::ImportPage(0)));
+        app.drive_headless_task(task).expect("the page change");
+        assert!(has(&app, 0));
+        assert!(iced_runtime::task::into_stream(app.request_sharp_preview()).is_none());
     }
 
     /// A reader that panics gives an error, no window opens, and the next

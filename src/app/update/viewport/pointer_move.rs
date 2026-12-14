@@ -724,10 +724,13 @@ impl OpenCADStudio {
                     && self.grip_edit.grip_preview_handles.iter().all(|handle| {
                         grip.targets.iter().any(|target| target.handle == *handle)
                     });
-                // Members that are only curves, text and fill-less block
+                // Members that are only curves, text, fills, pictures and block
                 // references are wholly hidden from the base for the drag and
                 // drawn by that sliding snapshot, so the document can wait for
                 // the placement: the base frame stays cached on every move.
+                // Fills (hatches, solids, fills inside block references) are
+                // built once here and their copies slid with the wires.
+                self.grip_edit.grip_rigid_hatches = std::sync::Arc::new(Vec::new());
                 self.grip_edit.grip_rigid_deferred = self.grip_edit.grip_rigid_translate
                     && self.grip_edit.grip_preview_handles.iter().all(|handle| {
                         !self.tabs[i].scene.models.meshes.contains_key(handle)
@@ -754,14 +757,22 @@ impl OpenCADStudio {
                                 | document::EntityType::MultiLeader(_)
                                 | document::EntityType::Ray(_)
                                 | document::EntityType::XLine(_)
+                                | document::EntityType::Hatch(_)
+                                | document::EntityType::Solid(_)
+                                // Pictures are hidden for the drag either
+                                // way (their frame wires slide); placing
+                                // them once on release keeps the base cached.
+                                | document::EntityType::Ole2Frame(_)
+                                | document::EntityType::RasterImage(_)
                         )
-                    })
-                    && {
-                        self.tabs[i]
-                            .scene
-                            .set_preview_hatches(&self.grip_edit.grip_preview_handles);
-                        self.tabs[i].scene.previews.preview_hatches.is_empty()
-                    };
+                    });
+                if self.grip_edit.grip_rigid_deferred {
+                    self.tabs[i]
+                        .scene
+                        .set_preview_hatches(&self.grip_edit.grip_preview_handles);
+                    self.grip_edit.grip_rigid_hatches =
+                        std::sync::Arc::clone(&self.tabs[i].scene.previews.preview_hatches);
+                }
                 self.grip_edit.grip_rigid_doc_world = grip.last_world;
             }
             let setup_ms = grip_started.elapsed().as_secs_f64() * 1000.0;
@@ -1055,7 +1066,7 @@ impl OpenCADStudio {
                     let Some(buffer) = field.buffer.as_ref() else {
                         continue;
                     };
-                    let Some(value) = crate::app::expr_eval::eval_number(buffer) else {
+                    let Some(value) = crate::entities::common::parse_typed_length(buffer) else {
                         continue;
                     };
                     match field.role {
@@ -1159,21 +1170,23 @@ impl OpenCADStudio {
                     .collect()
             };
             if let Some(action) = menu_action {
+                // Borrow the original for the read-only value probes; the
+                // single clone below is the candidate that gets edited.
                 let original = self
                     .grip_edit.grip_originals
                     .iter()
                     .find(|(handle, _)| *handle == grip.handle)
-                    .map(|(_, entity)| entity.clone());
+                    .map(|(_, entity)| entity);
                 if let Some(original) = original {
                     let value = crate::scene::view::dispatch::grip_menu_point_value(
-                        &original,
+                        original,
                         grip.grip_id,
                         action,
                         snapped,
                     );
                     if let Some(value) = value {
                         let origin_value = crate::scene::view::dispatch::grip_menu_point_value(
-                            &original,
+                            original,
                             grip.grip_id,
                             action,
                             grip.origin_world,
@@ -1198,7 +1211,7 @@ impl OpenCADStudio {
                             // flashing back to the drag-start geometry. The
                             // exact origin remains reachable when the cursor
                             // moves back there.
-                            if candidate != original || returns_to_origin {
+                            if candidate != *original || returns_to_origin {
                                 *current = candidate;
                             }
                         }
@@ -1222,18 +1235,20 @@ impl OpenCADStudio {
             }
             let mut rebuilt_arcs = rustc_hash::FxHashSet::default();
             for (handle, edits) in arc_grip_edits {
+                // Borrow the drag-start original: the refit only reads it,
+                // so cloning it per handle per move was pure waste.
                 let original = self
                     .grip_edit.grip_originals
                     .iter()
                     .find(|(original_handle, _)| *original_handle == handle)
-                    .map(|(_, entity)| entity.clone());
+                    .map(|(_, entity)| entity);
                 let Some(original) = original else {
                     continue;
                 };
                 let Some(current) = self.tabs[i].scene.session.document.get_entity_mut(handle) else {
                     continue;
                 };
-                if crate::scene::view::dispatch::refit_arc_grips(current, &original, &edits)
+                if crate::scene::view::dispatch::refit_arc_grips(current, original, &edits)
                     .is_some()
                 {
                     rebuilt_arcs.insert(handle);
@@ -1328,6 +1343,16 @@ impl OpenCADStudio {
                 self.tabs[i]
                     .scene
                     .set_preview_hatches(&self.grip_edit.grip_preview_handles);
+            } else if !self.grip_edit.grip_rigid_hatches.is_empty() {
+                // Slide the drag-start fills by the same offset as the wires.
+                let d = snapped - grip.origin_world;
+                let slid = self
+                    .grip_edit
+                    .grip_rigid_hatches
+                    .iter()
+                    .map(|model| translated_hatch_model(model, d))
+                    .collect();
+                self.tabs[i].scene.set_command_preview_hatches(slid);
             }
             let hatch_preview_ms = crate::perf::elapsed_ms(hatch_preview_started);
             if hatch_preview_ms >= 1.0 {
@@ -1420,14 +1445,27 @@ impl OpenCADStudio {
             // the cursor (a circle quadrant is rebuilt at the new radius on its
             // own axis), and rebasing it would drop the cursor offset (#3187).
             let document = &self.tabs[i].scene.session.document;
+            // edit_operand materializes the history tree and clones the
+            // operation per call; grips of one solid are consecutive, so
+            // memoize the last handle's verdict (document is unchanged here).
+            let mut last_history: Option<(document::Handle, bool)> = None;
             let refreshed_targets: Vec<_> = self.tabs[i]
                 .selected_grip_handles
                 .iter()
                 .copied()
                 .zip(self.tabs[i].selected_grips.iter())
-                .filter(|(handle, _)| {
-                    crate::scene::model::solid_history::edit_operand(document, *handle).is_some()
-                        || document.solid_history_operation(*handle).is_some()
+                .filter(|(handle, _)| match last_history {
+                    Some((last, verdict)) if last == *handle => verdict,
+                    _ => {
+                        let verdict = crate::scene::model::solid_history::edit_operand(
+                            document,
+                            *handle,
+                        )
+                        .is_some()
+                            || document.solid_history_operation(*handle).is_some();
+                        last_history = Some((*handle, verdict));
+                        verdict
+                    }
                 })
                 .map(|(handle, grip)| ((handle, grip.id), grip.world))
                 .collect();
@@ -1742,6 +1780,14 @@ impl OpenCADStudio {
                 } else {
                     snap
                 };
+                self.snapper.update_centre_cue(
+                    cursor_world,
+                    p,
+                    &snap_candidates,
+                    view_rot,
+                    eye,
+                    bounds,
+                );
                 // Feed live point candidates into the OTRACK acquisition
                 // timer even while the expensive full snap pass is deferred.
                 // Previously the 250ms clock often started only after the
@@ -2092,6 +2138,11 @@ impl OpenCADStudio {
                     .active_cmd
                     .as_ref()
                     .is_some_and(|c| c.tangent_input().is_some_and(|c| c.tangent_to_lines()));
+                // Deferred TAN / PER only where the step resolves them.
+                let tangent_input = self.tabs[i].active_cmd.as_ref().and_then(|c| c.tangent_input());
+                self.snapper.deferred_tangent = tangent_input.is_some();
+                self.snapper.deferred_perpendicular =
+                    tangent_input.is_some_and(|c| c.deferred_perpendicular());
 
                 let construction_ray = if free_point {
                     None
@@ -2156,30 +2207,25 @@ impl OpenCADStudio {
                 }
             }
 
-            // Solid-face snaps (Nearest/Perpendicular to face): live
-            // mesh-triangle evaluation merged priority-aware with the wire
-            // snap above. Gated like ordinary point picks; the helper itself
-            // no-ops unless a face mode is on.
+            // Solid mesh snaps (Nearest/Perpendicular to face, and Nearest,
+            // Perpendicular and rim Centre on drawn solid edges): live mesh
+            // evaluation merged priority-aware with the wire snap above.
+            // Gated like ordinary point picks.
             if !needs_entity
                 && !is_gathering
                 && !needs_structure
                 && !needs_tan
                 && !free_point
-                && (self
-                    .snapper
-                    .is_on_3d(crate::snap::SnapType::FacePerpendicular)
-                    || self.snapper.is_on_3d(crate::snap::SnapType::NearestFace))
+                && self.snapper.solid_mesh_modes().any()
             {
-                let face_hit = self.tabs[i].scene.solid_face_snaps_with_clip(
+                let face_hit = self.tabs[i].scene.solid_mesh_snaps(
                     p,
                     view_rot,
                     eye,
                     bounds,
                     self.snapper.osnap_radius_px,
                     self.point_input.last_point,
-                    self.snapper
-                        .is_on_3d(crate::snap::SnapType::FacePerpendicular),
-                    self.snapper.is_on_3d(crate::snap::SnapType::NearestFace),
+                    self.snapper.solid_mesh_modes(),
                     self.snapper.viewport_clip(),
                 );
                 if face_hit.is_some() {
@@ -3076,4 +3122,34 @@ impl OpenCADStudio {
         Task::none()
     }
 
+}
+
+/// A copy of a fill moved rigidly by `d`. The pattern and gradient are laid
+/// out relative to `world_origin`, so they ride along with the boundary.
+fn translated_hatch_model(
+    model: &crate::scene::model::hatch_model::HatchModel,
+    d: glam::DVec3,
+) -> crate::scene::model::hatch_model::HatchModel {
+    let mut moved = model.clone();
+    moved.world_origin = [model.world_origin[0] + d.x, model.world_origin[1] + d.y];
+    if let Some(origin) = moved.pattern_origin.as_mut() {
+        origin[0] += d.x;
+        origin[1] += d.y;
+    }
+    if let Some(plane) = moved.fill_plane.as_mut() {
+        plane.origin[0] += d.x;
+        plane.origin[1] += d.y;
+        plane.origin[2] += d.z;
+    }
+    if let Some(instance) = moved.render_instance.as_mut() {
+        instance.translation[0] += d.x;
+        instance.translation[1] += d.y;
+        instance.translation[2] += d.z;
+    }
+    if let Some(boundary) = model.boundary_wcs.as_ref() {
+        moved.boundary_wcs = Some(std::sync::Arc::new(
+            boundary.iter().map(|p| [p[0] + d.x, p[1] + d.y]).collect(),
+        ));
+    }
+    moved
 }

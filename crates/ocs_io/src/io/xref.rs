@@ -46,7 +46,7 @@ mod native_attachment_tests {
                 0., 0., 0., 2., 0., 0.,
             )))
             .unwrap();
-        document::Ifcx.export_ifccad(&source).unwrap().drawing
+        document::Ifccad.export_ifccad(&source).unwrap().drawing
     }
 
     #[test]
@@ -1033,6 +1033,7 @@ fn resolve_xrefs_with_filter(
         honor_unloaded,
         session,
         ifc_slice::ReadBatch::default(),
+        None,
     )
 }
 
@@ -1048,6 +1049,7 @@ pub fn resolve_xrefs_from_registered_ifc(doc: &mut Document) -> Vec<XrefInfo> {
         false,
         None,
         ifc_slice::ReadBatch::from_registry(),
+        None,
     )
 }
 
@@ -1059,6 +1061,7 @@ fn resolve_xrefs_with_ifc_batch(
     honor_unloaded: bool,
     session: Option<&ocs_save::IfccadSession>,
     ifc_sources: ifc_slice::ReadBatch,
+    upgrades: Option<&mut Vec<ifc_slice::continuity::runtime::PendingUpgrade>>,
 ) -> Vec<XrefInfo> {
     let mut result = Vec::new();
     let ifc_views = ifc_slice::view_requests(doc);
@@ -1133,7 +1136,7 @@ fn resolve_xrefs_with_ifc_batch(
                 .and_then(|s| s.external_source(br_handle))
                 .map(|source| source.source.format());
             let ifc_read = ifc_views.get(&br_handle).map(|view| match view {
-                Ok(view) => ifc_sources.read(&raw_path, base_dir, view),
+                Ok(view) => ifc_sources.read_for_host(&raw_path, base_dir, view, doc, br_handle, upgrades.is_some()),
                 Err(error) => ifc_slice::failed_read(&raw_path, base_dir, error),
             });
             let mut read = if let Some(read) = ifc_read {
@@ -1186,6 +1189,7 @@ fn resolve_xrefs_with_ifc_batch(
                     graph_diagnostics: Vec::new(),
                     guard: None,
                     circular_root: false,
+                    ifc_reload: None,
                 }
             } else {
                 read_xref_file_for_format(&raw_path, base_dir, nested_progress, format)
@@ -1211,9 +1215,21 @@ fn resolve_xrefs_with_ifc_batch(
         .map(|(name, _, handle, _)| (name.clone(), *handle))
         .collect();
     for (_, handle) in &updated_ifc {
-        store_references_by_source(doc, *handle);
+        if parsed
+            .iter()
+            .any(|(_, _, h, r)| h == handle && r.ifc_reload.is_none())
+        {
+            store_references_by_source(doc, *handle);
+        }
     }
-    merge_xref_reads_in_session(doc, parsed, &mut result, progress.as_ref(), session);
+    merge_xref_reads_with_ifc_upgrades(
+        doc,
+        parsed,
+        &mut result,
+        progress.as_ref(),
+        session,
+        upgrades,
+    );
     ifc_slice::warn_unresolved(doc, &updated_ifc, &mut result);
     result
 }
@@ -1235,6 +1251,7 @@ pub struct XrefRead {
     graph_diagnostics: Vec<String>,
     guard: Option<(String, bool, u64)>,
     circular_root: bool,
+    ifc_reload: Option<Box<ifc_slice::continuity::runtime::PendingReload>>,
 }
 
 impl XrefRead {
@@ -1318,6 +1335,7 @@ fn read_xref_file_for_format(
             graph_diagnostics: Vec::new(),
             guard: None,
             circular_root: false,
+            ifc_reload: None,
         };
     }
     let resolved = resolve_path(raw_path, base_dir);
@@ -1421,6 +1439,7 @@ fn read_xref_file_for_format(
         graph_diagnostics: Vec::new(),
         guard: None,
         circular_root: false,
+        ifc_reload: None,
     }
 }
 
@@ -1442,6 +1461,16 @@ pub fn merge_xref_reads_in_session(
     result: &mut Vec<XrefInfo>,
     progress: Option<&Arc<dyn Fn(usize, usize) + Send + Sync>>,
     session: Option<&ocs_save::IfccadSession>,
+) {
+    merge_xref_reads_with_ifc_upgrades(doc, parsed, result, progress, session, None)
+}
+fn merge_xref_reads_with_ifc_upgrades(
+    doc: &mut Document,
+    parsed: Vec<(String, String, Handle, XrefRead)>,
+    result: &mut Vec<XrefInfo>,
+    progress: Option<&Arc<dyn Fn(usize, usize) + Send + Sync>>,
+    session: Option<&ocs_save::IfccadSession>,
+    mut upgrades: Option<&mut Vec<ifc_slice::continuity::runtime::PendingUpgrade>>,
 ) {
     let xref_count = parsed.len();
     let total_units = xref_count.saturating_mul(2000);
@@ -1471,6 +1500,64 @@ pub fn merge_xref_reads_in_session(
                 source_sha256: None,
                 other_drawing: false,
             });
+            continue;
+        }
+        if read.ifc_reload.is_some() {
+            use ifc_slice::continuity::runtime::{self, Applied};
+            let mut diagnostics: Vec<String> = read
+                .outcome
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(|o| {
+                    o.document
+                        .notifications
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let status = match runtime::apply(doc, &block_name, br_handle, &read, false) {
+                Ok(Applied::Committed(s)) => {
+                    diagnostics.push(format!("IFC XREF: {} unchanged lines, {} fresh lines, {} unresolved dimension references.",s.retained_lines,s.fresh_lines,s.unresolved_references));
+                    XrefStatus::Loaded
+                }
+                Ok(Applied::Preview(p)) => {
+                    diagnostics.push(format!("IFC v3 upgrade requires review: {} dimension references will remain unresolved. Keep v2 or accept the upgrade.",p.summary.unresolved_references));
+                    if let Some(queue) = upgrades.as_deref_mut() {
+                        queue.push(p);
+                    }
+                    XrefStatus::Failed
+                }
+                Err(error) => {
+                    diagnostics.push(error);
+                    XrefStatus::Failed
+                }
+            };
+            result.push(XrefInfo {
+                name: block_name,
+                path: read
+                    .resolved
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(raw_path),
+                status,
+                diagnostics,
+                read_stats: read
+                    .outcome
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(|o| o.stats.clone()),
+                source_sha256: read.source_sha256.clone(),
+                other_drawing: false,
+            });
+            if let Some(progress) = progress {
+                progress(
+                    xref_count
+                        .saturating_mul(1000)
+                        .saturating_add((merge_index + 1).saturating_mul(1000)),
+                    total_units,
+                );
+            }
             continue;
         }
         if let Err(error) = graph::prepare_read(doc, br_handle, &raw_path, &mut read, session) {
@@ -1585,20 +1672,25 @@ pub fn merge_xref_reads_in_session(
                     } else {
                         HashMap::default()
                     };
-                    let previous = merged_copies()
-                        .lock()
-                        .ok()
-                        .and_then(|mut map| map.remove(&br_handle))
-                        .filter(|copies| matches_block(doc, br_handle, copies));
+                    let is_ifc = ifc_slice::is_ifc(Path::new(&raw_path));
+                    let previous = if is_ifc { None } else {
+                        merged_copies().lock().ok()
+                            .and_then(|mut map| map.remove(&br_handle))
+                            .filter(|copies| matches_block(doc, br_handle, copies))
+                    };
                     let _ = unload_reference(doc, br_handle.value());
                     remove_pipe_symbols(doc, &block_name);
                     ensure_block_entities(doc, &block_name);
-                    merge_xref_into_block(doc, &block_name, br_handle, outcome.document);
-                    // IFC references have already gone through their saved source keys.
-                    // The session-wide DWG copy map is not authoritative for them.
-                    let is_ifc = Path::new(&raw_path)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("ifc"));
+                    if is_ifc {
+                        merge_xref_display_block(doc, &block_name, br_handle, outcome.document);
+                        let copies = ifc_slice::source_keys(doc, br_handle).unwrap_or_default()
+                            .into_iter().map(|(copy,source)|(source,copy)).collect();
+                        link_stored_references(doc, br_handle, &copies);
+                    } else {
+                        merge_xref_into_block(doc, &block_name, br_handle, outcome.document);
+                    }
+                    // Frozen IFC relinking is host-local; never read/write another
+                    // drawing's numeric-keyed DWG copy map.
                     if let Some(previous) = previous.filter(|_| !is_ifc) {
                         relink_reloaded_references(doc, br_handle, previous);
                     }
@@ -3246,15 +3338,16 @@ pub fn unload_reference(doc: &mut Document, key: u64) -> Result<String, String> 
     };
     match target {
         RefTarget::DwgXref { handle, name } => {
+            if ifc_slice::source_keys(doc, handle).is_some() {
+                store_references_by_source(doc, handle);
+            }
             let owned: Vec<Handle> = doc
                 .entities()
                 .filter(|e| e.common().owner_handle == handle)
                 .map(|e| e.common().handle)
                 .collect();
             let owned_set: HashSet<Handle> = owned.iter().copied().collect();
-            for h in owned {
-                doc.remove_entity(h);
-            }
+            remove_entities(doc, owned);
             // Prune the membership chain so the block reads back empty.
             if let Some(br) = doc.block_records.iter_mut().find(|b| b.handle == handle) {
                 br.entity_handles.retain(|h| !owned_set.contains(h));
@@ -3321,6 +3414,14 @@ pub fn detach_reference(doc: &mut Document, key: u64) -> Result<String, String> 
     };
     match target {
         RefTarget::DwgXref { handle, name } => {
+            if ifc_slice::is_ifc(Path::new(
+                &doc.block_records
+                    .get(&name)
+                    .ok_or("Missing XREF block")?
+                    .xref_path,
+            )) {
+                ifc_slice::continuity::storage::remove_snapshot(doc, handle)?;
+            }
             // (b) erase ALL INSERT instances (flat store includes block-owned).
             let inserts: Vec<Handle> = doc
                 .entities()
@@ -3340,9 +3441,7 @@ pub fn detach_reference(doc: &mut Document, key: u64) -> Result<String, String> 
                 .filter(|e| e.common().owner_handle == handle)
                 .map(|e| e.common().handle)
                 .collect();
-            for h in owned {
-                doc.remove_entity(h);
-            }
+            remove_entities(doc, owned);
             // (c) `name|*` dependents for THIS xref only (case-insensitive).
             remove_pipe_symbols(doc, &name);
             // Draw-order tables owned by the detached block.
@@ -4304,13 +4403,57 @@ pub fn strip_resolved_xref_content(doc: &mut Document) {
             .map(|e| e.common().handle)
             .filter(|h| *h != begin && *h != end)
             .collect();
-        for h in owned {
-            doc.remove_entity(h);
-        }
+        remove_entities(doc, owned);
         if let Some(br) = doc.block_records.get_mut(&name) {
             br.entity_handles.clear();
         }
         remove_dependent_symbols(doc, &name, false);
+    }
+}
+
+/// Remove many entities as [`Document::remove_entity`] removes each one.
+///
+/// `remove_entity` sweeps every object of the drawing for the ones the entity
+/// owns, so removing a large xref's content one entity at a time costs
+/// entities × objects (seconds on a cadastral map) and deep-copies each entity
+/// a save copy still shares. One pass over the objects finds the entities
+/// that own any; only those, and the Arch-capable extended entities whose
+/// anchored entities go with them, take `remove_entity`. Every other one
+/// leaves exactly as `remove_entity` would remove it, through
+/// [`Document::remove_entity_arc`].
+///
+/// This mirrors acadrust's `remove_entity` (its `owned_by` chain rule, 24
+/// steps deep, and `is_architecture_entity`, both crate-private): re-check it
+/// when acadrust changes them. An xref made mostly of extended entities still
+/// pays one object sweep for each of them.
+fn remove_entities(doc: &mut Document, handles: Vec<Handle>) {
+    let doomed: HashSet<Handle> = handles.iter().copied().collect();
+    let mut owners: HashSet<Handle> = HashSet::default();
+    for &object in doc.objects.keys() {
+        // The owner chain `remove_entity` follows, objects up to an entity.
+        let mut handle = object;
+        for _ in 0..24 {
+            let Some(owner) = doc.object_owner(handle) else {
+                break;
+            };
+            if doomed.contains(&owner) {
+                owners.insert(owner);
+                break;
+            }
+            if owner.is_null() || owner == handle {
+                break;
+            }
+            handle = owner;
+        }
+    }
+    for handle in handles {
+        let cascades = owners.contains(&handle)
+            || matches!(doc.get_entity(handle), Some(EntityType::Extended(_)));
+        if cascades {
+            doc.remove_entity(handle);
+        } else {
+            doc.remove_entity_arc(handle);
+        }
     }
 }
 
@@ -4350,9 +4493,7 @@ fn remove_dependent_symbols(doc: &mut Document, name: &str, layers_too: bool) {
         .filter(|e| dep_brs.contains(&e.common().owner_handle))
         .map(|e| e.common().handle)
         .collect();
-    for h in owned {
-        doc.remove_entity(h);
-    }
+    remove_entities(doc, owned);
     {
         use document::objects::ObjectType;
         let dead: Vec<Handle> = doc
@@ -5173,6 +5314,76 @@ mod tests {
     use super::{ensure_block_entities, merged_copies, strip_resolved_xref_content};
     use document::types::{Handle, Vector3};
     use document::EntityType;
+
+    /// Removing many entities at once leaves the drawing exactly as removing
+    /// each with `Document::remove_entity` does: the entities, the objects
+    /// they own through an owner chain (an extension dictionary and what it
+    /// holds), and nothing else; an extended entity takes the cascading path.
+    #[test]
+    fn bulk_removal_matches_removing_each_entity() {
+        use document::entities::{EntityCommon, ExtendedEntity, ExtendedEntityData};
+        use document::objects::{ObjectType, XRecord};
+        let mut doc = document::Document::new();
+        let model = doc.header.model_space_block_handle;
+        let mut handles = Vec::new();
+        for i in 0..300 {
+            let mut line = document::entities::Line::new();
+            line.end = Vector3::new(i as f64, 1.0, 0.0);
+            line.common.owner_handle = model;
+            handles.push(doc.add_entity(EntityType::Line(line)).unwrap());
+        }
+        // Every fifth line owns an extension dictionary holding a record.
+        for &line in handles.iter().step_by(5) {
+            let dictionary = doc.ensure_extension_dictionary(line);
+            let record = doc.allocate_handle();
+            let mut xrecord = XRecord::new();
+            (xrecord.handle, xrecord.owner) = (record, dictionary);
+            doc.objects.insert(record, ObjectType::XRecord(xrecord));
+        }
+        let mut camera = EntityCommon::new();
+        camera.owner_handle = model;
+        let camera = doc
+            .add_entity(EntityType::Extended(Box::new(ExtendedEntity {
+                common: camera,
+                data: ExtendedEntityData::Camera {
+                    view_handle: Handle::NULL,
+                },
+            })))
+            .unwrap();
+        // A record no removed entity owns stays.
+        let kept_record = doc.allocate_handle();
+        let mut xrecord = XRecord::new();
+        (xrecord.handle, xrecord.owner) = (kept_record, model);
+        doc.objects.insert(kept_record, ObjectType::XRecord(xrecord));
+        // Every other line (half of the owners) and the camera go.
+        let mut doomed: Vec<Handle> = handles.iter().copied().step_by(2).collect();
+        doomed.push(camera);
+
+        let mut each = doc.clone();
+        for &handle in &doomed {
+            each.remove_entity(handle);
+        }
+        let mut bulk = doc.clone();
+        super::remove_entities(&mut bulk, doomed.clone());
+
+        let entity_handles = |d: &document::Document| {
+            let mut v: Vec<u64> = d.entities().map(|e| e.common().handle.value()).collect();
+            v.sort_unstable();
+            v
+        };
+        let object_handles = |d: &document::Document| {
+            let mut v: Vec<u64> = d.objects.keys().map(|h| h.value()).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(entity_handles(&bulk), entity_handles(&each));
+        assert_eq!(object_handles(&bulk), object_handles(&each));
+        assert_eq!(entity_handles(&bulk).len(), 150);
+        assert!(doomed.iter().all(|h| bulk.get_entity(*h).is_none()));
+        assert!(bulk.objects.contains_key(&kept_record));
+        // The owners that stay keep their dictionary and record.
+        assert_eq!(object_handles(&bulk).len(), object_handles(&doc).len() - 30 * 2);
+    }
 
     /// A host with a dimension association on the line of a DWG xref, as a
     /// session leaves it: the INSERT that places the xref, then the host's
@@ -6488,4 +6699,36 @@ mod web_registry_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// Same actual resolver, returning drawing-owned upgrade previews to the UI.
+/// Callers without this sink keep the old XREF intact and receive diagnostics.
+pub fn resolve_xrefs_for_keys_with_ifc_upgrades(
+    doc: &mut Document,
+    base: &Path,
+    keys: &HashSet<Handle>,
+    session: Option<&ocs_save::IfccadSession>,
+) -> (
+    Vec<XrefInfo>,
+    Vec<ifc_slice::continuity::runtime::PendingUpgrade>,
+) {
+    let mut upgrades = vec![];
+    let infos = resolve_xrefs_with_ifc_batch(
+        doc,
+        base,
+        None,
+        Some(keys),
+        false,
+        session,
+        ifc_slice::ReadBatch::default(),
+        Some(&mut upgrades),
+    );
+    (infos, upgrades)
+}
+
+pub fn resolve_xrefs_with_ifc_upgrades(doc:&mut Document,base:&Path)
+    ->(Vec<XrefInfo>,Vec<ifc_slice::continuity::runtime::PendingUpgrade>) {
+    let mut upgrades=vec![];
+    let infos=resolve_xrefs_with_ifc_batch(doc,base,None,None,false,None,ifc_slice::ReadBatch::default(),Some(&mut upgrades));
+    (infos,upgrades)
 }

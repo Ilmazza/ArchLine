@@ -279,6 +279,7 @@ impl OpenCADStudio {
             return;
         }
         self.grip_edit.grip_rigid_deferred = false;
+        self.grip_edit.grip_rigid_hatches = std::sync::Arc::new(Vec::new());
         let i = self.active_tab;
         let Some(grip) = self.tabs[i].active_grip.clone() else {
             return;
@@ -426,6 +427,7 @@ impl OpenCADStudio {
         self.grip_edit.grip_text_slide = false;
         self.grip_edit.grip_rigid_translate = false;
         self.grip_edit.grip_rigid_deferred = false;
+        self.grip_edit.grip_rigid_hatches = std::sync::Arc::new(Vec::new());
         self.tabs[i].scene.clear_preview_wire();
         self.tabs[i].snap_result = None;
         self.refresh_selected_grips();
@@ -480,7 +482,7 @@ impl OpenCADStudio {
         }
 
         self.command_line.input.clear();
-        self.command_line.autocomplete_cursor = None;
+        self.command_line.reset_autocomplete();
         self.command_line.close_history();
         self.reset_space_interaction_state();
         if tasks.is_empty() {
@@ -1115,6 +1117,20 @@ impl OpenCADStudio {
                 _ => {}
             }
         }
+        // Enter (or Space) on HATCHEDIT with edits on its Hatch panel is the
+        // panel's OK: the edits go onto the hatch. With no edits, or while an
+        // option's own prompt is up, Enter goes to the command as usual.
+        if matches!(input, StepInput::Enter) {
+            let edit = self.tabs[self.active_tab].active_cmd.as_ref().and_then(|command| {
+                let panel = command.hatch_panel()?;
+                panel.hatch_settings()?;
+                panel.hatch_panel_edit().filter(|(_, before, after)| before != after)
+            });
+            if let Some((handle, before, after)) = edit {
+                self.apply_hatch_panel_edit(handle, &before, &after);
+                return (Task::none(), true);
+            }
+        }
         if matches!(input, StepInput::Point(_)) {
             let _ = self.apply_dynamic_ucs(None);
         }
@@ -1518,6 +1534,9 @@ impl OpenCADStudio {
         };
         let raw_verb = normalize_script_verb(raw_token);
         check_denied_script_verb(&raw_verb)?;
+        if let Some(cmd) = self.typed_internal_step(line) {
+            return Err(crate::tf!("Unknown command: {cmd}").to_string());
+        }
 
         let stripped = raw_token.trim_start_matches(['\'', '_', '.']);
         let base = stripped.split(':').next().unwrap_or(stripped);
@@ -1655,13 +1674,13 @@ impl OpenCADStudio {
                 return task;
             }
             if let Some(task) = self.begin_plugin_run(i, cmd, frame_drawn) {
-                self.tabs[i].last_cmd = Some(cmd.to_string());
+                self.tabs[i].remember_command(cmd);
                 self.command_line.record_recent(cmd);
                 return task;
             }
         }
         if !self.plugin_ui.suppress_plugin_dispatch && crate::plugin::try_dispatch(self, i, cmd) {
-            self.tabs[i].last_cmd = Some(cmd.to_string());
+            self.tabs[i].remember_command(cmd);
             self.command_line.record_recent(cmd);
             // The plugin read the whole line, so its words were that command's
             // arguments. A prompt the command opened is waiting for the user:
@@ -1784,6 +1803,11 @@ impl OpenCADStudio {
             // COUNT C counts the preselection; probing the verb alone would
             // install the area-asking command and swallow the answer.
             || tokens[0].eq_ignore_ascii_case("COUNT")
+            // `SLICE [X|Y|Z] <value> [TOP|BOTTOM]` cuts at a world plane in
+            // one line; probing the verb alone would start the interactive
+            // SLICE and take X as an unknown option.
+            || ((tokens[0].eq_ignore_ascii_case("SLICE") || tokens[0].eq_ignore_ascii_case("SL"))
+                && slice_line_form(&tokens[1..]))
         {
             return self.dispatch_command(cmd);
         }
@@ -2920,6 +2944,19 @@ impl OpenCADStudio {
 
         // 4. No command is active: run as top-level command.
         self.run_command_line(trimmed)
+    }
+}
+
+/// Whether the words after SLICE are its world-plane form: an optional
+/// X / Y / Z and a plain number (`Z 10`, `X -3.5 TOP`, `10`). A point such
+/// as `10,0,0` is not a number, so the interactive options keep it.
+fn slice_line_form(args: &[&str]) -> bool {
+    let number = |word: Option<&&str>| word.is_some_and(|word| word.parse::<f64>().is_ok());
+    match args.first() {
+        Some(axis) if ["X", "Y", "Z"].iter().any(|a| axis.eq_ignore_ascii_case(a)) => {
+            number(args.get(1))
+        }
+        first => number(first),
     }
 }
 

@@ -3,6 +3,13 @@ use crate::command::{CadCommand, CmdResult};
 use iced::Task;
 use crate::command::result::DocumentEdit;
 
+// Answered before a running command ends: BGRIPSET leaves it running.
+inventory::submit!(crate::app::commands::AppTransparentFamily {
+    dispatch: |app, cmd, _| {
+        (cmd.trim_start_matches(['_', '.']) == "BGRIPSET").then(|| app.start_block_grip_set())
+    },
+});
+
 impl OpenCADStudio {
     pub(in crate::app) fn start_block_grip_set(&mut self) -> Task<Message> {
         let tab = &self.tabs[self.active_tab];
@@ -55,7 +62,7 @@ impl OpenCADStudio {
         let Some(input) = tab.properties.edit_buf.get(&key) else {
             return Task::none();
         };
-        let Ok(value) = crate::app::expr_eval::eval_to_string(input).parse::<f64>() else {
+        let Some(value) = crate::entities::common::parse_typed_length(input) else {
             self.command_line
                 .push_error(crate::t!("Specify a finite grip coordinate.").as_ref());
             return Task::none();

@@ -5,8 +5,13 @@
 
 #![recursion_limit = "512"]
 
-pub mod ifc_plan;
 pub mod io;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod http;
+
+// The IFC plan adapter lives in its own headless crate (`cargo test -p
+// ocs_ifc`); the file code and the app keep naming it `ifc_plan`.
+pub use ocs_ifc as ifc_plan;
 
 // The foundations and the drawing model, under the paths the file code
 // names them by.

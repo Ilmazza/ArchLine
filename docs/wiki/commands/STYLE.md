@@ -12,6 +12,7 @@ ribbon: Annotate tab › Text panel
    - **Font**: font file and **Font style**; **TrueType fonts only** narrows the list; **Use SHX Big Font** with a **Big Font file**.
    - **Size**: **Annotative**, and the **Fixed height** (or **Paper text height** for annotative styles). A height of 0 means the height is asked for when the text is placed.
    - **Effects**: **Upside down**, **Backward**, **Vertical**, **Width factor**, **Oblique angle**.
+   - The height is a length in the drawing unit (`2cm`). The width factor takes arithmetic (`=3/2`), but not a unit name. The oblique angle is in degrees, whatever the angle unit of the drawing; an angle unit name converts (`50g`).
 5. Check the **Preview** and the list of **Texts using this style**, then click **Apply**.
 
 ## Command-line form
@@ -30,4 +31,4 @@ The style then becomes the current text style.
 ## Notes
 - Styles that come from an attached reference are read only.
 - Before you apply, the manager shows how many properties and styles will change, and blocks Apply while a field has a bad value.
-- In scripts, `STYLE` can also be followed by words: `STYLE LIST` (or `?`) lists the styles; `STYLE NEW <name>` creates one; `STYLE FONT <style> <font file>`, `STYLE WIDTH <style> <factor>` and `STYLE OBLIQUE <style> <degrees>` change one setting.
+- In scripts, `STYLE` can also be followed by words: `STYLE LIST` (or `?`) lists the styles; `STYLE NEW <name>` creates one; `STYLE FONT <style> <font file>`, `STYLE WIDTH <style> <factor>` and `STYLE OBLIQUE <style> <degrees>` change one setting. The factor takes arithmetic (`=3/2`); the angle takes any angle unit (`50g`); see [Typing numbers](Precision-Drawing#typing-numbers).

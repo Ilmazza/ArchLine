@@ -3,6 +3,10 @@ use super::super::util::*;
 
 impl OpenCADStudio {
     pub(in crate::app) fn on_command_submit(&mut self) -> Task<Message> {
+        // Only while the step still reads one spaced entry: a mark left by a
+        // cancelled entry must not keep a later pasted line whole.
+        let typed_spaces =
+            std::mem::take(&mut self.command_line.typed_spaces) && self.space_types_into_entry();
         if self.table_edit_ui.table_cell_editor.is_some() {
             if self.field_dialogs.field_dialog.is_some() && self.tabs[self.active_tab].active_cmd.is_some() {
                 return self.feed_command(crate::command::StepInput::Enter);
@@ -86,15 +90,18 @@ impl OpenCADStudio {
                 .dyn_fields
                 .iter()
                 .find_map(|field| field.buffer.as_deref());
-            let entered = dyn_value.unwrap_or(self.command_line.input.trim());
-            let raw = crate::app::expr_eval::eval_to_string(entered);
+            let raw = dyn_value
+                .unwrap_or(self.command_line.input.trim())
+                .to_string();
             self.command_line.input.clear();
-            let Ok(v) = raw.parse::<f64>() else {
-                self.command_line.push_error(
-                    crate::tf!("{}: expected a number, got \"{raw}\"", pending.label).as_ref(),
-                );
-                self.grip_edit.grip_pending = Some(pending);
-                return self.focus_cmd_input();
+            let v = match pending.action.read_typed_value(&raw) {
+                Ok(v) => v,
+                Err(why) => {
+                    let line = crate::tf!("{}: expected a number, got \"{raw}\"", pending.label);
+                    self.command_line.push_error(&format!("{line} ({why})"));
+                    self.grip_edit.grip_pending = Some(pending);
+                    return self.focus_cmd_input();
+                }
             };
             let interactive_value_grip = self.tabs[i].active_grip.as_ref().is_some_and(|grip| {
                 matches!(
@@ -214,7 +221,7 @@ impl OpenCADStudio {
                                 let mut height = cursor_delta.dot(height_axis);
                                 for field in &self.tabs[i].dyn_fields {
                                     let value = field.buffer.as_ref().and_then(|buffer| {
-                                        crate::app::expr_eval::eval_number(buffer)
+                                        crate::entities::common::parse_typed_length(buffer)
                                     });
                                     if let Some(value) = value {
                                         match field.role {
@@ -240,10 +247,9 @@ impl OpenCADStudio {
                         self.dyn_resolve_point()
                     } else {
                         // Legacy command-line direct-distance entry.
-                        let text =
-                            crate::app::expr_eval::eval_to_string(self.command_line.input.trim());
+                        let text = self.command_line.input.trim();
 
-                        crate::app::expr_eval::eval_number(text.trim()).map(|dist| {
+                        crate::entities::common::parse_length(text).map(|dist| {
                             let cursor = self.tabs[i].last_cursor_world;
 
                             // A typed `<angle` runs from the grip. If the
@@ -434,9 +440,30 @@ impl OpenCADStudio {
         }
         let i_tab = self.active_tab;
         if self.tabs[i_tab].active_cmd.is_none() {
-            if let Some(command) = self.command_line.selected_suggestion() {
+            if let Some(group) = self.command_line.selected_group_header() {
+                self.command_line.toggle_suggestion_group(group, true);
+                return Task::batch([
+                    self.focus_cmd_input(),
+                    iced::widget::operation::move_cursor_to_end(iced::widget::Id::new(
+                        crate::ui::command_line::CMD_INPUT_ID,
+                    )),
+                ]);
+            }
+            // A name typed in full runs as typed when a command answers to
+            // it — a loaded LISP `c:XD` before the first suggestion
+            // (`XDATA`); the suggestion is the fallback (#4320). A row the
+            // user picked with the arrows runs as picked.
+            let typed = self.command_line.input.trim().to_string();
+            let typed_word = self.command_line.autocomplete_cursor.is_none()
+                && !typed.is_empty()
+                && !typed.contains(char::is_whitespace);
+            if let Some(command) = self
+                .command_line
+                .selected_suggestion()
+                .filter(|command| !typed_word || command.eq_ignore_ascii_case(&typed))
+            {
                 self.command_line.input.clear();
-                self.command_line.autocomplete_cursor = None;
+                self.command_line.reset_autocomplete();
                 self.command_line.push_command(&command);
                 return self.dispatch_command(&command);
             }
@@ -469,7 +496,8 @@ impl OpenCADStudio {
             let raw = self.command_line.input.clone();
             if !raw.trim().starts_with('(') {
                 let toks: Vec<String> = raw.split_whitespace().map(String::from).collect();
-                if toks.len() > 1 && !wants_spaces {
+                // Spaces typed as part of one entry keep the line whole.
+                if toks.len() > 1 && !wants_spaces && !typed_spaces {
                     self.command_line.input.clear();
                     if self.tabs[i].active_cmd.is_some() {
                         let mut tasks = Vec::new();
@@ -484,6 +512,9 @@ impl OpenCADStudio {
                     // Echo the line like a single word; a variable answered on
                     // it is restated to its name when its prompt takes the value.
                     self.command_line.push_command(raw.trim());
+                    if self.refuse_typed_internal_step(&raw) {
+                        return Task::none();
+                    }
                     return self.run_command_line(&raw);
                 }
             }
@@ -496,14 +527,6 @@ impl OpenCADStudio {
             }
         }
         if self.tabs[i].active_cmd.is_some() {
-            // Free-form text is the content itself: no expression
-            // evaluation, or a cell value like `5*2` would commit as
-            // `10`. Single-token prompts keep the calculator behavior.
-            let free_text = self.tabs[i]
-                .active_cmd
-                .as_ref()
-                .map(|c| c.is_free_text_step())
-                .unwrap_or(false);
             let raw = self.command_line.input.trim().to_string();
             if let Some(modifier) = self.typed_point_modifier(i, &raw) {
                 self.command_line.input.clear();
@@ -532,11 +555,9 @@ impl OpenCADStudio {
                 self.apply_snap_override(kind);
                 return self.focus_cmd_input();
             }
-            let text = if free_text {
-                raw
-            } else {
-                crate::app::expr_eval::eval_to_string(&raw)
-            };
+            // The step's own reader evaluates the text with its kind (unit
+            // names, arithmetic); nothing evaluates it before.
+            let text = raw;
             self.command_line.input.clear();
             // Remember the token for the context menu's Recent Input
             // list (prose steps excluded: a table cell or text body
@@ -669,9 +690,14 @@ impl OpenCADStudio {
                 return Task::none();
             }
 
+            // The step's own reader speaks first: its error says what the
+            // step wanted (an angle, a whole number). A read before this one
+            // (the coordinate above) must not answer for it.
+            let _ = crate::entities::entry::take_last_entry_error();
             if let Some(task) = self.offer_typed_text(i, &text) {
                 return task;
             }
+            let step_error = crate::entities::entry::take_last_entry_error();
 
             // Direct distance entry: if an anchor exists and a scalar distance was entered,
             // project along the active reference ray (if any) or the current cursor direction
@@ -681,9 +707,16 @@ impl OpenCADStudio {
             }
 
             // A point prompt refuses other text as the reference does, with
-            // a plain line before asking again.
+            // a plain line before asking again. Text that tried to be a number
+            // gets the reason after it; a mistyped keyword does not.
             if let Some(command) = self.tabs[i].active_cmd.as_deref() {
-                let line = crate::command::point_rejection_line(command);
+                let mut line = crate::command::point_rejection_line(command);
+                let tried_a_number =
+                    text.starts_with('=') || text.contains(|c: char| c.is_ascii_digit());
+                let why = step_error.or_else(crate::entities::entry::take_last_entry_error);
+                if let Some(why) = why.filter(|_| tried_a_number) {
+                    line = format!("{line} ({why})");
+                }
                 self.command_line.push_rejection(&line);
             }
             return self.focus_cmd_input();

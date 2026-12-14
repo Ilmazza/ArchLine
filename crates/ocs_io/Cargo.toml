@@ -9,14 +9,14 @@ publish = false
 [features]
 # Set by the application's dev-dependency on this crate: the helpers its
 # tests share with the file code's own tests become part of the build.
-test-hooks = []
+test-hooks = ["ocs_ifc/test-hooks"]
 
 [lints]
 workspace = true
 
 [dependencies]
-bim-drawing = { git = "https://github.com/OpenAEC-Foundation/open-bim-drawing.git", rev = "ebd7900cfc43a042a75a3447d309b2c12f3a895a" }
-bim-drawing-ifc = { git = "https://github.com/OpenAEC-Foundation/open-bim-drawing.git", rev = "ebd7900cfc43a042a75a3447d309b2c12f3a895a" }
+bim-drawing = { git = "https://github.com/OpenAEC-Foundation/open-bim-drawing.git", rev = "0d2fc6999b4a003f6f028332c9f51f77e48f4e61" }
+ocs_ifc = { path = "../ocs_ifc" }
 ocs_base = { path = "../ocs_base" }
 ocs_model = { path = "../ocs_model" }
 ocs_session = { path = "../ocs_session" }
@@ -29,7 +29,7 @@ iced_core = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aa
 iced_runtime = { git = "https://github.com/iced-rs/iced.git", rev = "23604ff22ab0aad9e00b9327cb7b8546ed84db39" }
 glam = { version = "0.34", features = ["bytemuck"] }
 log = "0.4"
-document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "2b9c8db176d2c5145f3eebc1358a75ab90df0cd1", features = ["serde", "mline-pilot"] }
+document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "def3ebf3ee8da55578233f18ef2c4e818d7124f6", features = ["serde", "mline-pilot"] }
 ocs_geom = { path = "../ocs_geom" }
 solidcore = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
 solidcore-convert = { git = "https://github.com/tangency-labs/solidcore.git", rev = "f607981467a73a0d2858946322e35db7d9c547e5" }
@@ -51,17 +51,18 @@ rustc-hash = "2"
 sha2 = "0.11"
 fontdb = "0.23"
 ttf-parser = "0.25"
-i18n-embed-fl = "0.10"
 
 [dev-dependencies]
 ocs_base = { path = "../ocs_base", features = ["test-isolation"] }
 ocs_model = { path = "../ocs_model", features = ["test-hooks"] }
+ocs_ifc = { path = "../ocs_ifc", features = ["test-hooks"] }
 tempfile = "3.27"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Printing", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_Globalization", "Win32_Security_Authentication_Identity", "Win32_UI_Controls_Dialogs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 objc2 = "0.5"
 objc2-foundation = { version = "0.2", features = ["NSArray", "NSURL", "NSThread"] }
 objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSFont", "NSResponder", "NSRunningApplication", "NSEvent", "block2"] }

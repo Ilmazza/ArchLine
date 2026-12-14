@@ -1241,6 +1241,11 @@ impl OpenCADStudio {
                         .active_cmd
                         .as_ref()
                         .is_some_and(|c| c.tangent_input().is_some_and(|c| c.tangent_to_lines()));
+                    // Deferred TAN / PER only where the step resolves them.
+                    let tangent_input = self.tabs[i].active_cmd.as_ref().and_then(|c| c.tangent_input());
+                    self.snapper.deferred_tangent = tangent_input.is_some();
+                    self.snapper.deferred_perpendicular =
+                        tangent_input.is_some_and(|c| c.deferred_perpendicular());
 
                     let construction_ray = if free_point {
                         None
@@ -1290,27 +1295,22 @@ impl OpenCADStudio {
                         snap_hit = merged;
                     }
                 }
-                // Solid-face snaps (Nearest/Perpendicular to face), mirroring
+                // Solid mesh snaps (faces and drawn solid edges), mirroring
                 // the cursor-move pass so click and preview agree. Merged
                 // before the accepted-snap record so face sources associate.
                 if !needs_entity_click
                     && !needs_tan
                     && !free_point
-                    && (self
-                        .snapper
-                        .is_on_3d(crate::snap::SnapType::FacePerpendicular)
-                        || self.snapper.is_on_3d(crate::snap::SnapType::NearestFace))
+                    && self.snapper.solid_mesh_modes().any()
                 {
-                    let face_hit = self.tabs[i].scene.solid_face_snaps_with_clip(
+                    let face_hit = self.tabs[i].scene.solid_mesh_snaps(
                         p,
                         view_rot,
                         eye,
                         bounds,
                         self.snapper.osnap_radius_px,
                         self.point_input.last_point,
-                        self.snapper
-                            .is_on_3d(crate::snap::SnapType::FacePerpendicular),
-                        self.snapper.is_on_3d(crate::snap::SnapType::NearestFace),
+                        self.snapper.solid_mesh_modes(),
                         self.snapper.viewport_clip(),
                     );
                     if face_hit.is_some() {
@@ -1680,6 +1680,16 @@ impl OpenCADStudio {
                                     pick_wcs
                                 }
                             })
+                    } else if self.tabs[i]
+                        .active_cmd
+                        .as_ref()
+                        .is_some_and(|c| c.dimension_input().is_some_and(|c| c.measures_through_viewports()))
+                    {
+                        // A dimension pick measures the part of the object
+                        // under the cursor: a snap that pulled the point onto
+                        // a polyline corner would make the two segments there
+                        // a tie, and the first one won (#4672).
+                        self.cursor_model_point(i, &edit_cam, p, bounds)
                     } else {
                         pick_wcs
                     };
@@ -1935,7 +1945,9 @@ impl OpenCADStudio {
                         .iter()
                         .find_map(|f| f.buffer.clone())
                     {
-                        let text = crate::app::expr_eval::eval_to_string(text.trim());
+                        // As at the command line, the step's reader
+                        // evaluates the text.
+                        let text = text.trim().to_string();
                         if let Some(c) = self.tabs[i].active_cmd.as_mut() {
                             c.on_text_input(&text);
                         }
@@ -1983,12 +1995,13 @@ impl OpenCADStudio {
                     c.on_point_with_deferred(world_pt, tangent_obj_at_click, deferred_at_click)
                 });
                 if handled.is_some() {
-                    if let Some(a) = self.tabs[i]
-                        .active_cmd
-                        .as_ref()
-                        .and_then(|c| c.point_step_details().and_then(|cap| cap.resolved_anchor()))
-                    {
-                        self.point_input.last_point = Some(a);
+                    if let Some(cap) = self.tabs[i].active_cmd.as_ref().and_then(|c| c.point_step_details()) {
+                        if let Some(a) = cap.resolved_anchor() {
+                            self.point_input.last_point = Some(a);
+                        } else if cap.pending_anchor().is_some() {
+                            // The click is not the line's start yet (#4808).
+                            self.point_input.last_point = None;
+                        }
                     }
                     handled
                 } else {

@@ -41,9 +41,11 @@ impl CadCommand for IdCommand {
         let x = local.x;
         let y = local.y;
         let z = local.z;
-        let x_s = crate::entities::common::format_length(x);
-        let y_s = crate::entities::common::format_length(y);
-        let z_s = crate::entities::common::format_length(z);
+        // A command-line result: every LUPREC place and the zero inches,
+        // whatever DIMZIN says, as LIST and MEASUREGEOM write them.
+        let x_s = crate::entities::prompt_values::length(x);
+        let y_s = crate::entities::prompt_values::length(y);
+        let z_s = crate::entities::prompt_values::length(z);
         let msg = t!("X = %{x},  Y = %{y},  Z = %{z}", x = x_s, y = y_s, z = z_s).into_owned();
         CmdResult::Measurement(msg)
     }
@@ -56,7 +58,6 @@ impl CadCommand for IdCommand {
 // ── Autocomplete registry ─────────────────────────────────
 inventory::submit!(crate::command::CommandRegistration { names: &["ID"] }); // IdCommand
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["ID"],
-    start: || Box::new(IdCommand::new()),
-});
+inventory::submit!(crate::command::CommandStart::new(&["ID"], || Box::new(
+    IdCommand::new()
+)));

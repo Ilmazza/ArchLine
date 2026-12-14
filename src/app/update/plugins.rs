@@ -769,6 +769,8 @@ impl OpenCADStudio {
                 self.on_plugin_dialog_submit()
             }
             PluginDialogMsg::Cancel => self.on_plugin_dialog_cancel(),
+            PluginDialogMsg::TableRowClick(id, row) => self.table_row_pressed(None, id, row),
+            PluginDialogMsg::HostPickerOpen(table) => self.host_picker_opened(None, table),
             // `PluginDialogState::edit` applied the rest, or no dialog is open.
             _ => Task::none(),
         }
@@ -794,6 +796,36 @@ impl OpenCADStudio {
             Err(msg) => msg,
         };
         match msg {
+            // The host-paged tables (api v51) live in the desktop plugin
+            // host; the web runtime has no plugin host, so its routed
+            // messages simply die here (the paired stub convention).
+            #[cfg(not(target_arch = "wasm32"))]
+            PluginPanelMsg::HostTableCellCommit(panel_id, table_id, row, column) => {
+                self.host_table_cell_committed(&panel_id, &table_id, row, column);
+                Task::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PluginPanelMsg::HostTableRowClick(panel_id, table_id, row) => {
+                self.host_table_row_clicked(&panel_id, &table_id, row);
+                Task::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PluginPanelMsg::HostTableExpand(panel_id, table_id, row) => {
+                self.host_table_expand_toggled(&panel_id, &table_id, row);
+                Task::none()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PluginPanelMsg::HostTableFetchNext(panel_id, table_id) => {
+                if let Some(owner) = self
+                    .plugin_panels
+                    .get(&panel_id)
+                    .and_then(|panel| panel.owner_plugin_id.clone())
+                {
+                    let mut host = crate::app::plugin_host::HostSession::new(self, self.active_tab);
+                    host.host_table_fetch_next(&owner, &panel_id, &table_id);
+                }
+                Task::none()
+            }
             PluginPanelMsg::ButtonClick(panel_id, control_id, action) => {
                 let action_str = action.unwrap_or_default();
                 let lower = action_str.to_ascii_lowercase();
@@ -846,6 +878,12 @@ impl OpenCADStudio {
                     None,
                 );
                 Task::none()
+            }
+            PluginPanelMsg::HostPickerOpen(panel_id, table) => {
+                self.host_picker_opened(Some(panel_id), table)
+            }
+            PluginPanelMsg::TableRowClick(panel_id, control_id, row) => {
+                self.table_row_pressed(Some(panel_id), control_id, row)
             }
             PluginPanelMsg::ListSelect(panel_id, control_id, idx) => {
                 let is_double_click = self.list_double_click(format!("{panel_id}:{control_id}"), idx);
@@ -1096,14 +1134,168 @@ fn toggle_row(rows: &mut Vec<usize>, idx: usize) {
 }
 
 impl OpenCADStudio {
+    /// A press on row `row` of the plugin table `table` (API v58), in the
+    /// open dialog or, with `panel`, in that dock panel: the owner hears a
+    /// `select` action, or `activate` for the second press on the row within
+    /// the double-click window, as a host-paged table reports its rows. The
+    /// value names the row by its index in the rows the plugin sent.
+    pub(crate) fn table_row_pressed(
+        &mut self,
+        panel: Option<String>,
+        table: String,
+        row: usize,
+    ) -> Task<Message> {
+        use crate::ui::window::plugin_dialog::table_row_value;
+        let key = format!("table:{}:{table}", panel.as_deref().unwrap_or(""));
+        let action = if self.list_double_click(key, row) {
+            "activate"
+        } else {
+            "select"
+        };
+        match panel {
+            Some(panel) => {
+                let rows = self
+                    .plugin_panels
+                    .get(&panel)
+                    .and_then(|p| p.table_values.get(&table));
+                let value = table_row_value(rows, row);
+                crate::plugin::v4_support::publish_panel_action(
+                    panel,
+                    table,
+                    action.to_string(),
+                    value,
+                );
+                Task::none()
+            }
+            None => {
+                let rows = self
+                    .plugins
+                    .plugin_dialog_state
+                    .as_ref()
+                    .and_then(|state| state.table_values.get(&table));
+                let value = table_row_value(rows, row);
+                self.dispatch_plugin_dialog_action(table, action.to_string(), value)
+            }
+        }
+    }
+
+    /// A host name picker's list opens in the open dialog or, with
+    /// `panel`, in that dock panel (api v61): it lists the names of `table`
+    /// in the drawing the user works in now, read at every opening.
+    pub(crate) fn host_picker_opened(
+        &mut self,
+        panel: Option<String>,
+        table: ocs_plugin_api::dialog::HostTable,
+    ) -> Task<Message> {
+        use crate::ui::messages::StyleKind;
+        use ocs_plugin_api::dialog::HostTable;
+        let names = match table {
+            HostTable::Layer => crate::app::properties::property_layer_names(
+                &self.tabs[self.active_tab].scene.session.document,
+            ),
+            HostTable::Linetype => self.style_names(StyleKind::Linetype),
+            HostTable::TextStyle => self.style_names(StyleKind::Text),
+        };
+        let pickers = match panel {
+            Some(panel) => self
+                .plugin_panels
+                .get_mut(&panel)
+                .map(|p| &mut p.host_pickers),
+            None => self
+                .plugins
+                .plugin_dialog_state
+                .as_mut()
+                .map(|state| &mut state.host_pickers),
+        };
+        if let Some(pickers) = pickers {
+            pickers.set_names(table, names);
+        }
+        Task::none()
+    }
+
     /// Records a plugin list-box row click; true when it is the second click
     /// on the same row of the same control within 400 ms (a double click).
-    fn list_double_click(&mut self, key: String, idx: usize) -> bool {
+    pub(crate) fn list_double_click(&mut self, key: String, idx: usize) -> bool {
         let now = std::time::Instant::now();
         let double = self.plugins.last_list_click.as_ref().is_some_and(|(k, i, t)| {
             *k == key && *i == idx && now.duration_since(*t) <= std::time::Duration::from_millis(400)
         });
         self.plugins.last_list_click = (!double).then_some((key, idx, now));
         double
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Enter in a host-paged table cell (api v51): the host writes a
+    /// directly bound column itself — one `entity.update@1` under the
+    /// panel owner's rights, one undo step, no round trip to the plugin —
+    /// and a column without a binding reaches the owner plugin as a
+    /// `table_edit` action. The cell's draft is read and then cleared;
+    /// a commit always consumes its draft.
+    pub(crate) fn host_table_cell_committed(
+        &mut self,
+        panel_id: &str,
+        table_id: &str,
+        row: usize,
+        column: usize,
+    ) {
+        let draft = self
+            .plugin_panels
+            .get(panel_id)
+            .and_then(|panel| panel.host_tables.get(table_id))
+            .and_then(|table| table.drafts.get(&format!("{row}:{column}")).cloned());
+        if let Some(panel) = self.plugin_panels.get_mut(panel_id) {
+            if let Some(table) = panel.host_tables.get_mut(table_id) {
+                table.drafts.remove(&format!("{row}:{column}"));
+            }
+        }
+        let Some(text) = draft else {
+            return;
+        };
+        let mut host = crate::app::plugin_host::HostSession::new(self, self.active_tab);
+        host.host_table_commit_cell(panel_id, table_id, row, column, &text);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// A press on a host-paged table row's key cell: a press that does not
+    /// fire the double-click window selects the row (the owner plugin
+    /// receives the `select` action with the row object's reference and
+    /// kind); the second press on the same row within the window still
+    /// activates the row (`activate` as before).
+    pub(crate) fn host_table_row_clicked(
+        &mut self,
+        panel_id: &str,
+        table_id: &str,
+        row: usize,
+    ) {
+        let Some(owner) = self
+            .plugin_panels
+            .get(panel_id)
+            .and_then(|panel| panel.owner_plugin_id.clone())
+        else {
+            return;
+        };
+        let mut host = crate::app::plugin_host::HostSession::new(self, self.active_tab);
+        host.host_table_row_clicked(&owner, panel_id, table_id, row);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// An expand affordance toggled on a host-paged table row (tree rows):
+    /// collapsing drops the row's served child rows; expanding fetches the
+    /// row's child page through the binding's child source.
+    pub(crate) fn host_table_expand_toggled(
+        &mut self,
+        panel_id: &str,
+        table_id: &str,
+        row: usize,
+    ) {
+        let Some(owner) = self
+            .plugin_panels
+            .get(panel_id)
+            .and_then(|panel| panel.owner_plugin_id.clone())
+        else {
+            return;
+        };
+        let mut host = crate::app::plugin_host::HostSession::new(self, self.active_tab);
+        host.host_table_expand_toggled(&owner, panel_id, table_id, row);
     }
 }

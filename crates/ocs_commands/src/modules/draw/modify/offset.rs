@@ -1132,6 +1132,11 @@ impl crate::command::CommitPreferences for OffsetCommand {
     fn preserve_commit_layer(&self) -> bool {
         !self.layer_current
     }
+    /// An offset copy keeps its source's colour, linetype and lineweight; the
+    /// Layer option only picks between the source layer and the current one.
+    fn preserve_commit_appearance(&self) -> bool {
+        true
+    }
 }
 
 impl crate::command::HoverEntity for OffsetCommand {
@@ -1143,7 +1148,7 @@ impl crate::command::HoverEntity for OffsetCommand {
             let pts = entity_wire_pts(entity);
             if !pts.is_empty() {
                 return vec![
-                    WireModel::solid("offset_hover".into(), pts, WireModel::HOVER, false).into_halo(WireModel::HOVER),
+                    WireModel::solid("offset_hover".into(), pts, WireModel::hover(), false).into_halo(WireModel::hover()),
                 ];
             }
         }

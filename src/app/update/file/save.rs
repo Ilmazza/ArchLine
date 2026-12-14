@@ -103,6 +103,7 @@ impl OpenCADStudio {
                 }
             }
         }
+        let ucs = self.tabs[i].ucs_xform();
         let display = match &source {
             crate::modules::insert::block_cmdline::WblockSource::Block(name) => name.clone(),
             _ => "*".to_string(),
@@ -110,10 +111,10 @@ impl OpenCADStudio {
         let extract = move || -> Result<document::Document, String> {
             use crate::modules::insert::{block_cmdline::WblockSource, wblock};
             let mut extracted = match source {
-                WblockSource::Block(name) => wblock::extract_block_to_doc(&document, &name),
+                WblockSource::Block(name) => wblock::extract_block_to_doc(&document, &name, unit),
                 WblockSource::Drawing => Ok(document),
                 WblockSource::Objects { handles, base, .. } => {
-                    wblock::extract_entities_to_doc_with_base(&document, &handles, base, unit)
+                    wblock::extract_entities_to_doc_with_base(&document, &handles, base, unit, &ucs)
                 }
             }
             .map_err(|error| error.to_string())?;
@@ -206,6 +207,7 @@ impl OpenCADStudio {
                         crate::modules::insert::wblock::extract_block_to_doc(
                             &document,
                             &worker_name,
+                            document.header.insertion_units,
                         )
                     }
                     .map_err(|e| e.to_string())?;
@@ -228,7 +230,11 @@ impl OpenCADStudio {
             let extracted = if block_name == "*" {
                 crate::modules::insert::wblock::extract_entities_to_doc(&document, &handles)
             } else {
-                crate::modules::insert::wblock::extract_block_to_doc(&document, &block_name)
+                crate::modules::insert::wblock::extract_block_to_doc(
+                    &document,
+                    &block_name,
+                    document.header.insertion_units,
+                )
             }
             .map_err(|e| e.to_string());
             let document = match extracted {
@@ -2160,6 +2166,26 @@ impl OpenCADStudio {
             // attach it to the main window as a sheet instead.
             #[cfg(target_os = "macos")]
             if let Some(window_id) = self.windows.main_window {
+                // The format window's own window goes before the sheet's
+                // modal loop starts: closed with the others after this
+                // update, it stayed over the panel until the panel
+                // returned (#4841).
+                let format_window = crate::app::tool_windows::Detached::Tool(
+                    crate::app::ModalKind::SaveDialog,
+                );
+                let own: Vec<iced::window::Id> = self
+                    .windows
+                    .os_windows
+                    .iter()
+                    .filter(|window| window.content == format_window)
+                    .map(|window| window.id)
+                    .collect();
+                self.windows
+                    .os_windows
+                    .retain(|window| window.content != format_window);
+                let close = Task::batch(
+                    std::iter::once(close).chain(own.into_iter().map(iced::window::close)),
+                );
                 let title = crate::t!("Save Drawing As").to_string();
                 let filter_label = filter_label.to_string();
                 let filter_ext = filter_ext.to_string();
@@ -2177,7 +2203,7 @@ impl OpenCADStudio {
                     Some(path)
                 })
                 .map(|v0| Message::Save(SaveMsg::DialogPathPicked(v0)));
-                return Task::batch([close, pick]);
+                return close.chain(pick);
             }
             let pick = Task::perform(
                 async move {

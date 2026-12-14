@@ -257,15 +257,33 @@ impl PropertyEditable for Solid {
                 edit(t!("Point 4 Z").as_ref(), "sl_p4z", corners[3][2]),
                 edit(t!("Elevation").as_ref(), "sl_elev", elevation),
                 edit(t!("Thickness").as_ref(), "sl_thickness", self.thickness),
-                edit(t!("Normal X").as_ref(), "sl_normal_x", self.normal.x),
-                edit(t!("Normal Y").as_ref(), "sl_normal_y", self.normal.y),
-                edit(t!("Normal Z").as_ref(), "sl_normal_z", self.normal.z),
+                crate::entities::common::edit_factor_prop(
+                    t!("Normal X").as_ref(),
+                    "sl_normal_x",
+                    self.normal.x,
+                ),
+                crate::entities::common::edit_factor_prop(
+                    t!("Normal Y").as_ref(),
+                    "sl_normal_y",
+                    self.normal.y,
+                ),
+                crate::entities::common::edit_factor_prop(
+                    t!("Normal Z").as_ref(),
+                    "sl_normal_z",
+                    self.normal.z,
+                ),
             ],
         }]
     }
 
     fn apply_geom_prop(&mut self, field: &str, value: &str) {
-        let Ok(v) = value.trim().parse::<f64>() else {
+        let kind = match field {
+            "sl_normal_x" | "sl_normal_y" | "sl_normal_z" => {
+                crate::entities::common::PropKind::Factor
+            }
+            _ => crate::entities::common::PropKind::Length,
+        };
+        let Some(v) = crate::entities::common::parse_prop(value, kind) else {
             return;
         };
         let point_field = match field {

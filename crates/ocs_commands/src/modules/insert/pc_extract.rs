@@ -1048,8 +1048,14 @@ impl SectionCommand {
                     "Entire cross section"
                 }
             ),
-            SectionStep::MinLength => format!("Minimum line length <{}>:", s.min_length),
-            SectionStep::Connect => format!("Connect lines tolerance <{}>:", s.connect),
+            SectionStep::MinLength => format!(
+                "Minimum line length <{}>:",
+                crate::entities::prompt_values::length(s.min_length)
+            ),
+            SectionStep::Connect => format!(
+                "Connect lines tolerance <{}>:",
+                crate::entities::prompt_values::length(s.connect)
+            ),
             SectionStep::Angle => format!("Collinear angle tolerance <{}>:", s.angle),
             SectionStep::MaxPoints => format!("Maximum points to process <{}>:", s.max_points),
             SectionStep::Output => format!(
@@ -1063,7 +1069,8 @@ impl SectionCommand {
     /// One settings answer; an empty one keeps the value.
     fn set(&mut self, text: &str) -> CmdResult {
         let text = text.trim();
-        let number = crate::entities::common::parse_f64(text);
+        // The minimum length and the connect tolerance are lengths.
+        let number = crate::entities::common::parse_typed_length(text);
         let mut s = settings();
         let next = match self.step {
             SectionStep::Extract => {
@@ -1090,9 +1097,9 @@ impl SectionCommand {
             },
             SectionStep::MinLength => SectionStep::Connect,
             SectionStep::Connect => SectionStep::Angle,
-            SectionStep::Angle if !text.is_empty() => match text.parse::<i64>() {
-                Ok(v) if (0..=10).contains(&v) => {
-                    s.angle = v as f64;
+            SectionStep::Angle if !text.is_empty() => match section_count(text) {
+                Ok(v) if (0.0..=10.0).contains(&v) => {
+                    s.angle = v;
                     SectionStep::MaxPoints
                 }
                 _ => {
@@ -1102,9 +1109,9 @@ impl SectionCommand {
                 }
             },
             SectionStep::Angle => SectionStep::MaxPoints,
-            SectionStep::MaxPoints if !text.is_empty() => match text.parse::<usize>() {
-                Ok(v) if v > 0 => {
-                    s.max_points = v;
+            SectionStep::MaxPoints if !text.is_empty() => match section_count(text) {
+                Ok(v) if v > 0.0 => {
+                    s.max_points = v as usize;
                     SectionStep::Output
                 }
                 _ => return CmdResult::ReportError("Requires a positive integer.".to_string()),
@@ -1367,6 +1374,11 @@ inventory::submit!(crate::command::CommandRegistration {
     ]
 });
 
+/// A whole number typed for a section setting: arithmetic allowed.
+fn section_count(text: &str) -> Result<f64, crate::entities::entry::EntryError> {
+    crate::entities::entry::parse_entry(text, crate::entities::entry::EntryKind::Count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1420,3 +1432,35 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+
+    /// The minimum length and the connect tolerance are lengths in the
+    /// drawing's unit.
+    #[test]
+    fn the_section_lengths_take_unit_names() {
+        let saved = settings();
+        let (min_length, connect, refused) =
+            crate::modules::draw::draw::typed_units_tests::in_units(4, || {
+                let mut command = SectionCommand::new(true, Clouds(Vec::new()), Vec::new());
+                command.step = SectionStep::MinLength;
+                let _ = command.set("1cm");
+                let _ = command.set("=2*15");
+                let min_length = settings().min_length;
+                let connect = settings().connect;
+                command.step = SectionStep::MinLength;
+                let refused = matches!(command.set("2d"), CmdResult::ReportError(_));
+                (min_length, connect, refused)
+            });
+        set_settings(saved);
+        assert_eq!(min_length, 10.0);
+        assert_eq!(connect, 30.0);
+        assert!(refused, "an angle is no length");
+    }
+}
+
+#[cfg(test)]
+#[path = "pc_extract_prompt_units_tests.rs"]
+mod pc_extract_prompt_units_tests;

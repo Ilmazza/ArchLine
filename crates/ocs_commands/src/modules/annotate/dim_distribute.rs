@@ -76,7 +76,7 @@ impl CadCommand for DimDistributeCommand {
             return crate::tr!(
                 "dim-cmd",
                 "offset-distance",
-                offset = format!("{:.6}", self.offset)
+                offset = crate::entities::prompt_values::length(self.offset)
             );
         }
         match self.step {
@@ -137,12 +137,12 @@ impl CadCommand for DimDistributeCommand {
     fn on_text_input(&mut self, text: &str) -> Option<CmdResult> {
         let word = text.trim().trim_start_matches('_').to_ascii_uppercase();
         if self.offset_pending {
-            let Ok(value) = word.parse::<f64>() else {
+            let Some(value) = crate::entities::common::parse_typed_length(&word) else {
                 return Some(CmdResult::ReportError(
                     crate::t!("Requires numeric distance or two points.").into_owned(),
                 ));
             };
-            if !value.is_finite() || value < 0.0 {
+            if value < 0.0 {
                 return Some(CmdResult::ReportError(
                     crate::t!("Value must be positive.").into_owned(),
                 ));
@@ -258,3 +258,24 @@ impl crate::command::SelectionOptions for DimDistributeCommand {
         true
     }
 }
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+    use crate::modules::draw::draw::typed_units_tests::in_units;
+
+    /// DIMDISTRIBUTE reads its offset as a length.
+    #[test]
+    fn dimdistribute_reads_its_offset_with_units() {
+        in_units(4, || {
+            let mut command = DimDistributeCommand::new(5.0);
+            command.offset_pending = true;
+            let _ = command.on_text_input("1cm");
+            assert_eq!(command.offset, 10.0);
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "dim_distribute_prompt_units_tests.rs"]
+mod dim_distribute_prompt_units_tests;

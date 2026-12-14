@@ -521,6 +521,17 @@ impl OpenCADStudio {
         // nested block definitions. Importing only the definitions leaves
         // source-only layers, linetypes, and text/dimension styles dangling.
         let deps = crate::app::ClipboardDeps::capture_drawing(&doc, &entities);
+        // The entities' extension dictionaries are the file's handles: each
+        // captured graph is recreated on the new members below (#4801).
+        let top_count = entities.len();
+        for entity in &mut entities {
+            entity.common_mut().xdictionary_handle = None;
+            if let document::EntityType::Insert(ins) = entity {
+                for att in &mut ins.attributes {
+                    att.common.xdictionary_handle = None;
+                }
+            }
+        }
         // Capture the imported file's nested block definitions once. When a
         // name collides with a block already in the active drawing, we must
         // *preserve both*: keep the destination's block and import the file's
@@ -638,6 +649,56 @@ impl OpenCADStudio {
                 import_block_def_graph(document, def, &records);
             }
         }
+        // The model-space entities' own graphs come along on fresh handles:
+        // a dynamic reference keeps the link to its definition, an
+        // annotative object its scale contexts (#4801).
+        {
+            use crate::app::command_driver::clipboard::{block_record_map, recreate_ext_subtree};
+            let document = &mut self.tabs[i].scene.session.document;
+            let members = document
+                .block_records
+                .get(&name)
+                .map(|record| crate::scene::block_authoring::members(document, record.handle))
+                .unwrap_or_default();
+            if members.len() == top_count {
+                let mut records = block_record_map(document, &defs);
+                for cap in &deps.ext_objects {
+                    if let Some(&member) = members.get(cap.entity_index) {
+                        records.insert(cap.src_entity_handle, member);
+                    }
+                }
+                for cap in &deps.ext_objects {
+                    let Some(&member) = members.get(cap.entity_index) else {
+                        continue;
+                    };
+                    let owner = match cap.attribute_index {
+                        None => Some(member),
+                        Some(index) => match document.get_entity(member) {
+                            Some(document::EntityType::Insert(ins)) => {
+                                ins.attributes.get(index).map(|att| att.common.handle)
+                            }
+                            _ => None,
+                        },
+                    };
+                    let Some(owner) = owner else {
+                        continue;
+                    };
+                    let Some(root) = recreate_ext_subtree(document, cap, Some(owner), &records)
+                    else {
+                        continue;
+                    };
+                    match (cap.attribute_index, document.get_entity_mut(member)) {
+                        (None, Some(entity)) => entity.common_mut().xdictionary_handle = Some(root),
+                        (Some(index), Some(document::EntityType::Insert(ins))) => {
+                            if let Some(att) = ins.attributes.get_mut(index) {
+                                att.common.xdictionary_handle = Some(root);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         // The block is drawn in the file's units: a reference placed later
         // scales by them against the drawing's INSUNITS, as an XREF of the
         // file does (#3474). A unitless file stays unitless.
@@ -667,6 +728,38 @@ impl OpenCADStudio {
             move || reader(&entry),
             move |preview| Message::Xref(XrefMsg::PreviewRead(generation, key, preview)),
         )
+    }
+
+    /// Light the references of the palette's selected rows in the drawing:
+    /// the inserts of a selected drawing reference and the images of a
+    /// selected image. The light goes when the cursor moves over the drawing.
+    pub(crate) fn highlight_selected_references(&mut self) {
+        use crate::io::xref_model::RefKind;
+        let panel = &self.xref_ui.xref_manager;
+        let picked: Vec<&crate::io::xref_model::ReferenceEntry> = panel
+            .selected
+            .iter()
+            .filter(|index| !panel.nested.contains(index))
+            .filter_map(|index| panel.entries.get(*index))
+            .collect();
+        let i = self.active_tab;
+        let handles: Vec<Handle> = self.tabs[i]
+            .scene
+            .session
+            .document
+            .entities()
+            .filter(|e| match e {
+                AcadEntityType::Insert(ins) => picked
+                    .iter()
+                    .any(|r| r.kind == RefKind::DwgXref && ins.block_name.eq_ignore_ascii_case(&r.name)),
+                AcadEntityType::RasterImage(img) => img.definition_handle.is_some_and(|def| {
+                    picked.iter().any(|r| r.kind == RefKind::Image && r.key == def.value())
+                }),
+                _ => false,
+            })
+            .map(|e| e.common().handle)
+            .collect();
+        self.tabs[i].scene.set_box_hover_highlights(&handles);
     }
 
     /// Rebuild the Reference Manager's entry list from the active drawing.
@@ -722,6 +815,7 @@ impl OpenCADStudio {
         }
         self.xref_ui.xref_manager.source_tab_id = Some(tab_id);
         self.xref_ui.xref_manager.source_edit_revision = revision;
+        self.sync_ifc_reference_review();
     }
 
     /// Re-scan when the palette is open but showing another tab's drawing or
@@ -782,15 +876,52 @@ impl OpenCADStudio {
         entries
     }
 
-    /// Shared post-mutation sequence for reference ops (CLI + palette):
-    /// repopulate scene caches, mirror xref layers into the Layers panel,
-    /// and mark the tab dirty. Both call sites use it so the 5-line
-    /// sequence cannot drift.
-    pub(crate) fn post_ref_op(&mut self, i: usize) {
-        if let Some(session) = &self.tabs[i].ifccad_session {
-            session.invalidate_source_generation();
+    /// [`Self::post_ref_op`] for a change that touches raster images only
+    /// (an image's path, an image reload): the image models are rebuilt and
+    /// the reference report follows, but the drawing's hatches and meshes,
+    /// which no image change reaches, are left as they are. On a large
+    /// drawing their rebuild is most of the wait.
+    pub(crate) fn post_image_ref_op(&mut self, i: usize) {
+        self.resolve_image_paths(i);
+        let tab = &mut self.tabs[i];
+        let unloaded = &tab.xref_unloaded;
+        let hidden = |entity: &document::EntityType| match entity {
+            document::EntityType::RasterImage(image) => image
+                .definition_handle
+                .is_some_and(|key| unloaded.is_unloaded(key.value())),
+            document::EntityType::Underlay(underlay) => {
+                unloaded.is_unloaded(underlay.definition_handle.value())
+            }
+            _ => false,
+        };
+        tab.scene.refresh_images_in_place(hidden);
+        self.tabs[i].dirty = true;
+        self.refresh_xref_report(i);
+        if i == self.active_tab {
+            self.refresh_properties();
         }
-        self.tabs[i].scene.populate_hatches_from_document();
+    }
+
+    /// An image path set since the drawing opened is stored as written
+    /// (often relative): resolve it against the drawing's folder, as
+    /// opening does, inside the step that changed it.
+    fn resolve_image_paths(&mut self, i: usize) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let base_dir = self.tabs[i]
+                .current_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .map(std::path::Path::to_path_buf);
+            crate::io::resolve_image_references(
+                &mut self.tabs[i].scene.session.document,
+                base_dir.as_deref(),
+            );
+        }
+    }
+
+    /// Rebuild the image models, leaving out the images unloaded this session.
+    fn populate_shown_images(&mut self, i: usize) {
         self.tabs[i].scene.populate_images_from_document();
         // Image/PDF unload is intentionally session-only (the file formats do
         // not persist an unloaded bit), so keep their source entities but
@@ -821,6 +952,19 @@ impl OpenCADStudio {
         for handle in hidden_images {
             self.tabs[i].scene.models.images.remove(&handle);
         }
+    }
+
+    /// Shared post-mutation sequence for reference ops (CLI + palette):
+    /// repopulate scene caches, mirror xref layers into the Layers panel,
+    /// and mark the tab dirty. Both call sites use it so the 5-line
+    /// sequence cannot drift.
+    pub(crate) fn post_ref_op(&mut self, i: usize) {
+        self.resolve_image_paths(i);
+        if let Some(session) = &self.tabs[i].ifccad_session {
+            session.invalidate_source_generation();
+        }
+        self.tabs[i].scene.populate_hatches_from_document();
+        self.populate_shown_images(i);
         self.tabs[i].scene.populate_meshes_from_document();
         // A reload re-links dimensions to the freshly merged xref copies;
         // touching those copies re-measures the dimensions from them.
@@ -994,6 +1138,7 @@ impl OpenCADStudio {
                                 self.tabs[i].scene.session.document.objects.get_mut(&handle)
                             {
                                 def.unloaded = false;
+                                done += 1;
                             }
                             self.tabs[i].xref_unloaded.remove(key);
                         }
@@ -1007,6 +1152,7 @@ impl OpenCADStudio {
                                     document::types::Handle::new(*key),
                                     true,
                                 );
+                                done += 1;
                             }
                         }
                         self.tabs[i].scene.bump_geometry();
@@ -1019,10 +1165,6 @@ impl OpenCADStudio {
                         );
                     }
                 }
-                for (key, _) in &dwg_picked {
-                    self.tabs[i].xref_unloaded.remove(key);
-                    self.tabs[i].xref_stat_cache.remove(key);
-                }
                 done += self.reload_image_refs(i, &image_rows);
                 let handles: rustc_hash::FxHashSet<document::types::Handle> = self.tabs[i]
                     .scene
@@ -1033,12 +1175,14 @@ impl OpenCADStudio {
                     .map(|br| br.handle)
                     .collect();
                 let xref_session = self.tabs[i].ifccad_session.clone();
-                let infos = crate::io::xref::resolve_xrefs_for_keys_in_session(
+                let (infos, upgrades) = crate::io::xref::resolve_xrefs_for_keys_with_ifc_upgrades(
                     &mut self.tabs[i].scene.session.document,
                     &base_dir,
                     &handles,
                     xref_session.as_ref(),
                 );
+                let reload_keys: Vec<_> = dwg_picked.iter().map(|(key,_)|*key).collect();
+                self.finish_xref_reload_flags(i, &reload_keys, &upgrades, &infos);
                 // Targeted reload updates baselines only for selected rows.
                 {
                     let fresh = crate::io::xref::collect_entries_with_prev(
@@ -1062,7 +1206,7 @@ impl OpenCADStudio {
                     match infos.iter().find(|n| n.name.eq_ignore_ascii_case(name)) {
                         Some(info) => {
                             self.report_xref_status(info);
-                            done += 1;
+                            if matches!(info.status,crate::io::xref::XrefStatus::Loaded|crate::io::xref::XrefStatus::Recovered) {done += 1;}
                         }
                         None => self.command_line.push_error(
                             crate::tf!("XREF: no references match '{}'.", name).as_ref(),
@@ -1196,6 +1340,8 @@ impl OpenCADStudio {
         }
         if done > 0 {
             self.post_ref_op(i);
+        } else {
+            self.discard_last_undo_entry(i);
         }
         self.refresh_xref_manager();
     }
@@ -1265,12 +1411,23 @@ impl OpenCADStudio {
             .map(|e| (e.key, e.name.clone()))
             .collect();
         self.push_undo_snapshot(i, "XREF-RELOAD");
-        for key in &reload_keys {
-            self.tabs[i].xref_unloaded.remove(key);
-            self.tabs[i].xref_stat_cache.remove(key);
-        }
-        self.reload_image_refs(i, &image_rows);
-        let infos = crate::io::xref::resolve_xrefs(&mut self.tabs[i].scene.session.document, &base_dir);
+        // ArchLine: images reload through their own path (relative paths
+        // resolved on the drawing's folder); a reload of images alone keeps
+        // its undo step and refreshes the scene.
+        let images_reloaded = self.reload_image_refs(i, &image_rows);
+        let (infos, upgrades) = crate::io::xref::resolve_xrefs_with_ifc_upgrades(
+            &mut self.tabs[i].scene.session.document,
+            &base_dir,
+        );
+        self.finish_xref_reload_flags(i, &reload_keys, &upgrades, &infos);
+        let reloaded = images_reloaded > 0
+            || infos.iter().any(|info| {
+                matches!(
+                    info.status,
+                    crate::io::xref::XrefStatus::Loaded | crate::io::xref::XrefStatus::Recovered
+                )
+            });
+        if !reloaded {self.discard_last_undo_entry(i);}
         let fresh = crate::io::xref::collect_entries_with_prev(
             &self.tabs[i].scene.session.document,
             &base_dir,
@@ -1287,7 +1444,7 @@ impl OpenCADStudio {
         for info in &infos {
             self.report_xref_status(info);
         }
-        self.post_ref_op(i);
+        if reloaded {self.post_ref_op(i);}
         self.refresh_xref_manager();
     }
 }

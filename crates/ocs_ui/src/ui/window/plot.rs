@@ -492,7 +492,8 @@ impl CustomPaperDraft {
 
     /// The sheet the fields describe, or the reason they do not describe one.
     pub fn build(&self) -> Result<CustomPaper, CustomPaperError> {
-        let number = |text: &str| text.trim().replace(',', ".").parse::<f64>().ok();
+        // A plain number is in the sheet's unit; a unit name converts.
+        let number = |text: &str| self.units().read(text);
         let (Some(width), Some(height)) = (number(&self.width), number(&self.height)) else {
             return Err(CustomPaperError::Size);
         };
@@ -949,31 +950,19 @@ fn drop_row_enabled<'a>(
     )
 }
 
-/// A `label : text field` row.
-fn field_row<'a>(
+/// A `label : number field` row whose text reads as `kind`.
+fn number_row<'a>(
     label: Cow<'static, str>,
     value: &'a str,
-    ctor: fn(String) -> PlotDlgMsg,
-    width: u16,
-) -> Element<'a, Message> {
-    form::labeled_field(
-        label,
-        value,
-        move |s| Message::Plot(PlotMsg::Dlg(ctor(s))),
-        width as f32,
-    )
-}
-
-fn field_row_enabled<'a>(
-    label: Cow<'static, str>,
-    value: &'a str,
+    kind: crate::entities::entry::EntryKind,
     ctor: fn(String) -> PlotDlgMsg,
     width: u16,
     enabled: bool,
 ) -> Element<'a, Message> {
-    form::labeled_field_enabled(
+    form::labeled_number_field_enabled(
         label,
         value,
+        kind,
         move |s| Message::Plot(PlotMsg::Dlg(ctor(s))),
         width as f32,
         enabled,
@@ -1063,12 +1052,18 @@ fn page_setup_import_chooser<'a>(
 /// The custom-scale row: `Custom: [paper] mm = [drawing] units`. Editing
 /// either side replaces the picked scale with the typed ratio.
 fn custom_scale_row<'a>(s: &'a PlotDialogState, enabled: bool) -> Element<'a, Message> {
-    let field = |value: &'a str, ctor: fn(String) -> PlotDlgMsg| {
-        let mut input = text_input("", value).size(11).padding([3, 6]).width(58);
-        if enabled {
-            input = input.on_input(move |v| Message::Plot(PlotMsg::Dlg(ctor(v))));
+    // Each side of the ratio is a factor: arithmetic (`=1/4`), no unit name.
+    let field = |value: &'a str, ctor: fn(String) -> PlotDlgMsg| -> Element<'a, Message> {
+        let input = text_input("", value).size(11).padding([3, 6]).width(58);
+        if !enabled {
+            return input.into();
         }
-        input
+        crate::ui::style::panel_look::number_checked(
+            input.on_input(move |v| Message::Plot(PlotMsg::Dlg(ctor(v)))),
+            value,
+            crate::entities::entry::EntryKind::Scalar,
+            text_input::default,
+        )
     };
     let unit = match s.paper_units {
         PaperUnits::Inches => t!("Inches"),
@@ -1088,12 +1083,34 @@ fn custom_scale_row<'a>(s: &'a PlotDialogState, enabled: bool) -> Element<'a, Me
 }
 
 /// Why the selected plot style table is not loaded, under the Table row —
-/// the file's own problem, or where a copy would be found.
+/// the file's own problem, or where a copy would be found. Shown as a warning:
+/// the output will not use that table.
 fn style_note<'a>(s: &'a PlotDialogState) -> Element<'a, Message> {
     match &s.style_error {
-        Some(error) if s.style_missing => text(error.clone()).size(10).style(muted_style).into(),
+        Some(error) if s.style_missing => text(error.clone())
+            .size(10)
+            .style(crate::ui::style::editor_table::danger_text_style)
+            .into(),
         _ => Space::new().height(0).into(),
     }
+}
+
+/// The Table list: none, the installed tables, and the drawing's own table
+/// when it loaded from elsewhere. A table that is not available stays out of
+/// the list: the box still shows the drawing's name and the note under it
+/// says it is missing.
+fn style_choices(s: &PlotDialogState) -> Vec<PlotChoice> {
+    let mut options = vec![PlotChoice::localized(STYLE_NONE)];
+    options.extend(s.plot_styles.iter().cloned().map(PlotChoice::raw));
+    if !s.style_name.is_empty()
+        && !s.style_missing
+        && !options
+            .iter()
+            .any(|choice| choice.raw.eq_ignore_ascii_case(&s.style_name))
+    {
+        options.push(PlotChoice::raw(s.style_name.clone()));
+    }
+    options
 }
 
 fn panel<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
@@ -1227,14 +1244,23 @@ fn custom_paper_editor<'a>(draft: &'a CustomPaperDraft, width: Length) -> Elemen
     }));
     const SIDE_LABEL: f32 = 52.0;
     const NUMBER: f32 = 64.0;
+    let kind = draft.units().entry_kind();
     let dimension =
         |label: Cow<'static, str>, value: &'a str, ctor: fn(String) -> CustomPaperMsg| {
-            form::labeled_field_compact(label, value, move |v| msg(ctor(v)), SIDE_LABEL, NUMBER)
+            form::labeled_number_compact(
+                label,
+                value,
+                kind,
+                move |v| msg(ctor(v)),
+                SIDE_LABEL,
+                NUMBER,
+            )
         };
     let margin = |label: Cow<'static, str>, side: MarginSide, index: usize| {
-        form::labeled_field_compact(
+        form::labeled_number_compact(
             label,
             &draft.margins[index],
+            kind,
             move |v| msg(CustomPaperMsg::Margin(side, v)),
             SIDE_LABEL,
             NUMBER,
@@ -1656,7 +1682,14 @@ pub fn view_window(
         }
     } else {
         row![
-            field_row(t!("Copies"), &s.copies, PlotDlgMsg::Copies, 60),
+            number_row(
+                t!("Copies"),
+                &s.copies,
+                crate::entities::entry::EntryKind::Count,
+                PlotDlgMsg::Copies,
+                60,
+                true
+            ),
             Space::new().width(Length::Fill),
             button(text(t!("Properties…")).size(11))
                 .on_press(Message::Plot(PlotMsg::Dlg(PlotDlgMsg::PrinterProperties)))
@@ -1783,16 +1816,18 @@ pub fn view_window(
             area_row,
             section_label(t!("Plot offset")),
             column![
-                field_row_enabled(
+                number_row(
                     offset_x_label,
                     &s.offset_x,
+                    s.paper_units.entry_kind(),
                     PlotDlgMsg::OffsetX,
                     70,
                     common_area && !s.center
                 ),
-                field_row_enabled(
+                number_row(
                     offset_y_label,
                     &s.offset_y,
+                    s.paper_units.entry_kind(),
                     PlotDlgMsg::OffsetY,
                     70,
                     common_area && !s.center
@@ -1860,15 +1895,7 @@ pub fn view_window(
     );
 
     // ── Style and shaded viewport settings ───────────────────────────────
-    let mut style_options = vec![PlotChoice::localized(STYLE_NONE)];
-    style_options.extend(s.plot_styles.iter().cloned().map(PlotChoice::raw));
-    if !s.style_name.is_empty()
-        && !style_options
-            .iter()
-            .any(|choice| choice.raw.eq_ignore_ascii_case(&s.style_name))
-    {
-        style_options.push(PlotChoice::raw(s.style_name.clone()));
-    }
+    let style_options = style_choices(s);
     let style_selected = if s.style_name.is_empty() {
         PlotChoice::localized(STYLE_NONE)
     } else {
@@ -1895,7 +1922,7 @@ pub fn view_window(
                 t!("Display plot styles"),
                 s.show_plot_styles,
                 PlotFlag::DisplayStyles,
-                s.paper_space && !s.style_name.is_empty(),
+                !s.style_name.is_empty(),
             ),
             row![
                 button(text(t!("Load…")).size(11))
@@ -2339,5 +2366,71 @@ impl PageSetupImportDraft {
         for entry in &mut self.setups {
             entry.2 = on;
         }
+    }
+}
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+
+    fn draft(inches: bool, width: &str, margin: &str) -> CustomPaperDraft {
+        CustomPaperDraft {
+            name: "Sheet".into(),
+            width: width.into(),
+            height: "=2*100".into(),
+            inches,
+            margins: [margin.into(), "0".into(), "0".into(), "0".into()],
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_custom_sheet_reads_its_sizes_in_its_own_unit() {
+        let paper = draft(false, "1in", "=3/2").build().expect("a sheet");
+        assert!((paper.width - 25.4).abs() < 1e-9, "{}", paper.width);
+        assert!((paper.height - 200.0).abs() < 1e-9);
+        assert!((paper.margins.left - 1.5).abs() < 1e-9);
+        // In an inch sheet a plain number is inches and a unit name converts.
+        let paper = draft(true, "11", "12.7mm").build().expect("a sheet");
+        assert!((paper.width - 11.0).abs() < 1e-9);
+        assert!((paper.margins.left - 0.5).abs() < 1e-9);
+        // An angle is not a size.
+        assert_eq!(
+            draft(false, "45d", "0").build().err(),
+            Some(CustomPaperError::Size)
+        );
+    }
+}
+
+#[cfg(test)]
+mod style_choice_tests {
+    use super::*;
+
+    fn dialog(name: &str, missing: bool) -> PlotDialogState {
+        PlotDialogState {
+            style_name: name.into(),
+            style_missing: missing,
+            plot_styles: vec!["monochrome.ctb".into()],
+            ..PlotDialogState::default()
+        }
+    }
+
+    fn listed(s: &PlotDialogState) -> Vec<String> {
+        style_choices(s)
+            .into_iter()
+            .map(|choice| choice.raw)
+            .collect()
+    }
+
+    #[test]
+    fn a_table_the_drawing_names_but_that_is_not_available_stays_off_the_list() {
+        let s = dialog("other-program.ctb", true);
+        assert!(!listed(&s).iter().any(|name| name == "other-program.ctb"));
+    }
+
+    #[test]
+    fn a_table_loaded_from_beside_the_drawing_is_listed() {
+        let s = dialog("beside-drawing.ctb", false);
+        assert!(listed(&s).iter().any(|name| name == "beside-drawing.ctb"));
     }
 }

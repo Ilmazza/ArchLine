@@ -12,7 +12,7 @@ ribbon: Insert tab › Reference panel (Attach XREF)
    - `Enter X scale factor, specify opposite corner, or [Corner/XYZ] <1>:` and `Enter Y scale factor <use X scale factor>:`
    - `Specify rotation angle <0>:`
 
-For an IFC file, choose the storey, cut height and viewing depth in the **IFC Floor Plan** dialog, then click **Attach**. The floor plan uses the `IFC-CUT`, `IFC-PROJECTION` and `IFC-TERRAIN` layers. OCS saves the source path and the floor plan settings in the host DWG or DXF. It regenerates the plan from the IFC when you reopen the drawing or run `XRELOAD`.
+For an IFC file, choose the storey, cut height and viewing depth in the **IFC Floor Plan** dialog, then click **Attach**. The cut height and the viewing depth are lengths in the drawing unit (`120cm`); a box whose text does not read shows a red edge. The floor plan uses the `IFC-CUT`, `IFC-PROJECTION` and `IFC-TERRAIN` layers. OCS saves the source path and the floor plan settings in the host DWG or DXF. It regenerates the plan from the IFC when you reopen the drawing or run `XRELOAD`.
 
 In the web app, the browser keeps the selected IFC bytes for the current session. To update an IFC or supply a missing source, drop the IFC with the matching filename on the page, then run `XRELOAD` or use **Refresh** in External References. A fresh browser session needs the referenced IFC files again.
 
@@ -37,6 +37,8 @@ In the web app, the browser keeps the selected IFC bytes for the current session
 | **Corner** / **XYZ** | At the scale prompt: set the scale by an opposite corner, or by X, Y and Z factors. |
 
 ## Notes
+- The insertion point boxes take lengths with unit names and arithmetic (`2m+45cm`), the scale boxes factors (`=1/50`, no unit names), and the rotation an angle in the drawing's angle unit unless a unit is named (`100g`). A box whose text does not read has a red edge; rest the pointer on it to see why.
 - `XATTACH <file>` skips the file dialog and opens the settings for that file.
 - When [`FILEDIA`](FILEDIA-System-Variable) is 0, the command asks `-XREF  Enter name of file to attach:` on the command line instead.
 - The reference definition and its insertion are one undo step.
+- A typed scale takes arithmetic (`=1/50`) but no unit names; see [Typing numbers](Precision-Drawing#typing-numbers).

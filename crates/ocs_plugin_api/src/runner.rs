@@ -232,9 +232,7 @@ fn run_v4(
                     }
                 }
                 let panel_id_owned = panel_id.clone();
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    plugin.on_notification(command_id, notification)
-                }));
+                deliver_notification(plugin, &client, interactive, api_version, command_id, notification);
                 if api_version >= 7 {
                     let mut registry = interactive.borrow_mut();
                     let mut target_ids: Vec<u64> = if let Some(cid) = command_id {
@@ -308,9 +306,7 @@ fn run_v4(
                     continue;
                 }
             }
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                plugin.on_notification(command_id, notification)
-            }));
+            deliver_notification(plugin, &client, interactive, api_version, command_id, notification);
         }
 
         match client.recv_runner_frame_timeout(std::time::Duration::from_millis(50)) {
@@ -343,6 +339,29 @@ fn run_v4(
     Ok(())
 }
 
+/// Hand a notification to the plugin. A plugin of API v65 or newer receives
+/// it with a request path of the drawing it names; an older plugin without
+/// one. Either callback's panic is contained.
+fn deliver_notification(
+    plugin: &mut dyn BuiltinPlugin,
+    client: &V4Client,
+    interactive: &InteractiveRegistry,
+    api_version: u32,
+    command_id: Option<u64>,
+    notification: HostNotification,
+) {
+    if api_version >= 65 {
+        let mut proxy = client.plugin_host_api_for_tab(notification.tab(), interactive.clone());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            plugin.on_notification_with_host(&mut proxy, command_id, notification)
+        }));
+    } else {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            plugin.on_notification(command_id, notification)
+        }));
+    }
+}
+
 /// The API version that added a notification variant. A cdylib built against
 /// an older API has no such variant in its enum, so handing it one would be
 /// undefined behaviour; the runner drops it instead.
@@ -354,6 +373,10 @@ fn notification_api_version(notification: &crate::host::HostNotification) -> u32
         N::DocumentChangedRegions { .. } => 13,
         N::DocumentChangedDelta { .. } => 27,
         N::PanelSurfaceEvent { .. } => 29,
+        // EntityActivated is a v53 addition; the gate keeps it from a runner
+        // whose declared version predates the enum that holds the variant.
+        N::EntityActivated { .. } => 53,
+        N::TabActivated { .. } => 65,
         N::DocumentOpened { .. } => 9,
         N::CommandStateChanged { .. } | N::DrawingChanged { .. } => 7,
         N::DocumentChangedV4 { .. }
@@ -470,6 +493,17 @@ fn handle_host_request(
                     InteractiveEvent::Enter => cmd_ref.on_enter(),
                     InteractiveEvent::ObjectPick { handle, pt } => {
                         cmd_ref.on_object_pick(handle, pt)
+                    }
+                    // API v52: the host sends the reference answer only to
+                    // plugins whose manifest declares v52 or newer, so an
+                    // older cdylib's trait object is never touched past its
+                    // vtable.
+                    InteractiveEvent::ObjectPickRef(pick) => {
+                        if plugin.manifest().api_version.major >= 52 {
+                            cmd_ref.on_object_pick_ref(pick)
+                        } else {
+                            CommandStep::Cancel
+                        }
                     }
                     InteractiveEvent::SelectionComplete(handles) => {
                         cmd_ref.on_selection_complete(handles)
@@ -616,6 +650,14 @@ fn handle_host_request(
         HostRequest::UndoStep { .. } => HostResponse::UndoStep(None),
         HostRequest::ListTools => HostResponse::Tools(Vec::new()),
         HostRequest::GetRibbonTabs => HostResponse::RibbonTabs(Vec::new()),
+        HostRequest::GetDeclarations => HostResponse::Declarations(None),
+        HostRequest::DoubleClick { .. } | HostRequest::ContextMenu { .. } => {
+            HostResponse::Bool(false)
+        }
+        HostRequest::RegionInfo { .. } => HostResponse::RegionInfo(None),
+        HostRequest::DecodeRegion { .. } => {
+            HostResponse::Error("region decoders require the V4 protocol".to_string())
+        }
         HostRequest::GetRibbonTitle => HostResponse::Text(String::new()),
         HostRequest::CallTool { .. } => {
             HostResponse::Error("AI tools require the V4 protocol".to_string())
@@ -637,6 +679,45 @@ fn handle_host_request(
             HostResponse::Bool(true)
         }
     }
+}
+
+/// Write a region decoder's RGBA rows into the file the host created for
+/// them (API v66): it holds exactly `out.0 × out.1 × 4` bytes.
+pub(crate) fn write_region_pixels(path: &str, out: (u32, u32), rgba: &[u8]) -> Result<(), String> {
+    let expected = u64::from(out.0) * u64::from(out.1) * 4;
+    if rgba.len() as u64 != expected {
+        return Err(format!(
+            "decode_region returned {} bytes for {}×{} RGBA pixels ({expected} expected)",
+            rgba.len(),
+            out.0,
+            out.1
+        ));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("region pixels {path}: {error}"))?;
+    let length = file
+        .metadata()
+        .map_err(|error| format!("region pixels {path}: {error}"))?
+        .len();
+    if length != expected {
+        return Err(format!(
+            "region pixels {path}: {length} bytes, {expected} expected"
+        ));
+    }
+    if expected == 0 {
+        return Ok(());
+    }
+    // SAFETY: the host created the file for this request alone and reads it
+    // only after the runner answers, so nothing else maps or resizes it while
+    // this mapping lives.
+    let mut map = unsafe { memmap2::MmapMut::map_mut(&file) }
+        .map_err(|error| format!("region pixels {path}: {error}"))?;
+    map.copy_from_slice(rgba);
+    map.flush()
+        .map_err(|error| format!("region pixels {path}: {error}"))
 }
 
 fn handle_host_request_v4(
@@ -720,6 +801,16 @@ fn handle_host_request_v4(
                     InteractiveEvent::Enter => cmd_ref.on_enter(),
                     InteractiveEvent::ObjectPick { handle, pt } => {
                         cmd_ref.on_object_pick(handle, pt)
+                    }
+                    // API v52: the reference pick reaches only plugins whose
+                    // manifest declares v52 or newer; a lower declaration
+                    // keeps the legacy pick (the default declines).
+                    InteractiveEvent::ObjectPickRef(pick) => {
+                        if api_version >= 52 {
+                            cmd_ref.on_object_pick_ref(pick)
+                        } else {
+                            CommandStep::Cancel
+                        }
                     }
                     InteractiveEvent::SelectionComplete(handles) => {
                         cmd_ref.on_selection_complete(handles)
@@ -901,6 +992,22 @@ fn handle_host_request_v4(
                 },
             )
         }
+        // API v47 gate: an older cdylib's vtable has no `declarations` slot.
+        HostRequest::GetDeclarations => {
+            if api_version < 47 {
+                return Some(HostResponse::Declarations(None));
+            }
+            Some(
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    plugin.declarations()
+                })) {
+                    Ok(text) => {
+                        HostResponse::Declarations(text.map(|text| text.to_owned()))
+                    }
+                    Err(_) => HostResponse::Error("plugin declarations() panicked".to_string()),
+                },
+            )
+        }
         // API v34 gate: older plugins keep their manifest name on the tab.
         HostRequest::GetRibbonTitle => {
             if api_version < 34 {
@@ -944,6 +1051,69 @@ fn handle_host_request_v4(
             Some(HostResponse::ToolResult(result.unwrap_or_else(|_| {
                 Err(format!("plugin tool '{name}' panicked"))
             })))
+        }
+        // API v53 gate: an older cdylib's vtable has no `on_double_click`
+        // slot. A panic counts as not handled: the host opens its own editor.
+        HostRequest::DoubleClick {
+            tab_index,
+            handle,
+            point,
+        } => {
+            if api_version < 53 {
+                return Some(HostResponse::Bool(false));
+            }
+            let mut proxy = client.plugin_host_api(tab_index, interactive.clone());
+            let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                plugin.on_double_click(&mut proxy, handle, point)
+            }));
+            Some(HostResponse::Bool(handled.unwrap_or(false)))
+        }
+        // API v53 gate, as for the double-click: a panic counts as not
+        // handled.
+        HostRequest::ContextMenu {
+            tab_index,
+            id,
+            handles,
+        } => {
+            if api_version < 53 {
+                return Some(HostResponse::Bool(false));
+            }
+            let mut proxy = client.plugin_host_api(tab_index, interactive.clone());
+            let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                plugin.on_context_menu(&mut proxy, &id, &handles)
+            }));
+            Some(HostResponse::Bool(handled.unwrap_or(false)))
+        }
+        // API v66 gate: an older cdylib's vtable has no region slots. A panic
+        // counts as not reading the file.
+        HostRequest::RegionInfo { path } => {
+            if api_version < 66 {
+                return Some(HostResponse::RegionInfo(None));
+            }
+            let info = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                plugin.region_info(&path)
+            }));
+            Some(HostResponse::RegionInfo(info.unwrap_or(None)))
+        }
+        HostRequest::DecodeRegion {
+            path,
+            rect,
+            out,
+            pixels,
+        } => {
+            if api_version < 66 {
+                return Some(HostResponse::Error(
+                    "the plugin predates region decoders (API v66)".to_string(),
+                ));
+            }
+            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                plugin.decode_region(&path, rect, out)
+            }))
+            .unwrap_or_else(|_| Err(format!("plugin decode_region panicked on {path}")));
+            Some(match decoded.and_then(|rgba| write_region_pixels(&pixels, out, &rgba)) {
+                Ok(()) => HostResponse::Bool(true),
+                Err(error) => HostResponse::Error(error),
+            })
         }
         HostRequest::GetInputKind { command_id } => {
             if api_version < 28 {
@@ -1144,6 +1314,81 @@ mod tests {
         let server = listener.accept().expect("accept");
         let client = client_thread.join().expect("client thread");
         (server, client)
+    }
+
+    /// A plugin's region decoder answers through the runner: the info as it
+    /// is, the pixels into the host's file; a wrong pixel count and an API
+    /// older than v66 are refused.
+    #[test]
+    fn v4_runner_serves_a_region_decoder() {
+        struct DecodingPlugin;
+        impl BuiltinPlugin for DecodingPlugin {
+            fn manifest(&self) -> &'static PluginManifest {
+                &TEST_MANIFEST
+            }
+            fn ribbon(&self) -> Box<dyn CadModule> {
+                Box::new(EmptyModule)
+            }
+            fn dispatch(&self, _host: &mut dyn HostApi, _cmd: &str) -> bool {
+                false
+            }
+            fn region_info(&mut self, path: &str) -> Option<crate::host::RegionRasterInfo> {
+                path.ends_with(".ecw").then_some(crate::host::RegionRasterInfo {
+                    width: 8,
+                    height: 4,
+                    georef: None,
+                })
+            }
+            fn decode_region(
+                &mut self,
+                _path: &str,
+                rect: [u32; 4],
+                out: (u32, u32),
+            ) -> Result<Vec<u8>, String> {
+                // One pixel too few when asked for a 3-pixel-wide region.
+                let count = (out.0 * out.1) as usize - usize::from(rect[2] == 3);
+                Ok((0..count * 4).map(|i| i as u8).collect())
+            }
+        }
+        let (host_stream, runner_stream) = connect_pair();
+        let client = V4Client::from_stream_for_test(runner_stream);
+        let interactive: InteractiveRegistry = Rc::new(RefCell::new(HashMap::new()));
+        let mut plugin = DecodingPlugin;
+        let info = |path: &str, api| {
+            let req = HostRequest::RegionInfo { path: path.into() };
+            match handle_host_request_v4(&mut DecodingPlugin, &interactive, &client, 1, api, req) {
+                Some(HostResponse::RegionInfo(info)) => info,
+                other => panic!("expected region info, got {other:?}"),
+            }
+        };
+        assert_eq!(info("a.ecw", 66).map(|i| (i.width, i.height)), Some((8, 4)));
+        assert_eq!(info("a.tif", 66), None);
+        assert_eq!(info("a.ecw", 65), None, "a v65 plugin has no region slot");
+
+        let file = std::env::temp_dir().join(format!(
+            "ocs_runner_region_test_{}_{}.rgba",
+            std::process::id(),
+            unique_socket_name()
+        ));
+        let mut decode = |rect: [u32; 4], api| {
+            std::fs::write(&file, vec![0u8; 2 * 2 * 4]).expect("host file");
+            let req = HostRequest::DecodeRegion {
+                path: "a.ecw".into(),
+                rect,
+                out: (2, 2),
+                pixels: file.to_string_lossy().into_owned(),
+            };
+            handle_host_request_v4(&mut plugin, &interactive, &client, 2, api, req)
+        };
+        assert!(matches!(decode([0, 0, 4, 4], 66), Some(HostResponse::Bool(true))));
+        assert_eq!(
+            std::fs::read(&file).expect("pixels"),
+            (0..16).collect::<Vec<u8>>()
+        );
+        assert!(matches!(decode([0, 0, 3, 4], 66), Some(HostResponse::Error(e)) if e.contains("expected")));
+        assert!(matches!(decode([0, 0, 4, 4], 65), Some(HostResponse::Error(e)) if e.contains("v66")));
+        let _ = std::fs::remove_file(&file);
+        drop(host_stream);
     }
 
     #[test]
@@ -1721,6 +1966,101 @@ mod tests {
             from_v27.len(),
             2,
             "both boundary notifications arrive once each: {from_v27:?}"
+        );
+    }
+
+    #[test]
+    fn notification_api_version_pins_entity_activated_at_53() {
+        // The v53 entity-activated notification routes (via the runner gate)
+        // to plugins whose declared version reports 53+; the gate above it
+        // keeps every older notification at the version that added it.
+        assert_eq!(
+            notification_api_version(&HostNotification::EntityActivated {
+                tab_id: 0,
+                handle: document::Handle::from(0),
+                kind: String::new(),
+            }),
+            53
+        );
+    }
+
+    /// Deliver the v13 Regions stream next to the v53 entity-activated
+    /// notification at `socket`, then end the connection — the drain
+    /// harness of the boundary pair, with the new variant in the second
+    /// slot.
+    fn drain_entity_activated_through_run_v4(api_version: u32) -> Vec<HostNotification> {
+        let (host_stream, runner_stream) = connect_pair();
+        let client = V4Client::from_stream_for_test(runner_stream);
+        let interactive: InteractiveRegistry = Rc::new(RefCell::new(HashMap::new()));
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let regions = HostNotification::DocumentChangedRegions {
+            tab_id: 7,
+            version: 41,
+            entities: Vec::new(),
+            records: Vec::new(),
+        };
+        let activated = HostNotification::EntityActivated {
+            tab_id: 7,
+            handle: document::Handle::from(0x2A),
+            kind: "cogo_point".to_owned(),
+        };
+        let sender =
+            send_boundary_pair(host_stream, regions, activated);
+        let mut plugin = NotifPlugin {
+            delivered: std::sync::Arc::clone(&delivered),
+        };
+        run_v4(&mut plugin, &interactive, client, api_version).expect("run_v4 drains and exits");
+        sender.join().expect("notification sender thread");
+        let got = delivered.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        got
+    }
+
+    #[test]
+    fn run_v4_drops_entity_activated_from_pre_v53_plugin() {
+        // API v52 runner: EntityActivated is newer than the plugin's
+        // declared ABI — the runner gate drops it and the legacy Regions
+        // stream is the exact, sole delivery.
+        let from_v52 = drain_entity_activated_through_run_v4(52);
+        assert_eq!(
+            from_v52.len(),
+            1,
+            "a pre-53 runner delivers exactly the legacy stream: {from_v52:?}"
+        );
+        assert!(
+            matches!(
+                from_v52.first(),
+                Some(HostNotification::DocumentChangedRegions { .. })
+            ),
+            "the legacy stream is what a v52 plugin sees: {from_v52:?}"
+        );
+        assert!(
+            !from_v52
+                .iter()
+                .any(|n| matches!(n, HostNotification::EntityActivated { .. })),
+            "a pre-53 plugin must never see the activation (UB guard): {from_v52:?}"
+        );
+    }
+
+    #[test]
+    fn run_v4_delivers_entity_activated_to_v53_plugin() {
+        // API v53 runner: the entity activation rides the state-only
+        // on_notification callback exactly like the legacy Regions stream
+        // next to it.
+        let from_v53 = drain_entity_activated_through_run_v4(53);
+        assert!(
+            from_v53
+                .iter()
+                .any(|n| matches!(n, HostNotification::EntityActivated {
+                    tab_id: 7,
+                    handle,
+                    kind
+                } if *handle == document::Handle::from(0x2A) && kind == "cogo_point")),
+            "a v53 plugin receives the entity activation: {from_v53:?}"
+        );
+        assert_eq!(
+            from_v53.len(),
+            2,
+            "both notifications arrive once each: {from_v53:?}"
         );
     }
 

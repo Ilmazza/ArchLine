@@ -77,7 +77,7 @@ impl OpenCADStudio {
             // See #35.
             if s == "," && self.prefs.dyn_input && !self.tabs[i].dyn_fields.is_empty() {
                 self.dyn_comma_advance();
-                self.command_line.autocomplete_cursor = None;
+                self.command_line.reset_autocomplete();
                 self.refresh_active_cmd_preview(i);
                 return self.focus_cmd_input();
             }
@@ -95,7 +95,7 @@ impl OpenCADStudio {
             {
                 self.dyn_set_coordinate_mode(s != "@");
                 self.dyn_ui.dyn_coord_wcs = s == "*";
-                self.command_line.autocomplete_cursor = None;
+                self.command_line.reset_autocomplete();
                 self.refresh_active_cmd_preview(i);
                 return self.focus_cmd_input();
             }
@@ -119,6 +119,18 @@ impl OpenCADStudio {
                 let a = self.tabs[i]
                     .dyn_active
                     .min(self.tabs[i].dyn_fields.len() - 1);
+                self.tabs[i].dyn_fields[a]
+                    .buffer
+                    .get_or_insert_with(String::new)
+                    .push_str(&s);
+                if self.tabs[i]
+                    .active_grip
+                    .as_ref()
+                    .is_some_and(|grip| grip.mode.uses_scalar_dynamic_input())
+                {
+                    self.command_line.input.push_str(&s);
+                }
+            } else if let Some(a) = self.dyn_unit_letter_field(i, &s) {
                 self.tabs[i].dyn_fields[a]
                     .buffer
                     .get_or_insert_with(String::new)
@@ -188,8 +200,98 @@ impl OpenCADStudio {
                 }
             }
         }
-        self.command_line.autocomplete_cursor = None;
+        self.command_line.reset_autocomplete();
         self.focus_cmd_input()
+    }
+
+    /// The dynamic input field that keeps the letter `s` as part of a unit
+    /// name (`2m`, `50g`, `45d30'`), if any. Keywords come first: a letter
+    /// that starts an option keyword of the step with the field's text
+    /// (`2P`), or one that starts no unit name of the field's kind, goes to
+    /// the command line as before.
+    fn dyn_unit_letter_field(&self, i: usize, s: &str) -> Option<usize> {
+        use crate::command::DynRole;
+        use crate::entities::entry::{EntryKind, LENGTH};
+        // A grip's value field copies its text to the command line, so the
+        // line is not empty there.
+        let grip_copy = self.tabs[i]
+            .active_grip
+            .as_ref()
+            .is_some_and(|grip| grip.mode.uses_scalar_dynamic_input());
+        // Text the user is typing on the command line keeps the letter. A
+        // field holds digits only while dynamic input is on, and the unit
+        // check below needs a letter, so neither needs a test here.
+        if !(self.command_line.input.is_empty() || grip_copy) || self.tabs[i].dyn_fields.is_empty()
+        {
+            return None;
+        }
+        let a = self.tabs[i]
+            .dyn_active
+            .min(self.tabs[i].dyn_fields.len() - 1);
+        let field = &self.tabs[i].dyn_fields[a];
+        let typed = format!("{}{s}", field.buffer.as_deref()?);
+        let kind = match field.role {
+            DynRole::Angle => EntryKind::Angle,
+            DynRole::Factor | DynRole::Count => EntryKind::Scalar,
+            _ => LENGTH,
+        };
+        let options = self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .map_or(Vec::new(), |c| c.options());
+        letter_continues_unit(&typed, kind, &options).then_some(a)
+    }
+
+    /// Whether a space typed now is part of the entry, not its end: the
+    /// user's "Typed numbers" choice, at a step that reads a point, a
+    /// distance or an angle. Other steps (names, selection, free text) keep
+    /// their own rule for the space.
+    pub(in crate::app) fn space_types_into_entry(&self) -> bool {
+        let i = self.active_tab;
+        crate::entities::entry::entry_conventions().space_types_a_space
+            && self.tabs[i].active_cmd.is_some()
+            && !self.is_free_text_active()
+            && self.point_modifier_step(i)
+    }
+
+    /// The space key with the viewport focused (`COMMANDSPACE`): with the
+    /// "Typed numbers" choice, put the space into the entry being typed (the
+    /// focused dynamic input field, or the command line) and say so. An
+    /// empty entry takes no space: the key ends it, as Enter does.
+    pub(super) fn type_space_into_entry(&mut self) -> bool {
+        if !self.space_types_into_entry() {
+            return false;
+        }
+        let i = self.active_tab;
+        let grip_copy = self.tabs[i]
+            .active_grip
+            .as_ref()
+            .is_some_and(|grip| grip.mode.uses_scalar_dynamic_input());
+        if self.prefs.dyn_input
+            && !self.tabs[i].dyn_fields.is_empty()
+            && (self.command_line.input.is_empty() || grip_copy)
+        {
+            let a = self.tabs[i]
+                .dyn_active
+                .min(self.tabs[i].dyn_fields.len() - 1);
+            if let Some(buffer) = self.tabs[i].dyn_fields[a]
+                .buffer
+                .as_mut()
+                .filter(|b| !b.trim().is_empty())
+            {
+                buffer.push(' ');
+                if grip_copy {
+                    self.command_line.input.push(' ');
+                }
+                return true;
+            }
+        }
+        if self.command_line.input.trim().is_empty() {
+            return false;
+        }
+        self.command_line.input.push(' ');
+        self.command_line.typed_spaces = true;
+        true
     }
 
     pub(super) fn on_command_backspace(&mut self) -> Task<Message> {
@@ -229,7 +331,7 @@ impl OpenCADStudio {
             }
         }
         self.command_line.input.pop();
-        self.command_line.autocomplete_cursor = None;
+        self.command_line.reset_autocomplete();
         self.command_line.cancel_history_navigation();
         // Live incremental search for INSERT/MINSERT
         {
@@ -295,7 +397,10 @@ impl OpenCADStudio {
             return false;
         };
         // The direction runs from the last point, or from a hot grip.
-        if self.point_input.last_point.is_none() && !self.grip_point_prompt(self.active_tab) {
+        if self.point_input.last_point.is_none()
+            && self.pending_anchor(self.active_tab).is_none()
+            && !self.grip_point_prompt(self.active_tab)
+        {
             return false;
         }
         let Some(angle) = crate::entities::common::parse_typed_direction(angle) else {
@@ -346,8 +451,7 @@ impl OpenCADStudio {
             return None;
         }
 
-        let dist = crate::entities::common::parse_length(text.trim())
-            .or_else(|| crate::app::expr_eval::eval_number(text.trim()))?;
+        let dist = crate::entities::common::parse_length(text.trim())?;
 
         // A tracking ray carries its own base, so it needs no anchor: that is
         // how OTRACK and Extension accepted a bare distance for the *first*
@@ -361,7 +465,8 @@ impl OpenCADStudio {
                 .as_ref()
                 .and_then(|c| c.point_step_details().and_then(|cap| cap.resolved_anchor()))
                 .or(self.tabs[i].dyn_anchor)
-                .or(self.point_input.last_point)?;
+                .or(self.point_input.last_point)
+                .or_else(|| self.pending_anchor(i))?;
             let w = self.tabs[i].last_cursor_world;
             let xf = self.tabs[i].ucs_xform();
             let d_ucs = xf.vec_to_ucs(w - anchor);
@@ -442,8 +547,7 @@ impl OpenCADStudio {
             // Mirror native grip Stretch's direct-distance entry, including
             // its tracking-ray behavior. No custom-grip scalar/radius mode is
             // introduced here: this is only a displacement from the origin.
-            let text = crate::app::expr_eval::eval_to_string(self.command_line.input.trim());
-            crate::app::expr_eval::eval_number(text.trim()).map(|dist| {
+            crate::entities::common::parse_length(self.command_line.input.trim()).map(|dist| {
                 if let Some((base, dir)) = self.active_distance_ray(i) {
                     base + dir * dist
                 } else {
@@ -773,7 +877,7 @@ impl OpenCADStudio {
         // (cancel command / exit viewport / deselect).
         if !self.command_line.input.is_empty() {
             self.command_line.input.clear();
-            self.command_line.autocomplete_cursor = None;
+            self.command_line.reset_autocomplete();
             self.command_line.close_history();
             return Task::none();
         }
@@ -876,13 +980,24 @@ fn layer_tree_key(scene: &Scene, ribbon_follows: bool) -> u64 {
     // The tree lists the distinct lowercased layers of the selected objects, so
     // the key folds that set: one more object on a layer already listed changes
     // nothing, while the set itself hashes in order like the rebuilt row does.
-    let mut selected: Vec<String> = scene
+    // This runs on every app message while the Layers panel is open, so it
+    // hashes each layer name's lowercased chars in place (one u64 per object,
+    // no per-object String allocation) and dedups the hashes.
+    let mut selected: Vec<u64> = scene
         .session.selection_set.selected
         .iter()
         .filter_map(|handle| scene.session.document.get_entity(*handle))
-        .map(|entity| entity.common().layer.to_lowercase())
+        .map(|entity| {
+            let mut name_hasher = std::collections::hash_map::DefaultHasher::new();
+            for ch in entity.common().layer.chars() {
+                for lower in ch.to_lowercase() {
+                    lower.hash(&mut name_hasher);
+                }
+            }
+            name_hasher.finish()
+        })
         .collect();
-    selected.sort();
+    selected.sort_unstable();
     selected.dedup();
     selected.hash(&mut hasher);
     for layer in scene.session.document.layers.iter() {
@@ -908,12 +1023,38 @@ std::thread_local! {
     static TREE_EXPENSIVE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether `typed` (a field's text and the letter just typed) keeps the
+/// letter as part of a unit name: it spells the start of a unit name of the
+/// field's kind, and starts none of the step's option keywords (`2P`), since
+/// keywords come first.
+fn letter_continues_unit(
+    typed: &str,
+    kind: crate::entities::entry::EntryKind,
+    options: &[crate::command::CmdOption],
+) -> bool {
+    let upper = typed.to_uppercase();
+    let starts_keyword = options
+        .iter()
+        .any(|o| o.keyword.to_uppercase().starts_with(&upper));
+    !starts_keyword && crate::entities::entry::ends_in_unit_start(typed, kind)
+}
+
 #[cfg(test)]
 mod content_search_tests;
+#[cfg(test)]
+mod data_typed_units_tests;
+#[cfg(test)]
+mod drafting_typed_units_tests;
+#[cfg(test)]
+mod early_evaluation_tests;
+#[cfg(test)]
+mod entry_reader_tests;
 #[cfg(test)]
 mod grip_ctrl_cycle_tests;
 #[cfg(test)]
 mod grip_extend_vertex_tests;
+#[cfg(test)]
+mod grip_lengthen_start_tests;
 #[cfg(test)]
 mod layer_name_target_tests;
 #[cfg(test)]
@@ -923,6 +1064,10 @@ mod layer_rename_tests;
 #[cfg(test)]
 mod plot_style_ctb_guard_tests;
 #[cfg(test)]
+mod ribbon_typed_units_tests;
+#[cfg(test)]
+mod style_typed_units_tests;
+#[cfg(test)]
 mod tab_close_tests;
 #[cfg(test)]
 mod tablestyle_buffer_tests;
@@ -930,3 +1075,5 @@ mod tablestyle_buffer_tests;
 mod tablestyle_ribbon_tests;
 #[cfg(test)]
 mod transparency_property_tests;
+#[cfg(test)]
+mod typed_space_tests;

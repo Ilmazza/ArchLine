@@ -125,7 +125,14 @@ impl OpenCADStudio {
             "text_height" | "textheight" | "txth" | "text" | "txt" | "arrowhead_size"
             | "arrowsize" | "asz" | "landing_distance" | "landing" | "dogleg" | "landing_gap"
             | "gap" | "scale" | "scale_factor" => {
-                let parsed = value.parse::<f64>().map_err(|_| {
+                // The scale is a factor; the other values lengths.
+                let parsed = if matches!(prop.as_str(), "scale" | "scale_factor") {
+                    use crate::entities::entry::{parse_entry, EntryKind};
+                    parse_entry(value, EntryKind::Scalar).ok()
+                } else {
+                    crate::entities::common::parse_typed_length(value)
+                };
+                let parsed = parsed.ok_or_else(|| {
                     crate::tf!("'{prop}' takes a number, not '{value}'.").to_string()
                 })?;
                 if let Some(ObjectType::MultiLeaderStyle(style)) =
@@ -379,20 +386,20 @@ fn start_browser(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BROWSER"],
-    start: start_browser,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BROWSER"],
+    start_browser
+));
 
 fn start_finishsketch(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     app.finish_sketch(i);
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["FINISHSKETCH"],
-    start: start_finishsketch,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["FINISHSKETCH"],
+    start_finishsketch
+));
 
 /// -VIEW: the command-line form of VIEW (modules/view/view_cmd.rs).
 /// The command gathers the input; `-VIEW >…` carries out what it
@@ -407,10 +414,10 @@ fn start_view(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["-VIEW"],
-    start: start_view,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["-VIEW"],
+    start_view
+));
 
 /// ── MLeader Style management ──────────────────────────────────
 /// The multi-line editor opened by the style window's Default text.
@@ -418,10 +425,10 @@ fn start_mleaderstyle_text(app: &mut OpenCADStudio, _command_text: &str, _i: usi
     Some(app.mleader_style_text_back())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["_MLEADERSTYLE_TEXT"],
-    start: start_mleaderstyle_text,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["_MLEADERSTYLE_TEXT"],
+    start_mleaderstyle_text
+));
 
 fn start_plan_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -522,8 +529,8 @@ fn start_view_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
             let corner = |s: &str| {
                 let mut c = s.split(',');
                 Some((
-                    c.next()?.trim().parse::<f64>().ok()?,
-                    c.next()?.trim().parse::<f64>().ok()?,
+                    crate::entities::common::parse_length(c.next()?)?,
+                    crate::entities::common::parse_length(c.next()?)?,
                 ))
             };
             match (
@@ -837,10 +844,10 @@ fn start_layer_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Op
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["LAYER"],
-    start: start_layer_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["LAYER"],
+    start_layer_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "LAYER ",
@@ -894,10 +901,10 @@ fn start_createsketch_args(app: &mut OpenCADStudio, command_text: &str, i: usize
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CREATESKETCH"],
-    start: start_createsketch_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CREATESKETCH"],
+    start_createsketch_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "CREATESKETCH ",
@@ -908,7 +915,7 @@ inventory::submit!(crate::app::commands::AppCommandPrefix {
 /// TABLESTYLE — Table Style Manager.
 fn start_tablestyle_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
-    use document::objects::{ObjectType, TableStyle};
+    use document::objects::ObjectType;
     let raw_rest = cmd.split_once(' ').map(|(_, r)| r.trim()).unwrap_or("");
     let parts: Vec<&str> = raw_rest.split_whitespace().collect();
     let sub = parts.first().map(|s| s.to_uppercase()).unwrap_or_default();
@@ -963,17 +970,8 @@ fn start_tablestyle_args(app: &mut OpenCADStudio, command_text: &str, i: usize) 
                     );
                 } else {
                     app.push_undo_snapshot(i, "TABLESTYLE NEW");
-                    let mut style = TableStyle::standard();
-                    style.name = name.clone();
-                    let nh = document::Handle::new(
-                        app.tabs[i].scene.session.document.next_handle(),
-                    );
-                    style.handle = nh;
-                    app.tabs[i]
-                        .scene
-                        .session.document
-                        .objects
-                        .insert(nh, ObjectType::TableStyle(Box::new(style)));
+                    let handle = app.tabs[i].scene.session.document.allocate_handle();
+                    app.insert_default_style(crate::app::StyleKind::Table, &name, handle);
                     app.tabs[i].dirty = true;
                     app.command_line.push_output(
                         crate::tf!("TABLESTYLE: '{}' created.", name).as_ref(),
@@ -1039,11 +1037,9 @@ fn start_tablestyle_args(app: &mut OpenCADStudio, command_text: &str, i: usize) 
                 }
                 let property = parts[2].to_ascii_lowercase().replace(['_', '-'], "");
                 let value = parts[3];
+                // Margins and the text height: lengths.
                 let number = |minimum: f64| {
-                    value
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite() && *v >= minimum)
+                    crate::entities::common::parse_typed_length(value).filter(|v| *v >= minimum)
                 };
                 let flag = |value: &str| {
                     match value.to_ascii_uppercase().as_str() {
@@ -1099,6 +1095,8 @@ fn start_tablestyle_args(app: &mut OpenCADStudio, command_text: &str, i: usize) 
                 else {
                     return Some(Task::none());
                 };
+                // The DXF writer repeats the groups a style was read with.
+                style.raw_dxf_codes = None;
                 let summary = match change {
                     Change::HorizontalMargin(margin) => {
                         style.horizontal_margin = margin;
@@ -1151,10 +1149,10 @@ fn start_tablestyle_args(app: &mut OpenCADStudio, command_text: &str, i: usize) 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["TABLESTYLE", "TS"],
-    start: start_tablestyle_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["TABLESTYLE", "TS"],
+    start_tablestyle_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "TABLESTYLE ",
@@ -1170,7 +1168,7 @@ inventory::submit!(crate::app::commands::AppCommandPrefix {
 /// MLSTYLE DEL <name>     — delete a style (not Standard)
 fn start_mlstyle_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
-    use document::objects::{MLineStyle, ObjectType};
+    use document::objects::ObjectType;
     let raw_rest = cmd.split_once(' ').map(|(_, r)| r.trim()).unwrap_or("");
     let parts: Vec<&str> = raw_rest.split_whitespace().collect();
     let sub = parts.first().map(|s| s.to_uppercase()).unwrap_or_default();
@@ -1221,17 +1219,8 @@ fn start_mlstyle_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> 
                     );
                 } else {
                     app.push_undo_snapshot(i, "MLSTYLE NEW");
-                    let mut style = MLineStyle::standard();
-                    style.name = name.clone();
-                    let nh = document::Handle::new(
-                        app.tabs[i].scene.session.document.next_handle(),
-                    );
-                    style.handle = nh;
-                    app.tabs[i]
-                        .scene
-                        .session.document
-                        .objects
-                        .insert(nh, ObjectType::MLineStyle(style));
+                    let handle = app.tabs[i].scene.session.document.allocate_handle();
+                    app.insert_default_style(crate::app::StyleKind::MLine, &name, handle);
                     app.tabs[i].dirty = true;
                     app.command_line.push_output(
                         crate::tf!("MLSTYLE: '{}' created.", name).as_ref(),
@@ -1307,10 +1296,10 @@ fn start_mlstyle_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["MLSTYLE"],
-    start: start_mlstyle_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MLSTYLE"],
+    start_mlstyle_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "MLSTYLE ",
@@ -2119,10 +2108,10 @@ fn start_mleaderstyle_args(app: &mut OpenCADStudio, command_text: &str, i: usize
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["MLEADERSTYLE"],
-    start: start_mleaderstyle_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MLEADERSTYLE"],
+    start_mleaderstyle_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "MLEADERSTYLE ",
@@ -2140,10 +2129,10 @@ fn start_ucs(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Ta
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["UCS"],
-    start: start_ucs,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["UCS"],
+    start_ucs
+));
 
 fn start_plan(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::command::KeywordCommand;
@@ -2162,10 +2151,10 @@ fn start_plan(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["PLAN"],
-    start: start_plan,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PLAN"],
+    start_plan
+));
 
 fn start_view_args_3(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -2204,10 +2193,10 @@ fn start_view_2(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["VIEW"],
-    start: start_view_2,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VIEW"],
+    start_view_2
+));
 
 fn start_dimstyle_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -2357,10 +2346,10 @@ fn start_dimstyle_args(app: &mut OpenCADStudio, command_text: &str, i: usize) ->
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DIMSTYLE", "DDIM"],
-    start: start_dimstyle_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DIMSTYLE", "DDIM"],
+    start_dimstyle_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "DIMSTYLE ",
@@ -2488,7 +2477,10 @@ fn start_style_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Op
             // STYLE WIDTH <name> <factor>
             let style_name = parts.get(1).map(|s| s.trim()).unwrap_or("").to_string();
             let factor_str = parts.get(2).map(|s| s.trim()).unwrap_or("");
-            if let Ok(factor) = factor_str.parse::<f64>() {
+            if let Ok(factor) = crate::entities::entry::parse_entry(
+                factor_str,
+                crate::entities::entry::EntryKind::Scalar,
+            ) {
                 let undo = app.begin_text_style_undo(
                     i,
                     "STYLE WIDTH",
@@ -2525,7 +2517,10 @@ fn start_style_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Op
             // STYLE OBLIQUE <name> <angle_degrees>
             let style_name = parts.get(1).map(|s| s.trim()).unwrap_or("").to_string();
             let angle_str = parts.get(2).map(|s| s.trim()).unwrap_or("");
-            if let Ok(deg) = angle_str.parse::<f64>() {
+            // In degrees, as the style keeps it; any angle unit typed.
+            if let Some(deg) =
+                crate::entities::common::parse_typed_angle(angle_str).map(f64::to_degrees)
+            {
                 let undo = app.begin_text_style_undo(
                     i,
                     "STYLE OBLIQUE",
@@ -2568,10 +2563,10 @@ fn start_style_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Op
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["STYLE", "TEXTSTYLE"],
-    start: start_style_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["STYLE", "TEXTSTYLE"],
+    start_style_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "STYLE ",

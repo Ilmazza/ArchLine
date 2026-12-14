@@ -1,6 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod graphics;
 pub mod spacemouse;
+use crate::entities::entry::{EntryConventions, InchMarks, TrigUnit, UnitlessReading};
 use crate::ui::message::Message;
 use crate::ui::prefs::UiThemeConfig;
 use crate::ui::prefs::CursorType;
@@ -62,6 +63,17 @@ pub struct AppPrefs {
     pub backup_on_save: bool,
     /// Offer to download missing `.shx` fonts when a drawing opens.
     pub check_missing_fonts: bool,
+    pub check_updates_at_startup: bool,
+    /// The application menu lists the recent drawings.
+    pub app_menu_recent: bool,
+    /// The Start page shows the Recent Documents panel.
+    pub start_recent: bool,
+    /// The Start page puts Recent Documents in the middle.
+    pub start_recent_centre: bool,
+    /// The Start page shows the Tutorials panel.
+    pub start_tutorials: bool,
+    /// The Start page shows the Discussions panel.
+    pub start_discussions: bool,
     /// ETRANSMIT/ARCHIVE: preserve, structured-by-type, or flat layout.
     pub transmittal_layout: crate::io::transmit::TransmittalLayout,
     /// TEXTFILL: fill TrueType glyphs rather than drawing them hollow.
@@ -70,6 +82,10 @@ pub struct AppPrefs {
     pub cliprompt_lines: i32,
     /// COMMANDLINEFADETIME: how long overlay history lines stay visible, in ms.
     pub commandline_fade_ms: i32,
+    /// AUTOCOMPLETEMODE: typing lists the matching command names.
+    pub autocomplete: bool,
+    /// CMDDESCRIPTIONS: the list shows each command's description.
+    pub command_descriptions: bool,
     /// COMMANDLINEOPACITY: command-line panel opacity in percent.
     pub command_line_opacity: u8,
     /// Command line font family ("" = interface font) and size in pixels.
@@ -91,14 +107,22 @@ pub struct AppPrefs {
     pub ribbon_wheel_tabs: bool,
     /// HPASSOC: new hatches follow their boundary objects.
     pub hatch_associative: bool,
+    /// INSUNITSDEFSOURCE: the units of inserted content with INSUNITS 0.
+    pub insunits_def_source: i16,
+    /// INSUNITSDEFTARGET: the units of a drawing with INSUNITS 0.
+    pub insunits_def_target: i16,
     /// ZOOMWHEEL: reverse the mouse-wheel zoom direction.
     pub zoom_wheel_reversed: bool,
+    /// PLANLOCK: the model view stays on the drafting plane.
+    pub plan_lock: bool,
     /// Which mouse gestures pan and orbit the model view.
     pub navigation_style: crate::ui::prefs::NavigationStyle,
     /// Scroll pans and Ctrl+scroll zooms (touchpads).
     pub touchpad_pan: bool,
     /// The numeric keypad's decimal key always types a decimal point.
     pub keypad_decimal_point: bool,
+    /// How a typed length or angle is read (the "Typed numbers" section).
+    pub typed_numbers: crate::entities::entry::EntryConventions,
     /// Interface scale in percent.
     pub ui_scale_percent: u16,
     /// ZOOMFACTOR. The slider sets the range the system variable has; the
@@ -127,6 +151,8 @@ pub struct AppPrefs {
     pub right_click_mode: RightClickMode,
     /// SHORTCUTMENUDURATION: time-sensitive hold threshold, ms.
     pub right_click_hold_ms: i32,
+    /// The right-click menu's submenus open beside it, not inside it.
+    pub context_submenus_beside: bool,
     // ── Quad cursor menu ───────────────────────────────────────────────────
     // The quad's own display options (docs/quad-menu.md §3.7), wired to
     // `Message::QuadOption` like every other row of this page.
@@ -238,6 +264,48 @@ impl<T> fmt::Display for Labelled<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.label)
     }
+}
+
+/// The choices of a list, each with its translated label.
+fn labelled<T>(choices: Vec<(T, &str)>) -> Vec<Labelled<T>> {
+    choices
+        .into_iter()
+        .map(|(value, label)| Labelled {
+            value,
+            label: crate::t!(label).into_owned(),
+        })
+        .collect()
+}
+
+/// A list of the insertion units (INSUNITS codes) for INSUNITSDEFSOURCE and
+/// INSUNITSDEFTARGET: the units of the Drawing Units dialog, and the current
+/// code when SETVAR gave one that the list does not offer.
+fn insertion_unit_list<'a>(current: i16, message: fn(i16) -> OptionsMsg) -> Element<'a, Message> {
+    let mut codes: Vec<i16> = crate::modules::draw::units::all()
+        .map(|(code, _)| code)
+        .collect();
+    if !codes.contains(&current) {
+        codes.push(current);
+    }
+    let choices = codes
+        .into_iter()
+        .map(|code| Labelled {
+            value: code,
+            label: crate::i18n::translate(crate::modules::draw::units::label(code)).into_owned(),
+        })
+        .collect::<Vec<_>>();
+    let selected = choices
+        .iter()
+        .find(|choice| choice.value == current)
+        .cloned();
+    crate::ui::dropdown_list::pick_list(selected, choices, |choice| choice.label.clone())
+        .style(crate::ui::style::panel_look::choice_style)
+        .menu_style(crate::ui::style::panel_look::choice_menu)
+        .text_size(crate::ui::style::panel_look::CHOICE_TEXT)
+        .padding(crate::ui::style::panel_look::CHOICE_PADDING)
+        .on_select(move |choice| Message::Options(message(choice.value)))
+        .width(CONTROL_WIDTH)
+        .into()
 }
 
 /// A colour swatch that opens the Select Color panel when clicked.
@@ -415,6 +483,12 @@ pub fn view_window<'a>(
                     )
                     .desc(crate::t!("Installed plugins and their sources")),
                     Setting::new(
+                        crate::t!("Check for updates at startup"),
+                        switch(prefs.check_updates_at_startup).on_toggle(|v0| {
+                            Message::Options(OptionsMsg::CheckUpdatesAtStartupChanged(v0))
+                        }),
+                    ),
+                    Setting::new(
                         crate::t!("Customize User Interface"),
                         row_button(
                             crate::t!("Customize User Interface…"),
@@ -510,6 +584,33 @@ pub fn view_window<'a>(
                          enough to see that a constraint is present — without the driven value or named \
                          parameter text covering nearby geometry."
                     )),
+                    Setting::new(
+                        crate::tr!("options", "app-menu-recent"),
+                        switch(prefs.app_menu_recent)
+                            .on_toggle(|v0| Message::Options(OptionsMsg::AppMenuRecentChanged(v0))),
+                    ),
+                    Setting::new(
+                        crate::tr!("options", "start-recent"),
+                        switch(prefs.start_recent)
+                            .on_toggle(|v0| Message::Options(OptionsMsg::StartRecentChanged(v0))),
+                    ),
+                    Setting::new(
+                        crate::tr!("options", "start-recent-centre"),
+                        switch(prefs.start_recent_centre).on_toggle(|v0| {
+                            Message::Options(OptionsMsg::StartRecentCentreChanged(v0))
+                        }),
+                    ),
+                    Setting::new(
+                        crate::tr!("options", "start-tutorials"),
+                        switch(prefs.start_tutorials)
+                            .on_toggle(|v0| Message::Options(OptionsMsg::StartTutorialsChanged(v0))),
+                    ),
+                    Setting::new(
+                        crate::tr!("options", "start-discussions"),
+                        switch(prefs.start_discussions).on_toggle(|v0| {
+                            Message::Options(OptionsMsg::StartDiscussionsChanged(v0))
+                        }),
+                    ),
                 ],
             ),
             Section::new(
@@ -950,6 +1051,25 @@ pub fn view_window<'a>(
                         "Temporary prompt lines shown above the command window (CLIPROMPTLINES)."
                     )),
                     Setting::new(
+                        crate::t!("Suggest commands while typing"),
+                        switch(prefs.autocomplete)
+                            .on_toggle(|v0| Message::Options(OptionsMsg::AutocompleteChanged(v0))),
+                    )
+                    .var("AUTOCOMPLETEMODE")
+                    .desc(crate::t!(
+                        "List the matching commands and drawing names under the command line as you type. Off, a typed command name or alias runs as typed (AUTOCOMPLETEMODE)."
+                    )),
+                    Setting::new(
+                        crate::t!("Show command descriptions"),
+                        switch(prefs.command_descriptions).on_toggle(|v0| {
+                            Message::Options(OptionsMsg::CommandDescriptionsChanged(v0))
+                        }),
+                    )
+                    .var("CMDDESCRIPTIONS")
+                    .desc(crate::t!(
+                        "Show a one-line description beside each command in the list under the command line. Off, the list shows the names only (CMDDESCRIPTIONS)."
+                    )),
+                    Setting::new(
                         crate::t!("History fade time"),
                         slider_value(
                             slider(
@@ -1021,6 +1141,53 @@ pub fn view_window<'a>(
             .on_select(move |choice| on(choice.value))
             .width(CONTROL_WIDTH)
         };
+        // A colour that may also be any true colour: the quick list of index
+        // colours, and beside it a swatch that opens the Select Color panel.
+        // `fallback` is what the swatch shows for index 0 (the theme's own).
+        let custom_pick = |value: u8,
+                           rgb: Option<[u8; 3]>,
+                           fallback: [u8; 3],
+                           target: crate::ui::messages::UiColor,
+                           on: fn(u8) -> Message|
+         -> Element<'a, Message> {
+            let shown = crate::ui::prefs::display_rgb(rgb, value).unwrap_or(fallback);
+            let current = match rgb {
+                Some([r, g, b]) => Labelled {
+                    value,
+                    label: format!("#{r:02X}{g:02X}{b:02X}"),
+                },
+                None => color_choice(value),
+            };
+            let list = crate::ui::dropdown_list::pick_list(
+                Some(current),
+                color_choice_options.clone(),
+                |choice| choice.label.clone(),
+            ).style(crate::ui::style::panel_look::choice_style).menu_style(crate::ui::style::panel_look::choice_menu).text_size(crate::ui::style::panel_look::CHOICE_TEXT).padding(crate::ui::style::panel_look::CHOICE_PADDING)
+            .on_select(move |choice| on(choice.value))
+            .width(CONTROL_WIDTH - 50.0);
+            let current_color = match (rgb, value) {
+                (Some([r, g, b]), _) => document::types::Color::Rgb { r, g, b },
+                (None, 0) => {
+                    let [r, g, b] = shown;
+                    document::types::Color::Rgb { r, g, b }
+                }
+                (None, index) => document::types::Color::Index(index),
+            };
+            let swatch = button(pl::swatch_chip(iced::Color::from_rgb8(shown[0], shown[1], shown[2])))
+                .on_press(Message::ColorWindow(ColorWindowMsg::OpenColorWindow(
+                    crate::ui::messages::ColorPickTarget::Interface(target),
+                    current_color,
+                )))
+                .padding([6, 8])
+                .style(pl::field_button);
+            row![list, swatch].spacing(8).align_y(iced::Center).into()
+        };
+        let rgb8 = |c: [f32; 4]| {
+            [c[0], c[1], c[2]].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        };
+        let selected_default = rgb8(crate::scene::model::wire_model::WireModel::SELECTED);
+        let hover_default = rgb8(crate::scene::model::wire_model::WireModel::HOVER);
+        let grip_default = [128, 128, 128];
         vec![
             Section::new(
                 crate::t!("Selection"),
@@ -1168,9 +1335,23 @@ pub fn view_window<'a>(
                     .var("SELECTIONEFFECT"),
                     Setting::new(
                         crate::t!("Selection highlight color"),
-                        color_pick(model_space.selection_highlight_color, |v| {
-                            Message::Selection(SelectionMsg::HighlightColorChanged(v))
-                        }),
+                        custom_pick(
+                            model_space.selection_highlight_color,
+                            model_space.selection_highlight_rgb,
+                            selected_default,
+                            crate::ui::messages::UiColor::SelectionHighlight,
+                            |v| Message::Selection(SelectionMsg::HighlightColorChanged(v)),
+                        ),
+                    ),
+                    Setting::new(
+                        crate::t!("Hover highlight color"),
+                        custom_pick(
+                            model_space.hover_highlight_color,
+                            model_space.hover_highlight_rgb,
+                            hover_default,
+                            crate::ui::messages::UiColor::HoverHighlight,
+                            |v| Message::Selection(SelectionMsg::HoverColorChanged(v)),
+                        ),
                     ),
                     Setting::new(
                         crate::t!("Selection highlight opacity"),
@@ -1194,6 +1375,18 @@ pub fn view_window<'a>(
                             ).style(crate::ui::style::panel_look::slider_style)
                             .step(1),
                             format!("{} px", model_space.selection_highlight_widen.min(6)),
+                        ),
+                    ),
+                    Setting::new(
+                        crate::t!("Selection halo width"),
+                        slider_value(
+                            slider(
+                                1..=14,
+                                model_space.selection_halo_width.clamp(1, 14),
+                                |v0| Message::Selection(SelectionMsg::HaloWidthChanged(v0)),
+                            ).style(crate::ui::style::panel_look::slider_style)
+                            .step(1),
+                            format!("{} px", model_space.selection_halo_width.clamp(1, 14)),
                         ),
                     ),
                 ],
@@ -1263,15 +1456,33 @@ pub fn view_window<'a>(
                     )),
                     Setting::new(
                         crate::t!("Unselected grip color"),
-                        color_pick(model_space.grip_color, |v| Message::Grip(GripMsg::ColorChanged(v))),
+                        custom_pick(
+                            model_space.grip_color,
+                            model_space.grip_rgb,
+                            grip_default,
+                            crate::ui::messages::UiColor::Grip,
+                            |v| Message::Grip(GripMsg::ColorChanged(v)),
+                        ),
                     ),
                     Setting::new(
                         crate::t!("Selected/hot grip color"),
-                        color_pick(model_space.grip_hot, |v| Message::Grip(GripMsg::HotChanged(v))),
+                        custom_pick(
+                            model_space.grip_hot,
+                            model_space.grip_hot_rgb,
+                            grip_default,
+                            crate::ui::messages::UiColor::GripHot,
+                            |v| Message::Grip(GripMsg::HotChanged(v)),
+                        ),
                     ),
                     Setting::new(
                         crate::t!("Hover grip color"),
-                        color_pick(model_space.grip_hover, |v| Message::Grip(GripMsg::HoverChanged(v))),
+                        custom_pick(
+                            model_space.grip_hover,
+                            model_space.grip_hover_rgb,
+                            grip_default,
+                            crate::ui::messages::UiColor::GripHover,
+                            |v| Message::Grip(GripMsg::HoverChanged(v)),
+                        ),
                     ),
                 ],
             ),
@@ -1324,6 +1535,42 @@ pub fn view_window<'a>(
             crate::ui::prefs::QUAD_WIDTH_MAX,
         );
 
+        // Typed numbers: every control hands back the whole set of conventions
+        // with its own choice changed, so one message carries them all.
+        let typed = prefs.typed_numbers;
+        let unitless_options = labelled(vec![
+            (
+                UnitlessReading::FollowMeasurement,
+                "The measurement system (MEASUREMENT)",
+            ),
+            (UnitlessReading::Inches, "Inches"),
+            (UnitlessReading::Millimetres, "Millimetres"),
+            (UnitlessReading::Refuse, "Refuse unit names"),
+        ]);
+        let selected_unitless = unitless_options
+            .iter()
+            .find(|choice| choice.value == typed.unitless)
+            .cloned();
+        let inch_mark_options = labelled(vec![
+            (InchMarks::Convert, "Convert to the drawing's unit"),
+            (InchMarks::OneUnitIsOneInch, "One unit is one inch"),
+        ]);
+        let selected_inch_marks = inch_mark_options
+            .iter()
+            .find(|choice| choice.value == typed.inch_marks)
+            .cloned();
+        let trig_options = labelled(vec![
+            (TrigUnit::DrawingAngleUnit, "The drawing's angle unit"),
+            (TrigUnit::Radians, "Radians"),
+        ]);
+        let selected_trig = trig_options
+            .iter()
+            .find(|choice| choice.value == typed.trig_unit)
+            .cloned();
+        let typed_msg = |conventions: EntryConventions| {
+            Message::Options(OptionsMsg::TypedNumbersChanged(conventions))
+        };
+
         let mut sections = spacemouse;
         sections.extend([
             Section::new(
@@ -1337,7 +1584,14 @@ pub fn view_window<'a>(
                     ).style(crate::ui::style::panel_look::choice_style).menu_style(crate::ui::style::panel_look::choice_menu).text_size(crate::ui::style::panel_look::CHOICE_TEXT).padding(crate::ui::style::panel_look::CHOICE_PADDING)
                     .on_select(|v0| Message::Options(OptionsMsg::NavigationStyleChanged(v0)))
                     .width(CONTROL_WIDTH),
-                )],
+                ),
+                Setting::new(
+                    crate::t!("Lock the model view to the drafting plane"),
+                    switch(prefs.plan_lock)
+                        .on_toggle(|v0| Message::Options(OptionsMsg::PlanLockChanged(v0))),
+                )
+                .desc(crate::t!("Orbit gestures pan instead, and a command that tilts the view asks first.").into_owned())
+                .var("PLANLOCK")],
             ),
             Section::new(
                 crate::t!("Zoom"),
@@ -1371,9 +1625,14 @@ pub fn view_window<'a>(
                             ).style(crate::ui::style::panel_look::slider_style)
                             .step(1)
                             .width(120),
-                            text_input("60", zoom_factor_input).style(crate::ui::style::panel_look::input_style).size(13).padding([6, 10])
-                                .on_input(|v0| Message::Options(OptionsMsg::ZoomFactorInputChanged(v0)))
-                                .width(52),
+                            crate::ui::style::panel_look::number_checked(
+                                text_input("60", zoom_factor_input).size(13).padding([6, 10])
+                                    .on_input(|v0| Message::Options(OptionsMsg::ZoomFactorInputChanged(v0)))
+                                    .width(52),
+                                zoom_factor_input,
+                                crate::entities::entry::EntryKind::Count,
+                                crate::ui::style::panel_look::input_style,
+                            ),
                             ss::value_text(crate::tf!(
                                 "{:.1}% a notch",
                                 crate::ui::prefs::zoom_notch_percent(prefs.zoom_factor)
@@ -1392,6 +1651,76 @@ pub fn view_window<'a>(
                             crate::ui::prefs::ZOOM_FACTOR_SYSVAR_MAX,
                             crate::ui::prefs::ZOOM_FACTOR_MAX
                         )
+                    )),
+                ],
+            ),
+            Section::new(
+                crate::t!("Typed numbers"),
+                vec![
+                    Setting::new(
+                        crate::t!("Drawings with no unit read unit names as"),
+                        crate::ui::dropdown_list::pick_list(selected_unitless, unitless_options, |choice| choice.label.clone()).style(crate::ui::style::panel_look::choice_style).menu_style(crate::ui::style::panel_look::choice_menu).text_size(crate::ui::style::panel_look::CHOICE_TEXT).padding(crate::ui::style::panel_look::CHOICE_PADDING)
+                            .on_select(move |choice| typed_msg(EntryConventions { unitless: choice.value, ..typed }))
+                            .width(CONTROL_WIDTH),
+                    )
+                    .desc(crate::t!(
+                        "In a drawing with no insertion unit (INSUNITS 0), how 55mm or 3in converts."
+                    )),
+                    Setting::new(
+                        crate::t!("Feet and inch marks"),
+                        crate::ui::dropdown_list::pick_list(selected_inch_marks, inch_mark_options, |choice| choice.label.clone()).style(crate::ui::style::panel_look::choice_style).menu_style(crate::ui::style::panel_look::choice_menu).text_size(crate::ui::style::panel_look::CHOICE_TEXT).padding(crate::ui::style::panel_look::CHOICE_PADDING)
+                            .on_select(move |choice| typed_msg(EntryConventions { inch_marks: choice.value, ..typed }))
+                            .width(CONTROL_WIDTH),
+                    )
+                    .desc(crate::t!(
+                        "Convert: 5' is 1524 in a drawing in millimetres. One unit is one inch: 5' is 60 in every drawing. Drawings that show feet and inches always read one unit as one inch."
+                    )),
+                    Setting::new(
+                        crate::t!("A dash joins a whole number and a fraction (9-1/2 is 9.5)"),
+                        switch(typed.dash_joins_fraction)
+                            .on_toggle(move |on| typed_msg(EntryConventions { dash_joins_fraction: on, ..typed })),
+                    )
+                    .desc(crate::t!(
+                        "Off: 9-1/2 is 8.5. Drawings in architectural or fractional units always join."
+                    )),
+                    Setting::new(
+                        crate::t!("A comma at a single-value prompt is a decimal point"),
+                        switch(typed.decimal_comma)
+                            .on_toggle(move |on| typed_msg(EntryConventions { decimal_comma: on, ..typed })),
+                    )
+                    .desc(crate::t!("Off: 2,5 at such a prompt is an error.")),
+                    Setting::new(
+                        crate::t!("Arithmetic needs a leading ="),
+                        switch(typed.arithmetic_needs_equals)
+                            .on_toggle(move |on| typed_msg(EntryConventions { arithmetic_needs_equals: on, ..typed })),
+                    )
+                    .desc(crate::t!(
+                        "On: type =2m+45cm. A fraction in front of a unit (1/2\") and a mixed number (9 1/2) stay numbers."
+                    )),
+                    Setting::new(
+                        crate::t!("Check units in arithmetic"),
+                        switch(typed.check_units)
+                            .on_toggle(move |on| typed_msg(EntryConventions { check_units: on, ..typed })),
+                    )
+                    .desc(crate::t!(
+                        "On: 2m * 3m is an area, so a length prompt refuses it. Off: it gives a number."
+                    )),
+                    Setting::new(
+                        crate::t!("Trigonometry reads plain angles in"),
+                        crate::ui::dropdown_list::pick_list(selected_trig, trig_options, |choice| choice.label.clone()).style(crate::ui::style::panel_look::choice_style).menu_style(crate::ui::style::panel_look::choice_menu).text_size(crate::ui::style::panel_look::CHOICE_TEXT).padding(crate::ui::style::panel_look::CHOICE_PADDING)
+                            .on_select(move |choice| typed_msg(EntryConventions { trig_unit: choice.value, ..typed }))
+                            .width(CONTROL_WIDTH),
+                    )
+                    .desc(crate::t!(
+                        "The unit of a number with no angle unit in sin, cos and tan. An angle with a unit (30deg) is always correct."
+                    )),
+                    Setting::new(
+                        crate::t!("A space at a point, distance or angle prompt types a space"),
+                        switch(typed.space_types_a_space)
+                            .on_toggle(move |on| typed_msg(EntryConventions { space_types_a_space: on, ..typed })),
+                    )
+                    .desc(crate::t!(
+                        "Off: a space ends the entry, as Enter does. On: type 2 m, 9 1/2\" or 2m + 45cm, then press Enter. A space on an empty entry still ends it, and a pasted line still splits at its spaces."
                     )),
                 ],
             ),
@@ -1465,6 +1794,15 @@ pub fn view_window<'a>(
                     .var("SHORTCUTMENUDURATION")
                     .desc(crate::t!(
                         "Shortcut menu: right-click always opens the menu. Time-sensitive: a quick click is Enter, holding longer opens the menu (SHORTCUTMENUDURATION)."
+                    )),
+                    Setting::new(
+                        crate::t!("Open submenus to the side"),
+                        switch(prefs.context_submenus_beside).on_toggle(|on| {
+                            Message::Options(OptionsMsg::ContextSubmenusBesideChanged(on))
+                        }),
+                    )
+                    .desc(crate::t!(
+                        "On: a submenu of the right-click menu opens beside it, as in other menus. Off: it opens inside the menu, under its row."
                     )),
                 ],
             ),
@@ -1577,6 +1915,27 @@ pub fn view_window<'a>(
                 )],
             ),
             Section::new(
+                crate::t!("Insertion scale"),
+                vec![
+                    Setting::new(
+                        crate::t!("Source content units"),
+                        insertion_unit_list(prefs.insunits_def_source, OptionsMsg::InsunitsDefSourceChanged),
+                    )
+                    .var("INSUNITSDEFSOURCE")
+                    .desc(crate::t!(
+                        "The units of an inserted block or drawing that has no insertion unit (INSUNITS 0). Unitless: it is not scaled."
+                    )),
+                    Setting::new(
+                        crate::t!("Target drawing units"),
+                        insertion_unit_list(prefs.insunits_def_target, OptionsMsg::InsunitsDefTargetChanged),
+                    )
+                    .var("INSUNITSDEFTARGET")
+                    .desc(crate::t!(
+                        "The units of the current drawing when it has no insertion unit (INSUNITS 0), for the scale of inserted content."
+                    )),
+                ],
+            ),
+            Section::new(
                 crate::t!("Hatch"),
                 vec![Setting::new(
                     crate::t!("New hatches follow their boundaries (HPASSOC)"),
@@ -1621,9 +1980,14 @@ pub fn view_window<'a>(
                     Setting::new(
                         crate::t!("Drafting rotation"),
                         row![
-                            text_input("0", snap_angle_input).style(crate::ui::style::panel_look::input_style).size(13).padding([6, 10])
-                                .on_input(|v0| Message::Snap(SnapMsg::AngleInputChanged(v0)))
-                                .width(110),
+                            crate::ui::style::panel_look::number_checked(
+                                text_input("0", snap_angle_input).size(13).padding([6, 10])
+                                    .on_input(|v0| Message::Snap(SnapMsg::AngleInputChanged(v0)))
+                                    .width(110),
+                                snap_angle_input,
+                                crate::entities::entry::EntryKind::Angle,
+                                crate::ui::style::panel_look::input_style,
+                            ),
                             ss::value_text(crate::t!("degrees")),
                         ]
                         .spacing(8)
@@ -2282,6 +2646,9 @@ pub enum OptionsMsg {
     DoubleClickBlockRefeditChanged(bool),
     /// Choose whether double-clicking a block with attributes starts ATTEDIT.
     DoubleClickBlockAtteditChanged(bool),
+    /// AUTOCOMPLETEMODE: whether typing lists the matching commands.
+    AutocompleteChanged(bool),
+    CommandDescriptionsChanged(bool),
     /// Set CURSORTYPE from Options.
     CursorTypeChanged(crate::ui::prefs::CursorType),
     /// Set the model-space lineweight preview scale from Options.
@@ -2314,11 +2681,22 @@ pub enum OptionsMsg {
     ShiftToAddToggled(bool),
     PickDragModeChanged(u8),
     ScalePickModeChanged(u8),
+    /// INSUNITSDEFSOURCE, an INSUNITS code.
+    InsunitsDefSourceChanged(i16),
+    /// INSUNITSDEFTARGET, an INSUNITS code.
+    InsunitsDefTargetChanged(i16),
     PickAutoBitToggled(u8, bool),
     PickFirstToggled(bool),
     /// Toggle keeping a `.bak` copy when overwriting a drawing (ISAVEBAK).
     BackupOnSaveChanged(bool),
     CheckMissingFontsChanged(bool),
+    /// Look for a newer release each time the program starts.
+    CheckUpdatesAtStartupChanged(bool),
+    AppMenuRecentChanged(bool),
+    StartRecentChanged(bool),
+    StartRecentCentreChanged(bool),
+    StartTutorialsChanged(bool),
+    StartDiscussionsChanged(bool),
     /// Options: open the Plot / Page Setup dialog for every new layout.
     PageSetupOnNewLayoutChanged(bool),
     /// Toggle filled TrueType glyphs (TEXTFILL).
@@ -2327,10 +2705,13 @@ pub enum OptionsMsg {
     ClipromptLinesChanged(i32),
     /// Toggle reversing the mouse-wheel zoom direction (ZOOMWHEEL).
     ZoomWheelReversedChanged(bool),
+    /// Toggle the lock of the model view to the drafting plane (PLANLOCK).
+    PlanLockChanged(bool),
     NavigationStyleChanged(crate::ui::prefs::NavigationStyle),
     TouchpadPanChanged(bool),
     /// Options: the keypad decimal key always types a point.
     KeypadDecimalPointChanged(bool),
+    TypedNumbersChanged(crate::entities::entry::EntryConventions),
     /// Options: show the pull-down menus (MENUBAR).
     MenuBarChanged(bool),
     /// Options: where the pull-down menus show.
@@ -2354,6 +2735,9 @@ pub enum OptionsMsg {
     RightClickModeChanged(crate::ui::prefs::RightClickMode),
     /// Options → User Preferences: time-sensitive hold threshold, ms.
     RightClickHoldMsChanged(i32),
+    /// Options → User Preferences: the right-click menu's submenus open
+    /// beside it (true) or inside it, under their row (false).
+    ContextSubmenusBesideChanged(bool),
     /// Toggle TEXTEDIT ending after one object (TEXTEDITMODE).
     TextEditModeChanged(bool),
     /// Toggle continued dimensions inheriting the base style (DIMCONTINUEMODE).

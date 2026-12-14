@@ -81,7 +81,9 @@ impl OpenCADStudio {
                 header.angle_direction = i16::from(state.clockwise);
                 // A base angle that will not parse is a half-finished edit, not
                 // an instruction to move zero — leave the drawing's own value.
-                if let Ok(degrees) = state.base_angle.trim().parse::<f64>() {
+                if let Some(degrees) =
+                    crate::entities::common::parse_typed_degrees(&state.base_angle)
+                {
                     header.angle_base = degrees.to_radians();
                 }
                 let units_before = header.insertion_units;
@@ -185,6 +187,111 @@ impl OpenCADStudio {
     }
 }
 
+// ── conform_surface ──
+// How the application handles `ConformSurfaceMsg`, the messages of `crate::ui::window::conform_surface`.
+
+impl OpenCADStudio {
+    pub(super) fn update_conform_surface(&mut self, msg: crate::ui::window::conform_surface::ConformSurfaceMsg) -> Task<Message> {
+        use crate::ui::window::conform_surface::ConformSurfaceMsg;
+        if !matches!(msg, ConformSurfaceMsg::Ok) {
+            if let Some(state) = &mut self.dialogs.conform_surface_dialog {
+                state.update(msg);
+            }
+            return Task::none();
+        }
+        let Some(line) = self.dialogs.conform_surface_dialog.as_ref().and_then(|s| s.command()) else {
+            return Task::none();
+        };
+        self.dialogs.conform_surface_dialog = None;
+        self.close_active_modal();
+        self.dispatch_command(&line)
+    }
+}
+
+// ── conform_drainage ──
+// How the application handles `ConformDrainageMsg`, the messages of `crate::ui::window::conform_drainage`.
+
+impl OpenCADStudio {
+    pub(super) fn update_conform_drainage(&mut self, msg: crate::ui::window::conform_drainage::ConformDrainageMsg) -> Task<Message> {
+        use crate::ui::window::conform_drainage::ConformDrainageMsg;
+        if !matches!(msg, ConformDrainageMsg::Ok) {
+            if let Some(state) = &mut self.dialogs.conform_drainage_dialog {
+                state.update(msg);
+            }
+            return Task::none();
+        }
+        let Some(line) = self.dialogs.conform_drainage_dialog.as_ref().and_then(|s| s.command()) else {
+            return Task::none();
+        };
+        self.dialogs.conform_drainage_dialog = None;
+        self.close_active_modal();
+        self.dispatch_command(&line)
+    }
+}
+
+// ── conform_string ──
+// How the application handles `ConformStringMsg`, the messages of `crate::ui::window::conform_string`.
+
+impl OpenCADStudio {
+    pub(super) fn update_conform_string(&mut self, msg: crate::ui::window::conform_string::ConformStringMsg) -> Task<Message> {
+        use crate::ui::window::conform_string::ConformStringMsg;
+        if !matches!(msg, ConformStringMsg::Ok) {
+            if let Some(state) = &mut self.dialogs.conform_string_dialog {
+                state.update(msg);
+            }
+            return Task::none();
+        }
+        let Some(line) = self.dialogs.conform_string_dialog.as_ref().and_then(|s| s.command()) else {
+            return Task::none();
+        };
+        self.dialogs.conform_string_dialog = None;
+        self.close_active_modal();
+        self.dispatch_command(&line)
+    }
+}
+
+// ── mc_export ──
+// How the application handles `McExportMsg`, the messages of `crate::ui::window::mc_export`.
+
+impl OpenCADStudio {
+    pub(super) fn update_mc_export(&mut self, msg: crate::ui::window::mc_export::McExportMsg) -> Task<Message> {
+        use crate::ui::window::mc_export::McExportMsg;
+        if !matches!(msg, McExportMsg::Ok) {
+            if let Some(state) = &mut self.dialogs.mc_export_dialog {
+                state.update(msg);
+            }
+            return Task::none();
+        }
+        let Some(line) = self.dialogs.mc_export_dialog.as_ref().and_then(|s| s.command()) else {
+            return Task::none();
+        };
+        self.dialogs.mc_export_dialog = None;
+        self.close_active_modal();
+        self.dispatch_command(&line)
+    }
+}
+
+// ── conform_point ──
+// How the application handles `ConformPointMsg`, the messages of `crate::ui::window::conform_point`.
+
+impl OpenCADStudio {
+    pub(super) fn update_conform_point(&mut self, msg: crate::ui::window::conform_point::ConformPointMsg) -> Task<Message> {
+        use crate::ui::window::conform_point::ConformPointMsg;
+        if !matches!(msg, ConformPointMsg::Ok) {
+            if let Some(state) = &mut self.dialogs.conform_point_dialog {
+                state.update(msg);
+            }
+            return Task::none();
+        }
+        let Some(line) = self.dialogs.conform_point_dialog.as_ref().and_then(|s| s.command()) else {
+            return Task::none();
+        };
+        self.dialogs.conform_point_dialog = None;
+        self.close_active_modal();
+        self.dispatch_command(&line)
+    }
+}
+
 // ── text_inline ──
 // How the application handles `TextInlineMsg`, the messages of `crate::ui::messages`.
 
@@ -220,14 +327,22 @@ impl OpenCADStudio {
 
 impl OpenCADStudio {
     pub(super) fn update_named_parameters(&mut self, msg: NamedParametersMsg) -> Task<Message> {
+        self.named_parameter_editor_error = None;
         match msg {
             NamedParametersMsg::Open => {
                 let i = self.active_tab;
+                let doc = &self.tabs[i].scene.session.document;
+                let mut readers = std::collections::HashMap::new();
+                for (_, link) in crate::entities::property_link::drawing_links(doc) {
+                    *readers.entry(link.name).or_insert(0) += 1;
+                }
                 self.named_parameter_editor_rows = self.tabs[i]
                     .scene
                     .named_parameters()
                     .iter()
                     .map(|p| crate::ui::window::named_parameters::ParamEditorRow {
+                        original_name: Some(p.name.clone()),
+                        property_readers: readers.get(p.name.as_str()).copied().unwrap_or(0),
                         name: p.name.clone(),
                         formula: p.source.clone(),
                     })
@@ -604,10 +719,15 @@ impl OpenCADStudio {
                 Task::none()
             }
             action @ (AutoConstrainMsg::Apply | AutoConstrainMsg::Ok) => {
-                let distance = self.auto_constrain.auto_constrain_distance_input.trim().parse::<f64>();
-                let angle = self.auto_constrain.auto_constrain_angle_input.trim().parse::<f64>();
+                // The distance tolerance is a length; the angle tolerance is in degrees.
+                let distance = crate::entities::common::parse_typed_length(
+                    &self.auto_constrain.auto_constrain_distance_input,
+                );
+                let angle = crate::entities::common::parse_typed_degrees(
+                    &self.auto_constrain.auto_constrain_angle_input,
+                );
                 match (distance, angle) {
-                    (Ok(distance), Ok(angle))
+                    (Some(distance), Some(angle))
                         if distance.is_finite()
                             && distance >= 0.0
                             && angle.is_finite()
@@ -975,6 +1095,42 @@ impl OpenCADStudio {
                     iced::clipboard::read_text().map(|result| {
                         Message::Table(TableMsg::CellsPaste(result.ok().map(|text| (*text).clone())))
                     })
+                } else if let (false, Some(copied)) =
+                    (self.copied.clipboard.is_empty(), self.copied.system_clipboard_hash)
+                {
+                    // Text copied in another program since the drawing's own
+                    // copy is what the user means to paste. (#4687)
+                    let decide = move |text: Option<String>| match text {
+                        Some(text) if !text.is_empty() && Self::clipboard_text_hash(&text) != copied => {
+                            if focus == PasteFocus::CommandLine {
+                                Message::Noop
+                            } else {
+                                Message::Clipboard(ClipboardMsg::SystemClipboardPaste(
+                                    super::super::SystemClipboardText::Text(text),
+                                ))
+                            }
+                        }
+                        _ => Message::Command("PASTECLIP".to_string()),
+                    };
+                    #[cfg(target_arch = "wasm32")]
+                    return Task::perform(crate::sys::read_clipboard_text(), decide);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        // No text at all: the drawing's copy (written as SVG
+                        // text) was replaced by something else, such as a
+                        // screenshot. Its image is pasted; only when there is
+                        // none does the drawing's own copy come in.
+                        let folder = self.pasted_image_folder();
+                        iced::clipboard::read_text().then(move |text| {
+                            match text.ok().map(|text| (*text).clone()) {
+                                Some(text) if !text.is_empty() => Task::done(decide(Some(text))),
+                                _ => Self::clipboard_image_or(
+                                    folder.clone(),
+                                    Message::Command("PASTECLIP".to_string()),
+                                ),
+                            }
+                        })
+                    }
                 } else if !self.copied.clipboard.is_empty() {
                     self.update(Message::Command("PASTECLIP".to_string()))
                 } else if focus == PasteFocus::CommandLine
@@ -1529,6 +1685,15 @@ impl OpenCADStudio {
             ShortcutEffect::Pressed(key) => {
                 if key == "SPACE" && self.cycle_lasso_mode() {
                     return Task::none();
+                }
+                // Literal spaces (the `>` toggle, or a line starting with `>`
+                // or `(`) keep Space in the line whatever SPACE is bound to,
+                // e.g. FINALIZE. (#4769)
+                if key == "SPACE"
+                    && self.command_line.allows_literal_spaces()
+                    && self.text_entry_mode() == crate::app::TextEntryMode::Command
+                {
+                    return self.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Space));
                 }
                 if key == "ESCAPE" && self.cancel_layer_manager_edit() {
                     return Task::none();

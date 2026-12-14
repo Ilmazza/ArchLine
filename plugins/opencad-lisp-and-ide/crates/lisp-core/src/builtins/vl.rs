@@ -463,7 +463,8 @@ pub fn register(env: &mut Env) {
         if args.len() != 1 { return Err(LispError::WrongArgCount { expected: "1", actual: args.len() }); }
         match &args[0] {
             Value::Str(s) => {
-                let list: Vec<Value> = s.bytes().map(|b| Value::Int(b as i64)).collect();
+                // One code per character, as ascii and vl-string-elt give it.
+                let list: Vec<Value> = s.chars().map(|c| Value::Int(c as u32 as i64)).collect();
                 Ok(Value::from_slice(&list))
             }
             other => Err(LispError::TypeError { expected: "string", actual: other.to_string() }),
@@ -473,16 +474,22 @@ pub fn register(env: &mut Env) {
     env.def_subr("VL-LIST->STRING", |args, _| {
         if args.len() != 1 { return Err(LispError::WrongArgCount { expected: "1", actual: args.len() }); }
         if let Some(items) = args[0].to_vec() {
-            let mut bytes = Vec::new();
+            let mut out = String::new();
             for item in items {
                 match item {
                     // The reference drops a 0 code.
                     Value::Int(0) => {}
-                    Value::Int(n) => bytes.push(n as u8),
-                    other => return Err(LispError::TypeError { expected: "integer ASCII code", actual: other.to_string() }),
+                    Value::Int(n) => {
+                        let ch = u32::try_from(n)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .ok_or_else(|| LispError::Eval(format!("invalid character code: {n}")))?;
+                        out.push(ch);
+                    }
+                    other => return Err(LispError::TypeError { expected: "integer character code", actual: other.to_string() }),
                 }
             }
-            Ok(Value::Str(String::from_utf8_lossy(&bytes).into_owned()))
+            Ok(Value::Str(out))
         } else if args[0].is_nil() {
             Ok(Value::Str(String::new()))
         } else {
@@ -507,6 +514,7 @@ pub fn register(env: &mut Env) {
         if args.len() != 1 { return Err(LispError::WrongArgCount { expected: "1", actual: args.len() }); }
         match &args[0] {
             Value::Sym(s) => Ok(Value::Str(s.to_string())),
+            Value::T => Ok(Value::Str("T".to_string())),
             other => Err(LispError::TypeError { expected: "symbol", actual: other.to_string() }),
         }
     });
@@ -586,6 +594,12 @@ pub fn register(env: &mut Env) {
 
     env.def_subr("VL-POSITION", |args, _| {
         if args.len() != 2 { return Err(LispError::WrongArgCount { expected: "2", actual: args.len() }); }
+        if args[1].is_nil() {
+            return Ok(Value::Nil);
+        }
+        if !matches!(args[1], Value::Cons(_)) {
+            return Err(LispError::TypeError { expected: "list", actual: args[1].to_string() });
+        }
         let item = &args[0];
         let mut idx: i64 = 0;
         let mut curr = &args[1];
@@ -600,6 +614,9 @@ pub fn register(env: &mut Env) {
             }
             idx += 1;
             curr = &c.cdr;
+        }
+        if !curr.is_nil() {
+            return Err(crate::builtins::list::bad_list(&args[1]));
         }
         Ok(Value::Nil)
     });
@@ -698,6 +715,9 @@ pub fn register(env: &mut Env) {
         if curr.is_nil() {
             return Ok(Value::Nil);
         }
+        if !matches!(curr, Value::Cons(_)) {
+            return Err(LispError::TypeError { expected: "list", actual: args[1].to_string() });
+        }
         let pred = crate::eval::resolve_callable(&args[0], env_rc)?;
         while let Value::Cons(c) = curr {
             let res = crate::eval::apply(&pred, std::slice::from_ref(&c.car), env_rc)?;
@@ -705,6 +725,9 @@ pub fn register(env: &mut Env) {
                 return Ok(curr.clone());
             }
             curr = &c.cdr;
+        }
+        if !curr.is_nil() {
+            return Err(crate::builtins::list::bad_list(&args[1]));
         }
         Ok(Value::Nil)
     });
@@ -715,6 +738,9 @@ pub fn register(env: &mut Env) {
         if curr.is_nil() {
             return Ok(Value::Nil);
         }
+        if !matches!(curr, Value::Cons(_)) {
+            return Err(LispError::TypeError { expected: "list", actual: args[1].to_string() });
+        }
         let pred = crate::eval::resolve_callable(&args[0], env_rc)?;
         while let Value::Cons(c) = curr {
             let res = crate::eval::apply(&pred, std::slice::from_ref(&c.car), env_rc)?;
@@ -723,18 +749,23 @@ pub fn register(env: &mut Env) {
             }
             curr = &c.cdr;
         }
+        if !curr.is_nil() {
+            return Err(crate::builtins::list::bad_list(&args[1]));
+        }
         Ok(Value::Nil)
     });
 
     env.def_subr("VL-EVERY", |args, env_rc| {
         if args.len() < 2 { return Err(LispError::WrongArgCount { expected: "at least 2", actual: args.len() }); }
+        for arg in &args[1..] {
+            if !arg.is_nil() && !matches!(arg, Value::Cons(_)) {
+                return Err(LispError::TypeError { expected: "list", actual: arg.to_string() });
+            }
+        }
         if args.len() == 2 {
             let mut curr = &args[1];
             if curr.is_nil() {
                 return Ok(Value::T);
-            }
-            if !matches!(curr, Value::Cons(_)) {
-                return Ok(Value::Nil);
             }
             let pred = crate::eval::resolve_callable(&args[0], env_rc)?;
             while let Value::Cons(c) = curr {
@@ -744,15 +775,13 @@ pub fn register(env: &mut Env) {
                 }
                 curr = &c.cdr;
             }
-            return Ok(if curr.is_nil() { Value::T } else { Value::Nil });
+            if !curr.is_nil() {
+                return Err(crate::builtins::list::bad_list(&args[1]));
+            }
+            return Ok(Value::T);
         }
 
         let mut cursors: Vec<&Value> = args[1..].iter().collect();
-        for c in &cursors {
-            if !c.is_nil() && !matches!(c, Value::Cons(_)) {
-                return Ok(Value::Nil);
-            }
-        }
         if cursors.iter().any(|c| c.is_nil()) {
             return Ok(Value::T);
         }
@@ -760,14 +789,14 @@ pub fn register(env: &mut Env) {
         let mut call_args = Vec::with_capacity(cursors.len());
         loop {
             call_args.clear();
-            for cursor in &mut cursors {
+            for (idx, cursor) in cursors.iter_mut().enumerate() {
                 match *cursor {
                     Value::Cons(c) => {
                         call_args.push(c.car.clone());
                         *cursor = &c.cdr;
                     }
                     Value::Nil => return Ok(Value::T),
-                    _ => return Ok(Value::Nil),
+                    _ => return Err(crate::builtins::list::bad_list(&args[1 + idx])),
                 }
             }
             let res = crate::eval::apply(&pred, &call_args, env_rc)?;
@@ -779,9 +808,14 @@ pub fn register(env: &mut Env) {
 
     env.def_subr("VL-SOME", |args, env_rc| {
         if args.len() < 2 { return Err(LispError::WrongArgCount { expected: "at least 2", actual: args.len() }); }
+        for arg in &args[1..] {
+            if !arg.is_nil() && !matches!(arg, Value::Cons(_)) {
+                return Err(LispError::TypeError { expected: "list", actual: arg.to_string() });
+            }
+        }
         if args.len() == 2 {
             let mut curr = &args[1];
-            if !matches!(curr, Value::Cons(_)) {
+            if curr.is_nil() {
                 return Ok(Value::Nil);
             }
             let pred = crate::eval::resolve_callable(&args[0], env_rc)?;
@@ -792,26 +826,28 @@ pub fn register(env: &mut Env) {
                 }
                 curr = &c.cdr;
             }
+            if !curr.is_nil() {
+                return Err(crate::builtins::list::bad_list(&args[1]));
+            }
             return Ok(Value::Nil);
         }
 
         let mut cursors: Vec<&Value> = args[1..].iter().collect();
-        for c in &cursors {
-            if !matches!(c, Value::Cons(_)) {
-                return Ok(Value::Nil);
-            }
+        if cursors.iter().any(|c| c.is_nil()) {
+            return Ok(Value::Nil);
         }
         let pred = crate::eval::resolve_callable(&args[0], env_rc)?;
         let mut call_args = Vec::with_capacity(cursors.len());
         loop {
             call_args.clear();
-            for cursor in &mut cursors {
+            for (idx, cursor) in cursors.iter_mut().enumerate() {
                 match *cursor {
                     Value::Cons(c) => {
                         call_args.push(c.car.clone());
                         *cursor = &c.cdr;
                     }
-                    _ => return Ok(Value::Nil),
+                    Value::Nil => return Ok(Value::Nil),
+                    _ => return Err(crate::builtins::list::bad_list(&args[1 + idx])),
                 }
             }
             let res = crate::eval::apply(&pred, &call_args, env_rc)?;
@@ -878,6 +914,12 @@ pub fn register(env: &mut Env) {
         let append = args.get(2).is_some_and(|v| v.is_truthy());
         if append {
             use std::io::Write;
+            // Standard CAD LISP: copying a file onto itself fails instead of appending it to itself
+            if let (Ok(s), Ok(d)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst)) {
+                if s == d {
+                    return Ok(Value::Nil);
+                }
+            }
             let Ok(bytes) = std::fs::read(src) else {
                 return Ok(Value::Nil);
             };
@@ -922,6 +964,10 @@ pub fn register(env: &mut Env) {
             Value::Str(s) => s,
             other => return Err(LispError::TypeError { expected: "new filename string", actual: other.to_string() }),
         };
+        // Standard CAD LISP: fail when the target already exists instead of replacing it
+        if Path::new(new_p).exists() {
+            return Ok(Value::Nil);
+        }
         match std::fs::rename(old_p, new_p) {
             Ok(_) => Ok(Value::T),
             Err(_) => Ok(Value::Nil),
@@ -1061,13 +1107,13 @@ pub fn register(env: &mut Env) {
             Value::Str(s) => s,
             other => return Err(LispError::TypeError { expected: "filename string", actual: other.to_string() }),
         };
-        match std::fs::metadata(filename).and_then(|m| m.modified()) {
-            Ok(time) => {
-                let duration = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-                Ok(Value::Int(duration.as_secs() as i64))
-            }
-            Err(_) => Ok(Value::Nil),
-        }
+        // The reference lists the local time the file was last written:
+        // (year month day-of-week day hours minutes seconds), Monday being 1.
+        Ok(std::fs::metadata(filename)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(local_systime)
+            .map_or(Value::Nil, |time| Value::from_slice(&time.map(Value::Int))))
     });
 
     env.def_subr("VL-DIRECTORY-FILES", |args, _| {
@@ -1115,7 +1161,7 @@ pub fn register(env: &mut Env) {
                 }
 
                 if let Some(pat) = &pattern {
-                    if !crate::builtins::string::wcmatch(&file_name, pat) {
+                    if !crate::builtins::string::wcmatch_with_case(&file_name, pat, cfg!(windows)) {
                         continue;
                     }
                 }
@@ -1266,9 +1312,11 @@ pub fn register(env: &mut Env) {
                 names.sort_unstable();
                 Ok(Value::from_slice(&names.into_iter().map(show).collect::<Vec<_>>()))
             }
+            Some(Value::Nil) => Ok(Value::Nil),
             Some(list @ Value::Cons(_)) => {
+                let items = list.to_vec().ok_or_else(|| crate::builtins::list::bad_list(list))?;
                 let mut out = Vec::new();
-                for item in list.to_vec().unwrap_or_default() {
+                for item in items {
                     let Value::Str(name) = &item else {
                         return Err(LispError::Eval(format!(
                             "invalid argument supplied, must be a string. {item}"
@@ -1279,7 +1327,7 @@ pub fn register(env: &mut Env) {
                 }
                 Ok(Value::from_slice(&out))
             }
-            Some(other) => Err(LispError::TypeError { expected: "cons", actual: other.to_string() }),
+            Some(other) => Err(LispError::TypeError { expected: "list", actual: other.to_string() }),
         }
     });
 
@@ -1290,6 +1338,7 @@ pub fn register(env: &mut Env) {
         }
         match &args[0] {
             Value::Sym(sym) => Ok(env_rc.borrow().get(sym).unwrap_or(Value::Nil)),
+            Value::T => Ok(Value::T),
             other => Err(LispError::TypeError { expected: "symbol", actual: other.to_string() }),
         }
     });
@@ -1301,17 +1350,24 @@ pub fn register(env: &mut Env) {
             return Err(LispError::WrongArgCount { expected: "1", actual: args.len() });
         }
         fn storable(v: &Value) -> bool {
-            match v {
-                Value::Cons(c) => storable(&c.car) && storable(&c.cdr),
-                Value::SafeArray(_)
-                | Value::PickSet(_)
-                | Value::File(_)
-                | Value::Subr(_)
-                | Value::USubr(_)
-                | Value::VlaObject(_)
-                | Value::CatchError(_) => false,
-                _ => true,
+            let mut stack = vec![v];
+            while let Some(curr) = stack.pop() {
+                match curr {
+                    Value::Cons(c) => {
+                        stack.push(&c.cdr);
+                        stack.push(&c.car);
+                    }
+                    Value::SafeArray(_)
+                    | Value::PickSet(_)
+                    | Value::File(_)
+                    | Value::Subr(_)
+                    | Value::USubr(_)
+                    | Value::VlaObject(_)
+                    | Value::CatchError(_) => return false,
+                    _ => {}
+                }
             }
+            true
         }
         Ok(if storable(&args[0]) { Value::T } else { Value::Nil })
     });
@@ -1633,4 +1689,121 @@ pub(crate) fn stable_sort<T: Clone>(
     out.extend_from_slice(&left[i..]);
     out.extend_from_slice(&right[j..]);
     Ok(out)
+}
+
+/// `time` in the computer's time zone as year, month, day of the week (Sunday
+/// 0, Monday 1), day of the month, hours, minutes and seconds.
+#[cfg(windows)]
+fn local_systime(time: std::time::SystemTime) -> Option<[i64; 7]> {
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FileTimeToSystemTime(file_time: *const FileTime, system_time: *mut SystemTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            time_zone: *const std::ffi::c_void,
+            universal_time: *const SystemTime,
+            local_time: *mut SystemTime,
+        ) -> i32;
+    }
+    // A FILETIME counts 100 ns intervals from 1601-01-01 UTC.
+    const UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
+    let ticks = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => UNIX_EPOCH_TICKS + (after.as_nanos() / 100) as i128,
+        Err(before) => UNIX_EPOCH_TICKS - (before.duration().as_nanos() / 100) as i128,
+    };
+    let ticks = u64::try_from(ticks).ok()?;
+    let file_time = FileTime {
+        low: ticks as u32,
+        high: (ticks >> 32) as u32,
+    };
+    let (mut utc, mut local) = (SystemTime::default(), SystemTime::default());
+    // SAFETY: the pointers are to live `FILETIME` / `SYSTEMTIME` structs; a null
+    // time zone means the computer's current one.
+    let ok = unsafe {
+        FileTimeToSystemTime(&file_time, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    ok.then(|| {
+        [
+            local.year,
+            local.month,
+            local.day_of_week,
+            local.day,
+            local.hour,
+            local.minute,
+            local.second,
+        ]
+        .map(i64::from)
+    })
+}
+
+/// `time` in the computer's time zone as year, month, day of the week (Sunday
+/// 0, Monday 1), day of the month, hours, minutes and seconds.
+#[cfg(unix)]
+fn local_systime(time: std::time::SystemTime) -> Option<[i64; 7]> {
+    use std::os::raw::{c_char, c_int, c_long};
+    #[repr(C)]
+    struct Tm {
+        sec: c_int,
+        min: c_int,
+        hour: c_int,
+        mday: c_int,
+        mon: c_int,
+        year: c_int,
+        wday: c_int,
+        yday: c_int,
+        isdst: c_int,
+        gmtoff: c_long,
+        zone: *const c_char,
+    }
+    extern "C" {
+        fn localtime_r(time: *const c_long, result: *mut Tm) -> *mut Tm;
+    }
+    // Whole seconds (`time_t`), rounded down for a time before 1970.
+    let seconds = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => after.as_secs() as c_long,
+        Err(before) => {
+            let before = before.duration();
+            -(before.as_secs() as c_long) - c_long::from(before.subsec_nanos() > 0)
+        }
+    };
+    // SAFETY: an all-zero `struct tm` is valid (the zone pointer is null), and
+    // `localtime_r` only writes into the struct it is given.
+    let tm = unsafe {
+        let mut tm: Tm = std::mem::zeroed();
+        if localtime_r(&seconds, &mut tm).is_null() {
+            return None;
+        }
+        tm
+    };
+    Some([
+        i64::from(tm.year) + 1900,
+        i64::from(tm.mon) + 1,
+        tm.wday.into(),
+        tm.mday.into(),
+        tm.hour.into(),
+        tm.min.into(),
+        tm.sec.into(),
+    ])
+}
+
+#[cfg(not(any(windows, unix)))]
+fn local_systime(_time: std::time::SystemTime) -> Option<[i64; 7]> {
+    None
 }

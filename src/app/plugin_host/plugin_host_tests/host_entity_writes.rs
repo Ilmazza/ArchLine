@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn a_plugin_image_of_a_region_decoded_format_takes_the_decoders_size() {
+    ocs_model::media::region_decoder::PatternDecoder::install();
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+
+    let image = |path: &str| {
+        EntityType::RasterImage(document::entities::RasterImage::new(
+            path,
+            document::types::Vector3::new(0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+        ))
+    };
+    let handles = host.add_entities(vec![
+        image("orthophoto-40x20.pattern"),
+        image("nothing_reads_this.unknown"),
+    ]);
+
+    assert!(handles[1].is_null(), "an unreadable reference stays refused");
+    let Some(EntityType::RasterImage(added)) = host.document().get_entity(handles[0]) else {
+        panic!("the decoded image was refused");
+    };
+    assert_eq!((added.size.x, added.size.y), (40.0, 20.0));
+    let definition = added.definition_handle.expect("an image definition");
+    assert!(matches!(
+        host.document().objects.get(&definition),
+        Some(document::objects::ObjectType::ImageDefinition(d)) if d.file_name == "orthophoto-40x20.pattern"
+    ));
+}
+
+#[test]
 fn add_entities_batch_assigns_handles_and_publishes_once() {
     let mut app = OpenCADStudio::new_for_test();
     app.tabs[0].is_start = false;
@@ -814,4 +846,62 @@ fn remove_entities_batch_erases_valid_skips_locked_and_duplicates() {
     assert!(host.document().get_entity(h1).is_none());
     assert!(host.document().get_entity(h2).is_none());
     assert!(host.document().get_entity(h_locked).is_some());
+}
+
+/// A script sets an OLE frame's upper-left and lower-right corners; the
+/// upper-right and lower-left ones live in the frame header, which scripts
+/// cannot write, and other programs place the picture from all four (#4641).
+#[test]
+fn a_scripted_ole_frame_move_keeps_its_header_corners_on_the_frame() {
+    use document::entities::{Ole2Frame, OleFrameEnvelope};
+    use document::types::Vector3;
+    let header_corners = |entity: &EntityType| match entity {
+        EntityType::Ole2Frame(ole) => match &ole.envelope {
+            OleFrameEnvelope::Geometry {
+                upper_right,
+                lower_left,
+                ..
+            } => (*upper_right, *lower_left),
+            other => panic!("frame header lost: {other:?}"),
+        },
+        other => panic!("expected the OLE frame, got {other:?}"),
+    };
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let mut ole = Ole2Frame::new();
+    ole.upper_left_corner = Vector3::new(10.0, 50.0, 0.0);
+    ole.lower_right_corner = Vector3::new(50.0, 20.0, 0.0);
+    ole.envelope = OleFrameEnvelope::Geometry {
+        marker: 0x5581,
+        upper_right: Vector3::new(50.0, 50.0, 0.0),
+        lower_left: Vector3::new(10.0, 20.0, 0.0),
+        extension_records: Vec::new(),
+    };
+    let handle = host.add_entity(EntityType::Ole2Frame(Box::new(ole)));
+    assert!(!handle.is_null());
+
+    // One frame edit through the direct route, one through a transaction.
+    let edit = |host: &HostSession<'_>, dx: f64, width: f64| {
+        let mut edited = host.document().get_entity(handle).unwrap().clone();
+        let EntityType::Ole2Frame(ole) = &mut edited else {
+            unreachable!()
+        };
+        ole.upper_left_corner.x += dx;
+        ole.lower_right_corner.x = ole.upper_left_corner.x + width;
+        edited
+    };
+    let moved = edit(&host, 5.0, 40.0);
+    assert!(host.update_entity(moved));
+    assert_eq!(
+        header_corners(host.document().get_entity(handle).unwrap()),
+        (Vector3::new(55.0, 50.0, 0.0), Vector3::new(15.0, 20.0, 0.0))
+    );
+    let widened = edit(&host, 0.0, 60.0);
+    host.update_entities_transaction("Widen", vec![widened])
+        .expect("transaction");
+    assert_eq!(
+        header_corners(host.document().get_entity(handle).unwrap()),
+        (Vector3::new(75.0, 50.0, 0.0), Vector3::new(15.0, 20.0, 0.0))
+    );
 }

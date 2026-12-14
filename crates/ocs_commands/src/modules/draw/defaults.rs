@@ -39,6 +39,11 @@ thread_local! {
     static FILLET_TRIM:     Cell<bool> = const { Cell::new(true) };   // TRIMMODE
     static PELLIPSE:        Cell<bool> = const { Cell::new(false) };  // ELLIPSE draws a polyline
     static SCALE_PICK_MODE: Cell<u8>   = const { Cell::new(0) };      // SCALEPICKMODE
+    // 0, not the Reference Application's 1 (inches): a unitless block keeps
+    // its size unless the user asks otherwise (#706).
+    static INSUNITS_DEF_SOURCE: Cell<i16> = const { Cell::new(0) }; // INSUNITSDEFSOURCE
+    static INSUNITS_DEF_TARGET: Cell<i16> = const { Cell::new(0) }; // INSUNITSDEFTARGET
+    static ISO_AXES: Cell<Option<[f64; 2]>> = const { Cell::new(None) }; // isometric drafting axes
 }
 
 macro_rules! accessors {
@@ -108,6 +113,16 @@ pub fn get_helix_counter_clockwise() -> bool {
 pub fn set_helix_counter_clockwise(value: bool) {
     HELIX_COUNTER_CLOCKWISE.with(|current| current.set(value));
 }
+/// The active isometric drafting axes (degrees in the working plane), or
+/// `None` while isometric drafting is off. ELLIPSE offers Isocircle with them.
+pub fn get_iso_axes() -> Option<[f64; 2]> {
+    ISO_AXES.with(|value| value.get())
+}
+
+pub fn set_iso_axes(value: Option<[f64; 2]>) {
+    ISO_AXES.with(|current| current.set(value));
+}
+
 pub fn get_pellipse() -> bool {
     PELLIPSE.with(|value| value.get())
 }
@@ -125,6 +140,29 @@ pub fn get_scale_pick_mode() -> u8 {
 
 pub fn set_scale_pick_mode(value: u8) {
     SCALE_PICK_MODE.with(|current| current.set(value.min(1)));
+}
+
+/// The highest INSUNITS code with a size (`entities::units::insunits_to_mm`).
+pub const INSUNITS_DEF_MAX: i16 = 24;
+
+/// INSUNITSDEFSOURCE, a per-user setting: the units of inserted content
+/// whose own INSUNITS is 0. 0 = the content is not scaled.
+pub fn get_insunits_def_source() -> i16 {
+    INSUNITS_DEF_SOURCE.with(|value| value.get())
+}
+
+pub fn set_insunits_def_source(value: i16) {
+    INSUNITS_DEF_SOURCE.with(|current| current.set(value.clamp(0, INSUNITS_DEF_MAX)));
+}
+
+/// INSUNITSDEFTARGET, a per-user setting: the units of the current drawing
+/// when its INSUNITS is 0, for the scale of inserted content.
+pub fn get_insunits_def_target() -> i16 {
+    INSUNITS_DEF_TARGET.with(|value| value.get())
+}
+
+pub fn set_insunits_def_target(value: i16) {
+    INSUNITS_DEF_TARGET.with(|current| current.set(value.clamp(0, INSUNITS_DEF_MAX)));
 }
 pub fn get_fillet_trim() -> bool {
     FILLET_TRIM.with(|value| value.get())

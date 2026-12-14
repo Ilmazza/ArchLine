@@ -5,6 +5,16 @@ use crate::ui::messages::FileOpenMsg;
 use crate::command::result::DocumentEdit;
 use crate::ui::messages::AttachFileMsg;
 
+// App methods are emitted with OpenCADStudio's codegen unit. On Wasm, a
+// library archive can otherwise omit this separate unit's inventory records
+// and the private handlers they retain. Keep the unit linked, without changing
+// dispatch tables, profiles or constructor invocation.
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+pub(super) fn retain_web_registrations() {
+    std::hint::black_box(());
+}
+
 // The system variables answered here, for HELP, the `VAR` badge and
 // `SETVAR ?` (`modules::registry::VariableNames`).
 inventory::submit!(crate::modules::registry::VariableNames(|| vec!["ERSTATE"]));
@@ -50,6 +60,11 @@ impl OpenCADStudio {
     /// Shared per-reference status reporting for XRELOAD and XREF Reload.
     /// Extracted verbatim from the XRELOAD arm — no behavior change.
     pub(in crate::app) fn report_xref_status(&mut self, info: &crate::io::xref::XrefInfo) {
+        let is_ifc=crate::io::xref::ifc_slice::is_ifc(std::path::Path::new(&info.path));
+        if is_ifc && info.diagnostics.iter().any(|d|d==crate::io::xref::ifc_slice::METHOD_CHOICE_REQUIRED) {
+            self.command_line.push_info(&crate::tr!("ifc-xref","choose-first",name=info.name.clone()));
+            return;
+        }
         match info.status {
             crate::io::xref::XrefStatus::Loaded => {
                 self.command_line
@@ -85,17 +100,33 @@ impl OpenCADStudio {
                     .push_info(crate::tf!("XREF  Unloaded (skipped): \"{}\"", info.name).as_ref());
             }
         }
-        if crate::io::xref::ifc_slice::is_ifc(std::path::Path::new(&info.path)) {
-            for diagnostic in &info.diagnostics {
-                self.command_line.push_warning(diagnostic);
+        if is_ifc && !info.diagnostics.is_empty() {
+            let dimension_count=self.tabs[self.active_tab].scene.session.document.block_records.get(&info.name)
+                .map_or(0,|b|crate::io::xref::ifc_slice::unresolved_dimensions(&self.tabs[self.active_tab].scene.session.document,Some(b.handle)).len());
+            if dimension_count>0 {
+                self.command_line.push_warning(&crate::tr!("ifc-xref","need-repair",count=dimension_count as i64));
+            }
+            if info.diagnostics.iter().any(|d|!d.starts_with("IFC XREF:")) {
+                self.command_line.push_warning(&crate::tr!("ifc-xref","source-warnings"));
             }
         }
+    }
+
+    /// A clipboard text's hash, line ends aside: Windows hands text back
+    /// with CRLF.
+    pub(in crate::app) fn clipboard_text_hash(text: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for c in text.chars().filter(|&c| c != '\r') {
+            c.hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// The selection as SVG on the system clipboard, so other programs
     /// paste it as editable paths; OCS itself pastes from its own copy.
     pub(in crate::app) fn copy_svg_to_system_clipboard(
-        &self,
+        &mut self,
         i: usize,
         handles: &[document::Handle],
     ) -> Task<Message> {
@@ -103,6 +134,7 @@ impl OpenCADStudio {
         let Some(svg) = crate::output::svg_clipboard::strokes_svg(&strokes) else {
             return Task::none();
         };
+        self.copied.system_clipboard_hash = Some(Self::clipboard_text_hash(&svg));
         #[cfg(target_arch = "wasm32")]
         {
             crate::sys::write_clipboard_text(&svg);
@@ -138,6 +170,7 @@ impl OpenCADStudio {
         self.copied.clipboard = entities;
         self.copied.clipboard_deps = deps;
         self.copied.clipboard_source_tab = self.tabs.get(i).map(|tab| tab.id);
+        self.copied.system_clipboard_hash = None;
         count
     }
 
@@ -534,12 +567,9 @@ impl OpenCADStudio {
                                 return Some(self.finish_dispatch(cmd));
                             }
                             self.push_undo_snapshot(i, "XREF-RELOAD");
-                            for key in &reload_keys {
-                                self.tabs[i].xref_unloaded.remove(key);
-                                self.tabs[i].xref_stat_cache.remove(key);
-                            }
                             let images_reloaded = self.reload_image_refs(i, &image_rows);
-                            let handles: rustc_hash::FxHashSet<document::types::Handle> = self.tabs[i]
+                            let handles: rustc_hash::FxHashSet<document::types::Handle> = self.tabs
+                                [i]
                                 .scene
                                 .session.document
                                 .block_records
@@ -548,12 +578,15 @@ impl OpenCADStudio {
                                 .map(|br| br.handle)
                                 .collect();
                             let xref_session = self.tabs[i].ifccad_session.clone();
-                            let infos = crate::io::xref::resolve_xrefs_for_keys_in_session(
+                            let (infos, upgrades) = crate::io::xref::resolve_xrefs_for_keys_with_ifc_upgrades(
                                 &mut self.tabs[i].scene.session.document,
                                 base_dir,
                                 &handles,
                                 xref_session.as_ref(),
                             );
+                            self.finish_xref_reload_flags(i, &reload_keys, &upgrades, &infos);
+                            let reloaded=infos.iter().any(|info|matches!(info.status,crate::io::xref::XrefStatus::Loaded|crate::io::xref::XrefStatus::Recovered));
+                            if !reloaded {self.discard_last_undo_entry(i);}
                             // Targeted reload updates only the selected rows.
                             {
                                 let fresh = crate::io::xref::collect_entries_with_prev(
@@ -592,7 +625,7 @@ impl OpenCADStudio {
                                     self.report_xref_status(info);
                                 }
                             }
-                            self.post_ref_op(i);
+                            if reloaded {self.post_ref_op(i);}
                         }
                     } else {
                         self.command_line.push_error(
@@ -1109,10 +1142,10 @@ fn start_copyclip(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["COPYCLIP"],
-    start: start_copyclip,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["COPYCLIP"],
+    start_copyclip
+));
 
 /// COPYBASE — copy the selection to the clipboard with a picked base
 /// point (vs COPYCLIP, which uses the selection's lower-left corner).
@@ -1137,10 +1170,10 @@ fn start_copybase(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["COPYBASE"],
-    start: start_copybase,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["COPYBASE"],
+    start_copybase
+));
 
 fn start_cutclip(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let handles = app.clipboard_selection(i, true);
@@ -1162,10 +1195,10 @@ fn start_cutclip(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CUTCLIP"],
-    start: start_cutclip,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CUTCLIP"],
+    start_cutclip
+));
 
 /// ARRAYEDIT — edit an associative array; a preselected one skips
 /// the pick.
@@ -1183,10 +1216,10 @@ fn start_arrayedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ARRAYEDIT"],
-    start: start_arrayedit,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ARRAYEDIT"],
+    start_arrayedit
+));
 
 /// PASTESPEC — offer the copied objects now; the system clipboard's
 /// text and picture join the formats once read
@@ -1205,10 +1238,10 @@ fn start_pastespec(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Op
     Some(Task::batch([started, read]))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["PASTESPEC"],
-    start: start_pastespec,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PASTESPEC"],
+    start_pastespec
+));
 
 /// PASTEORIG — paste at the entities' original coordinates (no pick).
 fn start_pasteorig(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
@@ -1234,10 +1267,10 @@ fn start_pasteorig(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["PASTEORIG"],
-    start: start_pasteorig,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PASTEORIG"],
+    start_pasteorig
+));
 
 /// PASTEBLOCK — wrap the clipboard contents in a new block definition
 /// and place one insert of it at the clipboard's original location.
@@ -1327,10 +1360,10 @@ fn start_pasteblock(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Op
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["PASTEBLOCK"],
-    start: start_pasteblock,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PASTEBLOCK"],
+    start_pasteblock
+));
 
 fn start_block_point_cancelled(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     app.tabs[i].active_cmd = None;
@@ -1338,10 +1371,10 @@ fn start_block_point_cancelled(app: &mut OpenCADStudio, command_text: &str, i: u
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BLOCK_POINT_CANCELLED"],
-    start: start_block_point_cancelled,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["BLOCK_POINT_CANCELLED"],
+    start_block_point_cancelled
+));
 
 fn start_block_objects_gathered(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let handles: Vec<_> = app.tabs[i]
@@ -1359,10 +1392,10 @@ fn start_block_objects_gathered(app: &mut OpenCADStudio, command_text: &str, i: 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BLOCK_OBJECTS_GATHERED"],
-    start: start_block_objects_gathered,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["BLOCK_OBJECTS_GATHERED"],
+    start_block_objects_gathered
+));
 
 fn start_wblock_point_cancelled(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     app.tabs[i].active_cmd = None;
@@ -1370,10 +1403,10 @@ fn start_wblock_point_cancelled(app: &mut OpenCADStudio, command_text: &str, i: 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["WBLOCK_POINT_CANCELLED"],
-    start: start_wblock_point_cancelled,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["WBLOCK_POINT_CANCELLED"],
+    start_wblock_point_cancelled
+));
 
 fn start_wblock_objects_gathered(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let handles: Vec<_> = app.tabs[i]
@@ -1390,10 +1423,10 @@ fn start_wblock_objects_gathered(app: &mut OpenCADStudio, command_text: &str, i:
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["WBLOCK_OBJECTS_GATHERED"],
-    start: start_wblock_objects_gathered,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["WBLOCK_OBJECTS_GATHERED"],
+    start_wblock_objects_gathered
+));
 
 /// INSERT opens the Blocks palette on the drawing's blocks;
 /// -INSERT runs on the command line.
@@ -1404,10 +1437,10 @@ fn start_insert_2(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["INSERT"],
-    start: start_insert_2,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["INSERT"],
+    start_insert_2
+));
 
 fn start_insert(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::command::CadCommand;
@@ -1439,10 +1472,10 @@ fn start_insert(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["-INSERT"],
-    start: start_insert,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["-INSERT"],
+    start_insert
+));
 
 fn start_minsert(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let blocks = app.tabs[i].scene.custom_block_names();
@@ -1467,10 +1500,10 @@ fn start_minsert(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["MINSERT"],
-    start: start_minsert,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MINSERT"],
+    start_minsert
+));
 
 fn start_blockspaletteclose(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
     app.panels_shown.show_block_palette = false;
@@ -1478,10 +1511,10 @@ fn start_blockspaletteclose(app: &mut OpenCADStudio, command_text: &str, _i: usi
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BLOCKSPALETTECLOSE"],
-    start: start_blockspaletteclose,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BLOCKSPALETTECLOSE"],
+    start_blockspaletteclose
+));
 
 fn start_pdfimport(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -1497,10 +1530,10 @@ fn start_pdfimport(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["PDFIMPORT", "-PDFIMPORT"],
-    start: start_pdfimport,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PDFIMPORT", "-PDFIMPORT"],
+    start_pdfimport
+));
 
 fn start_pointcloudcrop(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -1516,10 +1549,10 @@ fn start_pointcloudcrop(app: &mut OpenCADStudio, command_text: &str, i: usize) -
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["POINTCLOUDCROP", "POINTCLOUDUNCROP"],
-    start: start_pointcloudcrop,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["POINTCLOUDCROP", "POINTCLOUDUNCROP"],
+    start_pointcloudcrop
+));
 
 /// XCLIP takes block references chosen beforehand; others are
 /// left out.
@@ -1547,20 +1580,20 @@ fn start_xclip(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["XCLIP"],
-    start: start_xclip,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["XCLIP"],
+    start_xclip
+));
 
 fn start_xattach(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
     // Launch the file picker; XAttachPickResult will start the command.
     Some(Task::done(Message::AttachFile(AttachFileMsg::XAttachPick)))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["XATTACH"],
-    start: start_xattach,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["XATTACH"],
+    start_xattach
+));
 
 fn start_wblock(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     if app.lifecycle.read_only {
@@ -1600,16 +1633,16 @@ fn start_wblock(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["WBLOCK", "WB"],
-    start: start_wblock,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["WBLOCK", "WB"],
+    start_wblock
+));
 
 /// EXTERNALREFERENCES opens the docked External References panel
 /// (an open one stays open); EXTERNALREFERENCESCLOSE closes it.
 /// (XREFMAN was a provisional name and is not kept, not even as an
 /// alias.) The XREF command below is untouched.
-fn start_externalreferences(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+pub(super) fn start_externalreferences(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
     app.float_on_first_open(crate::ui::dock::PanelId::ExternalReferences);
     app.panels_shown.show_external_references = true;
     // Always open expanded so the panel is immediately usable;
@@ -1619,10 +1652,10 @@ fn start_externalreferences(app: &mut OpenCADStudio, command_text: &str, _i: usi
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["EXTERNALREFERENCES"],
-    start: start_externalreferences,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["EXTERNALREFERENCES"],
+    start_externalreferences
+));
 
 /// XOPEN — open the source file of the selected external reference in
 /// a new tab (reuses the existence-checked OpenRecent path). With
@@ -1692,10 +1725,10 @@ fn start_xopen(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(Task::none())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["XOPEN"],
-    start: start_xopen,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["XOPEN"],
+    start_xopen
+));
 
 fn start_ncopy(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let command = crate::modules::draw::modify::ncopy::NcopyCommand::new(
@@ -1707,10 +1740,10 @@ fn start_ncopy(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["NCOPY", "NCOPYALL"],
-    start: start_ncopy,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["NCOPY", "NCOPYALL"],
+    start_ncopy
+));
 
 /// ARRAYEDIT Source: edit the objects the array repeats in the
 /// Block Editor; every item follows when it is saved.
@@ -2033,7 +2066,7 @@ fn start_base_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
         let nums: Vec<f64> = rest
             .split([' ', ','])
             .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse::<f64>().ok())
+            .filter_map(crate::entities::common::parse_length)
             .collect();
         if nums.len() >= 2 {
             let z = nums.get(2).copied().unwrap_or(0.0);
@@ -2067,10 +2100,10 @@ fn start_base_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BASE"],
-    start: start_base_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BASE"],
+    start_base_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "BASE ",
@@ -2160,19 +2193,19 @@ fn start_block(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option
     Some(crate::ui::window::block_definition::focus_name())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BLOCK", "BMAKE"],
-    start: start_block,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BLOCK", "BMAKE"],
+    start_block
+));
 
 fn start_pdfimportfile(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
     Some(Task::done(Message::Pdf(PdfMsg::ImportPick)))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["_PDFIMPORTFILE"],
-    start: start_pdfimportfile,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["_PDFIMPORTFILE"],
+    start_pdfimportfile
+));
 
 fn start_clip(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::command::CadCommand;
@@ -2182,10 +2215,10 @@ fn start_clip(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CLIP"],
-    start: start_clip,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CLIP"],
+    start_clip
+));
 
 fn start_xreload(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     // Reload all xrefs for the current drawing. Every direct key
@@ -2214,14 +2247,13 @@ fn start_xreload(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
             .map(|e| e.key)
             .collect();
             app.push_undo_snapshot(i, "XREF-RELOAD");
-            for key in &reload_keys {
-                app.tabs[i].xref_unloaded.remove(key);
-                app.tabs[i].xref_stat_cache.remove(key);
-            }
-            let infos = crate::io::xref::resolve_xrefs(
+            let (infos, upgrades) = crate::io::xref::resolve_xrefs_with_ifc_upgrades(
                 &mut app.tabs[i].scene.session.document,
                 base_dir,
             );
+            app.finish_xref_reload_flags(i, &reload_keys, &upgrades, &infos);
+            let reloaded=infos.iter().any(|info|matches!(info.status,crate::io::xref::XrefStatus::Loaded|crate::io::xref::XrefStatus::Recovered));
+            if !reloaded {app.discard_last_undo_entry(i);}
             // `resolve_xrefs` re-merges ALL references — refresh stat
             // baselines for every currently-Loaded entry so no row
             // reports false Stale.
@@ -2252,7 +2284,7 @@ fn start_xreload(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
             }
             #[cfg(target_arch = "wasm32")]
             app.warn_unresolved_xrefs(&infos);
-            app.post_ref_op(i);
+            if reloaded {app.post_ref_op(i);}
         }
     } else {
         app.command_line.push_error(
@@ -2263,10 +2295,10 @@ fn start_xreload(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["XRELOAD"],
-    start: start_xreload,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["XRELOAD"],
+    start_xreload
+));
 
 fn start_paste(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     if app.copied.clipboard.is_empty() {
@@ -2284,10 +2316,10 @@ fn start_paste(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["PASTE", "PASTECLIP"],
-    start: start_paste,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PASTE", "PASTECLIP"],
+    start_paste
+));
 
 fn start_pdfclip(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -2303,10 +2335,10 @@ fn start_pdfclip(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["PDFCLIP", "DWFCLIP", "DGNCLIP"],
-    start: start_pdfclip,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PDFCLIP", "DWFCLIP", "DGNCLIP"],
+    start_pdfclip
+));
 
 /// ADCENTER / CONTENTBROWSER — browse another drawing's named
 /// content and add it to this one.
@@ -2315,10 +2347,10 @@ fn start_adcenter(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ADCENTER", "CONTENTBROWSER"],
-    start: start_adcenter,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ADCENTER", "CONTENTBROWSER"],
+    start_adcenter
+));
 
 /// BLOCKSPALETTE opens the Blocks palette; BLOCKSPALETTECLOSE
 /// closes it. `_BLOCKSPALETTE <tab>` opens it on a tab.
@@ -2327,10 +2359,10 @@ fn start_blockpalette(app: &mut OpenCADStudio, command_text: &str, _i: usize) ->
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BLOCKPALETTE", "BLOCKSPALETTE"],
-    start: start_blockpalette,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BLOCKPALETTE", "BLOCKSPALETTE"],
+    start_blockpalette
+));
 
 #[cfg(not(target_arch = "wasm32"))]
 fn start_docximport(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
@@ -2338,20 +2370,20 @@ fn start_docximport(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DOCXIMPORT"],
-    start: start_docximport,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DOCXIMPORT"],
+    start_docximport
+));
 
 fn start_externalreferencesclose(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
     app.panels_shown.show_external_references = false;
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["EXTERNALREFERENCESCLOSE"],
-    start: start_externalreferencesclose,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["EXTERNALREFERENCESCLOSE"],
+    start_externalreferencesclose
+));
 
 fn start_wblock_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -2953,6 +2985,66 @@ mod tests {
             &app.block_dialogs.block_palette.blocks[0].preview,
             &before
         ));
+    }
+
+    #[test]
+    fn blockpalette_drop_keeps_the_block_at_the_cursor_for_a_typed_point() {
+        let mut app = fresh_app();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        let mut line = document::entities::Line::new();
+        line.end = document::types::Vector3::new(10.0, 0.0, 0.0);
+        app.tabs[i]
+            .scene
+            .define_block_from_owned_entities(
+                vec![document::EntityType::Line(line)],
+                "Widget",
+                glam::DVec3::ZERO,
+            )
+            .unwrap();
+        app.refresh_block_palette();
+        let inserts = |app: &OpenCADStudio| -> Vec<document::types::Vector3> {
+            app.tabs[i]
+                .scene
+                .session
+                .document
+                .entities()
+                .filter_map(|e| match e {
+                    document::EntityType::Insert(ins) if ins.block_name == "Widget" => {
+                        Some(ins.insert_point)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let dropped = glam::DVec3::new(500.0, 300.0, 0.0);
+        // Insertion point on screen (the default): the drop leaves the block at
+        // the cursor; a typed point places it there.
+        assert!(app.block_dialogs.block_palette.options.insertion_point);
+        let _ = app.palette_insert(
+            crate::ui::window::block_palette::Item::Current("Widget".into()),
+            Some(dropped),
+        );
+        assert!(
+            inserts(&app).is_empty(),
+            "the drop must not place the block yet"
+        );
+        assert!(app.tabs[i].active_cmd.is_some());
+        // The dynamic-input boxes are there straight away (0 Tab 0 without
+        // moving the mouse first).
+        assert!(!app.tabs[i].dyn_fields.is_empty());
+        let _ = app.feed_command(crate::command::StepInput::Point(glam::DVec3::ZERO));
+        assert_eq!(inserts(&app), vec![document::types::Vector3::ZERO]);
+        // Without it the block goes in where it lands.
+        app.block_dialogs.block_palette.options.insertion_point = false;
+        let _ = app.palette_insert(
+            crate::ui::window::block_palette::Item::Current("Widget".into()),
+            Some(dropped),
+        );
+        assert_eq!(
+            inserts(&app).last().copied(),
+            Some(document::types::Vector3::new(500.0, 300.0, 0.0))
+        );
     }
 
     #[test]
@@ -3600,29 +3692,58 @@ mod tests {
 
     #[test]
     fn xref_reload_pushes_undo() {
-        // F2: XREF Reload resolves (merges content) — it must push an undo
-        // snapshot first, mirroring the neighboring Unload/Detach arms. The
-        // snapshot sits in `pending` until the next history flush, so assert
-        // on the pending label, then that undo consumes it.
+        // A successful merge must be undoable. Use a real source: a missing
+        // file must not create an empty undo step just to satisfy this test.
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = document::Document::new();
+        let mut line = document::entities::Line::new();
+        line.end = document::types::Vector3::new(10.0, 0.0, 0.0);
+        source.add_entity(document::EntityType::Line(line)).unwrap();
+        let bytes = crate::io::save_to_bytes(&source, "dwg", source.version).unwrap();
+        std::fs::write(dir.path().join("plan.dwg"), bytes).unwrap();
         let mut app = fresh_app();
-        add_dwg_xref(&mut app, "PLAN", "old/plan.dwg");
+        add_dwg_xref(&mut app, "PLAN", "plan.dwg");
         let i = app.active_tab;
-        app.tabs[i].current_path = Some(std::path::PathBuf::from("C:/Drawings/host.dwg"));
+        app.tabs[i].current_path = Some(dir.path().join("host.dwg"));
+        let block = app.tabs[i].scene.session.document.block_records.get("PLAN").unwrap().handle;
+        let body_count = |app: &OpenCADStudio| app.tabs[i].scene.session.document.entities()
+            .filter(|e| e.common().owner_handle == block).count();
+        assert_eq!(body_count(&app), 0);
         let out = run_capture(&mut app, "XREF Reload PLAN");
-        assert!(!out.contains("no references match"), "got: {out:?}");
+        assert!(out.contains("Reloaded"), "got: {out:?}");
+        assert_eq!(body_count(&app), 1, "source content must actually be merged");
         assert_eq!(
-            app.tabs[i]
-                .history
-                .pending
-                .as_ref()
-                .map(|p| p.label.as_str()),
+            app.tabs[i].history.pending.as_ref().map(|p| p.label.as_str()),
             Some("XREF-RELOAD"),
-            "reload must push an undo snapshot, got: {out:?}"
+            "successful reload must push an undo snapshot, got: {out:?}"
         );
-        let redo_before = app.tabs[i].history.redo_stack.len();
         app.undo_active_tab();
         assert!(app.tabs[i].history.pending.is_none());
-        let _ = redo_before;
+        assert_eq!(body_count(&app), 0, "undo removes the imported source body");
+        app.redo_active_tab();
+        assert_eq!(body_count(&app), 1, "redo restores the imported source body");
+    }
+
+    #[test]
+    fn xref_reload_missing_source_keeps_state_without_empty_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = fresh_app();
+        add_dwg_xref(&mut app, "PLAN", "missing/plan.dwg");
+        let i = app.active_tab;
+        app.tabs[i].current_path = Some(dir.path().join("host.dwg"));
+        let mut line = document::entities::Line::new();
+        line.end = document::types::Vector3::new(20.0, 0.0, 0.0);
+        let handle = app.tabs[i].scene.session.document.add_entity(document::EntityType::Line(line)).unwrap();
+        let entity = app.tabs[i].scene.session.document.get_entity(handle).cloned();
+        let undo_count = app.tabs[i].history.undo_stack.len();
+        let dirty = app.tabs[i].dirty;
+        let out = run_capture(&mut app, "XREF Reload PLAN");
+        assert!(out.contains("Not found"), "got: {out:?}");
+        assert!(app.tabs[i].history.pending.is_none(), "failed reload has no pending undo");
+        assert_eq!(app.tabs[i].history.undo_stack.len(), undo_count);
+        assert_eq!(app.tabs[i].scene.session.document.get_entity(handle), entity.as_ref());
+        assert_eq!(app.tabs[i].scene.session.document.block_records.get("PLAN").unwrap().xref_path, "missing/plan.dwg");
+        assert_eq!(app.tabs[i].dirty, dirty);
     }
 
     #[test]
@@ -3901,17 +4022,35 @@ mod svg_clipboard_format_tests {
     }
 }
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["CUTBASE"],
-    start: || Box::new(crate::modules::draw::clipboard::copy_base::CopyBaseCommand::cut()),
-});
+inventory::submit!(crate::command::CommandStart::new(
+    &["CUTBASE"],
+    || Box::new(crate::modules::draw::clipboard::copy_base::CopyBaseCommand::cut())
+));
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["IMAGECLIP"],
-    start: || Box::new(crate::modules::insert::pdf_clip::PdfClipCommand::image()),
-});
+inventory::submit!(crate::command::CommandStart::new(&["IMAGECLIP"], || {
+    Box::new(crate::modules::insert::pdf_clip::PdfClipCommand::image())
+}));
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["VPCLIP"],
-    start: || Box::new(crate::modules::layout::mview::MviewCommand::vpclip_select()),
-});
+inventory::submit!(crate::command::CommandStart::new(&["VPCLIP"], || Box::new(
+    crate::modules::layout::mview::MviewCommand::vpclip_select()
+)));
+
+fn start_ifc_v2_reload(app:&mut OpenCADStudio,command_text:&str,i:usize)->Option<Task<Message>> {
+    #[cfg(target_arch="wasm32")]
+    let base=Some(std::path::PathBuf::new());
+    #[cfg(not(target_arch="wasm32"))]
+    let base=app.tabs[i].current_path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf);
+    if let Some(base)=base {
+        app.push_undo_snapshot(i,"XREF-RELOAD");
+        let infos=crate::io::xref::ifc_slice::reload_v2(&mut app.tabs[i].scene.session.document,&base);
+        if infos.iter().any(|i|i.status==crate::io::xref::XrefStatus::Loaded) {app.post_ref_op(i);}
+        else {app.discard_last_undo_entry(i);}
+        for info in &infos {app.report_xref_status(info);}
+        if infos.is_empty() {app.command_line.push_output("IFC v2: no untracked v2 references to reload.");}
+    } else {app.command_line.push_error(crate::t!("XREF  Save the drawing first to resolve relative XREF paths.").as_ref());}
+    Some(app.finish_dispatch(command_text))
+}
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["IFCXREFRELOADV2"],
+    start_ifc_v2_reload
+));

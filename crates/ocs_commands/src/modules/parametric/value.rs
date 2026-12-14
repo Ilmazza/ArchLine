@@ -33,7 +33,9 @@ use crate::command::result::DocumentEdit;
 /// this project's "no incremental/cached resolution" approach throughout.
 fn parse_driving_value(text: &str, known_names: &[String]) -> Option<DrivingValue> {
     let text = text.trim();
-    if let Ok(value) = text.parse::<f64>() {
+    // A distance in drawing units, unit names and arithmetic included; a
+    // parameter name or an expression of names is handled below.
+    if let Some(value) = crate::entities::common::parse_typed_length(text) {
         return Some(DrivingValue::Literal(value));
     }
     // Case-insensitive: the command line uppercases `SingleToken` input
@@ -292,18 +294,24 @@ impl CadCommand for DistanceConstraintCommand {
     fn prompt(&self) -> String {
         match (self.is_circle, self.mode) {
             (true, DistanceMode::Diameter) => format!(
-                "Specify diameter <{:.4}> or [Radius]: ",
-                self.default_value * 2.0
+                "Specify diameter <{}> or [Radius]: ",
+                crate::entities::prompt_values::length(self.default_value * 2.0)
             ),
             (true, DistanceMode::Auto | DistanceMode::Radius) => format!(
-                "Specify distance <{:.4}> or [Diameter]: ",
-                self.default_value
+                "Specify distance <{}> or [Diameter]: ",
+                crate::entities::prompt_values::length(self.default_value)
             ),
-            (false, DistanceMode::X) => format!("Specify X distance <{:.4}>: ", self.default_x),
-            (false, DistanceMode::Y) => format!("Specify Y distance <{:.4}>: ", self.default_y),
+            (false, DistanceMode::X) => format!(
+                "Specify X distance <{}>: ",
+                crate::entities::prompt_values::length(self.default_x)
+            ),
+            (false, DistanceMode::Y) => format!(
+                "Specify Y distance <{}>: ",
+                crate::entities::prompt_values::length(self.default_y)
+            ),
             (false, DistanceMode::Auto | DistanceMode::Aligned | DistanceMode::Linear) => format!(
-                "Specify distance <{:.4}> or [Xdistance/Ydistance]: ",
-                self.default_value
+                "Specify distance <{}> or [Xdistance/Ydistance]: ",
+                crate::entities::prompt_values::length(self.default_value)
             ),
             _ => "Unsupported distance constraint mode.".to_string(),
         }
@@ -589,3 +597,29 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+    use crate::modules::draw::draw::typed_units_tests::in_units;
+
+    /// A distance constraint's typed value is a length in drawing units.
+    #[test]
+    fn a_driving_value_reads_units_and_arithmetic() {
+        in_units(4, || {
+            let known = vec!["hole_dia".to_string()];
+            assert_eq!(
+                parse_driving_value("1cm", &known),
+                Some(DrivingValue::Literal(10.0))
+            );
+            assert_eq!(
+                parse_driving_value("=2*3", &known),
+                Some(DrivingValue::Literal(6.0))
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "value_prompt_units_tests.rs"]
+mod value_prompt_units_tests;

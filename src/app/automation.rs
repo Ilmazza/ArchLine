@@ -21,6 +21,12 @@
 //! - `{"op":"civil_surface_mesh",...}`       — a TIN surface's visible mesh,
 //!                                             vertices and triangle indices
 //!                                             (read)
+//! - `{"op":"list_objects","class":...}`     — the dictionary family's objects:
+//!                                             point groups, grading criteria
+//!                                             (sets), grading groups, point
+//!                                             styles, label styles (read)
+//! - `{"op":"get_object","handle":"…"}`      — one dictionary object's full
+//!                                             decoded view (read)
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::io::line_read::{MAX_LINE_BYTES, DeadlineStream, lines_capped, read_line_capped};
@@ -31,8 +37,11 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 #[cfg(not(target_arch = "wasm32"))]
+use iced::Task;
+#[cfg(not(target_arch = "wasm32"))]
 use sha2::{Digest, Sha256};
 
+use super::Message;
 use super::OpenCADStudio;
 use super::control::{layout_listing, page_setup_read};
 use crate::ui::messages::HistoryMsg;
@@ -347,6 +356,17 @@ fn definition_members(
 
 fn err(msg: impl std::fmt::Display) -> Value {
     json!({ "ok": false, "error": msg.to_string() })
+}
+
+/// Request ids of the bridge's declared-command runs (API v47, S07):
+/// unique per host process, so a plugin can tell two runs apart.
+#[cfg(not(target_arch = "wasm32"))]
+static BRIDGE_COMMAND_REQUEST: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn next_bridge_command_request_id() -> u64 {
+    BRIDGE_COMMAND_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// One typed table cell, as the automation facade's `plugin_panels` read
@@ -1030,6 +1050,7 @@ impl OpenCADStudio {
     pub(crate) fn new_headless(read_only: bool) -> Self {
         let mut app = Self::new();
         app.lifecycle.read_only = read_only;
+        app.lifecycle.headless = true;
         app.control.enabled = true;
         app
     }
@@ -1130,6 +1151,8 @@ impl OpenCADStudio {
                 | "query"
                 | "civil_station_offset"
                 | "civil_surface_stats"
+                | "list_objects"
+                | "get_object"
                 | "records"
                 | "record_schema"
                 | "capabilities"
@@ -1153,6 +1176,8 @@ impl OpenCADStudio {
                 | "keytips"
                 | "plugins"
                 | "plugin_panels"
+                | "plugin_ops"
+                | "plugin_commands"
         );
         if !is_query && !self.control.enabled {
             return json!({
@@ -1319,6 +1344,14 @@ impl OpenCADStudio {
                 &req,
             ),
             "civil_surface_mesh" => crate::app::civil_query::civil_surface_mesh(
+                &self.tabs[self.active_tab].scene.session.document,
+                &req,
+            ),
+            "list_objects" => crate::app::objects_query::list_objects(
+                &self.tabs[self.active_tab].scene.session.document,
+                &req,
+            ),
+            "get_object" => crate::app::objects_query::get_object(
                 &self.tabs[self.active_tab].scene.session.document,
                 &req,
             ),
@@ -1606,10 +1639,471 @@ impl OpenCADStudio {
                 }
             }
             "plugin_panels" => self.plugin_panels_read(&req),
+            "plugin_ops" => self.plugin_ops_read(),
+            // The declared-command reads and run (S07) need the plugin
+            // process surface, which the web build has none of.
+            #[cfg(not(target_arch = "wasm32"))]
+            "plugin_commands" => self.plugin_commands_read(),
+            #[cfg(not(target_arch = "wasm32"))]
+            "plugin_command" => self.plugin_command_run(&req),
             "plugin_panel_action" => self.plugin_panel_action(&req),
             "" => err("missing \"op\""),
             other => err(format!("unknown op: {other}")),
         }
+    }
+
+    /// API v47: the host's operation registry, the same catalog a plugin
+    /// reads with the op `ops.catalog@1`, plus the kind-catalog fingerprint
+    /// (S03a) a plugin caches `entity.describe@1` answers against and the
+    /// host's read-grant maxima (S03d). A read; nothing is recorded.
+    pub(super) fn plugin_ops_read(&self) -> Value {
+        let ops = crate::plugin::ops::catalog_entries();
+        json!({
+            "ok": true,
+            "ops": ops,
+            "catalog_fingerprint": crate::plugin::ops::catalog_fingerprint(),
+            "read_grant": crate::plugin::ops::read_grant_maxima(),
+            "next": "A plugin runs an op with HostApi::op_invoke; this read lists the same \
+                     registry, with the fingerprint of the kind catalog a plugin caches against \
+                     and the read-grant maxima the object-data reads spend against.",
+        })
+    }
+
+    /// API v47 (S07): the declared commands of every loaded plugin — the
+    /// same list a plugin reads for itself with the op `ops.commands@1`,
+    /// each entry carrying the owning plugin id, the argument schema as
+    /// declared (JSON, `null` when the command takes none) and the undo
+    /// label, so a script can run the command with correct arguments.
+    /// A read; nothing is recorded.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn plugin_commands_read(&self) -> Value {
+        let plugins = crate::plugin::ops::declared_commands_all(
+            &|id: &str| self.plugin_ui.disabled_plugins.contains(id),
+        );
+        let commands: Vec<Value> = plugins
+            .iter()
+            .flat_map(|(plugin_id, commands)| {
+                commands.iter().map(move |command| {
+                    json!({
+                        "plugin": plugin_id,
+                        "id": command.id,
+                        "title": command.title,
+                        "kind": command.kind.as_str(),
+                        "op": command.op,
+                        "input_schema": command.input_schema,
+                        "undo_label": command.undo_label,
+                        "applies_to": command.applies_to,
+                        "ribbon": command.ribbon.as_ref().map(|binding| json!({
+                            "tab": binding.tab,
+                            "group": binding.group,
+                            "size": binding.size.as_str(),
+                        })),
+                        "quad": command.quad,
+                        "recipe_steps": command.recipe.as_ref().map(|recipe| recipe.len()),
+                    })
+                })
+            })
+            .collect();
+        json!({
+            "ok": true,
+            "commands": commands,
+            "next": "Run a declared HostOp or Recipe command with plugin_command \
+                     (plugin_id, command, args); a Recipe run's steps are the host's own, \
+                     the listing names them by count. A Command kind runs through the \
+                     plugin dispatch (op run).",
+        })
+    }
+
+    /// API v47 (S07): runs one declared `HostOp` command of one plugin. The
+    /// arguments are validated against the command's schema with per-field
+    /// reasons, and the operation runs under the declaring plugin's
+    /// identity — so its write capabilities apply — with the command's undo
+    /// label. A plugin the user turned off and one whose process is gone
+    /// are refused first, the way the list read and `plugin_call` refuse
+    /// them. A `Command` kind is refused with the route that already
+    /// works: the plugin carries it out itself through the dispatch. A
+    /// command with an `applies_to` list runs only when the active tab's
+    /// selection carries one of its kinds (the invocation check the plan
+    /// gives; the placed buttons are enabled on the same verdict).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn plugin_command_run(&mut self, req: &Value) -> Value {
+        const OP: &str = "plugin_command";
+        let Some(plugin_id) = req["plugin_id"].as_str() else {
+            return err(format!("{OP}: missing \"plugin_id\""));
+        };
+        let Some(command_id) = req["command"].as_str() else {
+            return err(format!("{OP}: missing \"command\""));
+        };
+        let command = match self.plugin_command_resolved(plugin_id, command_id) {
+            Ok(command) => command,
+            Err(reason) => return err(format!("{OP}: {reason}")),
+        };
+        if command.op.is_none() && command.kind != ocs_plugin_api::ops::DeclaredCommandKind::Recipe {
+            return err(format!(
+                "{OP}: command {command_id:?} is a Command kind the plugin carries out \
+                 itself; send it through the existing dispatch: \
+                 {{\"op\":\"run\",\"cmd\":\"{}\"}}",
+                command.id
+            ));
+        }
+        if let Err(reason) = self.plugin_command_applies_verdict(plugin_id, &command) {
+            return err(format!("{OP}: {reason}"));
+        }
+        let args = match req.get("args") {
+            None | Some(Value::Null) => json!({}),
+            Some(args) if args.is_object() => args.clone(),
+            Some(_) => return err(format!("{OP}: \"args\" must be a JSON object")),
+        };
+        self.plugin_command_run_core(plugin_id, &command, args)
+    }
+
+    /// The checks the bridge run and the placed commands' route share
+    /// (stage S07): the plugin is enabled and alive, and it declares the
+    /// command. Each refusal names what it refused, the way the list read
+    /// and `plugin_call` refuse.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn plugin_command_resolved(
+        &self,
+        plugin_id: &str,
+        command_id: &str,
+    ) -> Result<ocs_plugin_api::ops::DeclaredCommand, String> {
+        if self.plugin_ui.disabled_plugins.contains(plugin_id) {
+            return Err(format!(
+                "plugin {plugin_id:?} is disabled; its commands are refused \
+                 until it is enabled"
+            ));
+        }
+        let running = crate::plugin::external::with_manager(|manager| {
+            manager
+                .process(plugin_id)
+                .is_some_and(|process| process.is_alive())
+        });
+        // A test's installed declarations stand in for a live process;
+        // production never reads the stand-ins.
+        #[cfg(test)]
+        let running = running || crate::plugin::writes::test_declarations(plugin_id).is_some();
+        if !running {
+            return Err(format!(
+                "plugin {plugin_id:?} is not running; plugin_commands lists the \
+                 commands of the plugins that are"
+            ));
+        }
+        crate::plugin::ops::declared_command_of(plugin_id, command_id).ok_or_else(|| {
+            format!(
+                "plugin {plugin_id:?} declares no command {command_id:?}; \
+                 plugin_commands lists what is declared"
+            )
+        })
+    }
+
+    /// The `applies_to` invocation check (stage S07): a command that names
+    /// kinds runs only when the active tab's selection carries one of them.
+    /// The verdict the placed buttons' enable state applies too, so a run
+    /// that arrives here despite a stale state is refused with the reason.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn plugin_command_applies_verdict(
+        &self,
+        plugin_id: &str,
+        command: &ocs_plugin_api::ops::DeclaredCommand,
+    ) -> Result<(), String> {
+        if command.applies_to.is_empty() {
+            return Ok(());
+        }
+        let kinds = self
+            .tabs
+            .get(self.active_tab)
+            .map(|tab| {
+                let handles = tab.scene.selected_handles_in_order();
+                crate::plugin::bindings::selection_kinds(&tab.scene.session.document, &handles)
+            })
+            .unwrap_or_default();
+        if crate::plugin::bindings::command_applies(command, &kinds) {
+            return Ok(());
+        }
+        Err(format!(
+            "command {:?} of plugin {plugin_id:?} does not apply to the current \
+             selection: it applies to the kinds {:?}",
+            command.id, command.applies_to,
+        ))
+    }
+
+    /// Stage S07: the placed declared commands' route. The ribbon buttons
+    /// and the context-menu entries the host places dispatch the
+    /// `plugincommand:` scheme, and typed input that names it arrives here
+    /// the same way. The shared checks run first (identity, liveness, the
+    /// `applies_to` kinds against the active selection), then:
+    ///
+    /// - a `HostOp` runs its op with no arguments through the registry — a
+    ///   schema that needs arguments answers with its per-field reasons;
+    /// - a `Command` kind is handed to the ordinary command dispatch, the
+    ///   existing route the declaring plugin carries its own commands out
+    ///   through.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn plugin_command_ui_run(&mut self, cmd: &str) -> Task<Message> {
+        let unknown = |app: &mut Self| {
+            app.command_line
+                .push_error(crate::tf!("Unknown command: {cmd}").as_ref());
+            Task::none()
+        };
+        let Some((plugin_id, command_id)) = crate::plugin::bindings::split_plugin_command(cmd)
+        else {
+            return unknown(self);
+        };
+        // The canonical ids: the scheme may arrive uppercased from the
+        // command line, and the ids are the same in any letter case.
+        let Some((plugin_id, command_id)) =
+            crate::plugin::bindings::canonical_plugin_command(plugin_id, command_id)
+        else {
+            let reason = format!("Unknown command: {cmd} (no loaded plugin declares it)");
+            self.command_line.push_error(crate::tf!("{reason}").as_ref());
+            return Task::none();
+        };
+        let command = match self.plugin_command_resolved(&plugin_id, &command_id) {
+            Ok(command) => command,
+            Err(reason) => {
+                let reason = format!("Unknown command: {cmd} ({reason})");
+                self.command_line.push_error(crate::tf!("{reason}").as_ref());
+                return Task::none();
+            }
+        };
+        if let Err(reason) = self.plugin_command_applies_verdict(&plugin_id, &command) {
+            self.command_line.push_error(crate::tf!("{reason}").as_ref());
+            return Task::none();
+        }
+        match command.kind {
+            ocs_plugin_api::ops::DeclaredCommandKind::Command => {
+                // The plugin carries it out itself: the ordinary dispatch
+                // reaches the declaring plugin's own command handler, with
+                // the suspension and undo rules the dispatch applies.
+                self.update(Message::Command(command.id))
+            }
+            ocs_plugin_api::ops::DeclaredCommandKind::HostOp => {
+                let result = self.plugin_command_run_core(&plugin_id, &command, json!({}));
+                if result["ok"] != true {
+                    let from_items = || {
+                        result["results"].as_array().and_then(|results| {
+                            results.iter().find_map(|result| {
+                                result["message"].as_str().map(|message| {
+                                    format!(
+                                        "{}: {}",
+                                        result["code"].as_str().unwrap_or("?"),
+                                        message
+                                    )
+                                })
+                            })
+                        })
+                    };
+                    let error = match result["error"].as_str() {
+                        Some(error) => Some(error.to_owned()),
+                        None => from_items(),
+                    };
+                    if let Some(error) = error {
+                        self.command_line.push_error(crate::tf!("{error}").as_ref());
+                    }
+                }
+                Task::none()
+            }
+            ocs_plugin_api::ops::DeclaredCommandKind::Recipe => {
+                // The host runs the recipe itself (API v54, S04): no op id
+                // rides it and no arguments the route carries — the
+                // schema-validated `{}` is the recipe's argumentless form,
+                // so a recipe that references arguments refuses with the
+                // schema's own per-field reasons. The run answers through
+                // the same core route; a refusal's reasons reach the
+                // command line with the step that carries them.
+                let result = self.plugin_command_run_core(&plugin_id, &command, json!({}));
+                if result["ok"] != true {
+                    let from_items = || {
+                        result["results"].as_array().and_then(|results| {
+                            results.iter().find_map(|result| {
+                                result["message"].as_str().map(|message| {
+                                    format!(
+                                        "{}: {}",
+                                        result["code"].as_str().unwrap_or("?"),
+                                        message
+                                    )
+                                })
+                            })
+                        })
+                    };
+                    let error = match result["error"].as_str() {
+                        Some(error) => Some(error.to_owned()),
+                        None => from_items(),
+                    };
+                    if let Some(error) = error {
+                        self.command_line.push_error(crate::tf!("{error}").as_ref());
+                    }
+                }
+                Task::none()
+            }
+        }
+    }
+
+    /// The op run the bridge and the placed commands' route share: the
+    /// arguments against the command's schema, then one registry request
+    /// under the declaring plugin's identity with the command's undo
+    /// label. Answers the bridge's JSON shape.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn plugin_command_run_core(
+        &mut self,
+        plugin_id: &str,
+        command: &ocs_plugin_api::ops::DeclaredCommand,
+        args: Value,
+    ) -> Value {
+        const OP: &str = "plugin_command";
+        let Some(op_id) = command.op.as_deref() else {
+            let recipe = match command.recipe.as_ref() {
+                Some(recipe) => recipe,
+                None => {
+                    return err(format!(
+                        "{OP}: command {:?} carries no op and no recipe",
+                        command.id
+                    ));
+                }
+            };
+            // (S04) The recipe's own run: the arguments against the
+            // command's schema, then the recipe's steps under the declaring
+            // plugin's identity, in the undo step the command's undo label
+            // names. One item answers for the whole run.
+            if let Some(schema) = &command.input_schema {
+                if let Err(reason) =
+                    crate::plugin::ops::validate_command_arguments(&command.id, schema, &args)
+                {
+                    return err(format!("{OP}: {reason}"));
+                }
+            }
+            let tab = self.active_tab;
+            let mut session = crate::app::plugin_host::HostSession::new(self, tab);
+            let mut context = crate::plugin::ops::OpContext {
+                plugin_id,
+                session: &mut session,
+            };
+            let recipe = recipe.clone();
+            let response = match crate::plugin::recipes::run_recipe(&mut context, command, &args) {
+                Ok(response) => response,
+                Err(message) => return err(format!("{OP}: {message}")),
+            };
+            let mut results = Vec::with_capacity(response.results.len());
+            let mut refused = 0usize;
+            for result in &response.results {
+                match &result.outcome {
+                    ocs_plugin_api::ops::OpItemOutcome::Applied { summary_json } => {
+                        results.push(json!({
+                            "item_id": result.item_id,
+                            "outcome": "applied",
+                            "summary": serde_json::from_str::<Value>(summary_json.as_str())
+                                .unwrap_or(Value::Null),
+                        }));
+                    }
+                    ocs_plugin_api::ops::OpItemOutcome::Rejected {
+                        code,
+                        message,
+                        field_errors,
+                    } => {
+                        refused += 1;
+                        results.push(json!({
+                            "item_id": result.item_id,
+                            "outcome": "rejected",
+                            "code": code,
+                            "message": message,
+                            "field_errors": field_errors.iter().map(|error| json!({
+                                "path": error.path,
+                                "code": error.code,
+                                "message": error.message,
+                            })).collect::<Vec<Value>>(),
+                        }));
+                    }
+                }
+            }
+            drop(session);
+            let _ = recipe;
+            return json!({
+                "ok": refused == 0 && !results.is_empty(),
+                "plugin": plugin_id,
+                "command": command.id,
+                "results": results,
+                "undo_step": response.undo_step.as_ref().map(|step| json!({
+                    "step_id": step.step_id,
+                    "label": step.label,
+                })),
+            });
+        };
+        if let Some(schema) = &command.input_schema {
+            if let Err(reason) =
+                crate::plugin::ops::validate_command_arguments(&command.id, schema, &args)
+            {
+                return err(format!("{OP}: {reason}"));
+            }
+        }
+        let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_owned());
+        let mut request = ocs_plugin_api::ops::OpRequest::new(
+            next_bridge_command_request_id(),
+            op_id,
+            0,
+            args_json,
+        );
+        if ocs_plugin_api::ops::find_op(op_id).is_some_and(|op| op.effect.accepts_undo()) {
+            request.undo = Some(ocs_plugin_api::ops::OpUndo {
+                label: command.undo_label.clone(),
+                mode: ocs_plugin_api::ops::OpUndoMode::Auto,
+            });
+        }
+        let tab = self.active_tab;
+        let mut session = crate::app::plugin_host::HostSession::new(self, tab);
+        let mut context = crate::plugin::ops::OpContext {
+            plugin_id,
+            session: &mut session,
+        };
+        let response = match crate::plugin::ops::invoke(&mut context, &request) {
+            Ok(response) => response,
+            Err(message) => return err(format!("{OP}: {message}")),
+        };
+        // The session's drop releases its snapshot store and the tab borrow;
+        // nothing below touches `self`.
+        drop(session);
+        let mut results = Vec::with_capacity(response.results.len());
+        let mut refused = 0usize;
+        for result in &response.results {
+            match &result.outcome {
+                ocs_plugin_api::ops::OpItemOutcome::Applied { summary_json } => {
+                    results.push(json!({
+                        "item_id": result.item_id,
+                        "outcome": "applied",
+                        "summary": serde_json::from_str::<Value>(summary_json)
+                            .unwrap_or(Value::Null),
+                    }));
+                }
+                ocs_plugin_api::ops::OpItemOutcome::Rejected {
+                    code,
+                    message,
+                    field_errors,
+                } => {
+                    refused += 1;
+                    results.push(json!({
+                        "item_id": result.item_id,
+                        "outcome": "rejected",
+                        "code": code,
+                        "message": message,
+                        "field_errors": field_errors.iter().map(|error| json!({
+                            "path": error.path,
+                            "code": error.code,
+                            "message": error.message,
+                        })).collect::<Vec<Value>>(),
+                    }));
+                }
+            }
+        }
+        json!({
+            "ok": refused == 0 && !results.is_empty(),
+            "plugin": plugin_id,
+            "command": command.id,
+            "op": op_id,
+            "results": results,
+            "undo_step": response.undo_step.as_ref().map(|step| json!({
+                "step_id": step.step_id,
+                "label": step.label,
+            })),
+        })
     }
 
     /// Bounded reads of the plugin panel surfaces (api v29, S08): the
@@ -1952,6 +2446,8 @@ impl OpenCADStudio {
         // `task` already deferred goes on at once (#3650).
         let pass = std::mem::replace(&mut self.plugins.plugin_frame_pass, true);
         self.on_plugin_frame_drawn();
+        #[cfg(not(target_arch = "wasm32"))]
+        let task = iced::Task::batch([task, self.take_plugin_embed_picture_tasks()]);
         let driven = self.drive_headless_task_to_end(task);
         self.plugins.plugin_frame_pass = pass;
         driven
@@ -2899,6 +3395,81 @@ mod tests {
         assert_eq!(result["kind"], "node_activated");
     }
 
+    /// API v47: the bridge lists the host's operation registry, the catalog a
+    /// plugin reads with the op `ops.catalog@1` through the same registry,
+    /// with the kind-catalog fingerprint (S03a).
+    #[test]
+    fn plugin_ops_lists_the_host_operation_catalog() {
+        let mut app = super::OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let listed = app.automation_op(r#"{"op":"plugin_ops"}"#);
+        assert_eq!(listed["ok"], true);
+        let ops = listed["ops"].as_array().expect("ops is a list");
+        let ids: Vec<&str> = ops.iter().filter_map(|op| op["op_id"].as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                ocs_plugin_api::OP_CATALOG,
+                ocs_plugin_api::ops::OP_DESCRIBE,
+                ocs_plugin_api::ops::OP_GET,
+                ocs_plugin_api::ops::OP_PAGE,
+                ocs_plugin_api::ops::OP_RESOLVE,
+                ocs_plugin_api::ops::OP_AGGREGATE,
+                ocs_plugin_api::ops::OP_DEPENDENTS,
+                // S03d: the kind listing joins the reads.
+                ocs_plugin_api::ops::OP_LIST,
+                // S05a: the create op joins the registry as its first
+                // mutating entry.
+                ocs_plugin_api::ops::OP_CREATE,
+                // S05b: the change and delete ops follow it.
+                ocs_plugin_api::ops::OP_UPDATE,
+                ocs_plugin_api::ops::OP_DELETE,
+                // S07: the plugin's own command read, then the S03d
+                // read-grant control, then the S09 provisional preview ops
+                // close the list.
+                ocs_plugin_api::ops::OP_COMMANDS,
+                ocs_plugin_api::ops::OP_READ_GRANT,
+                ocs_plugin_api::ops::OP_STAGE,
+                ocs_plugin_api::ops::OP_STAGE_DISCARD,
+            ]
+        );
+        assert_eq!(ops[0]["effect"], "Read");
+        let delete = &ops[ops.len() - 5];
+        assert_eq!(delete["op_id"], ocs_plugin_api::ops::OP_DELETE);
+        assert_eq!(delete["effect"], "Mutate");
+        let commands = &ops[ops.len() - 4];
+        assert_eq!(commands["op_id"], ocs_plugin_api::ops::OP_COMMANDS);
+        assert_eq!(commands["effect"], "Read");
+        let grant = &ops[ops.len() - 3];
+        assert_eq!(grant["op_id"], ocs_plugin_api::ops::OP_READ_GRANT);
+        assert_eq!(grant["effect"], "Control");
+        assert_eq!(grant["max_rows_examined"], serde_json::Value::Null);
+        let stage = ops.last().expect("the stage_discard op is listed");
+        assert_eq!(stage["op_id"], ocs_plugin_api::ops::OP_STAGE_DISCARD);
+        assert_eq!(stage["effect"], "Stage");
+        let stage = &ops[ops.len() - 2];
+        assert_eq!(stage["op_id"], ocs_plugin_api::ops::OP_STAGE);
+        assert_eq!(stage["effect"], "Stage");
+        assert_eq!(stage["max_rows_examined"], serde_json::Value::Null);
+        assert_eq!(ops[0]["max_items"], ocs_plugin_api::MAX_OP_ITEMS as u64);
+        assert!(listed["catalog_fingerprint"]
+            .as_str()
+            .is_some_and(|fingerprint| fingerprint.starts_with("fnv1a64-")));
+        // The read-grant maxima the catalog advertises.
+        assert_eq!(
+            listed["read_grant"]["max_rows"],
+            ocs_plugin_api::ops::READ_GRANT_MAX_ROWS
+        );
+        assert_eq!(
+            listed["read_grant"]["max_bytes"],
+            ocs_plugin_api::ops::READ_GRANT_MAX_BYTES
+        );
+        assert_eq!(
+            listed["read_grant"]["max_window_ms"],
+            ocs_plugin_api::ops::READ_GRANT_MAX_WINDOW_MS
+        );
+    }
+
     #[test]
     fn plugin_panels_overview_and_paged_rows_stay_bounded() {
         let mut app = super::OpenCADStudio::new_for_test();
@@ -3114,6 +3685,41 @@ mod tests {
                 .all(|entry| *entry != format!("DocumentOpened({tab_id})")),
             "no duplicate open dispatch: {log:?}"
         );
+    }
+
+    /// API v65: a tab switch is announced at the message boundary that notices
+    /// it, once for the tab that came in front, and not again while it stays
+    /// in front.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn switching_the_tab_announces_the_tab_in_front_once() {
+        let mut app = super::OpenCADStudio::new_for_test();
+        let _ = plugin_dispatch_log();
+        // The first drawing opened is in front: the boundary announces it.
+        app.automation_op(r#"{"op":"new"}"#);
+        let tab = app.tabs[app.active_tab].id;
+        let log = plugin_dispatch_log();
+        assert!(
+            log.contains(&format!("TabActivated({tab})")),
+            "the tab in front is announced: {log:?}"
+        );
+        // Staying in front is no change.
+        app.notify_plugins_document_changed();
+        let log = plugin_dispatch_log();
+        assert!(
+            log.iter().all(|entry| !entry.starts_with("TabActivated")),
+            "no second announcement of the same tab: {log:?}"
+        );
+        // Another drawing was in front (another tab of this kind of drawing
+        // would carry the next id); the one before is in front again.
+        app.plugin_ui.last_plugin_tab_in_front = Some(tab + 1);
+        app.notify_plugins_document_changed();
+        let log = plugin_dispatch_log();
+        let announced: Vec<_> = log
+            .iter()
+            .filter(|entry| **entry == format!("TabActivated({tab})"))
+            .collect();
+        assert_eq!(announced.len(), 1, "the tab in front is announced again: {log:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

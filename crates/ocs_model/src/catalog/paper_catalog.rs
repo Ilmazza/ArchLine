@@ -39,6 +39,21 @@ impl PaperUnits {
         }
     }
 
+    /// How a typed paper distance reads: a plain number is in this unit, not
+    /// the drawing's, and a unit name converts (`1in` in a millimetre sheet).
+    pub fn entry_kind(self) -> crate::entities::entry::EntryKind {
+        use crate::entities::entry::{EntryKind, LengthBase};
+        EntryKind::Length(LengthBase::Fixed(self.to_mm(1.0)))
+    }
+
+    /// A typed paper distance in this unit, or `None` when the text does not
+    /// read as one.
+    pub fn read(self, text: &str) -> Option<f64> {
+        crate::entities::entry::parse_entry(text, self.entry_kind())
+            .ok()
+            .filter(|value| value.is_finite())
+    }
+
     /// The unit token the source application writes inside the media name.
     fn canonical_suffix(self) -> &'static str {
         match self {
@@ -676,42 +691,6 @@ pub fn from_drawing(name: &str, width_mm: f64, height_mm: f64) -> PaperSize {
     PaperSize::custom(width_mm, height_mm, PaperUnits::Millimeters)
 }
 
-// ── Plot geometry helpers ─────────────────────────────────────────────────
-
-#[derive(Copy, Clone, PartialEq, Debug)]
-pub enum PlotScale {
-    /// Scale so the window fills the sheet minus a 5% margin.
-    Fit,
-    /// Exact scale factor (mm per drawing unit).
-    Ratio(f64),
-}
-
-/// Map a world-space window onto a sheet. Returns (scale, offset_x, offset_y),
-/// where the scaled window is centered on the sheet and (offset_x, offset_y) is
-/// the sheet-mm position of the window's min corner. The caller turns that into
-/// its own coordinate offset.
-pub fn window_to_sheet(
-    window_wh: (f64, f64),
-    sheet_mm: (f64, f64),
-    scale: PlotScale,
-) -> (f64, f64, f64) {
-    let (ww, wh) = (window_wh.0.max(1e-9), window_wh.1.max(1e-9));
-    let scale = match scale {
-        PlotScale::Ratio(r) => r.max(1e-9),
-        PlotScale::Fit => {
-            const MARGIN: f64 = 1.05;
-            let sx = (sheet_mm.0 / MARGIN) / ww;
-            let sy = (sheet_mm.1 / MARGIN) / wh;
-            sx.min(sy)
-        }
-    };
-    let scaled_w = ww * scale;
-    let scaled_h = wh * scale;
-    let offset_x = (sheet_mm.0 - scaled_w) / 2.0;
-    let offset_y = (sheet_mm.1 - scaled_h) / 2.0;
-    (scale, offset_x, offset_y)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,27 +929,5 @@ mod tests {
         };
         assert_eq!(arch.canonical(), "UserDefinedInches_(30.00_x_42.00_Inches)");
         assert_eq!(arch.margins_mm(), Margins::uniform(6.35));
-    }
-
-    #[test]
-    fn fit_centers_and_scales_within_margin() {
-        // 100×100 window onto a 210×297 sheet, Fit. Limiting axis is width:
-        // usable = 210/1.05 = 200; scale = 200/100 = 2.0.
-        let (s, ox, oy) = window_to_sheet((100.0, 100.0), (210.0, 297.0), PlotScale::Fit);
-        assert!((s - 2.0).abs() < 1e-9, "scale {s}");
-        // Window is 100*2 = 200 wide/tall; centered on 210×297.
-        assert!((ox - (210.0 - 200.0) / 2.0).abs() < 1e-9, "ox {ox}");
-        assert!((oy - (297.0 - 200.0) / 2.0).abs() < 1e-9, "oy {oy}");
-    }
-
-    #[test]
-    fn ratio_applies_exact_scale_and_centers() {
-        // Ratio(0.5): scale is exactly 0.5; the scaled window is centered and
-        // (ox, oy) is the sheet-mm position of its min corner.
-        let (s, ox, oy) = window_to_sheet((100.0, 80.0), (210.0, 297.0), PlotScale::Ratio(0.5));
-        assert!((s - 0.5).abs() < 1e-9);
-        // scaled window = 50×40; centered box origin = ((210-50)/2,(297-40)/2).
-        assert!((ox - (210.0 - 50.0) / 2.0).abs() < 1e-9, "ox {ox}");
-        assert!((oy - (297.0 - 40.0) / 2.0).abs() < 1e-9, "oy {oy}");
     }
 }

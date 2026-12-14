@@ -1030,7 +1030,10 @@ pub fn build_field_key_map(sections: &[PropSection]) -> HashMap<iced::widget::Id
 /// The typed-value fields one row holds, in their order on screen.
 fn prop_field_keys(prop: &crate::scene::model::object::Property) -> Vec<FieldKey> {
     match &prop.value {
-        PropValue::EditText(_) | PropValue::PlainText(_) | PropValue::EditChoice { .. } => {
+        PropValue::EditText(_)
+        | PropValue::EditNumber(..)
+        | PropValue::PlainText(_)
+        | PropValue::EditChoice { .. } => {
             vec![FieldKey::Geom(prop.field)]
         }
         PropValue::AttrText { tag, nth, .. } => vec![FieldKey::Attr(tag.clone(), *nth)],
@@ -1116,6 +1119,16 @@ impl fmt::Display for LocalizedChoice {
     }
 }
 
+/// A choice row's option as shown: translated, except a Civil object's
+/// style names, which are the drawing's own names.
+fn choice_label(field: &str, raw: &str) -> String {
+    if field.starts_with("ext_civil_") && field.ends_with("_style") {
+        raw.to_string()
+    } else {
+        LocalizedChoice::new(raw.to_string()).to_string()
+    }
+}
+
 // ── PropertiesPanel ───────────────────────────────────────────────────────
 
 #[derive(Clone)]
@@ -1138,6 +1151,8 @@ pub struct PropertiesPanel {
     pub hatch_pattern_focus: usize,
     /// In-progress text edits keyed by [`FieldKey`].
     pub edit_buf: HashMap<FieldKey, String>,
+    /// Named sources for the selected object's editable numeric rows.
+    pub property_links: HashMap<&'static str, Option<String>>,
     /// Entity handles this panel was built for. `refresh_properties` compares
     /// it against the new selection to decide whether an uncommitted `edit_buf`
     /// may carry over: same selection → keep (survive a commit-triggered
@@ -1225,6 +1240,7 @@ impl Default for PropertiesPanel {
             hatch_pattern_search: String::new(),
             hatch_pattern_focus: 0,
             edit_buf: HashMap::default(),
+            property_links: HashMap::default(),
             source_handles: vec![],
             block_batch_generation: 0,
             block_definition: None,
@@ -1664,7 +1680,10 @@ impl PropertiesPanel {
             PropValue::BoolToggle { field, value } => render_bool_row(label, field, *value),
             PropValue::Stepper { display, .. } => render_stepper_row(label, display),
             PropValue::EditText(val) | PropValue::PlainText(val) => {
-                self.render_edit_row(label, prop.field, val)
+                self.render_edit_row(label, prop.field, val, None)
+            }
+            PropValue::EditNumber(val, kind) => {
+                self.render_edit_row(label, prop.field, val, Some(*kind))
             }
             PropValue::Hyperlink(val) => render_hyperlink_row(label, val),
             PropValue::ReadOnly(val) if prop.field == "annotative_scale" => {
@@ -2026,7 +2045,7 @@ impl PropertiesPanel {
         let shown = if varies {
             VARIES_LABEL.to_string()
         } else {
-            LocalizedChoice::new(current.to_string()).to_string()
+            choice_label(field, current)
         };
         let head = crate::ui::kit::dropdown_head(
             shown,
@@ -2045,7 +2064,7 @@ impl PropertiesPanel {
             if is_current {
                 selected = Some(index);
             }
-            let label = LocalizedChoice::new(option.clone()).to_string();
+            let label = choice_label(field, option);
             let msg = Message::Prop(PropMsg::GeomChoiceChanged {
                 field,
                 value: option.clone(),
@@ -2084,15 +2103,16 @@ impl PropertiesPanel {
         label: &'a str,
         field: &'static str,
         entity_val: &'a str,
+        kind: Option<crate::entities::common::PropKind>,
     ) -> Element<'a, Message> {
         let key = FieldKey::Geom(field);
-        let display = self
-            .edit_buf
-            .get(&key)
-            .map(|s| s.as_str())
-            .unwrap_or(entity_val);
-
         let active = self.active_field.as_ref() == Some(&key);
+        let link = self.property_links.get(field);
+        let source = link.and_then(Option::as_ref);
+        let typed = self.edit_buf.get(&key).map(String::as_str);
+        let display = typed
+            .or_else(|| source.filter(|_| active).map(String::as_str))
+            .unwrap_or(entity_val);
         let placeholder = match field {
             "authoring_base_state_label" => crate::tr!("block-grip", "not-flipped"),
             "authoring_flipped_state_label" => crate::tr!("block-grip", "flipped"),
@@ -2105,11 +2125,47 @@ impl PropertiesPanel {
             .on_submit(Message::Prop(PropMsg::GeomCommit(field)))
             .size(ui_text::UI)
             .line_height(crate::ui::style::text::line())
-            .style(text_input_style)
             .padding(crate::ui::kit::FIELD_PAD)
             .width(Length::Fill);
+        // Only typed text is checked: the shown value (or *VARIES*) is not
+        // typed. A row that links takes a drawing parameter's name, which is
+        // no number, so a name there is left to the commit.
+        let checked = typed
+            .zip(kind)
+            .filter(|(text, _)| link.is_none() || !looks_like_name(text));
+        let ti: Element<'a, Message> = match checked {
+            Some((text, kind)) => crate::ui::style::panel_look::number_checked(
+                ti,
+                text,
+                kind.entry_kind(),
+                text_input_style,
+            ),
+            None => ti.style(text_input_style).into(),
+        };
 
-        prop_row_with_active(label, ti.into(), active)
+        if let Some(source) = source {
+            let cell = row![text("fx").size(ui_text::UI), ti].align_y(iced::Alignment::Center);
+            let row = prop_row_with_active(label, cell.into(), active);
+            return crate::ui::kit::tooltip(
+                row,
+                crate::tf!(
+                    "Linked to {source}. Enter a number to replace the link.",
+                    source = source
+                )
+                .into_owned(),
+                crate::ui::kit::TipPosition::Top,
+            );
+        }
+        let row = prop_row_with_active(label, ti, active);
+        if link.is_some() {
+            crate::ui::kit::tooltip(
+                row,
+                t!("Enter a number or a drawing parameter name.").into_owned(),
+                crate::ui::kit::TipPosition::Top,
+            )
+        } else {
+            row
+        }
     }
 
     /// Editable dropdown row (block reference Name): a text field with a caret
@@ -2649,6 +2705,7 @@ pub fn coord_group_len(
         matches!(
             p.value,
             PropValue::EditText(_)
+                | PropValue::EditNumber(..)
                 | PropValue::ReadOnly(_)
                 | PropValue::ReadOnlyWithTooltip { .. }
                 | PropValue::BlockNumber { .. }
@@ -2689,10 +2746,19 @@ pub fn coord_component(label: &str) -> &'static str {
 
 /// Display string of a text-valued property (grouped rows are always
 /// EditText / ReadOnly — see `coord_group_len`).
+/// Whether typed text could be a drawing parameter's name: a letter or `_`
+/// first, then letters, digits and `_`.
+fn looks_like_name(text: &str) -> bool {
+    let mut chars = text.trim().chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_')
+}
+
 fn prop_text_value(prop: &crate::scene::model::object::Property) -> String {
     match &prop.value {
         PropValue::BlockNumber { value: s, .. }
         | PropValue::EditText(s)
+        | PropValue::EditNumber(s, _)
         | PropValue::ReadOnly(s)
         | PropValue::ReadOnlyWithTooltip { value: s, .. } => s.clone(),
         _ => String::new(),

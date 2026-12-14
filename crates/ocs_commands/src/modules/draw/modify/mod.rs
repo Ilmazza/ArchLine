@@ -1,4 +1,5 @@
 pub mod align;
+pub mod fit_transform;
 pub mod array;
 pub mod array_grip;
 pub mod arrayedit;
@@ -18,6 +19,7 @@ pub mod join;
 pub mod lengthen;
 pub mod mirror;
 pub mod mledit;
+pub mod mocoro;
 pub mod ncopy;
 pub mod offset;
 pub mod overkill;

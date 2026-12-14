@@ -183,7 +183,6 @@ impl MlineCommand {
             plot_visible: true,
             fill_is_3d: false,
             fill_is_2d_solid: true,
-            solid_normal: None,
             render_instance: None,
             dash_from_start: false,
             name: "mline_preview".into(),
@@ -196,21 +195,17 @@ impl MlineCommand {
             aabb: WireModel::UNBOUNDED_AABB,
             plinegen: true,
             geom: std::sync::Arc::new(crate::scene::WireGeom {
-                taper_widths: Vec::new(),
-                pattern_stations: Vec::new(),
-                text_verts: Vec::new(),
-                points,
+                points: points.into(),
                 points_low: points_low.into(),
                 snap_pts: Vec::new(),
                 tangent_geoms: Vec::new(),
                 key_vertices: Vec::new(),
-                surfaces: crate::scene::model::wire_model::WireSurfaces {
+                extras: crate::scene::model::wire_model::WireExtras {
                     fill_tris,
                     fill_tris_low,
                     ..Default::default()
                 }
                 .into_optional(),
-                ..crate::scene::WireGeom::default()
             }),
             ..Default::default()
         })
@@ -248,7 +243,10 @@ impl CadCommand for MlineCommand {
             )
             .into_owned(),
             Step::Scale => {
-                crate::tf!("MLINE  Enter scale factor <{}>:", self.scale).into_owned()
+                crate::tf!(
+                    "MLINE  Enter scale factor <{}>:",
+                    crate::entities::prompt_values::decimal(self.scale)
+                ).into_owned()
             }
             Step::Style => {
                 crate::tf!("MLINE  Enter style name or [?] <{}>:", self.style_name).into_owned()
@@ -324,8 +322,12 @@ impl CadCommand for MlineCommand {
                 self.step = Step::Start;
             }
             Step::Scale => {
-                let value = token.replace(',', ".").parse::<f64>().ok()?;
-                if !value.is_finite() || value == 0.0 {
+                let value = crate::entities::entry::parse_entry(
+                    token,
+                    crate::entities::entry::EntryKind::Scalar,
+                )
+                .ok()?;
+                if value == 0.0 {
                     return None;
                 }
                 self.scale = value;
@@ -447,3 +449,27 @@ pub fn build_mline(
 }
 
 inventory::submit!(crate::command::CommandRegistration { names: &["MLINE"] });
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+    use crate::modules::draw::draw::typed_units_tests::in_units;
+
+    /// MLINE reads its scale as a factor: arithmetic works, a length does not.
+    #[test]
+    fn mline_reads_its_scale_as_a_factor() {
+        in_units(4, || {
+            let mut command = MlineCommand::with_styles(Vec::new(), "Standard", 1.0, 0);
+            command.step = Step::Scale;
+            let _ = command.on_text_input("=3/2");
+            assert_eq!(command.scale, 1.5);
+            command.step = Step::Scale;
+            let _ = command.on_text_input("2m");
+            assert_eq!(command.scale, 1.5, "a length is no scale");
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "mline_prompt_units_tests.rs"]
+mod mline_prompt_units_tests;

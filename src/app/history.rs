@@ -45,9 +45,14 @@ fn defer_history_drop(entries: Vec<HistorySnapshot>) {
         return;
     }
     use std::sync::{mpsc, OnceLock};
-    static TX: OnceLock<mpsc::Sender<Vec<HistorySnapshot>>> = OnceLock::new();
+    // Bounded queue: the drop thread normally drains instantly, but under
+    // churn (repeated large trims) an unbounded channel would accumulate
+    // exactly the memory the trim is trying to free. When the backlog is
+    // full, drop on the calling thread instead — a bounded jank, never
+    // unbounded retention.
+    static TX: OnceLock<mpsc::SyncSender<Vec<HistorySnapshot>>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Vec<HistorySnapshot>>();
+        let (tx, rx) = mpsc::sync_channel::<Vec<HistorySnapshot>>(8);
         let _ = std::thread::Builder::new()
             .name("ocs-history-drop".to_string())
             .spawn(move || {
@@ -57,8 +62,11 @@ fn defer_history_drop(entries: Vec<HistorySnapshot>) {
             });
         tx
     });
-    if let Err(err) = tx.send(entries) {
-        drop(err.0);
+    match tx.try_send(entries) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(entries)) | Err(mpsc::TrySendError::Disconnected(entries)) => {
+            drop(entries);
+        }
     }
 }
 
@@ -263,6 +271,22 @@ impl OpenCADStudio {
         }
     }
 
+    /// Whether the most recent undo entry created `handle` (and no redo entries
+    /// sit above it), so an asynchronous completion can fold into that same
+    /// creation step.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn top_undo_created_entity(&self, i: usize, handle: Handle) -> bool {
+        if !self.tabs[i].history.redo_stack.is_empty() {
+            return false;
+        }
+        let Some(HistorySnapshot::Delta(delta)) = self.tabs[i].history.last_undo() else {
+            return false;
+        };
+        delta.entities.iter().any(|(entry_handle, before, after)| {
+            *entry_handle == handle && before.is_none() && after.is_some()
+        })
+    }
+
     pub(super) fn finish_live_entity_history(&mut self, i: usize, handle: Handle) {
         let Some(after) = self.tabs[i].scene.session.document.get_entity_arc(handle) else {
             return;
@@ -355,6 +379,24 @@ impl OpenCADStudio {
         self.finish_pending_history_inner(i);
     }
 
+    /// Whether the open pending history on tab `i` holds changes against
+    /// the snapshot it took when it opened — the structure half of the
+    /// step-landing comparison, readable without consuming the scope's
+    /// entity before-images. A write request that joined the open group
+    /// asks this beside its entity probe: its answer names the group's step
+    /// when the group will land one.
+    pub(super) fn pending_holds_changes(&mut self, i: usize) -> bool {
+        let expected = {
+            let pending = self.tabs[i].history.pending.as_ref();
+            let Some(pending) = pending else {
+                return false;
+            };
+            pending.structure_before.clone()
+        };
+        let now = self.tabs[i].scene.session.document.snapshot_structure();
+        expected != now
+    }
+
     fn finish_pending_history_inner(&mut self, i: usize) {
         let Some(mut pending) = self.tabs[i].history.pending.take() else {
             return;
@@ -362,7 +404,17 @@ impl OpenCADStudio {
         self.tabs[i].scene.session.document.end_entity_change_recording();
         self.reconcile_block_edit_membership(i);
         let structure_after = self.tabs[i].scene.session.document.snapshot_structure();
-        let before_images = pending.recorder.take_before_images();
+        let mut before_images = pending.recorder.take_before_images();
+        if !pending.added_by_replacement.is_empty() {
+            let recorded: rustc_hash::FxHashSet<Handle> =
+                before_images.iter().map(|(handle, _)| *handle).collect();
+            before_images.extend(
+                std::mem::take(&mut pending.added_by_replacement)
+                    .into_iter()
+                    .filter(|handle| !recorded.contains(handle))
+                    .map(|handle| (handle, None)),
+            );
+        }
         let added_handles: Vec<Handle> = before_images
             .iter()
             .filter_map(|(handle, before)| {
@@ -644,7 +696,19 @@ impl OpenCADStudio {
             keep_empty: false,
             held: false,
             graph_before: None,
+            added_by_replacement: Vec::new(),
         });
+    }
+
+    /// Entities that came into drawing `i` with a document put in place
+    /// inside the open step (a DGN import into a new drawing, built off the
+    /// UI thread). The step's recorder sees only edits made through the
+    /// document, so they are named here; the step records them as added,
+    /// and undo removes them.
+    pub(super) fn note_entities_added(&mut self, i: usize, handles: Vec<Handle>) {
+        if let Some(pending) = self.tabs[i].history.pending.as_mut() {
+            pending.added_by_replacement.extend(handles);
+        }
     }
 
     /// Record the pre-mutation value of a reference-only designation (API v9)

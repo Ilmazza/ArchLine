@@ -122,6 +122,11 @@ fn vs_main(in: VertIn) -> VertOut {
 // (`sdf_atlas::MAX_ATLAS_PX`).
 const ATLAS_V_EXTENT: f32 = 8192.0;
 
+// The atlas field at `uv` in glyph units (`pen - distance` for a stroke).
+fn field_at(uv: vec2<f32>) -> f32 {
+    return (textureSampleLevel(atlas_tex, atlas_samp, uv, 0.0).r - 0.5) * 2.0 * SPREAD_UNITS;
+}
+
 @fragment
 fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     if behind_meshes(in.clip_pos, in.raw_depth) {
@@ -139,11 +144,13 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     var alpha = smoothstep(0.5 - aa, 0.5 + aa, sd_center);
 
     if footprint > 1.0 && in.pen <= 0.0 {
-        // A pixel the glyph touches anywhere in its footprint is drawn at
-        // that sample's full coverage: minified filled text reads solid, as
-        // the reference draws small labels (thick white strokes), instead of
-        // averaging out to a faint grey.
-        let samples = select(4, 2, footprint <= 4.0);
+        // The part of the pixel the glyph covers, from samples across its
+        // footprint each with an edge a sample wide: minified filled text
+        // keeps its outline's weight (measured: the strongest sample's
+        // coverage drew labels about a third heavier at 9 to 16 pixels)
+        // and stays crisp instead of fading to a soft grey.
+        let samples = 4;
+        let edge = aa / f32(samples);
         var cover = 0.0;
         for (var y = 0; y < samples; y += 1) {
             for (var x = 0; x < samples; x += 1) {
@@ -151,10 +158,10 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
                 let sd = textureSampleLevel(
                     atlas_tex, atlas_samp, uv + uv_dx * offset.x + uv_dy * offset.y, 0.0
                 ).r;
-                cover = max(cover, smoothstep(0.5 - aa, 0.5 + aa, sd));
+                cover += smoothstep(0.5 - edge, 0.5 + edge, sd);
             }
         }
-        alpha = cover;
+        alpha = cover / f32(samples * samples);
     }
     if in.pen > 0.0 {
         // Stroke fonts have no width of their own: the centreline draws one
@@ -166,8 +173,23 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         // wider than the reach is measured against the reach: the saturated
         // field around a glyph then stays empty.
         let px = min(units_per_px, in.pen + SPREAD_UNITS);
-        let from_centre = in.pen - (sd_center - 0.5) * 2.0 * SPREAD_UNITS;
-        let half_width = max(0.5 * px, CENTRELINE_FLOOR_UNITS);
+        var from_centre = in.pen - (sd_center - 0.5) * 2.0 * SPREAD_UNITS;
+        var half_width = max(0.5 * px, CENTRELINE_FLOOR_UNITS);
+        if footprint < 1.0 && abs(from_centre) < 2.0 / PX_PER_UNIT {
+            // Zoomed in past the atlas the filtered field never reaches the
+            // stroke's own level, so its floor drew a soft, dim line, or two
+            // along a stroke between texel rows. A texel either side of the
+            // pixel the field's difference is twice the distance to the
+            // stroke on the axis that crosses it (the filtering error repeats
+            // every texel and cancels), so the centreline is placed exactly
+            // and drawn one pixel wide.
+            let tx = vec2<f32>(1.0 / dims.x, 0.0);
+            let ty = vec2<f32>(0.0, 1.0 / dims.y);
+            let across_x = 0.5 * (field_at(uv - tx) - field_at(uv + tx));
+            let across_y = 0.5 * (field_at(uv - ty) - field_at(uv + ty));
+            from_centre = max(abs(across_x), abs(across_y));
+            half_width = 0.5 * px;
+        }
         alpha = clamp((half_width - abs(from_centre)) / px + 0.5, 0.0, 1.0);
     }
     if alpha <= 0.0 {

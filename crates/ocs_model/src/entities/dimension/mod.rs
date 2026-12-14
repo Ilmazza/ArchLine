@@ -6,8 +6,8 @@ use document::entities::{
 use glam::{DVec3, Vec3};
 
 use crate::entities::common::{
-    center_grip, edit_angle_prop as edit_angle, edit_prop as edit, lineweight_label,
-    lineweight_options, parse_f64, ro_prop as ro, square_grip,
+    center_grip, edit_angle_prop as edit_angle, edit_factor_prop as edit_factor, edit_prop as edit,
+    lineweight_label, lineweight_options, parse_prop, ro_prop as ro, square_grip, PropKind,
 };
 use crate::entities::traits::{Grippable, PropertyEditable, Transformable};
 use crate::entities::transform::EntityTransform;
@@ -72,6 +72,7 @@ mod text_layout;
 
 pub use self::baked::*;
 pub use self::grips::keep_dimension_line_with_text;
+pub use self::grips::dimension_text_grip_id;
 pub use self::format::*;
 pub use self::geometry::*;
 pub use self::ocs::*;
@@ -95,6 +96,8 @@ mod dimtad_tests;
 mod dimtmove_leader_tests;
 #[cfg(test)]
 mod limits_format_tests;
+#[cfg(test)]
+mod scientific_format_tests;
 #[cfg(test)]
 mod text_width_factor_tests;
 

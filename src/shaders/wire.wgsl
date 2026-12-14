@@ -51,8 +51,18 @@ struct Uniforms {
     visual_style_color: vec4<f32>,
     viewport_background: vec4<f32>,
     view_tone: vec4<f32>,
+    // The shared Uniforms from `background_top` to `light_web_rotation`
+    // (33 vec4s), then the device pixel scale.
+    _shared_tail: array<vec4<f32>, 33>,
+    pixel_scale: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
+
+// Pixels of `viewport_size` per device pixel's worth: a hairline and the
+// anti-aliased edge are one device pixel, not one logical pixel, wide.
+fn device_px() -> f32 {
+    return 1.0 / max(u.pixel_scale.x, 1e-3);
+}
 
 // The view's background as packed by `pack_adapt_bg` in view_tone.z
 // (1 + 0xRRGGBB, 0 for none), and a colour resolved against it by its
@@ -180,10 +190,10 @@ fn resolve_hw(taper: f32, world_hw: f32, px_hw: f32) -> f32 {
 }
 
 fn resolve_hw_base(taper: f32, world_hw: f32, px_hw: f32) -> f32 {
-    if taper >= 0.0 { return max(taper / u.world_per_pixel, 0.5); }
-    if world_hw > 0.0 { return max(world_hw / u.world_per_pixel, 0.5); }
-    if world_hw < 0.0 { return max(-world_hw, 0.5); }
-    var display_hw = max(px_hw * u.lineweight_scale, 0.5);
+    if taper >= 0.0 { return max(taper / u.world_per_pixel, 0.5 * device_px()); }
+    if world_hw > 0.0 { return max(world_hw / u.world_per_pixel, 0.5 * device_px()); }
+    if world_hw < 0.0 { return max(-world_hw, 0.5 * device_px()); }
+    var display_hw = max(px_hw * u.lineweight_scale, 0.5 * device_px());
     if u.lineweight_scale < 0.0 {
         let scale = -u.lineweight_scale;
         let base_hw = select(
@@ -191,9 +201,9 @@ fn resolve_hw_base(taper: f32, world_hw: f32, px_hw: f32) -> f32 {
             0.5,
             px_hw <= 0.5,
         );
-        display_hw = max(base_hw * scale, 0.5);
+        display_hw = max(base_hw * scale, 0.5 * device_px());
     }
-    return select(0.5, display_hw, u.lwdisplay_enable > 0.5);
+    return select(0.5 * device_px(), display_hw, u.lwdisplay_enable > 0.5);
 }
 
 fn marker_relative(position_high: vec3<f32>, position_low: vec3<f32>, instance: InstanceIn) -> vec3<f32> {
@@ -356,7 +366,7 @@ fn pulled_to_front(clip: vec4<f32>) -> vec4<f32> {
         final_clip = clip_pos;
         out_dist = mix(in.dists.x, in.dists.y, which_end) + along * (in.dists.y - in.dists.x) / max(world_len, 1e-6);
         out_cap = vec2<f32>(which_end * world_len, eff_hw * side);
-        out_cap_ends = vec3<f32>(world_len, world_hw_a + 0.5 * u.world_per_pixel, world_hw_b + 0.5 * u.world_per_pixel);
+        out_cap_ends = vec3<f32>(world_len, world_hw_a + 0.5 * device_px() * u.world_per_pixel, world_hw_b + 0.5 * device_px() * u.world_per_pixel);
         out_dot = vec2<f32>(max(cur_world_hw, 0.75 * u.world_per_pixel), eff_hw * side);
     } else {
         // Thin wires expand in screen pixels facing the camera with rounded end caps / joints.
@@ -535,8 +545,11 @@ fn in_dash_pattern(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>, align_
 // (round joints / end caps outside the segment span) against the stroke
 // radius, in device pixels via the screen gradient of `cap.y`. 0 = outside
 // (discard), 1 = inside, a one-pixel ramp across the edge.
-fn edge_coverage(cap: vec2<f32>, cap_ends: vec3<f32>, px: f32) -> f32 {
-    var d = abs(cap.y);
+fn edge_coverage(cap: vec2<f32>, cap_ends: vec3<f32>, px: vec2<f32>) -> f32 {
+    // LINESMOOTHING off measures the stroke along the screen axis across
+    // it, as a stepped line is drawn: one pixel per column (or row) of a
+    // slanted line instead of one or two by the slanted distance (#4325).
+    var d = abs(cap.y) / select(1.0, px.y, u.view_tone.w > 0.5);
     var r = mix(cap_ends.y, cap_ends.z, clamp(cap.x / max(cap_ends.x, 1e-6), 0.0, 1.0));
     if cap.x < 0.0 {
         d = length(cap);
@@ -545,13 +558,17 @@ fn edge_coverage(cap: vec2<f32>, cap_ends: vec3<f32>, px: f32) -> f32 {
         d = length(vec2<f32>(cap.x - cap_ends.x, cap.y));
         r = cap_ends.z;
     }
-    return line_coverage(clamp(0.5 + (r - d) / px, 0.0, 1.0));
+    return line_coverage(clamp(0.5 + (r - d) / px.x, 0.0, 1.0));
 }
 
 // Size of one device pixel in `cap` units. Called first in the fragment
 // entry points (derivatives need uniform control flow, before any discard).
-fn cap_pixel(cap: vec2<f32>) -> f32 {
-    return max(length(vec2<f32>(dpdx(cap.y), dpdy(cap.y))), 1e-6);
+// With it, the share of that size the steeper screen axis carries (1 for
+// an axis-aligned stroke, 0.707 at 45 degrees).
+fn cap_pixel(cap: vec2<f32>) -> vec2<f32> {
+    let g = vec2<f32>(dpdx(cap.y), dpdy(cap.y));
+    let len = max(length(g), 1e-6);
+    return vec2<f32>(len, max(max(abs(g.x), abs(g.y)) / len, 0.5));
 }
 
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {

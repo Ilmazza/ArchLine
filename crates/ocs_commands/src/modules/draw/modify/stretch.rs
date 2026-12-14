@@ -967,9 +967,9 @@ impl CadCommand for StretchCommand {
             Step::Base => t!("STRETCH  Specify base point:").into_owned(),
             Step::Displacement => t!("STRETCH  Specify displacement:").into_owned(),
             Step::Target { base } => {
-                let bx = format!("{:.3}", base.x);
+                let bx = crate::entities::prompt_values::length(base.x);
                 // The catalog key keeps its old `bz` name; the value is the Y.
-                let bz = format!("{:.3}", base.y);
+                let bz = crate::entities::prompt_values::length(base.y);
                 t!(
                     "STRETCH  Specify new point  [base %{bx},%{bz}]:",
                     bx = bx,
@@ -1103,11 +1103,22 @@ impl CadCommand for StretchCommand {
             Step::BoxCorner2 { first, subtract } => {
                 let first = *first;
                 let subtract = *subtract;
-                if subtract {
-                    let sub_area = StretchArea::box_on_plane(first, pt, self.plane);
-                    return self.emit_stretch_window(self.areas.clone(), Some(sub_area), None);
-                }
                 let crossing = self.plane.to_local(pt).x < self.plane.to_local(first).x;
+                if subtract {
+                    // Shift+window takes the objects it selects out of the
+                    // set (crossing: those it touches), as Remove does.
+                    return self.emit_stretch_window(
+                        self.areas.clone(),
+                        None,
+                        Some(StretchSelection::Box {
+                            a: first,
+                            b: pt,
+                            plane: self.plane,
+                            crossing,
+                            removing: true,
+                        }),
+                    );
+                }
                 let mut areas = self.areas.clone();
                 if !self.removing {
                     areas.push(StretchArea::box_on_plane(first, pt, self.plane));
@@ -1525,32 +1536,34 @@ mod shift_stretch_tests {
     use document::types::Vector3;
 
     #[test]
-    fn shift_window_subtracts_selected_vertices_without_adding_a_crossing_window() {
+    fn shift_window_removes_the_objects_it_selects_without_adding_a_crossing_window() {
         let original = vec![(DVec3::ZERO, DVec3::new(20.0, 20.0, 0.0))];
         let expected_areas = vec![StretchArea::box_world(
             DVec3::ZERO,
             DVec3::new(20.0, 20.0, 0.0),
         )];
         let mut cmd = StretchCommand::with_windows(vec![Handle::NULL], vec![], original, vec![]);
-        // The first corner latches subtraction: releasing Shift before the
+        // The first corner latches removal: releasing Shift before the
         // second click must not turn it back into an additive selection.
         cmd.set_shift(true);
         assert!(matches!(
-            cmd.on_point(DVec3::new(5.0, 7.0, 0.0)),
+            cmd.on_point(DVec3::new(12.0, 15.0, 0.0)),
             CmdResult::NeedPoint
         ));
         cmd.set_shift(false);
-        match cmd.on_point(DVec3::new(12.0, 15.0, 0.0)) {
+        // Right to left: a crossing window, which takes out what it touches
+        // (#4522: objects reaching past it leave the set whole).
+        match cmd.on_point(DVec3::new(5.0, 7.0, 0.0)) {
             CmdResult::Request(HostRequest::StretchWindow {
                 state: StretchSelectionState { areas, .. },
-                action: Some(StretchAction::Subtract(sub)),
-            }) => {
-                assert_eq!(areas, expected_areas);
-                let (min, max) = sub.box_corners().expect("subtracted area is a box");
-                assert_eq!(min, DVec3::new(5.0, 7.0, 0.0));
-                assert_eq!(max, DVec3::new(12.0, 15.0, 0.0));
-            }
-            _ => panic!("Shift selection must subtract existing STRETCH vertices"),
+                action:
+                    Some(StretchAction::Resolve(StretchSelection::Box {
+                        crossing: true,
+                        removing: true,
+                        ..
+                    })),
+            }) => assert_eq!(areas, expected_areas),
+            _ => panic!("Shift selection must remove the objects it selects"),
         }
     }
 
@@ -2252,3 +2265,7 @@ mod wipeout_stretch_tests {
         assert!(stretched(&w, away, DVec3::new(1.0, 0.0, 0.0)).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "stretch_prompt_units_tests.rs"]
+mod stretch_prompt_units_tests;

@@ -93,14 +93,14 @@ fn rel_lum(c: Color) -> f32 {
     0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
 }
 
-fn contrast(a: Color, b: Color) -> f32 {
+pub(crate) fn contrast(a: Color, b: Color) -> f32 {
     let (x, y) = (rel_lum(a), rel_lum(b));
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 /// Moves `c` away from `bg` (to black on light, white on dark) until it reads
 /// at `min` contrast.
-fn readable(c: Color, bg: Color, min: f32) -> Color {
+pub(crate) fn readable(c: Color, bg: Color, min: f32) -> Color {
     let far = if iced::theme::palette::is_dark(bg) { Color::WHITE } else { Color::BLACK };
     let mut t = 0.0;
     let mut out = c;
@@ -429,6 +429,66 @@ pub fn input_danger_style(theme: &Theme, status: text_input::Status) -> text_inp
     text_input::Style {
         border: border(DANGER(), 6.0),
         ..input_style(theme, status)
+    }
+}
+
+/// Why `text` does not read as a value of `kind`, as the typed-entry reader
+/// says it; `None` when it reads, and for empty text (the field shows its
+/// placeholder).
+pub fn number_error(text: &str, kind: crate::entities::entry::EntryKind) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    crate::entities::entry::parse_entry(text, kind)
+        .err()
+        .map(|error| error.to_string())
+}
+
+/// A number box: an input whose text the typed-entry reader reads with
+/// `kind` (arithmetic, and unit names where the kind has a unit). While the
+/// text does not read, the box has a red edge and the reader's reason shows
+/// when the pointer rests on it. The dialog reads the text on OK; until then
+/// the value it holds does not change.
+pub fn number_field<'a, M: Clone + 'a>(
+    placeholder: &str,
+    value: &'a str,
+    kind: crate::entities::entry::EntryKind,
+    width: impl Into<Length>,
+    on: impl Fn(String) -> M + 'a,
+) -> Element<'a, M> {
+    let field = text_input(placeholder, value)
+        .on_input(on)
+        .size(11)
+        .padding([4, 7])
+        .width(width);
+    number_checked(field, value, kind, input_style)
+}
+
+/// [`number_field`]'s check for an input a dialog builds in its own look:
+/// `style` is that look. While `value` does not read as `kind`, the input's
+/// edge turns red and the reader's reason shows when the pointer rests on it.
+pub fn number_checked<'a, M: Clone + 'a>(
+    input: text_input::TextInput<'a, M>,
+    value: &str,
+    kind: crate::entities::entry::EntryKind,
+    style: fn(&Theme, text_input::Status) -> text_input::Style,
+) -> Element<'a, M> {
+    match number_error(value, kind) {
+        Some(reason) => {
+            let red = move |theme: &Theme, status: text_input::Status| {
+                let look = style(theme, status);
+                text_input::Style {
+                    border: Border {
+                        color: DANGER(),
+                        width: look.border.width.max(1.0),
+                        ..look.border
+                    },
+                    ..look
+                }
+            };
+            tooltip(input.style(red), tip_box(reason), tooltip::Position::Bottom).into()
+        }
+        None => input.style(style).into(),
     }
 }
 

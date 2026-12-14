@@ -594,12 +594,45 @@ impl OpenCADStudio {
         self.plot_ui.plot_window = None;
     }
 
+    /// Installs the caches built off the UI thread beside the document tab
+    /// `i` now holds (an open's, or a DGN import's into a new drawing):
+    /// fills, images, meshes, object data and, when prepared, the first
+    /// view's wires and indexes.
+    pub(in crate::app) fn install_derived_caches(
+        &mut self,
+        i: usize,
+        mut caches: crate::scene::DerivedCaches,
+    ) {
+        self.tabs[i].scene.display_settings.local_extent_max = caches.local_extent_max;
+        self.tabs[i].scene.display_settings.local_center = caches.local_center;
+        self.tabs[i].scene.models.hatches = caches.hatches;
+        self.tabs[i].scene.models.images = caches.images;
+        self.tabs[i].scene.models.meshes = caches.meshes;
+        self.tabs[i].scene.models.block_meshes = caches.block_meshes;
+        // The caches hold the meshes at the default VSEDGESMOOTH.
+        self.tabs[i].scene.display_settings.edge_smooth = crate::entities::mesh::DEFAULT_EDGE_SMOOTH;
+        self.tabs[i].scene.set_edge_smooth(self.theme.model_space.edge_smooth);
+        self.tabs[i].scene.caches.object_data_cache = caches.object_data;
+        let prepared_geometry = caches.prepared_geometry.take();
+        // Invalidate the wire cache so the new document is tessellated.
+        self.tabs[i].scene.bump_geometry();
+        if let Some(mut prepared) = prepared_geometry {
+            let sheet_ready = prepared.sheet_ready.take();
+            self.tabs[i].scene.install_prepared_open_geometry(prepared);
+            let scene = &self.tabs[i].scene;
+            let (epoch, block_epoch) = (scene.epochs.geometry_epoch, scene.epochs.block_epoch);
+            if let Some(ready) = sheet_ready {
+                scene.install_prepared_sheet(*ready, epoch, block_epoch);
+            }
+        }
+    }
+
     pub(in crate::app) fn on_file_opened(
         &mut self,
         name: String,
         path: std::path::PathBuf,
         doc: document::Document,
-        mut caches: crate::scene::DerivedCaches,
+        caches: crate::scene::DerivedCaches,
         ifccad_session: Option<ocs_save::IfccadSession>,
     ) -> Task<Message> {
         // If the user clicked Cancel while the parser was running, the
@@ -884,31 +917,7 @@ impl OpenCADStudio {
         );
 
         // Caches were built on the background thread inside open_path().
-        self.tabs[i].scene.display_settings.local_extent_max = caches.local_extent_max;
-        self.tabs[i].scene.display_settings.local_center = caches.local_center;
-        self.tabs[i].scene.models.hatches = caches.hatches;
-        self.tabs[i].scene.models.images = caches.images;
-        self.tabs[i].scene.models.meshes = caches.meshes;
-        self.tabs[i].scene.models.block_meshes = caches.block_meshes;
-        // The open built the meshes at the default VSEDGESMOOTH.
-        self.tabs[i].scene.display_settings.edge_smooth = crate::entities::mesh::DEFAULT_EDGE_SMOOTH;
-        self.tabs[i].scene.set_edge_smooth(self.theme.model_space.edge_smooth);
-        self.tabs[i].scene.caches.object_data_cache = caches.object_data;
-        let prepared_geometry = caches.prepared_geometry.take();
-        // Invalidate the wire cache so the new document is tessellated.
-        self.tabs[i].scene.bump_geometry();
-        let mut pending_sheet_job = None;
-        if let Some(mut prepared) = prepared_geometry {
-            let sheet_job = prepared.sheet_job.take();
-            let sheet_ready = prepared.sheet_ready.take();
-            self.tabs[i].scene.install_prepared_open_geometry(prepared);
-            let scene = &self.tabs[i].scene;
-            let (epoch, block_epoch) = (scene.epochs.geometry_epoch, scene.epochs.block_epoch);
-            if let Some(ready) = sheet_ready {
-                scene.install_prepared_sheet(*ready, epoch, block_epoch);
-            }
-            pending_sheet_job = sheet_job.map(|job| (job, epoch, block_epoch));
-        }
+        self.install_derived_caches(i, caches);
         self.tabs[i]
             .scene
             .replace_selection(rustc_hash::FxHashSet::default());
@@ -994,7 +1003,12 @@ impl OpenCADStudio {
         self.sync_render_mode_to_active_tile(i);
         self.tabs[i].last_synced_camera_gen = self.tabs[i].scene.epochs.camera_generation;
         self.tabs[i].dirty = document_repaired;
-        self.tabs[i].recovery_save_as_required = document_repaired;
+        // A `.bak` backup or `.sv$` autosave is a copy, not the drawing:
+        // Save asks for a real file instead of writing over the copy (#4454).
+        let recovery_copy = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            e.eq_ignore_ascii_case("bak") || e.eq_ignore_ascii_case("sv$")
+        });
+        self.tabs[i].recovery_save_as_required = document_repaired || recovery_copy;
         self.tabs[i].history = crate::app::tab_document::HistoryState::default();
         self.refresh_properties();
         if let Some(opening) = &self.file_jobs.opening {
@@ -1002,9 +1016,11 @@ impl OpenCADStudio {
                 .state
                 .set(crate::app::OPEN_PHASE_FINALIZING, 10000, 1, 1);
         }
-        // While the load screen is still up: the fill pick index would
-        // otherwise be built by the first hover after the drawing appears.
-        self.tabs[i].scene.warm_interaction_caches();
+        // Warm picking while the load screen is up for interactive sessions.
+        // Headless commands can build it on demand if they need it.
+        if !self.lifecycle.headless {
+            self.tabs[i].scene.warm_interaction_caches();
+        }
         self.file_jobs.opening.take();
         // The part of the open that blocks the UI thread, kept apart from the
         // loader-thread phases so a slow handoff shows up on its own.
@@ -1086,40 +1102,12 @@ impl OpenCADStudio {
             Task::none()
         };
         let sheet_set_task = self.sheet_set_after_open(i);
-        // Started once the load is announced: the result is matched against
-        // the generation that opened it.
-        #[cfg(not(target_arch = "wasm32"))]
-        let sheet_prewarm_task = match pending_sheet_job {
-            Some((job, epoch, block_epoch)) => {
-                let (tab_id, generation) = (self.tabs[i].id, self.tabs[i].document_generation);
-                crate::app::update::background_task(
-                    "Sheet preparation",
-                    move || job.run(),
-                    move |prepared| {
-                        Message::Background(BackgroundMsg::SheetPrewarmed(Box::new((
-                            tab_id,
-                            generation,
-                            prepared,
-                            epoch,
-                            block_epoch,
-                        ))))
-                    },
-                )
-            }
-            None => Task::none(),
-        };
-        #[cfg(target_arch = "wasm32")]
-        let sheet_prewarm_task = {
-            let _ = pending_sheet_job;
-            Task::none()
-        };
         Task::batch([
             thumbs_task,
             pending_open_task,
             startup_script_task,
             sheet_set_task,
             enter_viewport_task,
-            sheet_prewarm_task,
         ])
     }
 }

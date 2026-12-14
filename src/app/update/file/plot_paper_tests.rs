@@ -5,6 +5,7 @@ use crate::ui::window::plot::PlotDlgMsg;
 use crate::ui::messages::LayoutMsg;
 
 mod geopdf;
+mod typed_units;
 
 /// A Model plot resolves top-level fills against the white sheet, not the
 /// dark screen: colour 7 and ByBlock fills used to plot white, and a
@@ -161,6 +162,42 @@ fn app_with_printer_named_sheet() -> OpenCADStudio {
 fn layout_paper(app: &OpenCADStudio) -> (String, f64, f64) {
     let ps = layout_settings(app);
     (ps.paper_size, ps.paper_width, ps.paper_height)
+}
+
+/// Print All Options with "Save changes to layout" writes the page of a
+/// layout that was never opened; the save keeps that page.
+#[test]
+fn a_dialog_page_written_to_an_unopened_layout_survives_a_save() {
+    use document::objects::ObjectType;
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let i = app.active_tab;
+    assert!(app.tabs[i].scene.layout_setup.unopened_layouts.contains("Layout1"));
+    let _ = app.on_plot_dialog_open();
+    let _ = app.on_plot_dlg(PlotDlgMsg::Paper("ISO_A3_(297.00_x_420.00_MM)".into()));
+    app.apply_dialog_to_named_layout("Layout1");
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("page.dxf").to_string_lossy().to_string();
+    let saved = app.automation_op(&serde_json::json!({"op":"save","path":path}).to_string());
+    assert_eq!(saved["ok"], true, "the save reported success: {saved}");
+    let mut reopened = OpenCADStudio::new_for_test();
+    let opened = reopened.automation_op(&serde_json::json!({"op":"open","path":path}).to_string());
+    assert_eq!(opened["ok"], true, "the open reported success: {opened}");
+    let i = reopened.active_tab;
+    let paper = reopened.tabs[i]
+        .scene
+        .session
+        .document
+        .objects
+        .values()
+        .find_map(|object| match object {
+            ObjectType::Layout(layout) if layout.name == "Layout1" => {
+                Some((layout.paper_width, layout.paper_height))
+            }
+            _ => None,
+        });
+    assert_eq!(paper, Some((297.0, 420.0)));
 }
 
 fn layout_settings(app: &OpenCADStudio) -> document::objects::PlotSettings {
@@ -913,11 +950,13 @@ fn a_fitted_window_plot_leaves_the_sheet_it_plotted() {
     );
     let ((px0, py0), (px1, py1)) = page_of_window_plot(&app);
     let ((sx0, sy0), (sx1, sy1)) = app.tabs[app.active_tab].scene.paper_limits().unwrap();
-    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    // The plot job carries its scale as f32, so the far corner of the page
+    // it made is only as exact as that.
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-5;
     assert!(
         near(sx0, px0) && near(sy0, py0) && near(sx1, px1) && near(sy1, py1),
-        "the sheet ({sx0:.2}, {sy0:.2})-({sx1:.2}, {sy1:.2}) must be the page the \
-         plot made ({px0:.2}, {py0:.2})-({px1:.2}, {py1:.2})"
+        "the sheet ({sx0:.9}, {sy0:.9})-({sx1:.9}, {sy1:.9}) must be the page the \
+         plot made ({px0:.9}, {py0:.9})-({px1:.9}, {py1:.9})"
     );
 }
 
@@ -1551,4 +1590,37 @@ fn direct_model_preview_keeps_an_explicit_non_fit_extents_scale() {
     assert_eq!(app.plot_ui.plot_dialog.scale, "1:100");
     assert!(!app.plot_ui.plot_dialog.center);
     assert_eq!(app.plot_ui.plot_dialog.offset_x, "12.0");
+}
+
+/// A page setup that fits a window to the paper fills the printable area
+/// exactly, as the commercial application plots it: a window the size of a
+/// sheet without margins plots 1:1 (a title block drawn at 1:1 on a
+/// full-bleed sheet), and margins shrink the fit to what is left.
+#[test]
+fn a_fitted_window_fills_the_printable_area_exactly() {
+    let fitted_scale = |margins: (f64, f64, f64, f64)| {
+        let mut app = app_with_printer_named_sheet();
+        edit_layout_settings(&mut app, |ps| {
+            ps.margins =
+                document::objects::PaperMargin::new(margins.0, margins.1, margins.2, margins.3);
+        });
+        let _ = app.on_plot_dialog_open();
+        let _ = app.on_plot_dlg(PlotDlgMsg::Area("Window".into()));
+        app.plot_ui.plot_window = Some((0.0, 0.0, 297.0, 210.0));
+        app.plot_ui.plot_dialog.window = app.plot_ui.plot_window;
+        app.plot_ui.plot_dialog.fit_to_paper = true;
+        app.plot_ui.plot_dialog.center = true;
+        f64::from(app.window_plot_job().expect("a window plot job").scale)
+    };
+    let full = fitted_scale((0.0, 0.0, 0.0, 0.0));
+    assert!(
+        (full - 1.0).abs() < 1e-6,
+        "a full-bleed window plots 1:1, got {full}"
+    );
+    let inset = fitted_scale((5.0, 17.0, 6.0, 18.0));
+    let expected = (286.0_f64 / 297.0).min(175.0 / 210.0);
+    assert!(
+        (inset - expected).abs() < 1e-6,
+        "fit {inset}, printable area gives {expected}"
+    );
 }

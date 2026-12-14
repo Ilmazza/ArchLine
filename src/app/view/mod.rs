@@ -365,7 +365,11 @@ use crate::ui::messages::ChromeMsg;
 // the `view::` path as before the split.
 pub(in crate::app) use overlay::{MTEXT_TEXT_ID, TEXT_INLINE_ID};
 
-pub(in crate::app) const VIEWPORT_CAPTURE_BOUNDS_ID: &str = "viewport-capture-bounds";
+pub(in crate::app) const VIEWPORT_CAPTURE_BOUNDS_ID: &str =
+    crate::ui::ribbon::VIEWPORT_BOUNDS_ID;
+
+/// The area the command line floats over, measured for its suggestion list.
+const COMMAND_LINE_AREA_ID: &str = "command_line_area";
 
 const VIEWCUBE_HIT_SIZE: f32 = VIEWCUBE_REGION_PX;
 
@@ -647,6 +651,15 @@ pub(crate) fn window_event_with_context(
                     }
                     arrow
                 }
+                // Tab and Shift+Tab step through a dialog's text fields; a
+                // text editor that takes Tab keeps it.
+                keyboard::Key::Named(keyboard::key::Named::Tab) if status == Status::Ignored => {
+                    if modifiers.shift() {
+                        "SHIFT+TAB"
+                    } else {
+                        "TAB"
+                    }
+                }
                 // A pallet's list in a window of its own (the External
                 // References list detaches on Delete); a text field keeps it.
                 keyboard::Key::Named(keyboard::key::Named::Delete) if status == Status::Ignored => {
@@ -817,7 +830,15 @@ pub(crate) fn window_event_with_context(
             {
                 return None;
             }
-            let shortcut = shortcut_key_name(&key, modifiers)?;
+            // An input method (Bopomofo, Pinyin, ...) takes the key, so
+            // Ctrl+9 arrives without a logical key: name the chord from the
+            // key's place on the keyboard instead (#4321).
+            let shortcut = shortcut_key_name(&key, modifiers)
+                .or_else(|| {
+                    physical_glyph(&physical_key)
+                        .filter(|_| shortcut_modifier)
+                        .and_then(|glyph| shortcut_key_name(&glyph, modifiers))
+                })?;
             if shortcut == "ESCAPE"
                 && status == Status::Captured
                 && crate::ui::dropdown_list::take_dropdown_escape_captured()
@@ -897,6 +918,19 @@ fn shortcut_capture_key_event(
         return Some(Message::Shortcut(ShortcutMsg::CaptureCancel));
     }
     shortcut_key_name(&key, modifiers).map(|v0| Message::Shortcut(ShortcutMsg::CaptureKey(v0)))
+}
+
+/// The letter or digit printed on a physical key (`KeyS` → `s`, `Digit9` → `9`).
+fn physical_glyph(physical: &keyboard::key::Physical) -> Option<keyboard::Key> {
+    let keyboard::key::Physical::Code(code) = physical else {
+        return None;
+    };
+    let name = format!("{code:?}");
+    let glyph = name
+        .strip_prefix("Digit")
+        .or_else(|| name.strip_prefix("Key"))
+        .filter(|glyph| glyph.len() == 1)?;
+    Some(keyboard::Key::Character(glyph.to_lowercase().as_str().into()))
 }
 
 fn shortcut_key_name(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<String> {
@@ -1181,6 +1215,12 @@ impl OpenCADStudio {
                 self.start_page.start_section,
                 &self.start_ui,
                 self.start_page.start_templates.as_deref(),
+                StartPanels {
+                    recent: self.prefs.start_recent,
+                    recent_centre: self.prefs.start_recent_centre,
+                    tutorials: self.prefs.start_tutorials,
+                    discussions: self.prefs.start_discussions,
+                },
             );
             if crate::scene::pipeline::viewport_pipeline_initialized() {
                 stack![
@@ -1475,17 +1515,20 @@ bg={bg_ms:.1}ms n={view_count}"
                         Some(edit) => {
                             // Every grip stays where it was when the drag
                             // started; the dragged one marks its start point.
-                            let list = match &tab.drag_start_grips {
-                                Some(((handle, id, start), list, owners))
-                                    if (*handle, *id, *start)
-                                        == (edit.handle, edit.grip_id, edit.origin_world)
-                                        && list.len() == tab.selected_grips.len()
-                                        && owners == &tab.selected_grip_handles =>
-                                {
-                                    list.clone()
-                                }
-                                _ => tab.selected_grips.clone(),
-                            };
+                            // Borrow the grip list instead of deep-cloning
+                            // it (up to MAX_SELECTED_GRIPS GripDefs) per frame.
+                            let list: &[crate::scene::model::object::GripDef] =
+                                match &tab.drag_start_grips {
+                                    Some(((handle, id, start), grips, owners))
+                                        if (*handle, *id, *start)
+                                            == (edit.handle, edit.grip_id, edit.origin_world)
+                                            && grips.len() == tab.selected_grips.len()
+                                            && owners == &tab.selected_grip_handles =>
+                                    {
+                                        grips.as_slice()
+                                    }
+                                    _ => &tab.selected_grips,
+                                };
                             // A circle's quadrant stretches from its centre.
                             let base = match tab.scene.session.document.get_entity(edit.handle) {
                                 Some(document::EntityType::Circle(circle)) => {
@@ -1501,17 +1544,21 @@ bg={bg_ms:.1}ms n={view_count}"
                             if let [(_, from, ..), (_, to, ..)] = ends.as_slice() {
                                 grip_rubber = Some((*from, *to));
                             }
-                            project(&list)
+                            project(list)
                         }
                         None => project(&tab.selected_grips),
                     };
-                    owned_grips = screen_grips
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, (_, screen, _, shape, _))| {
-                            Some((*tab.selected_grip_handles.get(index)?, *screen, *shape))
-                        })
-                        .collect();
+                    // Pre-size: collect() from capacity 0 reallocates by
+                    // doubling on every frame grips are shown.
+                    owned_grips = Vec::with_capacity(screen_grips.len());
+                    owned_grips.extend(
+                        screen_grips
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, (_, screen, _, shape, _))| {
+                                Some((*tab.selected_grip_handles.get(index)?, *screen, *shape))
+                            }),
+                    );
                     // GROUPDISPLAYMODE 2: each group box's four corners on screen.
                     let mut boxes: Vec<Vec<iced::Point>> = tab
                         .group_boxes
@@ -1591,22 +1638,37 @@ bg={bg_ms:.1}ms n={view_count}"
                     }
                     // Zoomed out, a short segment's midpoint grip would cover
                     // its end grips: it is left out, as the pick leaves it.
-                    let crowded = crate::scene::pick::grip::crowded_segment_mids(
-                        &screen_grips
-                            .iter()
-                            .map(|(_, screen, mid, shape, _)| {
-                                (
-                                    (screen.x.is_finite() && screen.y.is_finite()).then_some(*screen),
-                                    crate::scene::pick::grip::is_segment_mid(*shape, *mid),
-                                )
-                            })
-                            .collect::<Vec<_>>(),
-                    );
-                    let mut markers: Vec<crate::ui::overlay::GripMarker> = screen_grips
-                        .into_iter()
+                    // With no segment-mid grips at all the grid pass is
+                    // provably all-false, so skip building it (and the
+                    // collected pairs) entirely.
+                    let crowded = if screen_grips
+                        .iter()
+                        .any(|(_, _, mid, shape, _)| {
+                            crate::scene::pick::grip::is_segment_mid(*shape, *mid)
+                        }) {
+                        crate::scene::pick::grip::crowded_segment_mids(
+                            &screen_grips
+                                .iter()
+                                .map(|(_, screen, mid, shape, _)| {
+                                    (
+                                        (screen.x.is_finite() && screen.y.is_finite())
+                                            .then_some(*screen),
+                                        crate::scene::pick::grip::is_segment_mid(*shape, *mid),
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let mut markers: Vec<crate::ui::overlay::GripMarker> =
+                        Vec::with_capacity(screen_grips.len());
+                    markers.extend(
+                        screen_grips
+                            .into_iter()
                         .enumerate()
                         .filter(|(index, (_, screen, _, _, _))| {
-                            !crowded[*index]
+                            !crowded.get(*index).copied().unwrap_or(false)
                                 && screen.x.is_finite()
                                 && screen.y.is_finite()
                                 && screen.x >= -bounds.width
@@ -1645,8 +1707,8 @@ bg={bg_ms:.1}ms n={view_count}"
                                     || grip_id == crate::app::visibility::VIS_GRIP_ID,
                                 is_filled: grip_id == crate::scene::GROUP_GRIP_ID,
                             }
-                        })
-                        .collect();
+                        }),
+                    );
                     // End and vertex grips draw over midpoint grips.
                     markers.sort_by_key(|m| m.shape != crate::scene::model::object::GripShape::Rectangle);
                     (markers, boxes)
@@ -1687,9 +1749,28 @@ bg={bg_ms:.1}ms n={view_count}"
             // The frame of every selected CV spline and spline-fit 2D or 3D
             // polyline: its frame-vertex grips joined in order.
             let mut framed: Vec<document::Handle> = Vec::new();
+            let mut framed_seen: rustc_hash::FxHashSet<document::Handle> =
+                rustc_hash::FxHashSet::default();
             for (owner, _, _) in &owned_grips {
-                if !framed.contains(owner) {
+                if framed_seen.insert(*owner) {
                     framed.push(*owner);
+                }
+            }
+            // With many framed owners, group grip points by (owner, shape)
+            // in one pass instead of rescanning every grip per owner below
+            // (the single-spline case keeps the direct scan).
+            let mut points_by_owner: rustc_hash::FxHashMap<
+                document::Handle,
+                (Vec<iced::Point>, Vec<iced::Point>),
+            > = rustc_hash::FxHashMap::default();
+            if framed.len() > 2 {
+                for (owner, pos, shape) in &owned_grips {
+                    let entry = points_by_owner.entry(*owner).or_default();
+                    match shape {
+                        crate::scene::model::object::GripShape::Circle => entry.0.push(*pos),
+                        crate::scene::model::object::GripShape::Square => entry.1.push(*pos),
+                        _ => {}
+                    }
                 }
             }
             let control_polygons: Vec<(Vec<iced::Point>, bool, bool)> = framed
@@ -1726,11 +1807,23 @@ bg={bg_ms:.1}ms n={view_count}"
                         }
                         _ => return None,
                     };
-                    let points: Vec<_> = owned_grips
-                        .iter()
-                        .filter(|(owner, _, shape)| *owner == handle && *shape == grip_shape)
-                        .map(|(_, pos, _)| *pos)
-                        .collect();
+                    let points: Vec<_> =
+                        if let Some((circles, squares)) = points_by_owner.get_mut(&handle) {
+                            match grip_shape {
+                                crate::scene::model::object::GripShape::Circle => {
+                                    std::mem::take(circles)
+                                }
+                                _ => std::mem::take(squares),
+                            }
+                        } else {
+                            owned_grips
+                                .iter()
+                                .filter(|(owner, _, shape)| {
+                                    *owner == handle && *shape == grip_shape
+                                })
+                                .map(|(_, pos, _)| *pos)
+                                .collect()
+                        };
                     (points.len() >= 2).then_some((points, closed, dotted))
                 })
                 .collect();
@@ -1988,6 +2081,22 @@ bg={bg_ms:.1}ms n={view_count}"
                     }
                     _ => None,
                 };
+
+            // The centre of the circle, arc or closed shape last hovered at a
+            // point prompt (#311), unless the snap marker already sits on it.
+            let centre_cue: Option<iced::Point> = match (otrack_proj, self.snapper.centre_cue) {
+                (Some((view_rot, eye, ob)), Some((centre, _))) if tab.active_cmd.is_some() => {
+                    let s = ost_project(centre, view_rot, eye, ob);
+                    let on_marker = tab.snap_result.is_some_and(|hit| {
+                        matches!(
+                            hit.snap_type,
+                            crate::snap::SnapType::Center | crate::snap::SnapType::GeometricCenter
+                        ) && hit.world.distance(centre) < 1e-9
+                    });
+                    (s.x.is_finite() && s.y.is_finite() && !on_marker).then_some(s)
+                }
+                _ => None,
+            };
 
             // Model-space pane dividers (none in paper / single-pane layouts).
             let dividers = if !is_paper {
@@ -2350,6 +2459,7 @@ bg={bg_ms:.1}ms n={view_count}"
                 ost_points,
                 otrack_lines,
                 parallel_ref_marker,
+                centre_cue,
                 self.geometry_cleanup_markers(i)
                     .into_iter()
                     .map(|(index, pos)| crate::ui::overlay::CleanupMarker {
@@ -2415,6 +2525,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     snap_color: self.prefs.snap_marker_color,
                     snap_size: self.theme.model_space.snap_marker_size as f32,
                     magnet: self.prefs.autosnap_magnet,
+                    aperture: self.snapper.osnap_radius_px,
                 },
                 // MATCHPROP paints properties onto destinations; it gets the
                 // paintbrush cursor instead of the crosshair.
@@ -2432,6 +2543,9 @@ bg={bg_ms:.1}ms n={view_count}"
                     grip_hot: self.theme.model_space.grip_hot,
                     grip_hover: self.theme.model_space.grip_hover,
                     grip_dynamic: self.prefs.block_editor.dynamic_grip_color,
+                    grip_rgb: self.theme.model_space.grip_rgb,
+                    grip_hot_rgb: self.theme.model_space.grip_hot_rgb,
+                    grip_hover_rgb: self.theme.model_space.grip_hover_rgb,
                 },
                 constraint_glyphs,
                 constraint_glyph_selected,
@@ -2730,8 +2844,14 @@ bg={bg_ms:.1}ms n={view_count}"
             // informational lines that also belong in command-line history.
             prompt = prompt.lines().rev().find(|line| !line.trim().is_empty())
                 .unwrap_or("").trim().to_owned();
-            // The command line is hidden: what is typed shows here.
-            if self.prefs.command_line_hidden && !self.command_line.input.is_empty() {
+            // DYNPROMPT 0 keeps prompts on the command line, unless it is
+            // hidden and the crosshairs are the only place left for them.
+            let prompt_here = self.prefs.dyn_prompt || self.prefs.command_line_hidden;
+            if !prompt_here {
+                prompt.clear();
+            }
+            // What is typed shows here.
+            if prompt_here && !self.command_line.input.is_empty() {
                 prompt = format!("{prompt} {}", self.command_line.input);
             }
 
@@ -2758,15 +2878,29 @@ bg={bg_ms:.1}ms n={view_count}"
                 tracking_hint,
             ))
         } else if self.prefs.dyn_input
-            && self.prefs.command_line_hidden
+            && (self.prefs.command_line_hidden || self.prefs.dyn_prompt)
             && tab.scene.drawing_feedback_shown()
-            && (tab.active_cmd.is_some() || !self.command_line.input.is_empty())
+            && (tab.active_cmd.is_some()
+                || self.pending.pending_setvar.is_some()
+                || !self.command_line.input.is_empty())
         {
-            // The command line is hidden (Ctrl+9): Dynamic Input stands in for
-            // it. A step without value boxes (a keyword, a selection, a name)
-            // shows its prompt at the cursor, and what is typed, a command
-            // name included, shows there too.
-            let prompt = tab.active_cmd.as_ref().map(|c| c.prompt()).unwrap_or_default();
+            // Dynamic prompts (DYNPROMPT), or the command line hidden
+            // (Ctrl+9): a step without value boxes (a keyword, a selection, a
+            // name) shows its prompt at the cursor, and what is typed, a
+            // command name included, shows there too with its first matches.
+            // A system variable waiting for its value (MENUBAR) asks with the
+            // line it printed last.
+            // A clicked box waiting for its opposite corner asks for it, as
+            // the command line does.
+            let box_step = self.box_corner_step();
+            let prompt = match &tab.active_cmd {
+                _ if box_step.is_some() => box_step.map(|(text, _)| text).unwrap_or_default(),
+                Some(command) => command.prompt(),
+                None if self.pending.pending_setvar.is_some() => {
+                    self.command_line.history.last().map(|entry| entry.text.clone()).unwrap_or_default()
+                }
+                None => String::new(),
+            };
             let prompt = prompt
                 .lines()
                 .rev()
@@ -2774,16 +2908,29 @@ bg={bg_ms:.1}ms n={view_count}"
                 .unwrap_or("")
                 .trim();
             let prompt = format!("{prompt} {}", self.command_line.input).trim().to_owned();
+            let inline_suffix = self
+                .autocomplete_allowed()
+                .then(|| self.command_line.inline_completion())
+                .flatten();
+            // The first matches for what is typed, as the command line lists them.
+            // Five rows, scrolled so the highlighted match stays in them.
+            // Text typed at a clicked box answers it (Fence / WPolygon /
+            // CPolygon): no command names are offered, as on the command line.
+            let (suggestions, highlighted) = if self.command_line.input.trim().is_empty()
+                || self.input_search_pending()
+                || !self.autocomplete_allowed()
+            {
+                (Vec::new(), 0)
+            } else {
+                self.command_line.dynamic_prompt_rows()
+            };
             (!prompt.is_empty()).then(|| {
-                crate::ui::overlay::dynamic_input_overlay(
+                crate::ui::overlay::dynamic_prompt_overlay(
                     tab.last_cursor_screen,
-                    None,
-                    None,
-                    None,
-                    tab.dyn_guide,
-                    Vec::new(),
                     prompt,
-                    None,
+                    inline_suffix,
+                    suggestions,
+                    highlighted,
                 )
             })
         } else {
@@ -3012,7 +3159,7 @@ bg={bg_ms:.1}ms n={view_count}"
                     let cube_x = (rect.x + rect.width - VIEWCUBE_HIT_SIZE - VIEWCUBE_PAD).max(0.0);
                     let cube_y = (rect.y + VIEWCUBE_PAD).max(0.0);
 
-                    let controls = iced::widget::pin(viewcube_nav_controls(Some(active_vp)))
+                    let controls = iced::widget::pin(viewcube_nav_controls(Some(active_vp), None))
                         .position(iced::Point::new(cube_x, cube_y));
                     viewport_stack = viewport_stack.push(controls);
 
@@ -3054,12 +3201,13 @@ bg={bg_ms:.1}ms n={view_count}"
                 // Cube hit area + nav controls (home / roll / nudge) as one layer.
                 if whole_canvas {
                     viewport_stack = viewport_stack.push(viewcube::top_right_layer(
-                        viewcube_nav_controls(None),
+                        viewcube_nav_controls(None, Some(self.prefs.plan_lock)),
                         controls_pad,
                     ));
                 } else {
-                    let controls = iced::widget::pin(viewcube_nav_controls(None))
-                        .position(iced::Point::new(cube_x, cube_y));
+                    let controls =
+                        iced::widget::pin(viewcube_nav_controls(None, Some(self.prefs.plan_lock)))
+                            .position(iced::Point::new(cube_x, cube_y));
                     viewport_stack = viewport_stack.push(controls);
                 }
 
@@ -3106,10 +3254,21 @@ bg={bg_ms:.1}ms n={view_count}"
                         .iter()
                         .map(|layer| layer.name.clone())
                         .collect();
-                    layers.sort_by_key(|name| name.to_lowercase());
+                    layers.sort_by_cached_key(|name| name.to_lowercase());
+                    // It fits between its top and the command line.
+                    let top = 40.0;
+                    let max_height = tab.scene.selection.borrow().view.vp_size.1
+                        - top
+                        - command_line_inset(self)
+                        - 8.0;
                     viewport_stack = viewport_stack.push(position_canvas_overlay(
-                        iced::Point::new(12.0, 40.0),
-                        crate::ui::window::hatch_panel::view(settings, &self.hatch_ui.hatch_drafts, layers),
+                        iced::Point::new(12.0, top),
+                        crate::ui::window::hatch_panel::view(
+                            settings,
+                            &self.hatch_ui.hatch_drafts,
+                            layers,
+                            max_height,
+                        ),
                     ));
                 }
             }
@@ -3647,6 +3806,7 @@ bg={bg_ms:.1}ms n={view_count}"
                             &menu,
                             highlighted,
                             placed,
+                            self.prefs.context_submenus_beside,
                         ));
                     }
                 }
@@ -3726,7 +3886,8 @@ bg={bg_ms:.1}ms n={view_count}"
                         // Not WYSIWYG (MTEXTFIXED 2): a text too small to read
                         // is shown at a readable size, and level.
                         if !crate::app::mtext_prefs::prefs().wysiwyg {
-                            let shown = x.x.hypot(x.y) * ed.height_value() as f32;
+                            (x, y) = overlay::level_on_screen(x, y);
+                            let shown = x.x.hypot(x.y) * ed.text_height() as f32;
                             if shown < overlay::MTEXT_READABLE_BELOW_PX {
                                 let k = overlay::MTEXT_READABLE_PX / shown.max(1e-9);
                                 x *= k;
@@ -3736,21 +3897,7 @@ bg={bg_ms:.1}ms n={view_count}"
                         let angle = overlay::editor_angle(ed);
                         let (sin, cos) = angle.sin_cos();
                         let width = (ed.frame_width() as f32).max(0.001);
-                        let padding = ed.height_value() as f32 * 0.5;
-                        let top = ed
-                            .glyph_boxes
-                            .iter()
-                            .map(|b| b.ymax)
-                            .fold(0.0_f32, f32::max)
-                            + padding;
-                        let bottom = ed
-                            .glyph_boxes
-                            .iter()
-                            .map(|b| b.ymin)
-                            .fold(-ed.height_value() as f32 * 1.8, f32::min)
-                            - padding;
-                        let fixed_height = ed.rect_height.trim().parse::<f32>().unwrap_or(0.0).max(0.0);
-                        let bottom = if fixed_height > 0.0 { bottom.min(top - fixed_height) } else { bottom };
+                        let (top, bottom) = ed.frame_extent();
                         let growth = ed.box_growth();
                         let left = if growth == 2.0 {
                             -width * 0.5
@@ -3822,7 +3969,8 @@ bg={bg_ms:.1}ms n={view_count}"
         // collecting its own input. A pending Lengthen / Radius / Arc Length
         // value is numeric input, not the prefix of a new command (for example,
         // `3` must not open the 3DALIGN / 3DARRAY suggestions).
-        let allow_autocomplete = self.autocomplete_allowed();
+        let inline_allowed = self.autocomplete_allowed();
+        let allow_autocomplete = inline_allowed && !self.input_search_pending();
         let dyn_capturing = self.dyn_capturing();
         // The workspace row is: left edge stack, viewport, right edge stack.
         let mut parts: Vec<Element<'_, Message>> = Vec::new();
@@ -3860,13 +4008,26 @@ bg={bg_ms:.1}ms n={view_count}"
         } else {
             viewport
         };
+        // Toolbars docked at the top run above the drawing and its tabs.
+        let center: Element<'_, Message> = match docked_toolbar(crate::ui::ribbon::ToolbarEdge::Top) {
+            Some(top) => column![top, center].width(Fill).height(Fill).into(),
+            None => center,
+        };
         // Under a pallet docked along the bottom the command bar has a band
         // of its own below the drawing (`command_line_band`); one prompt
         // line floats over the drawing's bottom.
         let band = if !thumbnail_capture_clean && tab.dock_inset.is_some_and(|d| d.2 > 0.0) { self.command_line_band() } else { 0.0 };
+        // Dragged into the upper half of the drawing, the command line opens
+        // its suggestion list downwards: above it the list has no room and
+        // would cover the input row (#4476).
+        let off = self.command_line.float_offset;
+        let drawing_height = crate::ui::wrap_bar::dropdown_bounds(COMMAND_LINE_AREA_ID)
+            .map_or(self.win_size.1, |b| b.height);
+        let suggest_below = band == 0.0 && -off.y > drawing_height / 2.0;
         let command_line = self.command_line.view(
             (band > 0.0).then_some(1),
-            allow_autocomplete,
+            allow_autocomplete && !suggest_below,
+            inline_allowed,
             dyn_capturing,
             &self.command_line_ui.history_content,
             self.win_size.1,
@@ -3900,7 +4061,6 @@ bg={bg_ms:.1}ms n={view_count}"
             } else {
                 // Floating: shift from the bottom centre by the dragged
                 // offset (padding on one side moves a centred box by half).
-                let off = self.command_line.float_offset;
                 iced::widget::container(command_line)
                     .width(Fill)
                     .height(Fill)
@@ -3913,10 +4073,40 @@ bg={bg_ms:.1}ms n={view_count}"
                         left: (2.0 * off.x).max(0.0),
                     })
             };
-            iced::widget::stack![center, command_line_overlay]
+            // The list under the input row hangs from the input row's bottom
+            // edge, which is where the bottom padding above puts it.
+            let suggestions_below = (suggest_below && !self.prefs.command_line_hidden).then(|| {
+                iced::widget::container(
+                    iced::widget::container(self.command_line.suggestions(allow_autocomplete))
+                        .width(Fill.max(self.command_line.width)),
+                )
                 .width(Fill)
                 .height(Fill)
-                .into()
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Top)
+                .padding(iced::Padding {
+                    top: (drawing_height - (2.0 - off.y).max(0.0)).max(0.0),
+                    right: (-2.0 * off.x).max(0.0),
+                    bottom: 0.0,
+                    left: (2.0 * off.x).max(0.0),
+                })
+            });
+            let command_line_overlay =
+                crate::ui::wrap_bar::PosReport::new(COMMAND_LINE_AREA_ID, command_line_overlay);
+            let stack = iced::widget::stack![center, command_line_overlay];
+            match suggestions_below {
+                Some(list) => stack.push(list),
+                None => stack,
+            }
+            .width(Fill)
+            .height(Fill)
+            .into()
+        };
+        // Toolbars docked at the bottom run under the drawing and the
+        // command line floating over it.
+        let center: Element<'_, Message> = match docked_toolbar(crate::ui::ribbon::ToolbarEdge::Bottom) {
+            Some(bottom) => column![center, bottom].width(Fill).height(Fill).into(),
+            None => center,
         };
         parts.push(center);
         if let Some(e) = docked_toolbar(crate::ui::ribbon::ToolbarEdge::Right) {
@@ -3947,6 +4137,11 @@ bg={bg_ms:.1}ms n={view_count}"
                 .on_move(|v0| Message::CommandLine(CommandLineMsg::MoveMove(v0)))
                 .on_release(Message::CommandLine(CommandLineMsg::MoveRelease))
                 .interaction(iced::mouse::Interaction::Grabbing);
+        } else if self.command_line_ui.command_line_width_resizing {
+            center_area = center_area
+                .on_move(|v0| Message::CommandLine(CommandLineMsg::WidthMove(v0)))
+                .on_release(Message::CommandLine(CommandLineMsg::WidthRelease))
+                .interaction(iced::mouse::Interaction::ResizingHorizontally);
         } else if self.command_line_ui.command_history_resizing {
             center_area = center_area
                 .on_move(|v0| Message::CommandHistory(CommandHistoryMsg::ResizeMove(v0)))
@@ -3955,6 +4150,14 @@ bg={bg_ms:.1}ms n={view_count}"
         }
         let center_stack: Element<'_, Message> = center_area.into();
 
+        // A plugin's greyed tools belong to the drawing it greyed them in.
+        crate::ui::ribbon::set_disabled_tools(&self.tabs[self.active_tab].plugin_disabled_tools);
+        // Stage S07: the declared commands' buttons follow the same
+        // drawing's selection — the refresh rebuilds the whole disabled
+        // set (greyed tools included), so the ribbon never shows a stale
+        // selection state.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::plugin::bindings::refresh_declared_command_tools(self);
         let main_ui = container({
             // Clean-screen mode drops the ribbon for a full-canvas view; the
             // menu bar and status bar stay so commands remain reachable and
@@ -4107,6 +4310,16 @@ bg={bg_ms:.1}ms n={view_count}"
                             &tab.scene.session.document.header,
                         ),
                     );
+                    // The style the visual style pill shows: the one the view
+                    // is drawn with, an entered layout viewport's own or the tab's.
+                    let status_render_mode = if tab.scene.session.current_layout != "Model" {
+                        tab.scene
+                            .session
+                            .active_viewport_render_mode()
+                            .unwrap_or(tab.render_mode)
+                    } else {
+                        tab.render_mode
+                    };
                     let status_menu_data = crate::ui::statusbar::StatusMenuData {
                         layout_names: Arc::clone(&layout_names),
                         polar_custom_input: &self.status_ui.polar_custom_input,
@@ -4150,7 +4363,13 @@ bg={bg_ms:.1}ms n={view_count}"
                                 .geo_data()
                                 .map(crate::entities::object_data::geo_system_label),
                             plugin_busy: self.plugin_busy(),
-                            plugin_status: self.plugins.plugin_status.values().map(String::as_str).collect(),
+                            jobs_busy: crate::app::background_jobs::global()
+                                .view_at(iced::time::Instant::now())
+                                .map(|jobs| crate::ui::statusbar::JobsBusy {
+                                    labels: jobs.labels,
+                                    percent: jobs.percent,
+                                }),
+                            plugin_status: tab.plugin_status.values().map(String::as_str).collect(),
                         },
                         crate::ui::statusbar::StatusBarModes {
                             grid_display: self.panels_shown.show_grid,
@@ -4170,6 +4389,8 @@ bg={bg_ms:.1}ms n={view_count}"
                             quick_properties: self.prefs.quick_properties,
                             selection_filter_active: tab.scene.session.selection_filter_active(),
                             selection_cycling: self.selection_ui.selection_cycling > 0,
+                            render_mode: status_render_mode,
+                            render_style_name: named_visual_style(&tab.scene, status_render_mode),
                         },
                         crate::ui::statusbar::StatusBarReadout {
                             cursor_world: cursor_coord,
@@ -4259,7 +4480,11 @@ bg={bg_ms:.1}ms n={view_count}"
                     self.win_size,
                     self.tabs[self.active_tab].is_start,
                     &self.tabs[self.active_tab].recent_colors,
-                    &self.recent.recent_files,
+                    if self.prefs.app_menu_recent {
+                        &self.recent.recent_files
+                    } else {
+                        &[]
+                    },
                     self.recent.recent_pinned,
                     &self.open_drawing_names(),
                 )
@@ -4436,6 +4661,11 @@ bg={bg_ms:.1}ms n={view_count}"
                 } else {
                     crate::ui::modal::ModalOptions::STANDARD
                 };
+                // The id scopes Tab to this dialog (see `dialog_focus_step`).
+                let content = match self.active_modal {
+                    Some(kind) => crate::app::tool_windows::focus_scope(kind, content),
+                    None => content,
+                };
                 crate::ui::modal::modal(
                     modal_underlay,
                     self.modal_title(),
@@ -4600,7 +4830,7 @@ impl OpenCADStudio {
         // recently-pushed history entry that is expiring, re-render every frame so the
         // entry disappears at the moment its visible window expires.
         // The subscription auto-stops once no entry is expiring.
-        let history_tick = if self.command_line.has_expiring_history() {
+        let history_tick = if self.command_line.has_expiring_history() || self.input_search_pending() {
             crate::app::tool_windows::main_window_frames().map(Message::Tick)
         } else {
             Subscription::none()
@@ -4653,6 +4883,14 @@ impl OpenCADStudio {
             // A command beside the window wakes it whenever its plugin sends
             // something; the interval checks its deadline when it is silent.
             every(crate::app::plugin_run::CHECK_EVERY).map(|_| Message::Plugin(PluginMsg::RunWake))
+        } else {
+            Subscription::none()
+        };
+        // Background jobs show a status-bar pill once they have run a while;
+        // nothing else redraws a quiet window, so wake it until they end.
+        let jobs_pulse = if crate::app::background_jobs::global().any_running() {
+            every(crate::app::background_jobs::PULSE_EVERY)
+                .map(|_| Message::Background(BackgroundMsg::JobsPulse))
         } else {
             Subscription::none()
         };
@@ -4947,6 +5185,7 @@ impl OpenCADStudio {
             move_coalesce,
             box_preview,
             plugin_frame,
+            jobs_pulse,
             properties_refresh,
             qselect_input,
             nav_settle,
@@ -4976,6 +5215,13 @@ impl OpenCADStudio {
     /// Whether typed text may open the command suggestions. A clicked box
     /// waiting for its opposite corner takes the text as its answer (Fence /
     /// WPolygon / CPolygon), not as the start of a command name.
+    /// The last key is younger than INPUTSEARCHDELAY: the list waits.
+    pub(in crate::app) fn input_search_pending(&self) -> bool {
+        self.command_line.typed_at.is_some_and(|at| {
+            at.elapsed() < std::time::Duration::from_millis(self.prefs.input_search_delay_ms)
+        })
+    }
+
     pub(in crate::app) fn autocomplete_allowed(&self) -> bool {
         let tab = &self.tabs[self.active_tab];
         self.grip_edit.grip_pending.is_none()
@@ -5508,6 +5754,7 @@ pub(super) fn start_page_view<'a>(
     active: super::StartSection,
     start_ui: &'a crate::ui::classic_start::StartUi,
     templates: Option<&'a [std::path::PathBuf]>,
+    shown: StartPanels,
 ) -> Element<'a, Message> {
     responsive(move |size| {
         // ArchLine: AutoCAD-style page in the classic workspace; the old tabbed
@@ -5544,6 +5791,7 @@ pub(super) fn start_page_view<'a>(
             action_width_out.clone(),
             active,
             templates,
+            shown,
         )
     })
     .into()
@@ -5588,6 +5836,17 @@ fn classic_start_page<'a>(
     )
 }
 
+/// The Start page panels Options turns on or off, and where Recent Documents
+/// sits.
+#[derive(Clone, Copy)]
+pub(super) struct StartPanels {
+    pub recent: bool,
+    /// Recent Documents in the middle, as wide as the page allows.
+    pub recent_centre: bool,
+    pub tutorials: bool,
+    pub discussions: bool,
+}
+
 fn start_page_content<'a>(
     patrons: &'a [(String, i64)],
     videos: &'a [crate::videos::VideoEntry],
@@ -5605,7 +5864,9 @@ fn start_page_content<'a>(
     action_width_out: std::sync::Arc<std::sync::atomic::AtomicU32>,
     active: super::StartSection,
     templates: Option<&'a [std::path::PathBuf]>,
+    shown: StartPanels,
 ) -> Element<'a, Message> {
+    let show_recent = shown.recent;
     let headline = crate::ui::wordmark::wordmark(48.0);
 
     // Plain outlined button (Open / New / Help / Contribute).
@@ -5860,15 +6121,8 @@ fn start_page_content<'a>(
     .height(Fill);
 
     // Collapse side panels one at a time as width shrinks: Tutorials first,
-    // then Discussions, Supporters, and Recent Documents last.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum StartLayout {
-        AllPanels,
-        WithoutVideos,
-        WithoutVideosAndDiscussions,
-        RecentAndWelcome,
-        Compact,
-    }
+    // then Discussions, Supporters, and Recent Documents last. Without room
+    // for Recent Documents the page turns into tabs (`compact`).
     let panel_w = 280.0f32;
     const VIDEO_PANEL_PADDING: f32 = 16.0;
     const VIDEO_SCROLL_GUTTER: f32 = 14.0;
@@ -5876,8 +6130,13 @@ fn start_page_content<'a>(
         f32::from_bits(action_width_out.load(std::sync::atomic::Ordering::Relaxed));
     let welcome_wide_min = measured_action_w.max(360.0);
     let avail = (avail_w - 16.0).max(0.0); // minus the page's l/r padding
-    let panel_widths = [panel_w; 4];
-    let mut panel_visible = [true, true, true, true];
+    // Recent Documents in the middle wants room for more than one column.
+    let centre = show_recent && shown.recent_centre;
+    let recent_min_w = if centre { panel_w * 2.0 } else { panel_w };
+    let panel_widths = [recent_min_w, panel_w, panel_w, panel_w];
+    // A panel hidden in Options takes no room.
+    // ArchLine: the supporters panel only with ARCHLINE_PROMO.
+    let mut panel_visible = [show_recent, shown.tutorials, shown.discussions, promo];
     let required_width = |visible: &[bool; 4]| {
         let visible_panels = visible.iter().filter(|&&shown| shown).count();
         welcome_wide_min
@@ -5896,30 +6155,37 @@ fn start_page_content<'a>(
         }
         panel_visible[panel] = false;
     }
-    let start_layout = match panel_visible {
-        [true, true, true, true] => StartLayout::AllPanels,
-        [true, false, true, true] => StartLayout::WithoutVideos,
-        [true, false, false, true] => StartLayout::WithoutVideosAndDiscussions,
-        [true, false, false, false] => StartLayout::RecentAndWelcome,
-        _ => StartLayout::Compact,
+    let compact = show_recent && !panel_visible[0];
+    // Side panels keep their width beside the page; on a tab they fill it.
+    let side_w = if compact {
+        iced::Length::Fill
+    } else {
+        iced::Length::Fixed(panel_w)
     };
 
-    let recent = recent_files_panel(
-        recents,
-        pinned,
-        thumbs,
-        recent_limit,
-        recent_limit_input,
-        recent_view,
-        match start_layout {
-            StartLayout::AllPanels
-            | StartLayout::WithoutVideos
-            | StartLayout::WithoutVideosAndDiscussions
-            | StartLayout::RecentAndWelcome => iced::Length::Fixed(panel_w),
-            StartLayout::Compact => iced::Length::Fill,
-        },
-    );
-    let welcome = container(content).width(Fill).height(Fill);
+    let recent = show_recent.then(|| {
+        recent_files_panel(
+            recents,
+            pinned,
+            thumbs,
+            recent_limit,
+            recent_limit_input,
+            recent_view,
+            if compact || centre {
+                iced::Length::Fill
+            } else {
+                iced::Length::Fixed(panel_w)
+            },
+        )
+    });
+    // With Recent Documents in the middle, New/Open is a narrow column.
+    let welcome = container(content)
+        .width(if centre && !compact {
+            iced::Length::Fixed(welcome_wide_min)
+        } else {
+            Fill
+        })
+        .height(Fill);
 
     // Tutorial-videos rail: the official playlist, fetched at boot (cached on
     // disk) — thumbnail card + title per video, click opens the browser.
@@ -6014,13 +6280,7 @@ fn start_page_content<'a>(
             )),
             playlist_btn,
         ])
-        .width(match start_layout {
-            StartLayout::AllPanels => iced::Length::Fixed(panel_w),
-            StartLayout::WithoutVideos
-            | StartLayout::WithoutVideosAndDiscussions
-            | StartLayout::RecentAndWelcome
-            | StartLayout::Compact => iced::Length::Fill,
-        })
+        .width(side_w)
         .height(Fill)
         .padding(VIDEO_PANEL_PADDING)
         .style(|theme: &Theme| container::Style {
@@ -6137,12 +6397,7 @@ fn start_page_content<'a>(
             )),
             open_btn,
         ])
-        .width(match start_layout {
-            StartLayout::AllPanels | StartLayout::WithoutVideos => iced::Length::Fixed(panel_w),
-            StartLayout::WithoutVideosAndDiscussions
-            | StartLayout::RecentAndWelcome
-            | StartLayout::Compact => iced::Length::Fill,
-        })
+        .width(side_w)
         .height(Fill)
         .padding(crate::ui::style::start_metrics::CARD_PAD)
         .style(|theme: &Theme| container::Style {
@@ -6229,12 +6484,7 @@ fn start_page_content<'a>(
             )),
             support_btn,
         ])
-        .width(match start_layout {
-            StartLayout::AllPanels
-            | StartLayout::WithoutVideos
-            | StartLayout::WithoutVideosAndDiscussions => iced::Length::Fixed(panel_w),
-            StartLayout::RecentAndWelcome | StartLayout::Compact => iced::Length::Fill,
-        })
+        .width(side_w)
         .height(Fill)
         .padding(crate::ui::style::start_metrics::PANEL_PAD)
         .style(|theme: &Theme| container::Style {
@@ -6249,133 +6499,137 @@ fn start_page_content<'a>(
         .into()
     };
 
-    let supporters: Element<'a, Message> = if promo {
-        supporters
+    let body: Element<'a, Message> = if !compact {
+        // The panels side by side: Recent Documents first, or after New/Open
+        // when it sits in the middle.
+        let welcome: Element<'a, Message> = welcome.into();
+        let (first, second) = if centre {
+            (Some(welcome), recent)
+        } else {
+            (recent, Some(welcome))
+        };
+        let row = first
+            .into_iter()
+            .chain(panel_visible[1].then_some(videos_panel))
+            .chain(second)
+            .chain(panel_visible[2].then_some(discussions_panel))
+            .chain(panel_visible[3].then_some(supporters));
+        iced::widget::Row::with_children(row)
+            .spacing(crate::ui::style::start_metrics::GAP_XL)
+            .height(Fill)
+            .into()
     } else {
-        Space::new().into()
-    };
-
-    let body: Element<'a, Message> = match start_layout {
-        StartLayout::AllPanels => {
-            iced::widget::row![recent, videos_panel, welcome, discussions_panel, supporters,]
-                .spacing(crate::ui::style::start_metrics::GAP_XL)
-                .height(Fill)
-                .into()
-        }
-        StartLayout::WithoutVideos => {
-            iced::widget::row![recent, welcome, discussions_panel, supporters]
-                .spacing(crate::ui::style::start_metrics::GAP_XL)
-                .height(Fill)
-                .into()
-        }
-        StartLayout::WithoutVideosAndDiscussions => iced::widget::row![recent, welcome, supporters]
-            .spacing(crate::ui::style::start_metrics::GAP_XL)
-            .height(Fill)
-            .into(),
-        StartLayout::RecentAndWelcome => iced::widget::row![recent, welcome]
-            .spacing(crate::ui::style::start_metrics::GAP_XL)
-            .height(Fill)
-            .into(),
-        StartLayout::Compact => {
-            let tab_btn = |label: String, section: super::StartSection| {
-                let is_active = active == section;
-                button(text(label).size(crate::ui::style::start_metrics::ACTION_TEXT))
-                    .on_press(Message::StartPage(StartPageMsg::StartSectionSelect(section)))
-                    .padding([8, 18])
-                    .style(move |theme: &Theme, status| {
-                        let pair = match (is_active, status) {
-                            (true, _) => Some(iced::theme::palette::Pair::new(
-                                crate::ui::style::chrome::lit(theme),
+        let tab_btn = |label: String, section: super::StartSection| {
+            let is_active = active == section;
+            button(text(label).size(crate::ui::style::start_metrics::ACTION_TEXT))
+                .on_press(Message::StartPage(StartPageMsg::StartSectionSelect(section)))
+                .padding([8, 18])
+                .style(move |theme: &Theme, status| {
+                    let pair = match (is_active, status) {
+                        (true, _) => Some(iced::theme::palette::Pair::new(
+                            crate::ui::style::chrome::lit(theme),
+                            crate::ui::style::chrome::strong(theme),
+                        )),
+                        (false, button::Status::Hovered) => {
+                            Some(iced::theme::palette::Pair::new(
+                                crate::ui::style::chrome::hover(theme),
                                 crate::ui::style::chrome::strong(theme),
-                            )),
-                            (false, button::Status::Hovered) => {
-                                Some(iced::theme::palette::Pair::new(
-                                    crate::ui::style::chrome::hover(theme),
-                                    crate::ui::style::chrome::strong(theme),
-                                ))
-                            }
-                            _ => None,
-                        };
-                        button::Style {
-                            background: pair.map(|p| Background::Color(p.color)),
-                            text_color: pair
-                                .map(|p| p.text)
-                                .unwrap_or(crate::ui::style::readable::muted_text(theme)),
-                            border: Border {
-                                color: if is_active {
-                                    crate::ui::style::chrome::accent(theme)
-                                } else {
-                                    Color::TRANSPARENT
-                                },
-                                width: if is_active { 1.0 } else { 0.0 },
-                                radius: 6.0.into(),
-                            },
-                            ..Default::default()
+                            ))
                         }
-                    })
-            };
-            let mut tabs: Vec<Element<'a, Message>> = vec![
-                tab_btn(
-                    crate::tr!("start", "recent-files"),
-                    super::StartSection::Recent,
-                )
-                .into(),
-                tab_btn(crate::tr!("start", "videos"), super::StartSection::Videos).into(),
-                tab_btn(crate::tr!("start", "welcome"), super::StartSection::Welcome).into(),
-                tab_btn(
-                    crate::tr!("start", "discussions"),
-                    super::StartSection::Discussions,
-                )
-                .into(),
-            ];
-            if promo {
-                tabs.push(
+                        _ => None,
+                    };
+                    button::Style {
+                        background: pair.map(|p| Background::Color(p.color)),
+                        text_color: pair
+                            .map(|p| p.text)
+                            .unwrap_or(crate::ui::style::readable::muted_text(theme)),
+                        border: Border {
+                            color: if is_active {
+                                crate::ui::style::chrome::accent(theme)
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                            width: if is_active { 1.0 } else { 0.0 },
+                            radius: 6.0.into(),
+                        },
+                        ..Default::default()
+                    }
+                })
+        };
+        let recent_tab = recent.is_some().then(|| {
+            tab_btn(
+                crate::tr!("start", "recent-files"),
+                super::StartSection::Recent,
+            )
+            .into()
+        });
+        // Panels hidden in Options have no tab.
+        let videos_tab = shown.tutorials.then(|| {
+            tab_btn(crate::tr!("start", "videos"), super::StartSection::Videos).into()
+        });
+        let discussions_tab = shown.discussions.then(|| {
+            tab_btn(
+                crate::tr!("start", "discussions"),
+                super::StartSection::Discussions,
+            )
+            .into()
+        });
+        let tab_bar = Row::with_children(
+            recent_tab
+                .into_iter()
+                .chain(videos_tab)
+                .chain([
+                    tab_btn(crate::tr!("start", "welcome"), super::StartSection::Welcome).into(),
+                ])
+                .chain(discussions_tab)
+                .chain(promo.then(|| {
                     tab_btn(
                         crate::tr!("start", "supporters"),
                         super::StartSection::Supporters,
                     )
-                    .into(),
-                );
-            }
-            let tab_bar = Row::with_children(tabs)
-                .spacing(crate::ui::style::start_metrics::GAP)
-                .align_y(iced::Center)
-                .wrap()
-                .vertical_spacing(0.0);
-            let section_body: Element<'a, Message> = match active {
-                super::StartSection::Recent => container(recent)
-                    .width(Fill)
-                    .height(Fill)
-                    .center_x(Fill)
-                    .into(),
-                super::StartSection::Videos => container(videos_panel)
-                    .width(Fill)
-                    .height(Fill)
-                    .center_x(Fill)
-                    .into(),
-                super::StartSection::Welcome => welcome.into(),
-                super::StartSection::Discussions => container(discussions_panel)
-                    .width(Fill)
-                    .height(Fill)
-                    .center_x(Fill)
-                    .into(),
-                super::StartSection::Supporters => container(supporters)
-                    .width(Fill)
-                    .height(Fill)
-                    .center_x(Fill)
-                    .into(),
-            };
-            column![
-                container(tab_bar).center_x(Fill),
-                Space::new().height(iced::Length::Fixed(
-                    crate::ui::style::start_metrics::SECTION_GAP
-                )),
-                section_body,
-            ]
-            .width(Fill)
-            .height(Fill)
-            .into()
-        }
+                    .into()
+                })),
+        )
+        .spacing(crate::ui::style::start_metrics::GAP)
+        .align_y(iced::Center)
+        .wrap()
+        .vertical_spacing(0.0);
+        let section_body: Element<'a, Message> = match (active, recent) {
+            (super::StartSection::Recent, Some(recent)) => container(recent)
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .into(),
+            (super::StartSection::Recent, None) => welcome.into(),
+            (super::StartSection::Videos, _) if !shown.tutorials => welcome.into(),
+            (super::StartSection::Discussions, _) if !shown.discussions => welcome.into(),
+            (super::StartSection::Videos, _) => container(videos_panel)
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .into(),
+            (super::StartSection::Welcome, _) => welcome.into(),
+            (super::StartSection::Discussions, _) => container(discussions_panel)
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .into(),
+            (super::StartSection::Supporters, _) => container(supporters)
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .into(),
+        };
+        column![
+            container(tab_bar).center_x(Fill),
+            Space::new().height(iced::Length::Fixed(
+                crate::ui::style::start_metrics::SECTION_GAP
+            )),
+            section_body,
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
     };
 
     container(body)
@@ -6437,23 +6691,49 @@ fn recent_pin_button<'a>(path: &std::path::Path, pinned: bool) -> Element<'a, Me
     .into()
 }
 
+/// Takes one file off the recent list.
+fn recent_remove_button<'a>(path: &std::path::Path) -> Element<'a, Message> {
+    button(crate::ui::icons::themed_secondary(crate::ui::icons::CLOSE, 11.0))
+        .on_press(Message::Recent(RecentMsg::Remove(path.to_path_buf())))
+        .padding([4, 8])
+        .style(|theme: &Theme, status| {
+            let palette = theme.palette();
+            button::Style {
+                background: matches!(status, button::Status::Hovered)
+                    .then_some(Background::Color(palette.danger.weak.color)),
+                text_color: crate::ui::style::readable::muted_text(theme),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: 3.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+/// The width of a tile in the Icons view: its name, cut in the middle, with
+/// the pin and remove buttons at its right.
+const ICON_TILE_W: f32 = 176.0;
+
 fn recent_tiles<'a>(
     recents: &'a [std::path::PathBuf],
     pinned: usize,
     thumbs: &'a std::collections::HashMap<std::path::PathBuf, Option<iced::widget::image::Handle>>,
     large: bool,
 ) -> iced::widget::Column<'a, Message> {
-    let (thumb_w, thumb_h, name_chars) = if large {
+    let (thumb_w, thumb_h, tile_w) = if large {
         (
             Fill,
             iced::Length::Fixed(crate::ui::style::start_metrics::TILE_PREVIEW_H),
-            40,
+            Fill,
         )
     } else {
         (
             iced::Length::Fixed(crate::ui::style::start_metrics::SMALL_TILE_W),
             iced::Length::Fixed(crate::ui::style::start_metrics::SMALL_TILE_H),
-            11,
+            iced::Length::Fixed(ICON_TILE_W),
         )
     };
     let tile = |(i, path): (usize, &'a std::path::PathBuf)| -> Element<'a, Message> {
@@ -6484,10 +6764,11 @@ fn recent_tiles<'a>(
                 ..Default::default()
             });
         let mut label = column![row![
-            text(crate::ui::text_util::elide(&name, name_chars))
+            crate::ui::kit::one_line_middle(text(name))
                 .size(crate::ui::style::text::UI_LARGE)
-                .width(if large { Fill } else { iced::Length::Shrink }),
+                .width(Fill),
             recent_pin_button(path, i < pinned),
+            recent_remove_button(path),
         ]
         .spacing(crate::ui::style::start_metrics::GAP_XS)
         .align_y(iced::Center)];
@@ -6511,7 +6792,7 @@ fn recent_tiles<'a>(
         )
         .on_press(Message::FileOpen(FileOpenMsg::OpenRecent(path.clone())))
         .padding(6)
-        .width(if large { Fill } else { iced::Length::Shrink })
+        .width(tile_w)
         .style(|theme: &Theme, status| button::Style {
             background: matches!(status, button::Status::Hovered)
                 .then_some(Background::Color(crate::ui::style::chrome::hover(theme))),
@@ -6697,30 +6978,8 @@ pub(super) fn recent_files_panel<'a>(
                 ..Default::default()
             });
 
-            let path_for_remove = path.clone();
-            let remove_btn = button(crate::ui::icons::themed_secondary(
-                crate::ui::icons::CLOSE,
-                11.0,
-            ))
-            .on_press(Message::Recent(RecentMsg::Remove(path_for_remove)))
-            .padding([4, 8])
-            .style(|theme: &Theme, status| {
-                let palette = theme.palette();
-                button::Style {
-                    background: matches!(status, button::Status::Hovered)
-                        .then_some(Background::Color(palette.danger.weak.color)),
-                    text_color: crate::ui::style::readable::muted_text(theme),
-                    border: Border {
-                        color: Color::TRANSPARENT,
-                        width: 0.0,
-                        radius: 3.0.into(),
-                    },
-                    ..Default::default()
-                }
-            });
-
             col = col.push(
-                row![open_btn, recent_pin_button(path, i < pinned), remove_btn]
+                row![open_btn, recent_pin_button(path, i < pinned), recent_remove_button(path)]
                     .spacing(0)
                     .align_y(iced::Center),
             );
@@ -7099,6 +7358,12 @@ mod tests {
             std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             super::super::StartSection::default(),
             None,
+            StartPanels {
+                recent: true,
+                recent_centre: false,
+                tutorials: true,
+                discussions: true,
+            },
         );
     }
 }
@@ -7145,7 +7410,8 @@ impl OpenCADStudio {
         (self.prefs.dyn_input
             && (tab.active_cmd.is_some() || tab.active_grip.is_some())
             && !tab.dyn_fields.is_empty()
-            && !interactive_value_grip)
+            && !interactive_value_grip
+            && !self.command_line.claimed)
             || self.mtext_editor.as_ref().is_some_and(|e| e.show_preview)
             || self.text_inline.is_some()
     }

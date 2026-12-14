@@ -16,6 +16,8 @@ use glam::DVec3;
 use iced::widget::text_editor;
 pub use crate::ui::messages::{EditorMenu, MTextFmt, ParaAlign, ParaNumber};
 
+use crate::ui::window::mtext_dialogs::typed;
+
 mod entity_options;
 // Lossless index of the raw MTEXT source and the source patches every
 // editing command goes through.
@@ -30,7 +32,7 @@ pub(crate) mod context_menu;
 mod raw_paragraph_codes;
 pub(crate) mod prefs;
 mod raw_tools;
-mod import_text;
+pub(crate) mod import_text;
 mod tool_dialogs;
 pub(in crate::app) use raw_tools::ClearMode;
 mod ribbon;
@@ -140,6 +142,10 @@ pub struct MTextEditorState {
     pub(super) rotation_dirty: bool,
     /// A new text's working plane is the drawing's XY plane.
     pub(super) rotation_plane_supported: bool,
+    /// The angle (radians) a text without an MTEXT original is drawn at: a
+    /// multileader's label, so the editor shows it as it shows in the
+    /// drawing. Zero for a new text.
+    pub(super) opened_rotation: f64,
     /// Fixed MText box width (drawing units). The text wraps within this —
     /// it is NOT derived from the typed content, so adding characters wraps
     /// to the next line instead of stretching the box into one long line.
@@ -147,6 +153,9 @@ pub struct MTextEditorState {
     /// The width was set by the MTEXT command's box (or its Width option):
     /// the editor keeps it instead of fitting its own size.
     pub keep_width: bool,
+    /// A multileader's label: without a width it is edited unwrapped, as the
+    /// drawing shows it, and the frame hugs the text.
+    pub hug_text: bool,
     /// The box width as typed in the status bar while it is not a valid
     /// width yet; `None` shows `rect_width` itself.
     pub rect_width_draft: Option<String>,
@@ -311,10 +320,12 @@ impl MTextEditorState {
             rotation: "0".to_string(),
             rotation_dirty: false,
             rotation_plane_supported: true,
+            opened_rotation: 0.0,
             // Default box ~20 characters wide; overwritten with the entity's
             // own width when editing an existing MText.
             rect_width: (height * 20.0).max(1.0),
             keep_width: false,
+            hug_text: false,
             joins_run: None,
             rect_width_draft: None,
             box_dragging: false,
@@ -370,10 +381,7 @@ impl MTextEditorState {
         if !self.height_dirty && self.height_opened > 0.0 {
             return self.height_opened;
         }
-        self.height
-            .trim()
-            .parse::<f64>()
-            .ok()
+        typed::length(&self.height)
             .filter(|h| *h > 0.0)
             .unwrap_or(0.25)
     }
@@ -422,7 +430,11 @@ impl MTextEditorState {
         mt.value = self.content.text();
         mt.insertion_point = Vector3::new(self.pos.x, self.pos.y, self.pos.z);
         mt.height = self.height_value();
-        mt.rectangle_width = self.rect_width;
+        mt.rectangle_width = if self.hug_text && !self.keep_width {
+            0.0
+        } else {
+            self.rect_width
+        };
         mt.attachment_point = self.attachment;
         mt.line_spacing_factor = self.line_spacing;
         mt.line_spacing_style = self.line_spacing_style;
@@ -433,7 +445,7 @@ impl MTextEditorState {
         }
         self.patch_rotation(&mut mt);
         self.apply_entity_options(&mut mt);
-        let rectangle_height = self.rect_height.trim().parse::<f64>().unwrap_or(0.0);
+        let rectangle_height = typed::length(&self.rect_height).unwrap_or(0.0);
         mt.rectangle_height = (rectangle_height > 0.0).then_some(rectangle_height);
         mt.column_data.column_type = self.column_type;
         if self.column_type == 0 {
@@ -441,21 +453,18 @@ impl MTextEditorState {
             mt.column_data.heights.clear();
         } else {
             mt.column_data.column_count = crate::entities::text_support::clamp_mtext_column_count(
-                self.column_count
-                    .trim()
-                    .parse::<i32>()
-                    .ok()
+                typed::count(&self.column_count)
                     .filter(|count| *count > 0)
-                    .unwrap_or(1),
+                    .map_or(1, |count| i32::try_from(count).unwrap_or(i32::MAX)),
             );
             mt.column_data.auto_height = self.column_auto_height;
             mt.column_data.flow_reversed = self.column_flow_reversed;
-            if let Ok(width) = self.column_width.trim().parse::<f64>() {
+            if let Some(width) = typed::length(&self.column_width) {
                 if width > 0.0 {
                     mt.column_data.width = width;
                 }
             }
-            if let Ok(gutter) = self.column_gutter.trim().parse::<f64>() {
+            if let Some(gutter) = typed::length(&self.column_gutter) {
                 if gutter >= 0.0 {
                     mt.column_data.gutter = gutter;
                 }
@@ -750,6 +759,34 @@ fn vertical_caret_target(
     best.1
 }
 
+/// The angle a multileader's label is drawn at, as the multileader
+/// tessellation resolves it: the context's text direction, else its stored
+/// rotation, turned half a turn when the direction is negative.
+fn multileader_text_angle(ml: &document::entities::MultiLeader) -> f64 {
+    let direction = &ml.context.text_direction;
+    let angle = if direction.x.abs() > 1e-9 || direction.y.abs() > 1e-9 {
+        direction.y.atan2(direction.x)
+    } else {
+        ml.context.text_rotation
+    };
+    if ml.text_direction_negative {
+        angle + std::f64::consts::PI
+    } else {
+        angle
+    }
+}
+
+/// The attachment the editor lays a multileader's label out at: the side of
+/// the label that sits on its text location (the attachment point's column),
+/// on the top line as the editor always lays text out.
+fn multileader_attachment(ml: &document::entities::MultiLeader) -> AttachmentPoint {
+    match crate::entities::multileader::attachment_column(ml.context.text_attachment_point) {
+        0 => AttachmentPoint::TopLeft,
+        1 => AttachmentPoint::TopCenter,
+        _ => AttachmentPoint::TopRight,
+    }
+}
+
 fn seed_mtext_state(state: &mut MTextEditorState, m: &MText) {
     state.attachment = m.attachment_point;
     state.line_spacing = m.line_spacing_factor;
@@ -830,9 +867,14 @@ impl super::OpenCADStudio {
                     state.line_spacing_style = ml.context.line_spacing_style;
                     // A multileader without a width keeps none until one is set.
                     state.keep_width = ml.context.text_width > 0.0;
+                    state.hug_text = true;
                     if state.keep_width {
                         state.rect_width = ml.context.text_width;
                     }
+                    state.opened_rotation = multileader_text_angle(ml);
+                    // The box grows from the text location the way the label
+                    // is drawn from it: a right-attached label lies to its left.
+                    state.attachment = multileader_attachment(ml);
                 }
                 _ => {}
             }
@@ -943,13 +985,18 @@ impl super::OpenCADStudio {
         mt.normal = Vector3::new(0.0, 0.0, 1.0);
         let entity = EntityType::MText(Box::new(mt.clone()));
         let anno = 1.0;
-        let bg = self.tabs[i].scene.view_state.bg_color;
-        let wires: Vec<WireModel> = tessellate::tessellate(
+        // The editor shows the strokes over what is really behind it: the
+        // sheet in a paper layout, the model background otherwise. On a light
+        // sheet the text is black, as colour 7 is drawn there; on a dark
+        // background it keeps its light grey.
+        let bg = self.tabs[i].scene.current_bg();
+        let ink = preview_ink(bg);
+        let mut wires: Vec<WireModel> = tessellate::tessellate(
             &self.tabs[i].scene.session.document,
             ed.editing.unwrap_or(Handle::new(1)),
             &entity,
             false,
-            [0.92, 0.92, 0.92, 1.0],
+            ink,
             0.0,
             [0.0; 8],
             1.0,
@@ -962,6 +1009,11 @@ impl super::OpenCADStudio {
             true,
             self.tabs[i].scene.display_settings.display_options,
         );
+        // Inline colour 7 (pure white or black) swaps like it does on the
+        // drawing; other colours stay as authored.
+        for wire in &mut wires {
+            wire.color = crate::scene::view::render::adapt_to_bg(wire.color, bg);
+        }
         // Per-character boxes share the preview wires' absolute coordinate frame.
         let boxes = crate::entities::mtext::glyph_boxes(&mt, &self.tabs[i].scene.session.document);
         if let Some(ed) = self.mtext_editor.as_mut() {
@@ -975,18 +1027,15 @@ impl super::OpenCADStudio {
     }
 
     pub(super) fn mtext_apply_span_number(&mut self, field: &'static str, value: String) {
-        let number =
-            value
-                .trim()
-                .replace(',', ".")
-                .parse::<f64>()
-                .ok()
-                .filter(|&number| match field {
-                    "height" | "width" => number > 0.0,
-                    "oblique" => (-85.0..=85.0).contains(&number),
-                    "tracking" => number.is_finite(),
-                    _ => false,
-                });
+        // The height is a size in the drawing's unit, the oblique angle is in
+        // degrees, the width and tracking are factors.
+        let number = match field {
+            "height" => typed::length(&value).filter(|n| *n > 0.0),
+            "width" => typed::factor(&value).filter(|n| *n > 0.0),
+            "oblique" => typed::degrees(&value).filter(|n| (-85.0..=85.0).contains(n)),
+            "tracking" => typed::factor(&value),
+            _ => None,
+        };
         let has_selection = self
             .mtext_editor
             .as_ref()
@@ -1018,12 +1067,11 @@ impl super::OpenCADStudio {
     }
 
     pub(super) fn mtext_apply_paragraph_number(&mut self, field: ParaNumber, value: String) {
-        let Some(number) = value.trim().replace(',', ".").parse::<f64>().ok() else {
+        // The text stores indents and spacing in text heights: a factor. The
+        // Paragraph window turns its distances into heights before it calls.
+        let Some(number) = typed::factor(&value) else {
             return;
         };
-        if !number.is_finite() {
-            return;
-        }
         if let Some(ed) = self.mtext_editor.as_mut() {
             match field {
                 ParaNumber::FirstIndent => ed.paragraph_first_indent = value,
@@ -1387,11 +1435,15 @@ mod field_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]
+mod mleader_inline_height_tests;
+#[cfg(test)]
 mod options_tests;
 #[cfg(test)]
 mod rotation_tests;
 #[cfg(test)]
 mod stack_tests;
+#[cfg(test)]
+mod typed_units_tests;
 
 #[cfg(test)]
 mod cell_tests {
@@ -1636,5 +1688,17 @@ impl MTextEditorState {
         }
         self.caret_blink_on = true;
         true
+    }
+}
+
+/// The default ink of the MTEXT and table-cell editor previews against the
+/// background they are drawn over: black on a light sheet (as colour 7 is
+/// drawn there), the editor's light grey on a dark background.
+pub(crate) fn preview_ink(bg: [f32; 4]) -> [f32; 4] {
+    let luminance = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2];
+    if luminance > 0.5 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [0.92, 0.92, 0.92, 1.0]
     }
 }

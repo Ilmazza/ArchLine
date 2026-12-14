@@ -99,6 +99,9 @@ pub static MENU: &[u8] = include_bytes!("../../../assets/icons/ui/menu.svg");
 
 pub static MOVE: &[u8] = include_bytes!("../../../assets/icons/ui/move.svg");
 
+/// The space bar's open box (U+2423), for the literal-spaces toggle.
+pub static SPACE: &[u8] = include_bytes!("../../../assets/icons/ui/space.svg");
+
 pub static RESIZE: &[u8] = include_bytes!("../../../assets/icons/ui/resize.svg");
 
 /// Move a dialog or pallet into a window of its own.
@@ -155,6 +158,8 @@ pub static DIRTY_DOT: &[u8] = include_bytes!("../../../assets/icons/ui/dirty_dot
 pub static ARROW_LONG_RIGHT: &[u8] = include_bytes!("../../../assets/icons/ui/arrow_long_right.svg");
 
 pub static MORE: &[u8] = include_bytes!("../../../assets/icons/ui/more.svg");
+pub static ARROW_UP: &[u8] = include_bytes!("../../../assets/icons/ui/up.svg");
+pub static ARROW_DOWN: &[u8] = include_bytes!("../../../assets/icons/ui/down.svg");
 
 /// A docked side panel outline with the sidebar field filled: the generic
 /// icon of plugin-registered pallets (`PanelId::Plugin`).
@@ -227,6 +232,13 @@ pub fn mtp_icon() -> &'static [u8] {
 pub fn from_icon() -> &'static [u8] {
     br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#B4B6B9" stroke-width="1.5">
 <circle cx="5" cy="18" r="3"/><path d="M7 16L19 4M12 4h7v7"/>
+</svg>"##
+}
+
+/// Dashed tracking path through two points for the TRACKING point modifier.
+pub fn tracking_icon() -> &'static [u8] {
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#B4B6B9" stroke-width="1.5">
+<path d="M5 19V5h14" stroke-dasharray="2.5 2"/><path d="M3 17l4 4M7 17l-4 4M17 3l4 4M21 3l-4 4"/>
 </svg>"##
 }
 

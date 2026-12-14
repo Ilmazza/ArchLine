@@ -8,7 +8,7 @@ pub use crate::ui::messages::{Envelope, Reply};
 #[cfg(not(target_arch = "wasm32"))]
 mod transport;
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) use transport::subscribe;
+pub(super) use transport::{serve_headless, subscribe};
 
 pub(super) fn session_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
@@ -710,6 +710,12 @@ impl OpenCADStudio {
             "selection_revision":self.control.selection_revision,
             "command":command,"command_owner_client_id":self.control.owner.as_ref().filter(|(owner_tab,_)|*owner_tab==tab.id).map(|(_,owner)|owner.clone()),"modal":self.active_modal.as_ref().map(|m|format!("{m:?}")),"plugin_dialog":self.plugins.plugin_dialog_state.as_ref().map(|dialog|json!({"title":dialog.def.title,"plugin":dialog.plugin_id,"rows":dialog.def.rows,"values":dialog.collect_response_map()})),
             "tool_windows":self.tool_ui.tool_windows.iter().map(|t|format!("{:?}",t.kind)).collect::<Vec<_>>(),
+            // The IFC plan settings an XATTACH or IFC2PLAN waits on, with the
+            // file's storeys for the `ifc_plan` action.
+            "ifc_plan":self.dialogs.import_dialogs.ifc_plan.as_ref().map(|d|json!({
+                "file":d.filename,"loading":d.pending,"error":d.error,"warning":d.warning,
+                "storeys":d.model.as_ref().map_or(Vec::new(),|m|m.storeys.iter().enumerate().map(|(i,s)|json!({"index":i,"name":s.name,"global_id":s.global_id,"elevation":s.elevation})).collect()),
+                "storey":d.selected.as_ref().map(|c|c.index),"height":d.height,"depth":d.depth})),
             "layout":tab.scene.session.current_layout,
             "block_editor":tab.active_block_edit
                 .and_then(|index| tab.block_edits.get(index))
@@ -771,6 +777,8 @@ impl OpenCADStudio {
                 | "civil_station_offset"
                 | "civil_surface_stats"
                 | "civil_surface_mesh"
+                | "list_objects"
+                | "get_object"
                 | "records"
                 | "record_schema"
                 | "capabilities"
@@ -795,6 +803,7 @@ impl OpenCADStudio {
                 | "design_center"
                 | "plugins"
                 | "plugin_panels"
+                | "plugin_ops"
         );
         #[cfg(target_arch = "wasm32")]
         let query_blocked = crate::io::host_bridge::is_embed_mode() && !self.control.enabled;
@@ -866,8 +875,10 @@ impl OpenCADStudio {
             );
         }
         if op == "commands" {
-            let mut names = crate::command::all_registered_command_names();
-            let mut names: Vec<String> = names.drain(..).map(str::to_owned).collect();
+            let mut names: Vec<String> = crate::app::commands::command_names()
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect();
             names.extend(self.command_line.dynamic_commands.iter().cloned());
             names.sort_unstable();
             names.dedup();
@@ -1434,12 +1445,25 @@ impl OpenCADStudio {
             // unconsumed instead of starting the next command. The MCP
             // adapter sends it in managed mode (`ocs_mcp::mcp_managed`).
             "run" if req["chain"].as_bool() == Some(false) => {
-                self.run_one_command_line(string(req, "cmd")?)
+                let cmd = string(req, "cmd")?;
+                self.refuse_internal_start(cmd)?;
+                self.run_one_command_line(cmd)
             }
-            "run" => self.run_command_line(string(req, "cmd")?),
+            "run" => {
+                let cmd = string(req, "cmd")?;
+                self.refuse_internal_start(cmd)?;
+                self.run_command_line(cmd)
+            }
             "script_run" => self.control_script_run(req)?,
-            "command" => self.control_command(req)?,
-            "start" => self.dispatch_command(string(req, "cmd")?),
+            "command" => {
+                self.refuse_internal_step(string(req, "name")?)?;
+                self.control_command(req)?
+            }
+            "start" => {
+                let cmd = string(req, "cmd")?;
+                self.refuse_internal_step(cmd)?;
+                self.dispatch_command(cmd)
+            }
             "input" => {
                 if self.tabs[i].active_cmd.is_none() {
                     return Err(failure("no_command", "No command waiting for input"));
@@ -1913,18 +1937,35 @@ impl OpenCADStudio {
         let previous = self.active_tab;
         let target = self.control.pending.as_ref().and_then(|p| p.document_id);
         if let Some(doc) = target {
-            let Some(i) = self.tabs.iter().position(|t| t.id == doc) else {
-                self.command_line
-                    .push_error(crate::t!("Automation target document closed").as_ref());
-                return Task::none();
-            };
-            self.active_tab = i;
+            match self.tabs.iter().position(|t| t.id == doc) {
+                Some(i) => self.active_tab = i,
+                // A DGN import built for a new drawing that was closed
+                // meanwhile still arrives: it opens another new drawing.
+                None if matches!(
+                    &msg,
+                    Message::ImportDialog(
+                        crate::ui::window::import_dialogs::ImportDialogMsg::DgnBuilt(..)
+                    )
+                ) => {}
+                None => {
+                    self.command_line
+                        .push_error(crate::t!("Automation target document closed").as_ref());
+                    return Task::none();
+                }
+            }
         }
         self.control.routing = true;
         let was_scripted = std::mem::replace(&mut self.scripted_dispatch, true);
         let task = self.update(msg);
         self.scripted_dispatch = was_scripted;
         self.control.routing = false;
+        // The step named the drawing the request goes on with
+        // (`control_follow_document`): it stays the active one.
+        let followed = self
+            .control
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.document_id != target);
         let mut moved_to_new_tab = false;
         if let Some(pending) = self.control.pending.as_mut() {
             let op = pending.request["op"].as_str();
@@ -1940,10 +1981,21 @@ impl OpenCADStudio {
                 moved_to_new_tab = op == Some("dgn_import");
             }
         }
-        if target.is_some() && !moved_to_new_tab && previous < self.tabs.len() {
+        if target.is_some() && !moved_to_new_tab && !followed && previous < self.tabs.len() {
             self.active_tab = previous;
         }
         self.control_track(task)
+    }
+
+    /// The pending request goes on with drawing `i` (a DGN import that went
+    /// into another new drawing than the one it was built for): its state
+    /// and result describe that drawing, which stays the active one.
+    pub(in crate::app) fn control_follow_document(&mut self, i: usize) {
+        let id = self.tabs[i].id;
+        if let Some(pending) = self.control.pending.as_mut() {
+            pending.document_id = Some(id);
+            self.active_tab = i;
+        }
     }
     pub(super) fn control_task_done(&mut self, id: &str) {
         if let Some(p) = self.control.pending.as_mut().filter(|p| p.id == id) {
@@ -2013,6 +2065,9 @@ impl OpenCADStudio {
         let failed = p.failure.is_some() || self.command_line.error_revision != p.error_revision;
         let waiting = self.tabs[self.active_tab].active_cmd.is_some()
             || self.active_modal.is_some()
+            // XATTACH of an IFC file attaches nothing until its plan
+            // settings are confirmed (#4839).
+            || self.dialogs.import_dialogs.ifc_plan.is_some()
             || self.mtext_editor.is_some()
             || self.text_inline.is_some();
         if !is_offscreen_capture && !waiting {
@@ -2957,6 +3012,27 @@ impl OpenCADStudio {
 
     /// `script_run` — execute a multi-line CAD command script synchronously
     /// inside a single collapsed undo step and return created handles + output.
+    /// A request that starts the command `cmd` names refuses an internal
+    /// step, as typed input does.
+    fn refuse_internal_step(&self, cmd: &str) -> Result<(), Value> {
+        match self.typed_internal_step(cmd) {
+            Some(name) => Err(failure(
+                "unknown_command",
+                format!("Unknown command: {name}"),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// `refuse_internal_step` for a line that starts a command only when none
+    /// runs: else it answers the running command.
+    fn refuse_internal_start(&self, line: &str) -> Result<(), Value> {
+        if self.tabs[self.active_tab].active_cmd.is_some() {
+            return Ok(());
+        }
+        self.refuse_internal_step(line)
+    }
+
     fn control_script_run(&mut self, req: &Value) -> Result<Task<Message>, Value> {
         let has_lines = req.get("lines").is_some_and(|v| !v.is_null());
         let has_script = req.get("script").is_some_and(|v| !v.is_null());
@@ -3029,6 +3105,9 @@ impl OpenCADStudio {
                 "script_empty",
                 "Script contains no executable command lines",
             ));
+        }
+        for line in &lines {
+            self.refuse_internal_step(line)?;
         }
 
         let stop_on_error = req["stop_on_error"].as_bool().unwrap_or(true);
@@ -6500,13 +6579,19 @@ mod tests {
         drop(host);
         let _ = request(&mut app, json!({"op":"action","name":"ribbon_press","value":"draw/LINE"}));
         assert!(app.tabs[tab].active_cmd.is_none(), "a greyed tool does not start");
-        assert_eq!(app.plugins.plugin_status["acme/terrain"], "Terrain: none");
+        assert_eq!(app.tabs[tab].plugin_status["acme/terrain"], "Terrain: none");
+        // Another drawing has its own ribbon and status state.
+        request(&mut app, json!({"op":"new"}));
+        assert_ne!(app.active_tab, tab);
+        assert!(app.tabs[app.active_tab].plugin_disabled_tools.is_empty());
+        assert!(app.tabs[app.active_tab].plugin_status.is_empty());
+        app.active_tab = tab;
         let mut host = crate::plugin::host::HostSession::new(&mut app, tab);
         assert!(host.set_ribbon_enabled("LINE", true));
         assert!(host.set_status_text("acme/terrain", None));
         drop(host);
-        assert!(crate::ui::ribbon::tool_enabled("LINE"));
-        assert!(app.plugins.plugin_status.is_empty());
+        assert!(app.tabs[tab].plugin_disabled_tools.is_empty());
+        assert!(app.tabs[tab].plugin_status.is_empty());
     }
 
     #[test]
@@ -7721,7 +7806,8 @@ mod tests {
             .flat_map(|section| &section.props)
             .find(|property| property.label == label)
             .map(|property| match &property.value {
-                crate::scene::model::object::PropValue::EditText(value) => value.clone(),
+                crate::scene::model::object::PropValue::EditText(value)
+                | crate::scene::model::object::PropValue::EditNumber(value, _) => value.clone(),
                 other => format!("{other:?}"),
             })
             .unwrap_or_else(|| panic!("no {label} row on the panel"))
@@ -8191,6 +8277,42 @@ mod tests {
             .expect("explicit non-fit line");
         assert_ne!(explicit_line, fitted_line);
         let _ = std::fs::remove_file(&explicit);
+    }
+
+    /// The plot op enters each sheet as the plot dialog does, so a title
+    /// block's `%<\AcVar ctab>%` shows the sheet being plotted.
+    #[test]
+    fn a_ctab_field_plots_as_its_sheet_name_through_the_plot_op() {
+        let mut app = OpenCADStudio::new_for_test();
+        assert_eq!(request(&mut app, json!({"op":"new"}))["ok"], true);
+        let i = app.active_tab;
+        let document = &mut app.tabs[i].scene.session.document;
+        document.add_layout("06").expect("layout 06");
+        let host = document
+            .add_entity_to_layout(
+                document::EntityType::MText(Box::new(document::entities::MText::new())),
+                "06",
+            )
+            .expect("title block text");
+        crate::entities::field::set_text_field(
+            document,
+            host,
+            Some((r"\AcVar ctab".into(), vec![])),
+            "Model",
+        );
+
+        let svg = std::env::temp_dir().join(format!("ocs-ctab-sheet-{}.svg", std::process::id()));
+        let response = request(
+            &mut app,
+            json!({"op":"plot","layout":"06","path":svg.to_string_lossy()}),
+        );
+        assert_eq!(response["status"], "completed", "{response}");
+        let shown = match app.tabs[i].scene.session.document.get_entity(host) {
+            Some(document::EntityType::MText(m)) => m.value.clone(),
+            other => panic!("expected the MText, got {other:?}"),
+        };
+        assert_eq!(shown, "06", "the sheet plotted is the CTAB the field reads");
+        let _ = std::fs::remove_file(&svg);
     }
 
     /// `area:"window"` on a named layout. The request's rect is explicit and

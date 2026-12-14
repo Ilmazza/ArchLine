@@ -148,7 +148,7 @@ impl OpenCADStudio {
                 rotate: self
                     .prefs.spacemouse
                     .mode
-                    .allows_rotation(self.spacemouse_sheet()),
+                    .allows_rotation(self.spacemouse_sheet() || self.plan_locked(self.active_tab)),
                 zoom: self.prefs.spacemouse.mode.allows_zoom(),
                 motion_enabled: !self.space_mouse.spacemouse_paused && !scene.session.navigation_locked(),
                 units_to_meters: super::properties::insunits_to_mm(
@@ -294,6 +294,18 @@ impl OpenCADStudio {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            let path = std::path::Path::new("/Applications/3DconnexionSettings.app");
+            if path.is_dir() {
+                return Task::perform(
+                    async move {
+                        let _ = std::process::Command::new("open").arg(path).spawn();
+                    },
+                    |_| Message::SpaceMouse(crate::ui::messages::SpaceMouseMsg::Wake),
+                );
+            }
+        }
         let url = if cfg!(target_os = "linux") {
             "https://spacenav.sourceforge.net/"
         } else {
@@ -306,7 +318,7 @@ impl OpenCADStudio {
 pub(super) fn actions() -> Vec<Action> {
     use crate::modules::IconKind;
     use std::collections::BTreeMap;
-    let mut names = crate::command::all_registered_command_names();
+    let mut names = crate::app::commands::command_names().to_vec();
     names.extend([
         "UNDO",
         "REDO",

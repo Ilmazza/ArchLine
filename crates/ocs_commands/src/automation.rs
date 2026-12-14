@@ -56,6 +56,7 @@ pub const ACTION_NAMES: &[&str] = &[
     "surface_list_dialog",
     "surface_dialog",
     "surface_detail_dialog",
+    "parcel_dialog",
     "mtext_dialog",
     "text_style_dialog",
     "scale_list_dialog",
@@ -85,6 +86,8 @@ pub const ACTION_NAMES: &[&str] = &[
     "plugin_search",
     "keytips",
     "dialog_ok",
+    // The IFC plan settings: storey, height and depth.
+    "ifc_plan",
     "dialog_answer",
     // The attribute form's page steppers: `page=next|previous`.
     "dialog_page",

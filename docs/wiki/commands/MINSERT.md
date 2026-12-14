@@ -16,3 +16,5 @@ related: INSERT, ARRAY, BLOCK
 - The drawing must contain at least one user-defined block, or the command shows an error and ends.
 - Rows and columns are at least 1. The whole array is one object.
 - The blocks you use most often and most recently are listed first.
+- The rows and columns are whole numbers and take arithmetic (`=2*3`); see [Typing numbers](Precision-Drawing#typing-numbers).
+- The default row and column spacing in angle brackets use the drawing's length format ([`LUNITS`](LUNITS-System-Variable), [`LUPREC`](LUPREC-System-Variable)).

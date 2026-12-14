@@ -6,6 +6,10 @@
 //! perspective views.
 
 use crate::scene::model::wire_model::WireModel;
+use crate::snap::wire_source::{
+    GlyphRef, KeySegmentRef, KeyVertexRef, SegmentRef, SharedWireRuns, SnapPointRef, TriangleRef,
+    WireIter, WireSource,
+};
 use glam::{DVec3, Mat4};
 use iced::Rectangle;
 use std::sync::Arc;
@@ -14,41 +18,6 @@ const TARGET_ENTRIES_PER_CELL: usize = 8;
 const MAX_SPAN_CELLS: u64 = 64;
 const MAX_AXIS_CELLS: u32 = 8_192;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SegmentRef {
-    pub wire: u32,
-    pub start: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SnapPointRef {
-    pub wire: u32,
-    pub index: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct KeyVertexRef {
-    pub wire: u32,
-    pub index: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct KeySegmentRef {
-    pub wire: u32,
-    pub start: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TriangleRef {
-    pub wire: u32,
-    pub start: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct GlyphRef {
-    pub wire: u32,
-    pub start: u32,
-}
 
 /// Round coarse boxes outward. Only the bounds are compacted, so a
 /// slightly larger box may add candidates but every hit keeps its precision.
@@ -532,30 +501,47 @@ impl SpatialGrid {
 
 struct SpatialSet<T> {
     entries: Vec<Entry3<T>>,
-    xy: SpatialGrid,
+    xy: std::sync::OnceLock<SpatialGrid>,
     xyz: std::sync::OnceLock<SpatialBvh3>,
 }
 
 impl<T: Copy + Ord + Sync> SpatialSet<T> {
     fn build(entries: Vec<Entry3<T>>) -> Self {
-        let xy = SpatialGrid::build(&entries);
+        let set = Self::deferred(entries);
+        set.xy_grid();
+        set
+    }
+
+    fn deferred(mut entries: Vec<Entry3<T>>) -> Self {
+        // Reservations are upper bounds that include invalid points and
+        // empty runs. Avoid holding large unused tails in the finished index.
+        if entries.capacity().saturating_sub(entries.len()) > entries.len() / 4
+            && entries.capacity().saturating_sub(entries.len()) * std::mem::size_of::<Entry3<T>>() >= 64 * 1024
+        {
+            entries.shrink_to_fit();
+        }
         Self {
             entries,
-            xy,
+            xy: std::sync::OnceLock::new(),
             xyz: std::sync::OnceLock::new(),
         }
     }
 
+    fn xy_grid(&self) -> &SpatialGrid {
+        self.xy.get_or_init(|| SpatialGrid::build(&self.entries))
+    }
+
     fn estimated_bytes(&self) -> usize {
-        let grid = &self.xy;
         self.entries.capacity() * std::mem::size_of::<Entry3<T>>()
-            + (grid.cell_offsets.capacity() + grid.cell_entries.capacity()) * 4
-            + grid.oversized.ids.capacity() * 96
+            + self.xy.get().map_or(0, |grid| {
+                (grid.cell_offsets.capacity() + grid.cell_entries.capacity()) * 4
+                    + grid.oversized.ids.capacity() * 96
+            })
             + self.xyz.get().map_or(0, |_| self.entries.len() * 128)
     }
 
     fn query_xy(&self, aabb: [f64; 4]) -> Vec<T> {
-        self.xy.query(&self.entries, aabb)
+        self.xy_grid().query(&self.entries, aabb)
     }
 
     fn screen_ready(&self) -> bool {
@@ -564,7 +550,7 @@ impl<T: Copy + Ord + Sync> SpatialSet<T> {
 
     /// See [`SpatialGrid::query_unordered`] — same set, no sort, duplicates in.
     fn query_xy_unordered(&self, aabb: [f64; 4]) -> Vec<T> {
-        self.xy.query_unordered(&self.entries, aabb)
+        self.xy_grid().query_unordered(&self.entries, aabb)
     }
 
     fn query_xy_selection(&self, aabb: [f64; 4], ordered: bool) -> Vec<T> {
@@ -644,7 +630,10 @@ pub struct InteractionIndex {
     screen_preparing: std::sync::atomic::AtomicBool,
     wires: SpatialSet<u32>,
     box_entities: SpatialSet<u64>,
-    box_entity_wires: rustc_hash::FxHashMap<u64, Vec<u32>>,
+    // Selection groups point into a single array of indices into the same
+    // WireModel snapshot the renderer uses, including noncontiguous groups.
+    box_entity_ranges: rustc_hash::FxHashMap<u64, std::ops::Range<usize>>,
+    box_wire_indices: Vec<u32>,
     box_anonymous_wires: SpatialSet<u32>,
     /// Stable entity handle for each source wire. Lets a stale-but-valid base
     /// index feed an incremental overlay after small edits without retaining
@@ -715,20 +704,19 @@ impl SnapQueryCategory {
 
 impl WireIndexEntries {
     fn with_capacity(chunk: &[WireModel]) -> Self {
-        let total_segs: usize = chunk
-            .iter()
-            .filter(|w| !w.is_display_only() && w.point_marker.is_none())
-            .map(|w| w.points.len().saturating_sub(1).div_ceil(SEGMENTS_PER_RUN))
-            .sum();
-        let total_snaps: usize = chunk.iter().map(|w| w.snap_pts.len()).sum();
-        let total_key_verts: usize = chunk.iter().map(|w| w.key_vertices.len()).sum();
-        let total_key_segs: usize = chunk
-            .iter()
-            .map(|w| w.key_vertices.len().saturating_sub(1))
-            .sum();
-        let total_fills: usize = chunk.iter().map(|w| w.fill_tris.len() / 3).sum();
-        let total_picks: usize = chunk.iter().map(|w| w.pick_tris.len() / 3).sum();
-        let total_glyphs: usize = chunk.iter().map(|w| w.text_verts.len() / 6).sum();
+        let (mut total_segs, mut total_snaps, mut total_key_verts, mut total_key_segs,
+            mut total_fills, mut total_picks, mut total_glyphs) = (0, 0, 0, 0, 0, 0, 0);
+        for wire in chunk.iter().filter(|wire| !wire.is_display_only()) {
+            if wire.point_marker.is_none() {
+                total_segs += wire.points.len().saturating_sub(1).div_ceil(SEGMENTS_PER_RUN);
+            }
+            total_snaps += wire.snap_pts.len();
+            total_key_verts += wire.key_vertices.len();
+            total_key_segs += wire.key_vertices.len().saturating_sub(1);
+            total_fills += wire.fill_tris.len() / 3;
+            total_picks += wire.pick_tris.len() / 3;
+            total_glyphs += wire.text_verts.len() / 4;
+        }
 
         Self {
             wire_entries: Vec::with_capacity(chunk.len()),
@@ -848,8 +836,8 @@ fn append_wire_index_entries(wire_idx: u32, wire: &WireModel, batch: &mut WireIn
         &wire.pick_tris_low,
         &mut batch.pick_triangles,
     );
-    for start in (0..wire.text_verts.len()).step_by(6) {
-        let Some(quad) = wire.text_verts.get(start..start + 6) else {
+    for start in (0..wire.text_verts.len()).step_by(4) {
+        let Some(quad) = wire.text_verts.get(start..start + 4) else {
             break;
         };
         let Some(aabb) = points_aabb3(quad.iter().map(|vertex| {
@@ -872,6 +860,10 @@ fn append_wire_index_entries(wire_idx: u32, wire: &WireModel, batch: &mut WireIn
 }
 
 impl InteractionHandleIndex {
+    pub(in crate::scene) fn estimated_bytes(&self) -> usize {
+        self.handles.estimated_bytes()
+    }
+
     pub fn build(entries: impl IntoIterator<Item = (u64, [f64; 6])>) -> Self {
         Self {
             handles: SpatialSet::build(
@@ -917,7 +909,8 @@ impl InteractionIndex {
             + self.fill_triangles.estimated_bytes()
             + self.pick_triangles.estimated_bytes()
             + self.glyphs.estimated_bytes()
-            + self.box_entity_wires.capacity() * 48
+            + self.box_entity_ranges.capacity() * std::mem::size_of::<(u64, std::ops::Range<usize>)>()
+            + self.box_wire_indices.capacity() * std::mem::size_of::<u32>()
             + self.wire_handles.capacity() * std::mem::size_of::<Option<u64>>()
             + self.wire_ordinals.capacity() * std::mem::size_of::<Option<u32>>()
     }
@@ -986,24 +979,37 @@ impl InteractionIndex {
 
         // Window/crossing selection starts with one conservative box per CAD
         // entity. Its wires remain grouped for exact boundary hit tests.
-        let mut box_bounds = rustc_hash::FxHashMap::<u64, [f64; 6]>::default();
-        let mut box_entity_wires = rustc_hash::FxHashMap::<u64, Vec<u32>>::default();
+        let mut box_bounds = rustc_hash::FxHashMap::<u64, ([f64; 6], usize)>::default();
         let mut box_anonymous = Vec::new();
         for entry in &wire_entries {
             let Some(handle) = wire_handles[entry.value as usize] else {
                 box_anonymous.push(*entry);
                 continue;
             };
-            box_entity_wires.entry(handle).or_default().push(entry.value);
-            box_bounds.entry(handle).and_modify(|bounds| {
-                for axis in 0..3 {
-                    bounds[axis] = bounds[axis].min(entry.aabb.at(axis));
-                    bounds[axis + 3] = bounds[axis + 3].max(entry.aabb.at(axis + 3));
-                }
-            }).or_insert_with(|| entry.aabb.xyz());
+            let (bounds, count) = box_bounds.entry(handle).or_insert_with(|| (entry.aabb.xyz(), 0));
+            *count += 1;
+            for axis in 0..3 {
+                bounds[axis] = bounds[axis].min(entry.aabb.at(axis));
+                bounds[axis + 3] = bounds[axis + 3].max(entry.aabb.at(axis + 3));
+            }
         }
-        let box_entities = SpatialSet::build(box_bounds.into_iter()
-            .map(|(value, aabb)| Entry3::new(aabb, value)).collect());
+        let mut box_entity_ranges = rustc_hash::FxHashMap::default();
+        box_entity_ranges.reserve(box_bounds.len());
+        let mut next = 0;
+        let box_entities = SpatialSet::build(box_bounds.into_iter().map(|(handle, (aabb, count))| {
+            // Start with an empty range, then fill it in source order.
+            box_entity_ranges.insert(handle, next..next);
+            next += count;
+            Entry3::new(aabb, handle)
+        }).collect());
+        let mut box_wire_indices = vec![0; next];
+        for entry in &wire_entries {
+            if let Some(handle) = wire_handles[entry.value as usize] {
+                let range = box_entity_ranges.get_mut(&handle).expect("counted above");
+                box_wire_indices[range.end] = entry.value;
+                range.end += 1;
+            }
+        }
         let box_anonymous_wires = SpatialSet::build(box_anonymous);
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1021,8 +1027,8 @@ impl InteractionIndex {
                     },
                     || {
                         crate::par::join(
-                            || SpatialSet::build(snap_point_entries),
-                            || SpatialSet::build(key_vertex_entries),
+                            || SpatialSet::deferred(snap_point_entries),
+                            || SpatialSet::deferred(key_vertex_entries),
                         )
                     },
                 )
@@ -1031,7 +1037,7 @@ impl InteractionIndex {
                 crate::par::join(
                     || {
                         crate::par::join(
-                            || SpatialSet::build(key_segment_entries),
+                            || SpatialSet::deferred(key_segment_entries),
                             || SpatialSet::build(fill_triangle_entries),
                         )
                     },
@@ -1057,9 +1063,9 @@ impl InteractionIndex {
         ) = (
             SpatialSet::build(wire_entries),
             SegmentSet(SpatialSet::build(segment_entries)),
-            SpatialSet::build(snap_point_entries),
-            SpatialSet::build(key_vertex_entries),
-            SpatialSet::build(key_segment_entries),
+            SpatialSet::deferred(snap_point_entries),
+            SpatialSet::deferred(key_vertex_entries),
+            SpatialSet::deferred(key_segment_entries),
             SpatialSet::build(fill_triangle_entries),
             SpatialSet::build(pick_triangle_entries),
             SpatialSet::build(glyph_entries),
@@ -1080,7 +1086,8 @@ impl InteractionIndex {
             screen_preparing: std::sync::atomic::AtomicBool::new(false),
             wires,
             box_entities,
-            box_entity_wires,
+            box_entity_ranges,
+            box_wire_indices,
             box_anonymous_wires,
             wire_handles,
             wire_ordinals,
@@ -1119,55 +1126,31 @@ impl InteractionIndex {
         }
     }
 
-    /// Whether a projected query answers without first building its broad
-    /// phases (see [`Self::prepare_screen`]).
+    /// Whether projected entity picking can answer without building indexes.
+    /// Snap-only trees are built by the first projected object-snap query.
     pub fn screen_ready(&self) -> bool {
         self.wires.screen_ready()
             && self.segments.0.screen_ready()
-            && self.snap_points.screen_ready()
-            && self.key_vertices.screen_ready()
-            && self.key_segments.screen_ready()
             && self.fill_triangles.screen_ready()
             && self.pick_triangles.screen_ready()
             && self.glyphs.screen_ready()
     }
 
-    /// Prewarm the projected broad phases when entering a 3D view.
+    /// Prewarm only the projected broad phases used by entity picking.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prepare_screen(&self) {
         crate::par::join(
-            || {
-                crate::par::join(
-                    || {
-                        crate::par::join(
-                            || self.wires.prepare_screen(),
-                            || self.segments.0.prepare_screen(),
-                        )
-                    },
-                    || {
-                        crate::par::join(
-                            || self.snap_points.prepare_screen(),
-                            || self.key_vertices.prepare_screen(),
-                        )
-                    },
-                )
-            },
-            || {
-                crate::par::join(
-                    || {
-                        crate::par::join(
-                            || self.key_segments.prepare_screen(),
-                            || self.fill_triangles.prepare_screen(),
-                        )
-                    },
-                    || {
-                        crate::par::join(
-                            || self.pick_triangles.prepare_screen(),
-                            || self.glyphs.prepare_screen(),
-                        )
-                    },
-                )
-            },
+            || crate::par::join(
+                || self.wires.prepare_screen(),
+                || self.segments.0.prepare_screen(),
+            ),
+            || crate::par::join(
+                || self.fill_triangles.prepare_screen(),
+                || crate::par::join(
+                    || self.pick_triangles.prepare_screen(),
+                    || self.glyphs.prepare_screen(),
+                ),
+            ),
         );
     }
 
@@ -1674,27 +1657,9 @@ impl InteractionIndex {
                 |value| value.wire,
                 |value, wire| value.wire = wire,
             )),
-            snap_points: Some(Self::remap_refs(
-                self.snap_points
-                    .query_screen(screen_rect, view_rot, eye, bounds),
-                &mut cache,
-                |value| value.wire,
-                |value, wire| value.wire = wire,
-            )),
-            key_vertices: Some(Self::remap_refs(
-                self.key_vertices
-                    .query_screen(screen_rect, view_rot, eye, bounds),
-                &mut cache,
-                |value| value.wire,
-                |value, wire| value.wire = wire,
-            )),
-            key_segments: Some(Self::remap_refs(
-                self.key_segments
-                    .query_screen(screen_rect, view_rot, eye, bounds),
-                &mut cache,
-                |value| value.wire,
-                |value, wire| value.wire = wire,
-            )),
+            snap_points: None,
+            key_vertices: None,
+            key_segments: None,
             fill_triangles: Some(Self::remap_refs(
                 self.fill_triangles
                     .query_screen(screen_rect, view_rot, eye, bounds),
@@ -1751,15 +1716,15 @@ impl InteractionIndex {
     ) -> InteractionCandidates {
         let mut wire_indices = self.box_anonymous_wires.query_xy_unordered(aabb);
         for handle in self.box_entities.query_xy_unordered(aabb) {
-            if let Some(group) = self.box_entity_wires.get(&handle) {
-                wire_indices.extend_from_slice(group);
+            if let Some(range) = self.box_entity_ranges.get(&handle) {
+                wire_indices.extend_from_slice(&self.box_wire_indices[range.clone()]);
             }
         }
         wire_indices.extend_from_slice(&self.unbounded_wires);
         for &wire in &self.unbounded_wires {
             if let Some(handle) = self.wire_handles[wire as usize] {
-                if let Some(group) = self.box_entity_wires.get(&handle) {
-                    wire_indices.extend_from_slice(group);
+                if let Some(range) = self.box_entity_ranges.get(&handle) {
+                    wire_indices.extend_from_slice(&self.box_wire_indices[range.clone()]);
                 }
             }
         }
@@ -1929,6 +1894,29 @@ impl InteractionIndex {
         eye: DVec3,
         bounds: Rectangle,
     ) -> InteractionCandidates {
+        self.query_screen_with_features(wires, screen_rect, view_rot, eye, bounds, true)
+    }
+
+    pub(in crate::scene) fn query_pick_screen(
+        &self,
+        wires: Arc<Vec<WireModel>>,
+        screen_rect: [f32; 4],
+        view_rot: Mat4,
+        eye: DVec3,
+        bounds: Rectangle,
+    ) -> InteractionCandidates {
+        self.query_screen_with_features(wires, screen_rect, view_rot, eye, bounds, false)
+    }
+
+    fn query_screen_with_features(
+        &self,
+        wires: Arc<Vec<WireModel>>,
+        screen_rect: [f32; 4],
+        view_rot: Mat4,
+        eye: DVec3,
+        bounds: Rectangle,
+        include_snap: bool,
+    ) -> InteractionCandidates {
         let perf = crate::perf::enabled();
         let t_total = perf.then(iced::time::Instant::now);
         let mut stages = String::new();
@@ -1949,14 +1937,14 @@ impl InteractionIndex {
         let segments = self.segments.query_screen(screen_rect, view_rot, eye, bounds);
         timed("segments", t, segments.len());
         let t = perf.then(iced::time::Instant::now);
-        let snap_points = self.snap_points.query_screen(screen_rect, view_rot, eye, bounds);
-        timed("snaps", t, snap_points.len());
+        let snap_points = include_snap.then(|| self.snap_points.query_screen(screen_rect, view_rot, eye, bounds));
+        timed("snaps", t, snap_points.as_ref().map_or(0, Vec::len));
         let t = perf.then(iced::time::Instant::now);
-        let key_vertices = self.key_vertices.query_screen(screen_rect, view_rot, eye, bounds);
-        timed("keyv", t, key_vertices.len());
+        let key_vertices = include_snap.then(|| self.key_vertices.query_screen(screen_rect, view_rot, eye, bounds));
+        timed("keyv", t, key_vertices.as_ref().map_or(0, Vec::len));
         let t = perf.then(iced::time::Instant::now);
-        let key_segments = self.key_segments.query_screen(screen_rect, view_rot, eye, bounds);
-        timed("keys", t, key_segments.len());
+        let key_segments = include_snap.then(|| self.key_segments.query_screen(screen_rect, view_rot, eye, bounds));
+        timed("keys", t, key_segments.as_ref().map_or(0, Vec::len));
         let t = perf.then(iced::time::Instant::now);
         let fill_triangles = self.fill_triangles.query_screen(screen_rect, view_rot, eye, bounds);
         timed("fills", t, fill_triangles.len());
@@ -1973,9 +1961,9 @@ impl InteractionIndex {
             wires: CandidateWires::Snapshot(wires),
             wire_indices: Some(wire_indices),
             segments: Some(segments),
-            snap_points: Some(snap_points),
-            key_vertices: Some(key_vertices),
-            key_segments: Some(key_segments),
+            snap_points,
+            key_vertices,
+            key_segments,
             fill_triangles: Some(fill_triangles),
             pick_triangles: Some(pick_triangles),
             glyphs: Some(glyphs),
@@ -2055,93 +2043,6 @@ impl<'a> SlotRemapCache<'a> {
     }
 }
 
-#[derive(Default)]
-pub struct SharedWireRuns {
-    runs: Vec<Arc<Vec<WireModel>>>,
-    slots: Vec<(u32, u32)>,
-    run_lookup: rustc_hash::FxHashMap<usize, u32>,
-}
-
-impl SharedWireRuns {
-    const LINEAR_LIMIT: usize = 8;
-
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            runs: Vec::new(),
-            slots: Vec::with_capacity(capacity),
-            run_lookup: Default::default(),
-        }
-    }
-
-    pub fn from_parts(runs: Vec<Arc<Vec<WireModel>>>, slots: Vec<(u32, u32)>) -> Self {
-        Self {
-            runs,
-            slots,
-            run_lookup: Default::default(),
-        }
-    }
-
-    fn intern_run(&mut self, run: &Arc<Vec<WireModel>>) -> u32 {
-        if let Some(last) = self.runs.last() {
-            if Arc::ptr_eq(last, run) {
-                return (self.runs.len() - 1) as u32;
-            }
-        }
-        if self.run_lookup.is_empty() && self.runs.len() < Self::LINEAR_LIMIT {
-            if let Some(pos) = self.runs.iter().position(|existing| Arc::ptr_eq(existing, run)) {
-                return pos as u32;
-            }
-            let id = self.runs.len() as u32;
-            self.runs.push(Arc::clone(run));
-            return id;
-        }
-        if self.run_lookup.is_empty() {
-            self.run_lookup.reserve(self.runs.len() * 2);
-            for (idx, existing) in self.runs.iter().enumerate() {
-                self.run_lookup.insert(Arc::as_ptr(existing) as usize, idx as u32);
-            }
-        }
-        let ptr = Arc::as_ptr(run) as usize;
-        if let Some(&id) = self.run_lookup.get(&ptr) {
-            return id;
-        }
-        let id = self.runs.len() as u32;
-        self.runs.push(Arc::clone(run));
-        self.run_lookup.insert(ptr, id);
-        id
-    }
-
-    pub fn push(&mut self, run: &Arc<Vec<WireModel>>, index: u32) {
-        let run_id = self.intern_run(run);
-        self.slots.push((run_id, index));
-    }
-
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    pub fn slot_ref(&self, slot: u32) -> Option<(u32, u32)> {
-        self.slots.get(slot as usize).copied()
-    }
-
-    pub fn runs(&self) -> &[Arc<Vec<WireModel>>] {
-        &self.runs
-    }
-
-    pub fn has_any_stub(&self) -> bool {
-        self.slots.iter().any(|&(run_id, idx)| {
-            self.runs
-                .get(run_id as usize)
-                .and_then(|run| run.get(idx as usize))
-                .is_some_and(|wire| wire.stub.is_some())
-        })
-    }
-
-    pub fn get(&self, slot: u32) -> Option<&WireModel> {
-        let &(run_id, index) = self.slots.get(slot as usize)?;
-        self.runs.get(run_id as usize)?.get(index as usize)
-    }
-}
 
 /// How an [`InteractionCandidates`] resolves its wire slots: a private
 /// snapshot copy, or a zero-copy overlay gather over shared runs.
@@ -2196,36 +2097,6 @@ pub struct InteractionCandidates {
     screen_view: Option<(Mat4, DVec3, Rectangle)>,
 }
 
-pub trait WireSource {
-    fn iter(&self) -> WireIter<'_>;
-    fn len(&self) -> usize;
-    fn get(&self, index: usize) -> Option<&WireModel>;
-    fn box_wires_only(&self) -> bool {
-        false
-    }
-    fn segments(&self) -> Option<&[SegmentRef]> {
-        None
-    }
-    fn snap_points(&self) -> Option<&[SnapPointRef]> {
-        None
-    }
-    fn key_vertices(&self) -> Option<&[KeyVertexRef]> {
-        None
-    }
-    fn key_segments(&self) -> Option<&[KeySegmentRef]> {
-        None
-    }
-    fn fill_triangles(&self) -> Option<&[TriangleRef]> {
-        None
-    }
-    fn pick_triangles(&self) -> Option<&[TriangleRef]> {
-        None
-    }
-    fn glyphs(&self) -> Option<&[GlyphRef]> {
-        None
-    }
-    fn source_wire(&self, index: u32) -> Option<&WireModel>;
-}
 
 impl InteractionCandidates {
     /// Restrict a whole-wire box query to affected entities. Preserve whether
@@ -2715,156 +2586,7 @@ impl WireSource for InteractionCandidates {
     }
 }
 
-impl WireSource for [WireModel] {
-    fn iter(&self) -> WireIter<'_> {
-        WireIter::All(<[WireModel]>::iter(self))
-    }
 
-    fn len(&self) -> usize {
-        <[WireModel]>::len(self)
-    }
-
-    fn get(&self, index: usize) -> Option<&WireModel> {
-        <[WireModel]>::get(self, index)
-    }
-
-    fn source_wire(&self, index: u32) -> Option<&WireModel> {
-        self.get(index as usize)
-    }
-}
-
-impl WireSource for Vec<WireModel> {
-    fn iter(&self) -> WireIter<'_> {
-        WireIter::All(self.as_slice().iter())
-    }
-
-    fn len(&self) -> usize {
-        Vec::len(self)
-    }
-
-    fn get(&self, index: usize) -> Option<&WireModel> {
-        self.as_slice().get(index)
-    }
-
-    fn source_wire(&self, index: u32) -> Option<&WireModel> {
-        self.get(index as usize)
-    }
-}
-
-impl<const N: usize> WireSource for [WireModel; N] {
-    fn iter(&self) -> WireIter<'_> {
-        WireIter::All(self.as_slice().iter())
-    }
-
-    fn len(&self) -> usize {
-        N
-    }
-
-    fn get(&self, index: usize) -> Option<&WireModel> {
-        self.as_slice().get(index)
-    }
-
-    fn source_wire(&self, index: u32) -> Option<&WireModel> {
-        self.get(index as usize)
-    }
-}
-
-/// Two wire sources read back to back without copying either one's wires:
-/// `head` first (in its own index order), then `tail`. Produces the same wire
-/// sequence a `Vec` built by `extend` would have, so consumers that only walk
-/// `iter()` see identical geometry while the caller pays zero clones.
-///
-/// The optional indexed views (`segments`, `snap_points`, …) stay `None`:
-/// the tail has no parallel index, so an index-only walk over the head would
-/// silently drop the tail's wires. Consumers fall back to full iteration,
-/// exactly like a plain `Vec<WireModel>` source.
-pub struct ChainedWireSource<'a, H: WireSource + ?Sized, T: WireSource + ?Sized> {
-    head: &'a H,
-    tail: &'a T,
-}
-
-impl<'a, H: WireSource + ?Sized, T: WireSource + ?Sized> ChainedWireSource<'a, H, T> {
-    pub fn new(head: &'a H, tail: &'a T) -> Self {
-        Self { head, tail }
-    }
-}
-
-impl<H: WireSource + ?Sized, T: WireSource + ?Sized> WireSource for ChainedWireSource<'_, H, T> {
-    fn iter(&self) -> WireIter<'_> {
-        WireIter::Chain(Box::new(self.head.iter()), Box::new(self.tail.iter()))
-    }
-
-    fn len(&self) -> usize {
-        self.head.len() + self.tail.len()
-    }
-
-    fn get(&self, index: usize) -> Option<&WireModel> {
-        self.head.get(index).or_else(|| {
-            index
-                .checked_sub(self.head.len())
-                .and_then(|tail_index| self.tail.get(tail_index))
-        })
-    }
-
-    fn source_wire(&self, index: u32) -> Option<&WireModel> {
-        self.head
-            .source_wire(index)
-            .or_else(|| self.tail.source_wire(index))
-    }
-}
-
-#[derive(Clone)]
-pub enum WireIter<'a> {
-    All(std::slice::Iter<'a, WireModel>),
-    Indexed {
-        wires: &'a [WireModel],
-        indices: std::slice::Iter<'a, u32>,
-    },
-    /// Zero-copy walk over a shared overlay gather: slots resolve through
-    /// the runs without any wire being cloned. With no explicit indices the
-    /// full slot range is walked in order, mirroring `All`.
-    Shared {
-        runs: &'a SharedWireRuns,
-        indices: Option<std::slice::Iter<'a, u32>>,
-        next: u32,
-    },
-    Chain(Box<WireIter<'a>>, Box<WireIter<'a>>),
-}
-
-impl<'a> Iterator for WireIter<'a> {
-    type Item = &'a WireModel;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::All(iter) => iter.next(),
-            Self::Indexed { wires, indices } => {
-                indices.next().and_then(|&idx| wires.get(idx as usize))
-            }
-            Self::Shared {
-                runs,
-                indices,
-                next,
-            } => {
-                let slot = match indices {
-                    Some(indices) => *indices.next()?,
-                    None => {
-                        let slot = *next;
-                        if slot as usize >= runs.len() {
-                            return None;
-                        }
-                        *next += 1;
-                        slot
-                    }
-                };
-                runs.get(slot)
-            }
-            Self::Chain(head, tail) => match head.next() {
-                Some(wire) => Some(wire),
-                None => tail.next(),
-            },
-        }
-    }
-}
 
 /// Expand stubs within one chunk of indexed candidate slots while keeping plain
 /// slots referencing their source run directly.
@@ -3305,6 +3027,19 @@ mod area_query_tests {
     }
 
     #[test]
+    fn box_selection_keeps_noncontiguous_wires_of_the_same_entity() {
+        let mut wires = sample();
+        wires[2].name = wires[0].name.clone();
+        let wires = Arc::new(wires);
+        let index = InteractionIndex::build(&wires);
+
+        let hit = index.query_xy_box_wires(Arc::clone(&wires), [-0.86, 0.23, -0.77, 0.33]);
+
+        assert_eq!(hit.wire_indices, Some(vec![0, 2]));
+        assert!(Arc::ptr_eq(&hit.snapshot_arc().unwrap(), &wires));
+    }
+
+    #[test]
     fn area_query_matches_full_query_where_it_is_read() {
         let wires = sample();
         let index = InteractionIndex::build(&wires);
@@ -3381,13 +3116,25 @@ mod area_query_tests {
             height: 200.0,
         };
         let screen_rect = [98.0, 98.0, 102.0, 102.0];
-        let full = index.query_screen(
+        assert!(index.snap_points.xy.get().is_none());
+        assert!(index.key_vertices.xy.get().is_none());
+        assert!(index.key_segments.xy.get().is_none());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            index.prepare_screen();
+            assert!(index.screen_ready());
+        }
+        let full = index.query_pick_screen(
             Arc::clone(&wires),
             screen_rect,
             glam::Mat4::IDENTITY,
             glam::DVec3::ZERO,
             bounds,
         );
+        assert!(full.snap_points().is_none());
+        assert!(!index.snap_points.screen_ready());
+        assert!(!index.key_vertices.screen_ready());
+        assert!(!index.key_segments.screen_ready());
         let snap = index.query_snap_screen_with_category(
             Arc::clone(&wires),
             screen_rect,
@@ -3399,6 +3146,13 @@ mod area_query_tests {
 
         assert_eq!(full.len(), 2, "the general pick query includes markers");
         assert_eq!(snap.len(), 1, "OSNAP includes only the nearby node");
+        assert!(index.snap_points.screen_ready());
+        assert!(index.snap_points.xy.get().is_none());
+        assert_eq!(
+            index.snap_points.query_xy([-1.0, -1.0, 1.0, 1.0]),
+            vec![SnapPointRef { wire: 1, index: 0 }],
+        );
+        assert!(index.snap_points.xy.get().is_some());
         assert_eq!(
             snap.snap_points(),
             Some(&[SnapPointRef { wire: 1, index: 0 }][..])

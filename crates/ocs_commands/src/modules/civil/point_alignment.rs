@@ -6,6 +6,7 @@
 //! ask for a profile of the alignment when it has a profile view: a point
 //! within the profile's stations takes its elevation from it.
 
+use super::typed::{length, whole};
 use crate::command::{CadCommand, CmdOption, CmdResult, InputKind, PointPickContext};
 use crate::entities::curve::entity_curve;
 use document::entities::{ExtendedEntityData, LwPolyline, LwVertex};
@@ -64,6 +65,8 @@ fn t(s: &'static str) -> String {
     crate::t!(s).into_owned()
 }
 
+/// A field of an imported file, or an indicator code compared with those
+/// fields: data, read as written (no units, no arithmetic).
 fn number(text: &str) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
@@ -643,7 +646,7 @@ impl AlignmentPointCommand {
     fn station_given(&mut self, typed: &str, ending: bool) -> Option<CmdResult> {
         let default = if ending { self.end_station } else { self.start_station };
         let s = if typed.is_empty() { default } else {
-            match number(typed) {
+            match length(typed) {
                 Some(s) => s,
                 None => return Some(CmdResult::ReportError(t("Invalid input"))),
             }
@@ -883,7 +886,7 @@ impl CadCommand for AlignmentPointCommand {
                 if typed.is_empty() {
                     return Some(CmdResult::Done);
                 }
-                let Some(s) = number(typed) else { return bad() };
+                let Some(s) = length(typed) else { return bad() };
                 let a = self.alignment.as_ref()?;
                 let Some(raw) = a.raw_of(s) else {
                     return Some(CmdResult::ReportError(self.station_outside(s)));
@@ -893,7 +896,7 @@ impl CadCommand for AlignmentPointCommand {
             }
             Step::Offset => {
                 let o = if typed.is_empty() { self.offset } else {
-                    match number(typed) {
+                    match length(typed) {
                         Some(o) => o,
                         None => return Some(CmdResult::ReportError(crate::tf!("Invalid characters found in input string '{}'.", typed).into_owned())),
                     }
@@ -914,9 +917,13 @@ impl CadCommand for AlignmentPointCommand {
             }
             Step::Segments => {
                 let n = if typed.is_empty() { i64::from(self.segments) } else {
-                    match integer(typed) {
-                        Ok(n) => n,
-                        Err(e) => return Some(e),
+                    match whole(typed) {
+                        Some(n) => n,
+                        None => {
+                            return Some(CmdResult::ReportError(t(
+                                "'Generic Integer' validation error.  Please enter an integer.",
+                            )))
+                        }
                     }
                 };
                 if n <= 0 {
@@ -930,7 +937,7 @@ impl CadCommand for AlignmentPointCommand {
             Step::EndStation => return self.station_given(typed, true),
             Step::Interval => {
                 let v = if typed.is_empty() { self.interval } else {
-                    match number(typed) {
+                    match length(typed) {
                         Some(v) => v,
                         None => return Some(CmdResult::ReportError(crate::tf!("Invalid characters found in input string '{}'.", typed).into_owned())),
                     }
@@ -997,7 +1004,7 @@ impl CadCommand for AlignmentPointCommand {
             Step::Elevation(d) => {
                 let elevation = match typed {
                     "" | "." => None,
-                    _ => match number(typed) {
+                    _ => match length(typed) {
                         Some(z) => Some(z),
                         None => return bad(),
                     },
@@ -1080,24 +1087,43 @@ impl crate::command::PickInjection for AlignmentPointCommand {
             return;
         }
         let Some(e) = self.picked.as_ref() else { return };
-        let Some(curve) = crate::modules::civil::point_intersect::alignment_curve(e) else { return };
+        let Some(mut alignment) = Alignment::of(e) else { return };
         let EntityType::Extended(x) = e else { return };
-        let ExtendedEntityData::Arch(data) = &x.data else { return };
-        let Curve::Polyline(pl) = &curve else { return };
+        self.metric = document.header.insertion_units == 6;
+        (alignment.profiles, alignment.viewed) = profiles_of(document, x.common.handle.value());
+        self.alignment = Some(alignment);
+    }
+}
+
+impl Alignment {
+    /// Alignment `e`'s plan geometry, pieces and station equations; no
+    /// profiles yet.
+    fn of(e: &EntityType) -> Option<Alignment> {
+        let curve = crate::modules::civil::point_intersect::alignment_curve(e)?;
+        let EntityType::Extended(x) = e else { return None };
+        let ExtendedEntityData::Arch(data) = &x.data else { return None };
+        let Curve::Polyline(pl) = &curve else { return None };
         let mut lw = LwPolyline::new();
         lw.vertices = pl.vertices.iter().map(|v| LwVertex::with_bulge(Vector2::new(v.position[0], v.position[1]), v.bulge)).collect();
-        let Some(path) = entity_curve(&EntityType::LwPolyline(lw)) else { return };
+        let path = entity_curve(&EntityType::LwPolyline(lw))?;
         let pieces = data
             .alignment_pieces_with_curvature()
             .into_iter()
             .filter(|(_, _, p)| p.len() >= 2)
             .map(|(k, c, p)| (k, c, p.iter().map(|v| DVec2::new(v.x, v.y)).collect()))
             .collect();
-        self.metric = document.header.insertion_units == 6;
-        let (profiles, viewed) = profiles_of(document, x.common.handle.value());
         let equations = data.alignment_station_equations().into_iter().map(|e| (e.raw, e.ahead, if e.increasing { 1.0 } else { -1.0 })).collect();
-        self.alignment = Some(Alignment { path, curve, start: data.alignment_start_station().unwrap_or(0.0), pieces, profiles, viewed, equations });
+        Some(Alignment { path, curve, start: data.alignment_start_station().unwrap_or(0.0), pieces, profiles: Vec::new(), viewed: false, equations })
     }
+}
+
+/// Alignment `e` as a chainage and offset reader: for a point, its
+/// station (after the station equations) and its offset, positive to the
+/// right; none when the point is not square to the alignment (past
+/// either end).
+pub fn station_offset_reader(e: &EntityType) -> Option<impl Fn(f64, f64) -> Option<(f64, f64)>> {
+    let alignment = Alignment::of(e)?;
+    Some(move |x: f64, y: f64| alignment.station_offset(DVec2::new(x, y)).map(|(raw, offset)| (alignment.station(raw), offset)))
 }
 
 impl crate::command::ScenePlacement for AlignmentPointCommand {

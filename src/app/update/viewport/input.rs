@@ -119,7 +119,7 @@ impl OpenCADStudio {
             }
             ScrollIntent::Orbit { dx, dy } => {
                 let i = self.active_tab;
-                if !self.tabs[i].is_start {
+                if !self.tabs[i].is_start && !self.plan_locked(i) {
                     self.clear_navigation_hover(i);
                     self.orbit_active_view(i, dx, dy);
                 }
@@ -184,7 +184,11 @@ impl OpenCADStudio {
                     }
                     tasks.push(self.zoom_view_at_cursor(pinch_zoom_steps(factor - 1.0)));
                 }
-                TouchAction::Orbit(delta) => self.orbit_active_view(i, delta.x, delta.y),
+                TouchAction::Orbit(delta) => {
+                    if !self.plan_locked(i) {
+                        self.orbit_active_view(i, delta.x, delta.y);
+                    }
+                }
                 TouchAction::Tap(2) => {
                     tasks.push(self.update(Message::Viewport(ViewportMsg::RightPress)));
                     tasks.push(self.update(Message::Viewport(ViewportMsg::RightRelease)));
@@ -389,28 +393,26 @@ impl OpenCADStudio {
     /// drawing instead of staying frozen at its original pixel. No-op when no
     /// box is in progress. (#234)
     pub(in crate::app) fn reproject_box_anchor(&mut self, i: usize, vw: f32, vh: f32) {
-        let world = self.tabs[i]
-            .scene
-            .selection
-            .borrow()
-            .gesture
-            .box_anchor_world;
-        let Some(world) = world else { return };
         let tile_b = self.tabs[i].scene.active_model_tile_bounds(vw, vh);
-        let tile_local = iced::Rectangle {
-            x: 0.0,
-            y: 0.0,
-            width: tile_b.width,
-            height: tile_b.height,
+        let tile_local = iced::Rectangle::new(iced::Point::ORIGIN, tile_b.size());
+        let camera = self.tabs[i].scene.view_state.camera.borrow();
+        let to_screen = |world| {
+            camera
+                .project(world, tile_local)
+                .map(|sp| iced::Point::new(sp.x + tile_b.x, sp.y + tile_b.y))
         };
-        if let Some(sp) = self.tabs[i]
-            .scene
-            .view_state.camera
-            .borrow()
-            .project(world, tile_local)
-        {
-            self.tabs[i].scene.selection.borrow_mut().gesture.box_anchor =
-                Some(iced::Point::new(sp.x + tile_b.x, sp.y + tile_b.y));
+        let mut selection = self.tabs[i].scene.selection.borrow_mut();
+        let gesture = &mut selection.gesture;
+        if let Some(sp) = gesture.box_anchor_world.and_then(to_screen) {
+            gesture.box_anchor = Some(sp);
+        }
+        // A lasso drawn with the button held follows the drawing too (#4860).
+        if gesture.poly_active && gesture.poly_points_world.len() == gesture.poly_points.len() {
+            for (point, &world) in gesture.poly_points.iter_mut().zip(&gesture.poly_points_world) {
+                if let Some(sp) = to_screen(world) {
+                    *point = sp;
+                }
+            }
         }
     }
 

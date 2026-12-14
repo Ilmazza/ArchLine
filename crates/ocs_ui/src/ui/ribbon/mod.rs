@@ -33,7 +33,7 @@ pub use context_tools::{
 };
 use widgets::{StyleContext, *};
 pub use widgets::{
-    combo_btn_style, set_tool_enabled, tool_enabled, LAYER_COMBO_ID, PROP_COLOR_ID, PROP_LINETYPE_ID,
+    combo_btn_style, set_disabled_tools, tool_enabled, LAYER_COMBO_ID, PROP_COLOR_ID, PROP_LINETYPE_ID,
     PROP_LW_ID, REDO_HISTORY_ID, UNDO_HISTORY_ID,
 };
 mod app_menu;
@@ -42,6 +42,7 @@ mod floating;
 mod keytips;
 pub use keytips::text_width;
 mod docked;
+pub use docked::VIEWPORT_BOUNDS_ID;
 mod layout;
 mod locate;
 mod minimize;
@@ -92,6 +93,7 @@ fn dropdown_header(id: &str) -> Option<&'static str> {
 fn dropdown_breaks(id: &str) -> &'static [&'static str] {
     match id {
         "SURFACES_DROPDOWN" => &["CREATESURFACEGRIDFROMDEM", "CREATEDETACHEDGRADINGSURF"],
+        "PARCEL_DROPDOWN" => &["CREATEPARCELFROMOBJECTS"],
         _ => &[],
     }
 }
@@ -217,7 +219,7 @@ fn panel_measure_key_at(
     style_ctx: &StyleContext<'_>,
     visibility: Option<&crate::ui::window::block_visibility::RibbonContext>,
 ) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = rustc_hash::FxHasher::default();
     generations.hash(&mut hasher);
     groups.len().hash(&mut hasher);
     for group in groups {
@@ -227,12 +229,18 @@ fn panel_measure_key_at(
             hash_item_layout(item, &mut hasher);
         }
     }
-    let mut commands: Vec<_> = last_cmd.iter().collect();
-    commands.sort_unstable_by_key(|(id, _)| **id);
-    for (id, command) in commands {
-        id.hash(&mut hasher);
-        command.hash(&mut hasher);
+    // Order-independent fold (wrapping add commutes): same set folds equal
+    // whatever the map's iteration order, without allocating/sorting a Vec
+    // of the whole command map per frame.
+    last_cmd.len().hash(&mut hasher);
+    let mut combined: u64 = 0;
+    for (id, command) in last_cmd.iter() {
+        let mut entry = rustc_hash::FxHasher::default();
+        id.hash(&mut entry);
+        command.hash(&mut entry);
+        combined = combined.wrapping_add(entry.finish());
     }
+    combined.hash(&mut hasher);
     for (names, active) in [
         (style_ctx.text_style_names, style_ctx.active_text_style),
         (style_ctx.dim_style_names, style_ctx.active_dim_style),
@@ -2676,7 +2684,7 @@ impl Ribbon {
             .padding([6, 10])
         };
         let state_manager = column![
-            footer_row(format!("{}…", t!("Layer Manager")), Message::MenuCommand("LAYER".into())),
+            footer_row(format!("{}…", t!("Layer Manager")), Message::MenuCommand("LAYERS".into())),
             footer_row(
                 t!("Layer State Manager…").into_owned(),
                 Message::LayerState(LayerStateMsg::ManagerOpen),

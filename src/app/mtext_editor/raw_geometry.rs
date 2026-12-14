@@ -18,18 +18,17 @@ impl MTextEditorState {
     /// edited, then the typed angle, `None` while that is not a number.
     pub(in crate::app) fn rotation_input_value(&self) -> Option<f64> {
         if !self.rotation_dirty {
-            return Some(self.original.as_ref().map_or(0.0, |m| m.rotation));
+            return Some(
+                self.original
+                    .as_ref()
+                    .map_or(self.opened_rotation, |m| m.rotation),
+            );
         }
         if !self.rotation_supported() {
             return None;
         }
-        self.rotation
-            .trim()
-            .replace(',', ".")
-            .parse::<f64>()
-            .ok()
-            .map(f64::to_radians)
-            .filter(|v| v.is_finite())
+        // The box is labelled in degrees.
+        crate::ui::window::mtext_dialogs::typed::degrees(&self.rotation).map(f64::to_radians)
     }
 
     /// Write an edited rotation onto `mt`. The stored DWG direction belongs

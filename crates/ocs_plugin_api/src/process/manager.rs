@@ -65,6 +65,10 @@ struct LoadedPlugin {
     /// Extra tabs (API v27), in `process.ribbon_tabs()` order; ids are
     /// `<plugin id>:<tab id>`.
     tabs: Vec<SharedCadModule>,
+    /// The declared commands' own tab (stage S07), synthesized from the
+    /// parsed commands' ribbon bindings; `None` when no command declares a
+    /// binding. It joins the other tabs in [`Self::ribbon_modules`].
+    declared_tab: Option<SharedCadModule>,
     /// API v13 notification-attach state (interior: broadcasts reach the
     /// manager through a shared reference): notifications to this process
     /// are deferred (parked) until its runner acks
@@ -134,6 +138,51 @@ pub enum AttachOutcome {
     UnknownPlugin,
 }
 
+/// A record schema a plugin declared for one of its record apps (API v47).
+#[derive(Debug)]
+pub struct RecordSchemaRef<'a> {
+    /// Id of the plugin that declared the schema.
+    pub owner_plugin_id: &'a str,
+    /// The declared schema version.
+    pub schema_version: u32,
+    /// The schema as the plugin declared it, as parsed at spawn: the process
+    /// keeps its declarations parsed once, so the reference borrows from the
+    /// manager's process and nothing is cloned per read.
+    pub schema: &'a serde_json::Value,
+    /// Identity of the declaring process: unique per spawn and never reused,
+    /// so a validator cached under it can never serve a reloaded plugin's
+    /// changed schema.
+    pub process_serial: u64,
+}
+
+/// The outcome of the record-schema lookup for one record app (API v47).
+#[derive(Debug)]
+pub enum RecordSchemaLookup<'a> {
+    /// No loaded plugin declares a schema for the app; the write is not gated.
+    Undeclared,
+    /// The schema a plugin declared for the app.
+    Declared(RecordSchemaRef<'a>),
+    /// A loaded plugin whose manifest names the app has declarations the host
+    /// cannot read: text that is not valid JSON, or a malformed entry. The
+    /// write is refused — the gate is fail-closed.
+    Unreadable {
+        /// The plugin whose declarations cannot be read.
+        plugin_id: &'a str,
+        /// What cannot be read about them.
+        reason: String,
+    },
+    /// Two loaded plugins declared a schema for the app (API v47); the
+    /// conflict refuses the write. Both count: each declaring plugin's own
+    /// manifest names the app, the declarations are readable and the entry
+    /// well formed.
+    Conflicted {
+        /// The plugin whose declaration was seen first.
+        first: &'a str,
+        /// The second declaring plugin.
+        second: &'a str,
+    },
+}
+
 impl PluginManager {
     /// Create an empty manager.
     pub fn new() -> Self {
@@ -153,18 +202,18 @@ impl PluginManager {
 
     /// Spawn `cdylib_path` as a separate plugin process, build its ribbon
     /// module, and store it. Returns the plugin id on success.
+    /// `known_kind` is the host's kind registry, for the declared
+    /// commands' `applies_to` check.
     pub fn load(
         &mut self,
         cdylib_path: &Path,
         host: &mut dyn HostApi,
+        known_kind: &dyn Fn(&str) -> bool,
+        field_catalog: &dyn Fn(&str, &str) -> crate::recipe::RecipeFieldFact,
     ) -> Result<String, PluginError> {
-        self.load_with_expected_id(cdylib_path, None, host)
+        self.load_with_expected_id(cdylib_path, None, host, known_kind, field_catalog)
     }
 
-    /// Like [`PluginManager::load`], but with the package's expected plugin id:
-    /// the runner's self-declared manifest id must match (the transport stays
-    /// the verified identity), the id must not collide with an already-loaded
-    /// plugin, and the spawn bootstrap's declaration window carries it.
     /// Unload a running plugin by id (case-insensitive), shutting down its
     /// runner subprocess and removing its shadow-copied binary.
     pub fn unload(&mut self, id: &str) -> bool {
@@ -174,11 +223,17 @@ impl PluginManager {
         self.plugins.len() != before
     }
 
+    /// Like [`PluginManager::load`], but with the package's expected plugin id:
+    /// the runner's self-declared manifest id must match (the transport stays
+    /// the verified identity), the id must not collide with an already-loaded
+    /// plugin, and the spawn bootstrap's declaration window carries it.
     pub fn load_with_expected_id(
         &mut self,
         cdylib_path: &Path,
         expected_id: Option<&str>,
         host: &mut dyn HostApi,
+        known_kind: &dyn Fn(&str) -> bool,
+        field_catalog: &dyn Fn(&str, &str) -> crate::recipe::RecipeFieldFact,
     ) -> Result<String, PluginError> {
         if let Some(expected) = expected_id {
             if self
@@ -219,7 +274,7 @@ impl PluginManager {
             self.begin_boot(id);
         }
         let load = (|| {
-            let process = PluginProcess::spawn(cdylib_path, host, handler, expected_id)?;
+            let process = PluginProcess::spawn(cdylib_path, host, handler, expected_id, known_kind, field_catalog)?;
             let id = process.id().to_string();
             if self
                 .plugins
@@ -247,12 +302,20 @@ impl PluginManager {
                     )
                 })
                 .collect();
+            // The declared commands' own tab (stage S07): one tab with a
+            // button per bound command, built from the parsed commands the
+            // spawn validated. No binding declares no tab.
+            let declared_tab = crate::ribbon::owned::declared_commands_tab(&id, process.commands())
+                .map(|(title, groups)| {
+                    to_shared_module(format!("{id}::declared_commands"), title, groups)
+                });
             self.plugins.push(LoadedPlugin {
                 process: Arc::new(process),
                 library: cdylib_path.to_path_buf(),
                 expected_id: expected_id.map(str::to_string),
                 module,
                 tabs,
+                declared_tab,
                 attach: std::sync::Mutex::new(NotificationAttach {
                     grace_deadline: Some(std::time::Instant::now() + notification_boot_grace()),
                     ..Default::default()
@@ -507,6 +570,7 @@ impl PluginManager {
                 let order = p.process.manifest().ribbon_order;
                 std::iter::once(&p.module)
                     .chain(&p.tabs)
+                    .chain(p.declared_tab.iter())
                     .map(move |module| (order, module.clone()))
             })
             .collect();
@@ -585,6 +649,23 @@ impl PluginManager {
 
     /// The process of the loaded plugin `id`, for host calls that outlive a
     /// manager borrow (AI tool calls serve nested HostApi requests).
+    /// The loaded plugins that declare region decoders (API v66): id,
+    /// library and declared decoders, to start their decoding instances
+    /// ([`PluginProcess::spawn_region_decoder`]).
+    pub fn region_decoder_sources(
+        &self,
+    ) -> Vec<(String, std::path::PathBuf, Vec<super::RegionDecoderSpec>)> {
+        self.plugins
+            .iter()
+            .filter_map(|p| {
+                let specs = p.process.region_decoder_specs();
+                (!specs.is_empty()).then(|| {
+                    (p.process.id().to_string(), p.library.clone(), specs)
+                })
+            })
+            .collect()
+    }
+
     pub fn process(&self, id: &str) -> Option<Arc<PluginProcess>> {
         self.plugins
             .iter()
@@ -612,6 +693,28 @@ impl PluginManager {
                 p.process.is_alive(),
             )
         })
+    }
+
+    /// The live, enabled plugins whose manifest `xdata_apps` name one of
+    /// `apps`, in load order (API v53 double-click routing).
+    pub fn xdata_owners(
+        &self,
+        apps: &[&str],
+        disabled: impl Fn(&str) -> bool,
+    ) -> Vec<Arc<PluginProcess>> {
+        self.plugins
+            .iter()
+            .map(|p| &p.process)
+            .filter(|process| !disabled(process.id()) && process.is_alive())
+            .filter(|process| {
+                process
+                    .manifest()
+                    .xdata_apps
+                    .iter()
+                    .any(|app| apps.iter().any(|a| a.eq_ignore_ascii_case(app)))
+            })
+            .map(Arc::clone)
+            .collect()
     }
 
     /// Mark a plugin's boot as in flight: between this and [`Self::end_boot`],
@@ -760,6 +863,146 @@ impl PluginManager {
         out
     }
 
+    /// The record schema declared for `app_name`, if any (API v47). A plugin's
+    /// declarations are the JSON text from `PluginProcess::declarations()`,
+    /// parsed once at spawn: top level key `record_schemas` holds a list of
+    /// `{ "app", "schema_version", "schema" }`. Only schemas whose `app` is
+    /// named in the same plugin's manifest (`xdata_apps`) count. Nothing is
+    /// cached here. A plugin whose manifest names the app but whose
+    /// declarations cannot be read answers
+    /// [`RecordSchemaLookup::Unreadable`] — the write is refused, not left
+    /// ungated. Two counting declarations for the same app answer
+    /// [`RecordSchemaLookup::Conflicted`] instead of the first one winning.
+    pub fn record_schema(&self, app_name: &str) -> RecordSchemaLookup<'_> {
+        let mut first: Option<RecordSchemaRef<'_>> = None;
+        for p in &self.plugins {
+            let process = &p.process;
+            if !process
+                .manifest()
+                .xdata_apps
+                .iter()
+                .any(|app| app == app_name)
+            {
+                continue;
+            }
+            // This plugin's manifest names the app, so its declarations
+            // decide the gate for the app: what cannot be read is refused.
+            let Some(json) = process.declarations_json() else {
+                if process.declarations().is_some() {
+                    return RecordSchemaLookup::Unreadable {
+                        plugin_id: process.id(),
+                        reason: "the declarations text is not valid JSON".to_owned(),
+                    };
+                }
+                // No declarations at all: the plugin declares no schemas.
+                continue;
+            };
+            let Some(entries) = json.get("record_schemas") else {
+                // Declarations without schemas (capabilities only).
+                continue;
+            };
+            let Some(entries) = entries.as_array() else {
+                return RecordSchemaLookup::Unreadable {
+                    plugin_id: process.id(),
+                    reason: "record_schemas is not a list".to_owned(),
+                };
+            };
+            for entry in entries {
+                let Some(declared_app) = entry.get("app").and_then(|v| v.as_str()) else {
+                    return RecordSchemaLookup::Unreadable {
+                        plugin_id: process.id(),
+                        reason: "an entry has no app name".to_owned(),
+                    };
+                };
+                if declared_app != app_name {
+                    continue;
+                }
+                let schema = entry
+                    .get("schema")
+                    .filter(|schema| schema.is_object() || schema.is_array());
+                let schema_version = entry
+                    .get("schema_version")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok());
+                let (Some(schema), Some(schema_version)) = (schema, schema_version) else {
+                    return RecordSchemaLookup::Unreadable {
+                        plugin_id: process.id(),
+                        reason: format!(
+                            "the schema entry for {app_name:?} is malformed (schema_version \
+                             must be a number, schema an object or array)"
+                        ),
+                    };
+                };
+                let found = RecordSchemaRef {
+                    owner_plugin_id: process.id(),
+                    schema_version,
+                    schema,
+                    process_serial: process.serial,
+                };
+                if let Some(previous) = &first {
+                    return RecordSchemaLookup::Conflicted {
+                        first: previous.owner_plugin_id,
+                        second: found.owner_plugin_id,
+                    };
+                }
+                first = Some(found);
+                break;
+            }
+        }
+        match first {
+            Some(found) => RecordSchemaLookup::Declared(found),
+            None => RecordSchemaLookup::Undeclared,
+        }
+    }
+
+    /// Declared commands of every alive, non-disabled plugin (API v47,
+    /// stage S07), in load order as `(plugin id, commands)` — the bridge
+    /// read `plugin_commands` lists them. Consulted at read time only,
+    /// never cached, so the result always mirrors the live loaded set: a
+    /// plugin that failed to load, is disabled or whose process has died
+    /// contributes nothing.
+    pub fn declared_commands<F: Fn(&str) -> bool>(
+        &self,
+        is_disabled: F,
+    ) -> Vec<(String, Vec<crate::ops::DeclaredCommand>)> {
+        let mut out = Vec::new();
+        for p in &self.plugins {
+            if is_disabled(p.process.id()) || !p.process.is_alive() {
+                continue;
+            }
+            let commands = p.process.commands().to_vec();
+            if !commands.is_empty() {
+                out.push((p.process.id().to_string(), commands));
+            }
+        }
+        out
+    }
+
+    /// One declared command of one loaded plugin by ids (API v47, S07), for
+    /// the bridge run `plugin_command`. An unknown plugin or command id
+    /// answers none, exactly like [`Self::process`], and so does a plugin
+    /// whose process has died — the list read serves no command of a dead
+    /// process, and the run resolves through here.
+    pub fn declared_command(
+        &self,
+        plugin_id: &str,
+        command_id: &str,
+    ) -> Option<crate::ops::DeclaredCommand> {
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|p| p.process.id() == plugin_id)?;
+        if !plugin.process.is_alive() {
+            return None;
+        }
+        plugin
+            .process
+            .commands()
+            .iter()
+            .find(|command| command.id == command_id)
+            .cloned()
+    }
+
     /// Drain any plugin→host requests that have arrived asynchronously across
     /// all loaded plugins. Errors are logged; this is best-effort.
     pub fn drain_requests(
@@ -769,6 +1012,11 @@ impl PluginManager {
     ) {
         for p in &self.plugins {
             if !p.process.is_alive() {
+                // A plugin that went away with an undo group open: the group
+                // is closed exactly as the plugin's own end would close it,
+                // so it lands its step or is discarded and stops blocking
+                // the tab.
+                host.close_plugin_undo_groups(p.process.id());
                 continue;
             }
             if let Err(e) = p.process.drain_requests(host, on_start_interactive) {
@@ -827,6 +1075,8 @@ impl PluginManager {
     pub fn restart_all(
         &mut self,
         host: &mut dyn HostApi,
+        known_kind: &dyn Fn(&str) -> bool,
+        field_catalog: &dyn Fn(&str, &str) -> crate::recipe::RecipeFieldFact,
     ) -> Vec<(String, Result<(), PluginError>)> {
         let plugins = std::mem::take(&mut self.plugins);
         let mut results = Vec::with_capacity(plugins.len());
@@ -834,7 +1084,13 @@ impl PluginManager {
             let id = plugin.process.id().to_string();
             plugin.process.shutdown();
             let result = self
-                .load_with_expected_id(&plugin.library, plugin.expected_id.as_deref(), host)
+                .load_with_expected_id(
+                    &plugin.library,
+                    plugin.expected_id.as_deref(),
+                    host,
+                    known_kind,
+                    field_catalog,
+                )
                 .map(|_| ());
             results.push((id, result));
         }
@@ -863,6 +1119,122 @@ impl Drop for PluginManager {
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
+
+    /// The drain loop's teardown for a plugin whose process is gone: a
+    /// crash, a disconnect, or a call that hit its time limit (which marks
+    /// the connection dead) all leave `is_alive()` false, and the next
+    /// drain pass closes the open undo groups the plugin left, so they
+    /// cannot block the tab. Without the hook the drain pass serves no
+    /// request for a dead process and the group would stay held.
+    #[test]
+    fn drain_requests_closes_the_undo_groups_of_a_dead_plugin() {
+        use std::cell::RefCell;
+
+        struct EmptyReader;
+        impl crate::host::DocumentReader for EmptyReader {
+            fn entity_count(&self) -> usize {
+                0
+            }
+            fn for_each_entity(&self, _f: &mut dyn FnMut(crate::host::ReaderEntity<'_>)) {}
+            fn layer_name(&self, _handle: document::Handle) -> Option<&str> {
+                None
+            }
+            fn app_id_name(&self, _handle: document::Handle) -> Option<&str> {
+                None
+            }
+        }
+
+        /// Records the teardown calls the drain pass makes.
+        struct RecordingHost {
+            closed: RefCell<Vec<String>>,
+        }
+        impl HostApi for RecordingHost {
+            fn tab_index(&self) -> usize {
+                0
+            }
+            fn document(&self) -> &document::Document {
+                panic!("not used")
+            }
+            fn document_mut(&mut self) -> &mut document::Document {
+                panic!("not used")
+            }
+            fn document_reader(&self) -> Box<dyn crate::host::DocumentReader + '_> {
+                Box::new(EmptyReader)
+            }
+            fn add_entity(&mut self, _entity: document::EntityType) -> document::Handle {
+                panic!("not used")
+            }
+            fn bump_geometry(&mut self) {}
+            fn read_record(
+                &self,
+                _handle: document::Handle,
+                _app_name: &str,
+            ) -> Option<&document::xdata::ExtendedDataRecord> {
+                None
+            }
+            fn write_record(
+                &mut self,
+                _handle: document::Handle,
+                _record: document::xdata::ExtendedDataRecord,
+            ) -> bool {
+                false
+            }
+            fn remove_record(
+                &mut self,
+                _handle: document::Handle,
+                _app_name: &str,
+            ) -> bool {
+                false
+            }
+            fn push_undo(&mut self, _label: &str) {}
+            fn set_dirty(&mut self) {}
+            fn push_info(&mut self, _msg: &str) {}
+            fn push_output(&mut self, _msg: &str) {}
+            fn push_error(&mut self, _msg: &str) {}
+            fn start_interactive(&mut self, _command: Box<dyn crate::host::InteractiveCommand>) {}
+            fn plugin_state_any(
+                &self,
+                _plugin_id: &str,
+            ) -> Option<&(dyn std::any::Any + Send + Sync)> {
+                None
+            }
+            fn plugin_state_any_mut(
+                &mut self,
+                _plugin_id: &str,
+            ) -> Option<&mut (dyn std::any::Any + Send + Sync)> {
+                None
+            }
+            fn ensure_plugin_state_any(
+                &mut self,
+                _plugin_id: &'static str,
+                _init: &mut dyn FnMut() -> Box<dyn std::any::Any + Send + Sync>,
+            ) -> Option<&mut (dyn std::any::Any + Send + Sync)> {
+                None
+            }
+            fn close_plugin_undo_groups(&mut self, plugin_id: &str) {
+                self.closed.borrow_mut().push(plugin_id.to_owned());
+            }
+        }
+
+        let manager = manager_with(vec![PluginProcess::fake(plain_manifest("test.dead"))]);
+        manager.plugins[0]
+            .process
+            .shutdown_and_wait(Duration::from_secs(5))
+            .expect("child shut down");
+        assert!(
+            !manager.plugins[0].process.is_alive(),
+            "the test's stand-in process is dead"
+        );
+        let mut host = RecordingHost {
+            closed: RefCell::new(Vec::new()),
+        };
+        manager.drain_requests(&mut host, &mut |_| {});
+        assert_eq!(
+            host.closed.borrow().as_slice(),
+            ["test.dead".to_owned()],
+            "the drain pass closes a dead plugin's open undo groups"
+        );
+    }
 
     #[test]
     fn dispatch_with_no_plugins_is_not_handled() {
@@ -1004,6 +1376,7 @@ mod tests {
             expected_id: None,
             module: to_shared_module("test.live".into(), "Live".into(), vec![]),
             tabs: Vec::new(),
+            declared_tab: None,
             attach: std::sync::Mutex::new(NotificationAttach {
                 grace_deadline: Some(std::time::Instant::now() + notification_boot_grace()),
                 ..Default::default()
@@ -1015,6 +1388,7 @@ mod tests {
             expected_id: None,
             module: to_shared_module("test.plain".into(), "Plain".into(), vec![]),
             tabs: Vec::new(),
+            declared_tab: None,
             attach: std::sync::Mutex::new(NotificationAttach {
                 grace_deadline: Some(std::time::Instant::now() + notification_boot_grace()),
                 ..Default::default()
@@ -1028,6 +1402,7 @@ mod tests {
             expected_id: None,
             module: to_shared_module("test.off".into(), "Off".into(), vec![]),
             tabs: Vec::new(),
+            declared_tab: None,
             attach: std::sync::Mutex::new(NotificationAttach {
                 grace_deadline: Some(std::time::Instant::now() + notification_boot_grace()),
                 ..Default::default()
@@ -1064,6 +1439,7 @@ mod tests {
             expected_id: None,
             module: to_shared_module("test.live".into(), "Live".into(), vec![]),
             tabs: Vec::new(),
+            declared_tab: None,
             attach: std::sync::Mutex::new(NotificationAttach {
                 grace_deadline: Some(std::time::Instant::now() + notification_boot_grace()),
                 ..Default::default()
@@ -1086,6 +1462,47 @@ mod tests {
         );
     }
 
+    /// API v47, S07: the run's resolution refuses a dead process's command
+    /// the way the list read does — found while the process lives, none
+    /// after it died.
+    #[test]
+    fn declared_command_hides_a_dead_plugins_command_like_the_list_read() {
+        let declarations = r#"{
+            "capabilities": ["entity.write.cogo_point@1"],
+            "commands": [ { "id": "test.make_point", "title": "Make point",
+                "kind": "HostOp", "op": "entity.create@1",
+                "input_schema": { "type": "object" },
+                "undo_label": "Plugin point" } ]
+        }"#;
+        let process = with_commands(
+            PluginProcess::fake(owned_manifest_with_api("test.commands.plugin", 47)),
+            declarations,
+        );
+        let manager = manager_with(vec![process]);
+        assert!(
+            manager
+                .declared_command("test.commands.plugin", "test.make_point")
+                .is_some(),
+            "the command is found while the process lives"
+        );
+        assert!(
+            manager
+                .declared_command("test.commands.plugin", "test.nothere")
+                .is_none(),
+            "an unknown command id answers none"
+        );
+        manager.plugins[0]
+            .process
+            .shutdown_and_wait(Duration::from_secs(5))
+            .expect("child shut down");
+        assert!(
+            manager
+                .declared_command("test.commands.plugin", "test.make_point")
+                .is_none(),
+            "a dead process's command is refused like the list read refuses it"
+        );
+    }
+
     fn owned_manifest_with_api(
         id: &str,
         api_version: u32,
@@ -1101,6 +1518,250 @@ mod tests {
             command_prefixes: vec![],
             entity_classes: None,
         }
+    }
+
+    /// A manifest whose `xdata_apps` name `apps` (API v47 schema lookups key
+    /// on it).
+    fn manifest_with_apps(id: &str, apps: &[&str]) -> crate::ribbon::owned::OwnedPluginManifest {
+        let mut manifest = owned_manifest_with_api(id, 47);
+        manifest.xdata_apps = apps.iter().map(|app| (*app).to_string()).collect();
+        manifest
+    }
+
+    /// Sets a fake process's declarations the way a spawn does: the text and
+    /// its parse-at-spawn (API v47).
+    fn with_declarations(mut process: PluginProcess, text: &str) -> PluginProcess {
+        process.declarations = Some(text.to_owned());
+        process.declarations_json = serde_json::from_str(text).ok();
+        process
+    }
+
+    /// Sets a fake process's declared commands the way a spawn does: parsed
+    /// and validated from the declarations text (API v47, S07).
+    fn with_commands(mut process: PluginProcess, text: &str) -> PluginProcess {
+        let json = serde_json::from_str::<serde_json::Value>(text).expect("declarations JSON");
+        let known = |_: &str| true;
+        let (commands, problems) = crate::ops::parse_declared_commands(
+            &json,
+            &crate::ops::DeclaredCommandGate::kinds_only(crate::manifest::API_VERSION, &known),
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        process.commands = commands;
+        process
+    }
+
+    fn manager_with(processes: Vec<PluginProcess>) -> PluginManager {
+        let mut manager = PluginManager::new();
+        for process in processes {
+            manager.plugins.push(LoadedPlugin {
+                process: Arc::new(process),
+                library: std::path::PathBuf::new(),
+                expected_id: None,
+                module: to_shared_module("test".into(), "Test".into(), vec![]),
+                tabs: Vec::new(),
+                declared_tab: None,
+                attach: std::sync::Mutex::new(NotificationAttach {
+                    attached: true,
+                    ..Default::default()
+                }),
+            });
+        }
+        manager
+    }
+
+    /// Stage S07: the declared commands' tab joins the plugin's other
+    /// ribbon modules in load order of the same ribbon_order, and a plugin
+    /// without bindings contributes none. A disabled plugin drops out with
+    /// its other modules.
+    #[test]
+    fn ribbon_modules_carry_the_declared_commands_tab() {
+        use crate::ribbon::CadModule;
+        let process = with_commands(
+            PluginProcess::fake(plain_manifest("test.decl")),
+            r#"{"capabilities":["ui.ribbon@1"],"commands":[
+                { "id": "test.one", "title": "One", "kind": "Command",
+                  "undo_label": "One",
+                  "ribbon": { "tab": "Commands", "group": "Tools" } }]}"#,
+        );
+        let declared_tab = crate::ribbon::owned::declared_commands_tab(
+            process.id(),
+            process.commands(),
+        )
+        .map(|(title, groups)| {
+            to_shared_module(format!("{}::declared_commands", process.id()), title, groups)
+        });
+        let mut manager = PluginManager::new();
+        manager.plugins.push(LoadedPlugin {
+            declared_tab,
+            ..manager_with(vec![process]).plugins.remove(0)
+        });
+        let modules = manager.ribbon_modules(|_| false);
+        let declared: Vec<_> = modules
+            .iter()
+            .map(|(_, module)| (CadModule::id(module), CadModule::title(module)))
+            .filter(|(id, _)| id.ends_with("::declared_commands"))
+            .collect();
+        assert_eq!(
+            declared,
+            vec![("test.decl::declared_commands", "Commands")]
+        );
+        // The declared tab carries the group with the bound command.
+        let (_, module) = modules
+            .iter()
+            .find(|(_, module)| CadModule::id(module) == "test.decl::declared_commands")
+            .expect("the declared tab");
+        let groups = module.ribbon_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title, "Tools");
+        assert_eq!(groups[0].tools.len(), 1);
+
+        // A plugin without bindings adds no declared tab.
+        let plain = manager_with(vec![PluginProcess::fake(plain_manifest("test.plain"))]);
+        let modules = plain.ribbon_modules(|_| false);
+        assert!(
+            modules
+                .iter()
+                .all(|(_, module)| !CadModule::id(module).ends_with("::declared_commands")),
+            "{:?}",
+            modules.iter().map(|(_, m)| CadModule::id(m)).collect::<Vec<_>>()
+        );
+        // A disabled plugin drops its declared tab with its other modules.
+        let modules = manager.ribbon_modules(|id| id == "test.decl");
+        assert!(modules.is_empty());
+    }
+
+    /// API v47: the schema for a record app is found on the plugin that
+    /// declares it, and only when that plugin's own manifest names the app.
+    #[test]
+    fn record_schema_finds_a_declared_app_and_skips_undeclared_ones() {
+        let declarations = r#"{
+            "record_schemas": [
+                { "app": "DEMO", "schema_version": 1,
+                  "schema": { "type": "array", "items": { "type": "string" } } },
+                { "app": "OTHER", "schema_version": 2, "schema": { "type": "array" } }
+            ]
+        }"#;
+        let owner =
+            with_declarations(PluginProcess::fake(manifest_with_apps("test.schema.owner", &["DEMO"])), declarations);
+        // Declares DEMO too, but its manifest names no app: this declaration
+        // must never count.
+        let squatter = with_declarations(
+            PluginProcess::fake(manifest_with_apps("test.schema.squatter", &[])),
+            declarations,
+        );
+
+        let manager = manager_with(vec![owner, squatter]);
+
+        let found = match manager.record_schema("DEMO") {
+            RecordSchemaLookup::Declared(found) => found,
+            other => panic!("expected the declaring plugin's schema, got {other:?}"),
+        };
+        assert_eq!(found.owner_plugin_id, "test.schema.owner");
+        assert_eq!(found.schema_version, 1);
+        assert_eq!(found.schema["items"]["type"], "string");
+
+        assert!(matches!(
+            manager.record_schema("UNDECLARED"),
+            RecordSchemaLookup::Undeclared
+        ));
+        assert!(
+            matches!(manager.record_schema("OTHER"), RecordSchemaLookup::Undeclared),
+            "declared only by a plugin whose manifest does not name it"
+        );
+    }
+
+    /// API v47, fail-closed: a plugin whose manifest names the app but whose
+    /// declarations the host cannot read refuses the write instead of
+    /// leaving the app ungated.
+    #[test]
+    fn record_schema_refuses_unreadable_declarations() {
+        // Returns the refusal's plugin id and reason, or the unexpected
+        // lookup outcome.
+        let refused = |text: &str| -> Result<(String, String), String> {
+            let manager = manager_with(vec![with_declarations(
+                PluginProcess::fake(manifest_with_apps("test.schema.bad", &["DEMO"])),
+                text,
+            )]);
+            match manager.record_schema("DEMO") {
+                RecordSchemaLookup::Unreadable { plugin_id, reason } => {
+                    Ok((plugin_id.to_owned(), reason))
+                }
+                other => Err(format!("expected a refusal, got {other:?}")),
+            }
+        };
+
+        // Text that is not valid JSON.
+        let (plugin_id, reason) = refused("{not json").expect("unparsable text refuses");
+        assert_eq!(plugin_id, "test.schema.bad");
+        assert!(reason.contains("not valid JSON"), "{reason}");
+        // A malformed entry: no schema_version.
+        let (_, reason) = refused(r#"{ "record_schemas": [ { "app": "DEMO", "schema": {} } ] }"#)
+            .expect("an entry without a version refuses");
+        assert!(reason.contains("malformed"), "{reason}");
+        // A malformed entry: the schema is neither object nor array.
+        let (_, reason) = refused(
+            r#"{ "record_schemas": [ { "app": "DEMO", "schema_version": 1, "schema": "no" } ] }"#,
+        )
+        .expect("a scalar schema refuses");
+        assert!(reason.contains("malformed"), "{reason}");
+        // An entry without a text app cannot be attributed to any app.
+        let (_, reason) =
+            refused(r#"{ "record_schemas": [ { "schema_version": 1, "schema": {} } ] }"#)
+                .expect("an entry without an app refuses");
+        assert!(reason.contains("app name"), "{reason}");
+
+        // Without any declarations the plugin opts out; the app stays ungated.
+        let manager = manager_with(vec![PluginProcess::fake(manifest_with_apps(
+            "test.schema.none",
+            &["DEMO"],
+        ))]);
+        assert!(matches!(
+            manager.record_schema("DEMO"),
+            RecordSchemaLookup::Undeclared
+        ));
+    }
+
+    /// API v47: two counting declarations for one app refuse the write with
+    /// both plugins named — the first loaded does not win silently.
+    #[test]
+    fn record_schema_reports_two_declaring_plugins_as_a_conflict() {
+        let declarations = r#"{
+            "record_schemas": [
+                { "app": "DEMO", "schema_version": 1, "schema": { "type": "array" } }
+            ]
+        }"#;
+        let first = with_declarations(
+            PluginProcess::fake(manifest_with_apps("test.conflict.first", &["DEMO"])),
+            declarations,
+        );
+        let second = with_declarations(
+            PluginProcess::fake(manifest_with_apps("test.conflict.second", &["DEMO"])),
+            declarations,
+        );
+        let manager = manager_with(vec![first, second]);
+        match manager.record_schema("DEMO") {
+            RecordSchemaLookup::Conflicted { first, second } => {
+                assert_eq!(first, "test.conflict.first");
+                assert_eq!(second, "test.conflict.second");
+            }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+
+        // The second plugin does not count when its manifest does not name
+        // the app: the first declaration stands.
+        let first = with_declarations(
+            PluginProcess::fake(manifest_with_apps("test.conflict.first", &["DEMO"])),
+            declarations,
+        );
+        let squatter = with_declarations(
+            PluginProcess::fake(manifest_with_apps("test.conflict.squatter", &[])),
+            declarations,
+        );
+        let manager = manager_with(vec![first, squatter]);
+        assert!(matches!(
+            manager.record_schema("DEMO"),
+            RecordSchemaLookup::Declared(_)
+        ));
     }
 
     /// A V4-connected fake like [`crate::process::PluginProcess::fake`], but
@@ -1155,6 +1816,10 @@ mod tests {
             manifest,
             ribbon: vec![],
             ribbon_tabs: vec![],
+            declarations: None,
+            declarations_json: None,
+            commands: Vec::new(),
+            serial: crate::process::next_process_serial(),
             ribbon_title: None,
             io_lines: std::sync::Mutex::new(None),
             held_messages: std::sync::Mutex::new(Vec::new()),
@@ -1208,6 +1873,7 @@ mod tests {
             expected_id: None,
             module: to_shared_module("test.delta.pre27".into(), "Pre27".into(), vec![]),
             tabs: Vec::new(),
+            declared_tab: None,
             attach: std::sync::Mutex::new(NotificationAttach {
                 attached: true,
                 ..Default::default()
@@ -1219,6 +1885,7 @@ mod tests {
             expected_id: None,
             module: to_shared_module("test.delta.v27".into(), "V27".into(), vec![]),
             tabs: Vec::new(),
+            declared_tab: None,
             attach: std::sync::Mutex::new(NotificationAttach {
                 attached: true,
                 ..Default::default()
@@ -1298,6 +1965,76 @@ mod tests {
             !v27.iter()
                 .any(|n| matches!(n, HostNotification::DocumentChangedRegions { .. })),
             "a v27 endpoint must never receive the legacy Regions stream: {v27:?}"
+        );
+    }
+
+    /// The per-endpoint routing of the v53 entity activation: a double
+    /// click that started no command and edited no table cell fans the
+    /// notification out to every endpoint whose manifest api major passes
+    /// the notification gate (53) — and one whose manifest declares 52
+    /// receives NOTHING, not even a legacy stand-in (the notification has
+    /// none: older runners decode unknown tags into the `Unknown`
+    /// passthrough, so the host skips them at the send).
+    #[test]
+    fn entity_activated_broadcast_follows_the_notification_gate() {
+        let mut manager = PluginManager::new();
+        let (pre53_process, pre53_peer) =
+            v4_connected_process(owned_manifest_with_api("test.activated.pre53", 52));
+        let (v53_process, v53_peer) =
+            v4_connected_process(owned_manifest_with_api("test.activated.v53", 53));
+        manager.plugins.push(LoadedPlugin {
+            process: Arc::new(pre53_process),
+            library: std::path::PathBuf::new(),
+            expected_id: None,
+            module: to_shared_module("test.activated.pre53".into(), "Pre53".into(), vec![]),
+            tabs: Vec::new(),
+            declared_tab: None,
+            attach: std::sync::Mutex::new(NotificationAttach {
+                attached: true,
+                ..Default::default()
+            }),
+        });
+        manager.plugins.push(LoadedPlugin {
+            process: Arc::new(v53_process),
+            library: std::path::PathBuf::new(),
+            expected_id: None,
+            module: to_shared_module("test.activated.v53".into(), "V53".into(), vec![]),
+            tabs: Vec::new(),
+            declared_tab: None,
+            attach: std::sync::Mutex::new(NotificationAttach {
+                attached: true,
+                ..Default::default()
+            }),
+        });
+        let handle_pre53 = std::thread::spawn(move || collect_delivered_notifications(pre53_peer));
+        let handle_v53 = std::thread::spawn(move || collect_delivered_notifications(v53_peer));
+
+        // One qualifying double-click, offered through the same per-endpoint
+        // closure `publish_entity_activated` hands `broadcast_for_api`.
+        let activated = HostNotification::EntityActivated {
+            tab_id: 7,
+            handle: document::Handle::from(0x2A),
+            kind: "cogo_point".to_owned(),
+        };
+        manager.broadcast_for_api(None, &|api: u32| {
+            (api >= 53).then(|| activated.clone())
+        });
+
+        drop(manager);
+        let pre53 = handle_pre53.join().expect("pre-53 collector thread");
+        let v53 = handle_v53.join().expect("v53 collector thread");
+        assert!(
+            pre53.is_empty(),
+            "a pre-53 endpoint receives no entity activation: {pre53:?}"
+        );
+        assert_eq!(
+            v53.len(),
+            1,
+            "a v53 endpoint receives exactly one activation: {v53:?}"
+        );
+        assert!(
+            matches!(v53[0], HostNotification::EntityActivated { .. }),
+            "a v53 endpoint receives the entity activation: {v53:?}"
         );
     }
 }

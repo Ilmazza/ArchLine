@@ -5,6 +5,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod connection_workers;
+pub mod confined;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod edit_lock;
 // Same split as web_session/web_autosave: the save-routing decision (and
@@ -380,6 +381,7 @@ async fn parse_web_document(name: &str, bytes: &[u8]) -> Result<Document, String
         fix_dxf_attribute_insertion(&mut doc);
     }
     fix_viewport_status_flags(&mut doc);
+    fix_empty_layout_viewport_lists(&mut doc);
     fix_double_placed_dimension_pictures(&mut doc);
     fix_current_style_names(&mut doc);
     Ok(doc)
@@ -478,6 +480,7 @@ pub fn load_bytes(name: &str, bytes: Vec<u8>) -> Result<Document, String> {
                 .read()
                 .map_err(|e| ocs_save::dwg_read_error_message(&e, file_len))?;
             fix_viewport_status_flags(&mut doc);
+            fix_empty_layout_viewport_lists(&mut doc);
             fix_double_placed_dimension_pictures(&mut doc);
             fix_current_style_names(&mut doc);
             crate::entities::field::local_header_dates(&mut doc);
@@ -520,6 +523,20 @@ pub fn load_bytes_finalized(path: &Path, bytes: Vec<u8>) -> Result<Document, Str
 }
 
 /// Load a DWG or DXF file directly from a path (auto-detect by extension).
+/// Open a source file for reading: inside the work folder in managed mode,
+/// plainly when it is off.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_source(path: &Path) -> std::io::Result<std::fs::File> {
+    match confined::work_folder() {
+        Some(Ok(root)) => confined::open(&root, path),
+        Some(Err(why)) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            why,
+        )),
+        None => std::fs::File::open(path),
+    }
+}
+
 /// Peek at a file's leading bytes to tell a DWG (version tag "AC10xx") or an
 /// IFCCAD drawing (JSON or Zstd) from a DXF. Used for `.bak` copies, whose
 /// extension hides the real format.
@@ -528,7 +545,7 @@ pub fn load_bytes_finalized(path: &Path, bytes: Vec<u8>) -> Result<Document, Str
 pub fn sniff_dwg_or_dxf(path: &Path) -> String {
     use std::io::Read;
     let mut buf = [0u8; 64];
-    if let Ok(mut f) = std::fs::File::open(path) {
+    if let Ok(mut f) = open_source(path) {
         let _ = f.read(&mut buf);
     }
     sniff_dwg_or_dxf_bytes(&buf).to_string()
@@ -783,11 +800,16 @@ fn read_file_attempt(
         "dwg" | "dwt" | "dws" => read_dwg_path(path, progress, failsafe, low_memory_viewing),
         "dxf" => read_dxf_path(path, failsafe),
         other => match ocs_save::external_format(other) {
-            Some(format) => std::fs::read(path)
-                .map_err(|e| ReaderFailure::terminal(e.to_string()))
-                .and_then(|bytes| {
-                    ocs_save::read_external(format, &bytes).map_err(ReaderFailure::terminal)
-                }),
+            Some(format) => {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                open_source(path)
+                    .and_then(|mut file| file.read_to_end(&mut bytes))
+                    .map_err(|e| ReaderFailure::terminal(e.to_string()))
+                    .and_then(|_| {
+                        ocs_save::read_external(format, &bytes).map_err(ReaderFailure::terminal)
+                    })
+            }
             None => Err(ReaderFailure::terminal(format!(
                 "Unsupported file format: .{ext}"
             ))),
@@ -809,6 +831,7 @@ pub fn finalize_loaded_outcome(
         fix_dxf_attribute_insertion(doc);
     }
     fix_viewport_status_flags(doc);
+    fix_empty_layout_viewport_lists(doc);
     fix_double_placed_dimension_pictures(doc);
     fix_current_style_names(doc);
     crate::entities::field::local_header_dates(doc);
@@ -848,8 +871,9 @@ fn read_dwg_path(
         // in raises an in-page exception the process cannot catch. Both are
         // ordinary I/O errors through plain reads, so anything that can
         // fault — or refuses to open under a third-party lock — falls back
-        // to one in-memory snapshot read below.
-        if !cloud_placeholder(path) {
+        // to one in-memory snapshot read below. Managed mode always takes the
+        // snapshot: it is read through the verified handle.
+        if confined::work_folder().is_none() && !cloud_placeholder(path) {
             match document::acadrust::DwgReader::from_mmap(path).map(DwgReader::from) {
                 Ok(mut reader) => {
                     reader.options = options.clone();
@@ -956,18 +980,7 @@ impl std::io::Seek for DwgSnapshot {
 fn read_drawing_snapshot(path: &Path) -> std::io::Result<DwgSnapshot> {
     use std::io::{Read, Seek};
 
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
-        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-    }
-
-    let mut source = options.open(path)?;
+    let mut source = open_source(path)?;
     const MAX_HEAP_SNAPSHOT_BYTES: u64 = 32 << 20;
     if source
         .metadata()
@@ -997,7 +1010,17 @@ fn read_dxf_path(path: &Path, failsafe: bool) -> Result<document::ReadOutcome, R
         failsafe,
         ..DxfReaderConfiguration::default()
     };
-    match DxfReader::from_file(path) {
+    // Managed mode reads through the verified handle, never by path.
+    let opened = if confined::work_folder().is_some() {
+        read_drawing_snapshot(path)
+            .map_err(|error| ReaderFailure::terminal(error.to_string()))
+            .and_then(|snapshot| {
+                DxfReader::from_reader(snapshot).map_err(ReaderFailure::from_reader)
+            })
+    } else {
+        DxfReader::from_file(path).map_err(ReaderFailure::from_reader)
+    };
+    match opened {
         Ok(reader) => reader
             .with_configuration(config)
             .read_with_stats()
@@ -1005,8 +1028,7 @@ fn read_dxf_path(path: &Path, failsafe: bool) -> Result<document::ReadOutcome, R
         Err(open_err) => {
             // Fall back to a shared-read snapshot when another editor holds
             // the DXF open (e.g. Windows sharing lock).
-            let snapshot = read_drawing_snapshot(path)
-                .map_err(|_| ReaderFailure::from_reader(open_err))?;
+            let snapshot = read_drawing_snapshot(path).map_err(|_| open_err)?;
             DxfReader::from_reader(snapshot)
                 .map_err(ReaderFailure::from_reader)?
                 .with_configuration(config)
@@ -1179,6 +1201,14 @@ fn materialize_missing_block_markers(doc: &mut Document) {
     }
 }
 
+/// [`resolve_raster_image_paths`] for a drawing already open: an image
+/// whose path was changed (a relative path set from the reference manager)
+/// is resolved against the host drawing's folder before it is reloaded.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_image_references(doc: &mut Document, base_dir: Option<&Path>) {
+    resolve_raster_entity_paths(doc, base_dir);
+}
+
 /// A RasterImage entity stores its file path on the linked ImageDefinition,
 /// often as the original author's absolute path (e.g. a Windows / VMware share)
 /// that doesn't exist on this machine. Resolve each image to a usable path:
@@ -1188,6 +1218,31 @@ fn materialize_missing_block_markers(doc: &mut Document) {
 /// through the name-keyed byte registry instead.
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_raster_image_paths(doc: &mut Document, base_dir: Option<&Path>) {
+    use document::objects::ObjectType;
+
+    resolve_raster_entity_paths(doc, base_dir);
+
+    // Underlay definitions (PDF/DWF/DGN) store their file the same way raster
+    // images do — resolve them with the same fallbacks so a drawing shipped
+    // next to its PDF finds it even when the stored relative path is stale.
+    for o in doc.objects.values_mut() {
+        if let ObjectType::UnderlayDefinition(def) = o {
+            if def.file_path.trim().is_empty() {
+                continue;
+            }
+            if let Some(resolved) = resolve_image_file(&def.file_path, base_dir) {
+                def.file_path = resolved;
+            }
+        }
+    }
+}
+
+/// Each raster image entity's draw path, resolved from its own path or its
+/// definition's. Only the entity is written: the definition keeps the path
+/// as stored, so a relative path set from the reference manager is saved as
+/// typed. Underlay definitions are left as they are.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_raster_entity_paths(doc: &mut Document, base_dir: Option<&Path>) {
     use document::objects::ObjectType;
     use document::EntityType;
     use std::collections::HashMap;
@@ -1228,20 +1283,6 @@ fn resolve_raster_image_paths(doc: &mut Document, base_dir: Option<&Path>) {
     for (handle, path) in updates {
         if let Some(EntityType::RasterImage(img)) = doc.get_entity_mut(handle) {
             img.file_path = path;
-        }
-    }
-
-    // Underlay definitions (PDF/DWF/DGN) store their file the same way raster
-    // images do — resolve them with the same fallbacks so a drawing shipped
-    // next to its PDF finds it even when the stored relative path is stale.
-    for o in doc.objects.values_mut() {
-        if let ObjectType::UnderlayDefinition(def) = o {
-            if def.file_path.trim().is_empty() {
-                continue;
-            }
-            if let Some(resolved) = resolve_image_file(&def.file_path, base_dir) {
-                def.file_path = resolved;
-            }
         }
     }
 }
@@ -1441,35 +1482,16 @@ pub fn dropped_on_save_count(
         .objects
         .values()
         .filter(|object| match object {
-            document::objects::ObjectType::Unknown {
-                raw_dxf_codes,
-                raw_dwg_data,
-                raw_dwg_version,
-                ..
-            } => {
-                if is_dxf {
-                    raw_dxf_codes.is_none()
-                } else {
-                    raw_dwg_data.is_none()
-                        || raw_dwg_version.is_some_and(|source| source != target_version)
-                }
+            document::objects::ObjectType::Unknown { raw_dxf_codes, .. } if is_dxf => {
+                raw_dxf_codes.is_none()
             }
-            _ => false,
+            _ => !is_dxf && ocs_save::dwg_skips_object(object, target_version),
         })
         .count();
     for e in doc.entities() {
         let dropped = match e {
-            document::EntityType::Unknown(entity) => {
-                if is_dxf {
-                    entity.raw_dxf_codes.is_none()
-                } else {
-                    entity.raw_dwg_data.is_none()
-                        || entity
-                            .dwg_source_version
-                            .is_some_and(|source| source != target_version)
-                }
-            }
-            _ => false,
+            document::EntityType::Unknown(entity) if is_dxf => entity.raw_dxf_codes.is_none(),
+            _ => !is_dxf && ocs_save::dwg_skips_entity(e, target_version),
         };
         if dropped {
             n += 1;
@@ -2162,24 +2184,41 @@ pub async fn pick_plot_style() -> Result<Option<plot_style::PickedPlotStyle>, St
 /// against the returned name-only path (there is no filesystem behind it),
 /// mirroring the PDF-underlay pick; decoding then comes from those bytes, and
 /// the entity the IMAGE command commits resolves through the same registry.
+macro_rules! pick_image_handle {
+    ($extensions:expr) => {
+        crate::sys::file_dialog()
+            .set_title(crate::t!("Select Image File").as_ref())
+            .add_filter(crate::t!("Images").as_ref(), $extensions)
+            .add_filter(crate::t!("PNG").as_ref(), &["png"])
+            .add_filter(crate::t!("JPEG").as_ref(), &["jpg", "jpeg"])
+            .add_filter(crate::t!("All Files").as_ref(), &["*"])
+            .pick_file()
+            .await
+            .ok_or_else(|| "Cancelled".to_string())?
+    };
+}
+
+const IMAGE_PICK_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "bmp", "tiff", "tif", "webp", "gif", "jp2",
+];
+
+const EMBED_IMAGE_PICK_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "tiff", "tif", "jp2"];
+
+/// Pick an image file path for IMAGE/IMAGEATTACH without decoding on the
+/// executor thread (native decodes on a worker thread via `background_task`).
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn pick_image_path() -> Result<PathBuf, String> {
+    let handle = pick_image_handle!(IMAGE_PICK_EXTENSIONS);
+    Ok(crate::sys::handle_path(&handle))
+}
+
 /// Native decodes straight from the picked file.
 ///
 /// The filter names exactly the formats the `image` crate features build
-/// (Cargo.toml) — png/jpeg/bmp/tiff/webp/gif — and `io::web_drop` accepts the
-/// same set for drops.
+/// (Cargo.toml) — png/jpeg/bmp/tiff/webp/gif — plus the hooked JPEG 2000
+/// (`.jp2`), and `io::web_drop` accepts the same set for drops.
 pub async fn pick_image_file() -> Result<(PathBuf, u32, u32), String> {
-    let handle = crate::sys::file_dialog()
-        .set_title(crate::t!("Select Image File").as_ref())
-        .add_filter(
-            crate::t!("Images").as_ref(),
-            &["png", "jpg", "jpeg", "bmp", "tiff", "tif", "webp", "gif"],
-        )
-        .add_filter(crate::t!("PNG").as_ref(), &["png"])
-        .add_filter(crate::t!("JPEG").as_ref(), &["jpg", "jpeg"])
-        .add_filter(crate::t!("All Files").as_ref(), &["*"])
-        .pick_file()
-        .await
-        .ok_or_else(|| "Cancelled".to_string())?;
+    let handle = pick_image_handle!(IMAGE_PICK_EXTENSIONS);
     let path = crate::sys::handle_path(&handle);
     // Web only: the name-only path has nothing behind it, so the bytes go
     // into the registry. Native decodes from the file itself, so an edited
@@ -2258,21 +2297,18 @@ pub async fn pick_insert_object() -> Result<ole_embed::EmbeddedImage, String> {
     rx.await.map_err(|_| "Cancelled".to_string())?
 }
 
+/// Pick an image file path for IMAGEEMBED without reading or decoding on the
+/// executor thread (native reads/decodes on a worker thread).
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn pick_embedded_image_path() -> Result<PathBuf, String> {
+    let handle = pick_image_handle!(EMBED_IMAGE_PICK_EXTENSIONS);
+    Ok(crate::sys::handle_path(&handle))
+}
+
 /// Pick an image file and prepare it for embedding (IMAGEEMBED). The bytes
 /// are read before returning so the OLE2FRAME payload is ready to place.
 pub async fn pick_embedded_image_file() -> Result<ole_embed::EmbeddedImage, String> {
-    let handle = crate::sys::file_dialog()
-        .set_title(crate::t!("Select Image File").as_ref())
-        .add_filter(
-            crate::t!("Images").as_ref(),
-            &["png", "jpg", "jpeg", "bmp", "tiff", "tif"],
-        )
-        .add_filter(crate::t!("PNG").as_ref(), &["png"])
-        .add_filter(crate::t!("JPEG").as_ref(), &["jpg", "jpeg"])
-        .add_filter(crate::t!("All Files").as_ref(), &["*"])
-        .pick_file()
-        .await
-        .ok_or_else(|| "Cancelled".to_string())?;
+    let handle = pick_image_handle!(EMBED_IMAGE_PICK_EXTENSIONS);
     let name = handle.file_name();
     let bytes = handle.read().await;
     ole_embed::EmbeddedImage::from_bytes(name, bytes)
@@ -2338,12 +2374,14 @@ pub fn save_owned_as_version_atomic(
             let Some(expected) = expected_fingerprint else {
                 return Ok(());
             };
+            // A network share may not give a file one stable identity, so a
+            // path that no longer names the opened file is judged by its own
+            // fingerprint: a replaced drawing has other content (#4524).
             let current = match verify_reader {
-                Some(mut file) => match edit_lock::path_matches_file(path, &file) {
-                    Ok(true) => edit_lock::FileFingerprint::capture_from(&mut file),
-                    Ok(false) | Err(_) => return Err(SaveFailure::externally_modified(path)),
-                },
-                None => edit_lock::FileFingerprint::capture(path),
+                Some(mut file) if edit_lock::path_matches_file(path, &file).unwrap_or(false) => {
+                    edit_lock::FileFingerprint::capture_from(&mut file)
+                }
+                _ => edit_lock::FileFingerprint::capture(path),
             };
             match current {
                 Ok(current) if current == expected => Ok(()),
@@ -2374,6 +2412,9 @@ pub fn verify_save_destination(logical: &Path, physical: &Path) -> Result<(), Sa
         std::fs::canonicalize(physical),
     ) {
         (Ok(logical), Ok(physical)) if logical == physical => Ok(()),
+        // Some network and virtual drives cannot be resolved at all; the
+        // writer then got the path as given (#4524).
+        (Err(_), Err(_)) if logical == physical => Ok(()),
         _ => Err(SaveFailure::externally_modified(logical)),
     }
 }
@@ -2425,6 +2466,10 @@ where
     if ext == "dxf" {
         crate::entities::spline::complete_nurbs_for_dxf(&mut doc);
         ocs_save::prune_omitted_dxf_records(&mut doc);
+    } else if ocs_save::external_format(&ext).is_none() {
+        // Records with no DWG bytes of this version cannot be written; the
+        // Save As warning already told the user they are dropped (#4379).
+        ocs_save::prune_unwritable_dwg_records(&mut doc, version);
     }
     let result = match ext.as_str() {
         "dxf" => DxfWriter::new(&doc)
@@ -2649,17 +2694,39 @@ fn replace_save_file_inner(
     use std::os::windows::ffi::OsStrExt;
     let replaced: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let replacement: Vec<u16> = temp_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, ReplaceFileW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS,
+    };
+    // ReplaceFileW copies the drawing's security descriptor onto the new
+    // file; a network share that does not let the user write ACLs refuses
+    // that with "Access is denied" (#3636), so ACL and merge errors are
+    // ignored, and a share that still refuses gets a plain replacing move.
     let ok = unsafe {
-        windows_sys::Win32::Storage::FileSystem::ReplaceFileW(
+        ReplaceFileW(
             replaced.as_ptr(),
             replacement.as_ptr(),
             std::ptr::null(),
-            0,
+            REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS,
             std::ptr::null(),
             std::ptr::null(),
         )
     };
-    if ok == 0 {
+    if ok != 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() != Some(5) {
+        return Err(error);
+    }
+    let moved = unsafe {
+        MoveFileExW(
+            replacement.as_ptr(),
+            replaced.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(())
@@ -3480,6 +3547,43 @@ pub fn fix_viewport_status_flags(doc: &mut Document) {
         if let Some(EntityType::Viewport(vp)) = doc.get_entity_mut(handle) {
             vp.turn_on();
             vp.status.locked = (bits & 0x4000) != 0;
+        }
+    }
+}
+
+/// A DWG of release 2000 or older stores no list of a layout's viewports, so
+/// its layouts open with none listed, and the first viewport added to one
+/// (as `MVIEW` adds one) would head the list and be taken for its sheet.
+/// List the viewports each such layout's block holds, in the block's order,
+/// as reading a DXF does.
+pub fn fix_empty_layout_viewport_lists(doc: &mut Document) {
+    use document::objects::ObjectType;
+    let lists: Vec<(document::Handle, Vec<document::Handle>)> = doc
+        .objects
+        .iter()
+        .filter_map(|(handle, object)| {
+            let ObjectType::Layout(layout) = object else {
+                return None;
+            };
+            if !layout.viewports.is_empty() || layout.name.eq_ignore_ascii_case("Model") {
+                return None;
+            }
+            let block = doc
+                .block_records
+                .iter()
+                .find(|block| block.handle == layout.block_record)?;
+            let viewports: Vec<document::Handle> = block
+                .entity_handles
+                .iter()
+                .copied()
+                .filter(|entity| matches!(doc.get_entity(*entity), Some(EntityType::Viewport(_))))
+                .collect();
+            (!viewports.is_empty()).then_some((*handle, viewports))
+        })
+        .collect();
+    for (handle, viewports) in lists {
+        if let Some(ObjectType::Layout(layout)) = doc.objects.get_mut(&handle) {
+            layout.viewports = viewports;
         }
     }
 }

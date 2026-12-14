@@ -88,6 +88,11 @@ impl OpenCADStudio {
                 }
                 Task::none()
             }
+            TextStyleMsg::Toggle("usage_open") => {
+                self.text_style_manager.textstyle_usage_open =
+                    !self.text_style_manager.textstyle_usage_open;
+                Task::none()
+            }
             TextStyleMsg::Toggle(field) => {
                 if self.selected_textstyle_is_read_only() {
                     return Task::none();
@@ -473,6 +478,7 @@ impl OpenCADStudio {
             }
             TableStyleMsg::Apply => {
                 self.stage_tablestyle_bufs();
+                self.ts_settle_grids();
                 self.style_stage_commit();
                 Task::none()
             }
@@ -653,7 +659,8 @@ impl OpenCADStudio {
                     let name = self.scale_list.scale_rename_buf.trim().to_string();
                     let old = self.scale_list.scale_rename.clone().unwrap_or_default();
                     let units_open = self.scale_list.scale_edit_adding || !self.scale_units_locked(i, &old);
-                    let number = |text: &str| text.trim().parse::<f64>().ok().filter(|v| *v > 0.0);
+                    // Each side of a scale is a factor: arithmetic, no unit name.
+                    let number = |text: &str| scale_number(text).filter(|v| *v > 0.0);
                     let refusal = if name.is_empty() {
                         Some(
                             crate::t!("No name specified for this scale.  Please enter a name.")
@@ -686,8 +693,8 @@ impl OpenCADStudio {
                 if self.scale_list.scale_edit_adding {
                     // Add: a unique name and a positive ratio make the scale.
                     let name = self.scale_list.scale_rename_buf.trim().to_string();
-                    let paper = self.scale_list.scale_manager_paper_buf.trim().parse::<f64>().ok();
-                    let drawing = self.scale_list.scale_manager_drawing_buf.trim().parse::<f64>().ok();
+                    let paper = scale_number(&self.scale_list.scale_manager_paper_buf);
+                    let drawing = scale_number(&self.scale_list.scale_manager_drawing_buf);
                     let (Some(paper), Some(drawing)) = (paper, drawing) else {
                         return Task::none();
                     };
@@ -1003,4 +1010,12 @@ impl OpenCADStudio {
             }
         }
     }
+}
+
+/// A typed side of a scale (paper or drawing units): a factor, so
+/// arithmetic works (`=1/4`) and a unit name does not.
+pub(super) fn scale_number(text: &str) -> Option<f64> {
+    crate::entities::entry::parse_entry(text, crate::entities::entry::EntryKind::Scalar)
+        .ok()
+        .filter(|value| value.is_finite())
 }

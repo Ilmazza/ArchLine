@@ -2211,7 +2211,9 @@ impl Scene {
                         self.memos.instanced_fills.borrow().len()
                     );
                 }
-                walk(None)
+                let targets =
+                    self.content_walk_targets(self.render_scene_root(target_block).content_block());
+                walk(Some(&targets))
             }
         };
         let fills = std::sync::Arc::new(fills);
@@ -2276,8 +2278,11 @@ impl Scene {
         annotation_scale_handle: Option<Handle>,
         all_visible: bool,
         viewport: Option<Handle>,
-    ) -> Vec<HatchModel> {
-        self.instanced_hatch_models_filtered(
+    ) -> Vec<(Handle, HatchModel)> {
+        // Each fill with the top-level reference that places it, so a cache
+        // can tell which references to watch.
+        self.instanced_hatch_models_hosted_for_document(
+            &self.session.document,
             layout_block,
             hatch_bg,
             tint_selected,
@@ -3230,7 +3235,9 @@ impl Scene {
         } else {
             let pat_name = &dxf.pattern.name;
             if let Some(entry) = crate::scene::model::hatch_patterns::find(pat_name) {
-                entry.gpu.clone()
+                // A hatch with no stored lines is drawn from the catalog at
+                // its size in the current drawing, imperial or metric.
+                crate::scene::model::hatch_patterns::drawing_pattern(entry)
             } else if matches!(
                 dxf.pattern_type,
                 document::entities::hatch::HatchPatternType::UserDefined
@@ -3463,6 +3470,47 @@ impl Scene {
         unresolved
     }
 
+    /// Rebuild the image models after a change that reaches only pictures
+    /// (an image's path, a reload), leaving out those `hidden` says are
+    /// unloaded. Like a finished reseed, this takes no geometry bump when
+    /// every picture it draws was drawn before: the wires, draw order and
+    /// spatial index are untouched, and the fresh pictures go into the
+    /// cached gathered lists in place. On a drawing of millions of objects
+    /// the bump is a full rebuild that holds the window for seconds. A
+    /// picture drawn for the first time is not in any cached list, so then
+    /// only the image lists are gathered again.
+    pub fn refresh_images_in_place(&mut self, hidden: impl Fn(&EntityType) -> bool) {
+        let before: rustc_hash::FxHashSet<Handle> = self.models.images.keys().copied().collect();
+        let epoch = self.epochs.geometry_epoch;
+        // Which images a zoom step reads again is found once per geometry
+        // epoch; with no bump here, an image that was missing would stay
+        // out of it and never be drawn sharper.
+        self.raster_refresh.forget_sources();
+        self.populate_images_from_document_unbumped();
+        let hide: Vec<Handle> = self
+            .session
+            .document
+            .entities()
+            .filter(|entity| hidden(entity))
+            .map(|entity| entity.common().handle)
+            .collect();
+        for handle in hide {
+            self.models.images.remove(&handle);
+        }
+        if self.models.images.keys().any(|handle| !before.contains(handle)) {
+            // A picture drawn for the first time is in no cached list: drop
+            // the gathered image lists so the next frame gathers them again.
+            // The wires, draw order and spatial index stay as they are.
+            self.caches.image_cache.borrow_mut().clear();
+            self.caches.frozen_image_cache.borrow_mut().clear();
+            self.caches.paper_sheet_render_cache.borrow_mut().clear();
+            return;
+        }
+        let mut handles: Vec<Handle> = before.into_iter().collect();
+        handles.sort_unstable_by_key(|handle| handle.value());
+        self.patch_image_caches(epoch, &handles);
+    }
+
     fn populate_images_from_document_unbumped(&mut self) {
         self.models.images.clear();
         let entries: Vec<(Handle, document::entities::EntityType)> = self
@@ -3476,6 +3524,25 @@ impl Scene {
             })
             .map(|e| (e.common().handle, e.clone()))
             .collect();
+        // Decode each referenced picture once, all at the same time: many
+        // placements share a few large files (clipped orthophotos), and the
+        // models below then find them in the cache instead of decoding one
+        // file after another.
+        let mut paths: Vec<&str> = entries
+            .iter()
+            .filter_map(|(_, entity)| match entity {
+                EntityType::RasterImage(img) if img.is_visible() => Some(img.file_path.as_str()),
+                _ => None,
+            })
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        if paths.len() > 1 {
+            use crate::par::prelude::*;
+            paths.into_par_iter().for_each(|path| {
+                let _ = crate::media::image_source::resolve_image(path);
+            });
+        }
         for (handle, entity) in entries {
             if let Some(model) = self.image_seed_for(&entity) {
                 self.models.images.insert(handle, model);
@@ -3621,7 +3688,10 @@ impl Scene {
         entity: &document::entities::EntityType,
     ) -> Option<ImageModel> {
         match entity {
-            EntityType::RasterImage(img) => ImageModel::from_raster_image(img),
+            EntityType::RasterImage(img) => match self.raster_input_for(entity) {
+                Some(input) => self.render_raster_input(&input),
+                None => ImageModel::from_raster_image(img),
+            },
             EntityType::Ole2Frame(_) | EntityType::Underlay(_) => {
                 let input = self.raster_input_for(entity)?;
                 self.render_raster_input(&input)
@@ -4147,14 +4217,20 @@ impl Scene {
     /// What a blank document gets on top of the codec's defaults: the
     /// standard linetypes and a compatible page setup on every paper layout.
     pub fn populate_new_drawing_defaults(&mut self) {
+        // Metric before the linetypes go in: they take the drawing's sizes.
+        self.session.document.header.measurement = 1;
         crate::catalog::linetypes::populate_document(&mut self.session.document);
         // The visual styles of the reference's new drawing.
         crate::catalog::visual_styles::populate_document(&mut self.session.document);
         // A new drawing is metric, as the reference's new drawing: metre
-        // insertion units, metric measurement, and the ISO-25 dimension style
-        // current. Standard stays available for imperial work.
-        self.session.document.header.measurement = 1;
+        // insertion units, metric measurement (set above), and the ISO-25
+        // dimension style current. Standard stays available for imperial work.
         self.session.document.header.insertion_units = 6;
+        // And the metric template's limits, an A3 sheet from the origin:
+        // ZOOM All, and the view a new drawing opens on, show the origin at
+        // the lower left (#4517).
+        self.session.document.header.model_space_limits_min = document::types::Vector2::new(0.0, 0.0);
+        self.session.document.header.model_space_limits_max = document::types::Vector2::new(420.0, 297.0);
         // Its solids are drawn with eight isolines.
         self.session.document.header.isolines = 8;
         let iso = crate::scene::creation_style::ensure_iso_dim_style(&mut self.session.document);

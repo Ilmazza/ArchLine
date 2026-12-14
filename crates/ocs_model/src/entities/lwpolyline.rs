@@ -4,8 +4,8 @@ use ocs_geom::geom2d::{Curve, Polyline, PolylineVertex, RectangleFrame, Toleranc
 use crate::t;
 
 use crate::entities::common::{
-    edit_prop as edit, format_area, format_length, parse_f64, rectangle_grip, ro_prop as ro,
-    square_grip, stepper_prop as stepper, VARIES_LABEL,
+    edit_prop as edit, format_area, format_length, parse_prop, rectangle_grip, ro_prop as ro,
+    square_grip, stepper_prop as stepper, PropKind, VARIES_LABEL,
 };
 use crate::entities::traits::RenderConvertible;
 use crate::entities::transform::EntityTransform;
@@ -709,7 +709,7 @@ fn properties(pline: &LwPolyline) -> Vec<PropSection> {
         None => Property {
             label: t!("Global width").into_owned(),
             field: "global_width",
-            value: PropValue::EditText(VARIES_LABEL.to_string()),
+            value: PropValue::EditNumber(VARIES_LABEL.to_string(), PropKind::Length),
         },
     };
     let mut geometry_props = vec![
@@ -751,7 +751,7 @@ fn properties(pline: &LwPolyline) -> Vec<PropSection> {
 fn apply_geom_prop(pline: &mut LwPolyline, field: &str, value: &str) {
     match field {
         "revcloud_arc_length" => {
-            if let Some(value) = parse_f64(value) {
+            if let Some(value) = parse_prop(value, PropKind::Length) {
                 crate::entities::revcloud::set_arc_length(pline, value);
             }
             return;
@@ -786,7 +786,12 @@ fn apply_geom_prop(pline: &mut LwPolyline, field: &str, value: &str) {
         }
         _ => {}
     }
-    let Some(v) = parse_f64(value) else {
+    let kind = if field == "bulge" {
+        PropKind::Factor
+    } else {
+        PropKind::Length
+    };
+    let Some(v) = parse_prop(value, kind) else {
         return;
     };
     // Per-vertex edits target the vertex the panel is focused on.
@@ -1480,6 +1485,7 @@ impl crate::entities::traits::MassPropsCalc for document::entities::LwPolyline {
                 perimeter: 0.0,
                 cx: 0.0,
                 cy: 0.0,
+                cz: 0.0,
             };
         }
         // Kernel measurement includes bulges, closes open curves only for
@@ -1493,12 +1499,13 @@ impl crate::entities::traits::MassPropsCalc for document::entities::LwPolyline {
             let y = p.vertices.iter().map(|v| v.location.y).sum::<f64>() / n as f64;
             [x, y]
         });
-        let [cx, cy, _] = curve.plane.point_at(center);
+        let [cx, cy, cz] = curve.plane.point_at(center);
         crate::entities::traits::MassProps {
             area,
             perimeter,
             cx,
             cy,
+            cz,
         }
     }
 }
@@ -1866,8 +1873,10 @@ mod tests {
             .find(|p| p.field == "global_width")
             .unwrap();
         match &gw.value {
-            PropValue::EditText(val) => assert_eq!(parse_f64(val), Some(5.0)),
-            _ => panic!("expected EditText"),
+            PropValue::EditNumber(val, PropKind::Length) => {
+                assert_eq!(parse_prop(val, PropKind::Length), Some(5.0))
+            }
+            _ => panic!("expected a length row"),
         }
     }
 
@@ -1886,8 +1895,8 @@ mod tests {
             .find(|p| p.field == "global_width")
             .unwrap();
         match &gw.value {
-            PropValue::EditText(val) => assert_eq!(val, VARIES_LABEL),
-            _ => panic!("expected EditText with VARIES_LABEL"),
+            PropValue::EditNumber(val, _) => assert_eq!(val, VARIES_LABEL),
+            _ => panic!("expected a number row with VARIES_LABEL"),
         }
     }
 

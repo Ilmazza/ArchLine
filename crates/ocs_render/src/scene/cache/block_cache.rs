@@ -87,23 +87,11 @@ pub struct LocalWire {
     /// sub-f32 precision once the renderer translates them to world space.
     pub points_low: Vec<[f32; 3]>,
     pub is_point: bool,
-    pub point_marker: Option<PointMarker>,
-    /// SDF glyph quads for block-internal text, in block-local coordinates.
-    /// Non-empty only when SDF text is on and this sub is a TEXT/MTEXT. The
-    /// expand-time transform (`emit_wire`) maps each vertex to world exactly
-    /// like `points`, so block-instance text lands at the right place/scale.
-    pub text_verts: Vec<crate::scene::pipeline::text_gpu::TextVertex>,
-    /// The ranges of `text_verts` drawn for `\C256;` (ByLayer) runs of a
-    /// member on layer 0: like a `color_l0` wire, they take the colour of the
-    /// layer the block reference is on. Empty for members on other layers,
-    /// whose runs already carry their own layer's colour.
-    pub text_by_layer: Vec<std::ops::Range<usize>>,
-    pub searchable_text: Vec<crate::display::wire_model::SearchableTextRun>,
+    pub point_marker: Option<Box<PointMarker>>,
+    details: Option<Box<LocalWireDetails>>,
     pub key_vertices: Vec<[f64; 3]>,
     pub snap_pts: Vec<(glam::DVec3, SnapHint)>,
     pub tangent_geoms: Vec<TangentGeom>,
-    pub fill_tris: Vec<[f32; 3]>,
-    pub fill_tris_low: Vec<[f32; 3]>,
     pub fill_is_3d: bool,
     /// Preserves the planar SOLID classification through block expansion so
     /// it never gets merged with unrelated annotation fills of the same style.
@@ -111,11 +99,6 @@ pub struct LocalWire {
     /// The direction the SOLID was drawn with in its block; a reference of
     /// the block does not turn it.
     pub solid_normal: Option<[f32; 3]>,
-    /// Thickness-wall pick geometry, transformed by the insert like `points`
-    /// so a block child's extruded wall stays selectable at the instance's
-    /// place and scale. Never reaches the GPU.
-    pub pick_tris: Vec<[f32; 3]>,
-    pub pick_tris_low: Vec<[f32; 3]>,
     /// Per-wire colour from the tessellator output. For most entities this
     /// equals the sub-entity's resolved colour. For colour-split MTEXT
     /// (`\C`/`\c` inline overrides) each wire carries its own override colour.
@@ -191,6 +174,64 @@ pub struct LocalWire {
     /// between them or level with either. Strokes that then also look alike
     /// at expand time share that depth, and with it a batch (`emit_wire`).
     pub follows_previous_stroke: bool,
+}
+
+// Most block members only carry strokes. Keep the optional lists out of
+// each LocalSub slot, including slots that hold nested INSERT references.
+#[derive(Clone, Debug)]
+struct LocalWireDetails {
+    /// SDF glyph quads for block-internal text, in block-local coordinates.
+    /// Non-empty only when SDF text is on and this sub is a TEXT/MTEXT. The
+    /// expand-time transform (`emit_wire`) maps each vertex to world exactly
+    /// like `points`, so block-instance text lands at the right place/scale.
+    pub text_verts: Vec<crate::scene::pipeline::text_gpu::TextVertex>,
+    /// The ranges of `text_verts` drawn for `\C256;` (ByLayer) runs of a
+    /// member on layer 0: like a `color_l0` wire, they take the colour of the
+    /// layer the block reference is on. Empty for members on other layers,
+    /// whose runs already carry their own layer's colour.
+    pub text_by_layer: Vec<std::ops::Range<usize>>,
+    pub searchable_text: Vec<crate::display::wire_model::SearchableTextRun>,
+    pub fill_tris: Vec<[f32; 3]>,
+    pub fill_tris_low: Vec<[f32; 3]>,
+    /// Thickness-wall pick geometry, transformed by the insert like `points`
+    /// so a block child's extruded wall stays selectable at the instance's
+    /// place and scale. Never reaches the GPU.
+    pub pick_tris: Vec<[f32; 3]>,
+    pub pick_tris_low: Vec<[f32; 3]>,
+}
+
+impl LocalWireDetails {
+    const EMPTY: Self = Self {
+        text_verts: Vec::new(),
+        text_by_layer: Vec::new(),
+        searchable_text: Vec::new(),
+        fill_tris: Vec::new(),
+        fill_tris_low: Vec::new(),
+        pick_tris: Vec::new(),
+        pick_tris_low: Vec::new(),
+    };
+
+    fn into_optional(self) -> Option<Box<Self>> {
+        if self.text_verts.is_empty()
+            && self.text_by_layer.is_empty()
+            && self.searchable_text.is_empty()
+            && self.fill_tris.is_empty()
+            && self.fill_tris_low.is_empty()
+            && self.pick_tris.is_empty()
+            && self.pick_tris_low.is_empty()
+        {
+            None
+        } else {
+            Some(Box::new(self))
+        }
+    }
+}
+
+impl LocalWire {
+    fn details(&self) -> &LocalWireDetails {
+        static EMPTY: LocalWireDetails = LocalWireDetails::EMPTY;
+        self.details.as_deref().unwrap_or(&EMPTY)
+    }
 }
 
 /// The linetype side of a nested INSERT's style, resolved the way
@@ -391,6 +432,9 @@ struct ProtoNumericKey {
     bg_color: [u32; 4],
     anno_scale: u32,
     complex_lt_anno: u32,
+    /// XDWGFADECTL, LAYLOCKFADECTL and XFADECTL: an expansion's colours
+    /// carry the fade, so a new ratio needs a new expansion.
+    fades: [i32; 3],
     ins_aci: u8,
     layer_aci: u8,
     flags: u8,
@@ -474,6 +518,31 @@ impl Clone for BlockPrototypeCache {
 }
 
 impl BlockPrototypeCache {
+    fn trim_completed(&self) {
+        const MAX_VARIANTS: usize = 64;
+        const BYTE_BUDGET: usize = 16 * 1024 * 1024;
+        let mut entries = self.entries.write().unwrap_or_else(|error| error.into_inner());
+        let mut variants = 0;
+        let mut bytes = 0;
+        entries.retain(|_, bucket| {
+            bucket.retain(|entry| {
+                let PrototypeState::Ready(expansion) = &entry.state else {
+                    return true;
+                };
+                let size = expansion.estimated_bytes();
+                // Keep one ready expansion even when its definition is huge.
+                // Wires already emitted by this build own their geometry.
+                if variants != 0 && (variants >= MAX_VARIANTS || size > BYTE_BUDGET.saturating_sub(bytes)) {
+                    return false;
+                }
+                variants += 1;
+                bytes = bytes.saturating_add(size);
+                true
+            });
+            !bucket.is_empty()
+        });
+    }
+
     fn get_ready(&self, hash: u64, key: ProtoKeyRef<'_>) -> Option<Arc<CachedExpansion>> {
         let store = self
             .entries
@@ -542,8 +611,19 @@ enum PrototypeRun {
 }
 
 impl CachedExpansion {
+    fn estimated_bytes(&self) -> usize {
+        self.runs.capacity() * std::mem::size_of::<PrototypeRun>()
+            + self.runs.iter().map(|run| {
+                let wires = match run {
+                    PrototypeRun::Shared(wires, _) => wires.as_slice(),
+                    PrototypeRun::Individual(wires) => wires.as_slice(),
+                };
+                wires.iter().map(WireModel::estimated_resident_bytes).sum::<usize>()
+            }).sum::<usize>()
+    }
+
     fn new(translation: [f64; 3], wires: &[WireModel]) -> Self {
-        use crate::display::instance_model::{prototype_aabb, stubbable};
+        use crate::display::instance_model::prototype_aabb;
 
         // Preserve the position of individual surfaces, text and curves
         // in the submission order when replaying a cached cell.
@@ -614,6 +694,14 @@ fn quantize_clip_coord(v: f64) -> i64 {
 }
 
 impl BlockCache {
+    pub(in crate::scene) fn trim_completed_prototypes(&self) {
+        for definition in self.defns.values() {
+            if definition.is_prototype {
+                definition.prototypes.trim_completed();
+            }
+        }
+    }
+
     pub fn disable_prototypes(&mut self) {
         self.prototypes_enabled = false;
     }
@@ -851,16 +939,29 @@ impl BlockCache {
         cache.viewport = self.viewport;
         cache.prototypes_enabled = self.prototypes_enabled;
         cache.defns = self.defns.clone();
-        let changed_upper: HashSet<String> = changed.iter().map(|name| name.to_ascii_uppercase()).collect();
-        let mut touched: Vec<String> = cache
-            .defns
-            .keys()
-            .filter(|name| {
-                changed_upper.contains(name.as_str())
-                    || changed_upper.contains(&name.to_ascii_uppercase())
-            })
-            .cloned()
-            .collect();
+        // For the common small edit, scan `changed` case-insensitively in
+        // place: building the uppercase set (and uppercasing every defn key
+        // on a miss) allocated per key. Bulk changes keep the set path.
+        let mut touched: Vec<String> = if changed.len() <= 8 {
+            cache
+                .defns
+                .keys()
+                .filter(|name| changed.iter().any(|candidate| candidate.eq_ignore_ascii_case(name.as_str())))
+                .cloned()
+                .collect()
+        } else {
+            let changed_upper: HashSet<String> =
+                changed.iter().map(|name| name.to_ascii_uppercase()).collect();
+            cache
+                .defns
+                .keys()
+                .filter(|name| {
+                    changed_upper.contains(name.as_str())
+                        || changed_upper.contains(&name.to_ascii_uppercase())
+                })
+                .cloned()
+                .collect()
+        };
         let mut rebuilt = Vec::new();
         let mut removed = Vec::new();
         for name in touched.drain(..) {
@@ -1385,6 +1486,10 @@ fn build_defn_from_record(
             _ => None,
         });
 
+    // XREFOVERRIDE 1: what an xref draws takes the properties of its layer.
+    let xref_override = (br.flags.is_xref || br.flags.is_xref_overlay || br.name.contains('|'))
+        && doc.drawing_variable("XREFOVERRIDE").is_some_and(|value| value.trim() == "1");
+
     let cap = br.entity_handles.len();
     let mut subs: Vec<LocalSub> = Vec::with_capacity(cap);
     // How many subs each member contributed, in member order.
@@ -1413,6 +1518,7 @@ fn build_defn_from_record(
                         complex_possible,
                         &mut local,
                         display_options,
+                        xref_override,
                     );
                     counts.push((local.len() - before) as u32);
                 }
@@ -1441,6 +1547,7 @@ fn build_defn_from_record(
                 complex_possible,
                 &mut subs,
                 display_options,
+                xref_override,
             );
             produced.push((subs.len() - before) as u32);
         }
@@ -1494,9 +1601,9 @@ fn is_plain_stroke(wire: &LocalWire) -> bool {
     wire.points.len() >= 2
         && !wire.is_point
         && wire.point_marker.is_none()
-        && wire.text_verts.is_empty()
-        && wire.fill_tris.is_empty()
-        && wire.pick_tris.is_empty()
+        && wire.details().text_verts.is_empty()
+        && wire.details().fill_tris.is_empty()
+        && wire.details().pick_tris.is_empty()
         && wire
             .tangent_geoms
             .iter()
@@ -1592,6 +1699,7 @@ fn append_defn_entity(
     complex_possible: bool,
     subs: &mut Vec<LocalSub>,
     display_options: crate::scene::cache::block_cache::DisplayOptions,
+    xref_override: bool,
 ) {
     if !excluded.is_empty() && excluded.contains(&eh) {
         return;
@@ -1605,6 +1713,15 @@ fn append_defn_entity(
         annotation_scale_handle,
     );
     let entity = contextual.as_ref();
+    let by_layer;
+    let entity = if xref_override {
+        let mut copy = entity.clone();
+        crate::entities::common::set_by_layer(copy.common_mut(), 1 | 2 | 4 | 16 | 128, true);
+        by_layer = copy;
+        &by_layer
+    } else {
+        entity
+    };
     // Skip entities flagged invisible. Dynamic blocks (e.g. a visibility-
     // state parametric block) keep the geometry for every state in one
     // anonymous block and mark all but the active state's entities
@@ -1745,9 +1862,9 @@ fn inline_wire_point_cost(wire: &LocalWire) -> Option<usize> {
     (line_tangents_only
         && !wire.is_point
         && wire.point_marker.is_none()
-        && wire.text_verts.is_empty()
-        && wire.fill_tris.is_empty()
-        && wire.pick_tris.is_empty()
+        && wire.details().text_verts.is_empty()
+        && wire.details().fill_tris.is_empty()
+        && wire.details().pick_tris.is_empty()
         && wire.pattern_stations.is_empty()
         && wire.world_width == 0.0
         && matches!(wire.complex_walk, ComplexWalk::None))
@@ -2070,7 +2187,7 @@ fn tessellate_sub_local(
         // An MLINE element is the line it explodes to, resolved in this
         // viewport: its colour (like its linetype) inherits from the INSERT when
         // ByBlock, and from the INSERT's layer when ByLayer on layer 0.
-        let element = match (sub, wire.element_color, wire.element_linetype.as_deref()) {
+        let element = match (sub, geom.element_color, geom.element_linetype.as_deref()) {
             (EntityType::MLine(mline), Some(color), Some(linetype)) => Some((
                 color,
                 crate::scene::mline_style::element_style(doc, mline, color, linetype, viewport),
@@ -2100,7 +2217,7 @@ fn tessellate_sub_local(
         // An MLINE's linetypes are its elements': ByBlock and a layer-0 ByLayer
         // inherit from the INSERT, anything else is the element's own.
         let (lt_is_byblock, lt_l0, own_complex, complex_walk) =
-            match wire.element_linetype.as_deref() {
+            match geom.element_linetype.as_deref() {
                 Some(element) => {
                     let byblock = element.eq_ignore_ascii_case("byblock");
                     let bylayer = element.is_empty() || element.eq_ignore_ascii_case("bylayer");
@@ -2133,30 +2250,29 @@ fn tessellate_sub_local(
                 }
                 None => (lt_is_byblock, lt_l0, own_complex.clone(), complex_walk),
             };
-        let surfaces = geom.surfaces.map(|surfaces| *surfaces).unwrap_or_default();
+        let extras = geom.extras.map(|extras| *extras).unwrap_or_default();
+        let details = LocalWireDetails {
+            text_verts: extras.text_verts,
+            text_by_layer: if on_l0 { extras.text_by_layer } else { Vec::new() },
+            searchable_text: extras.searchable_text,
+            fill_tris: extras.fill_tris,
+            fill_tris_low: extras.fill_tris_low,
+            pick_tris: extras.pick_tris,
+            pick_tris_low: extras.pick_tris_low,
+        }.into_optional();
         result.push(LocalWire {
             plot_member: (!doc.header.plotstyle_mode).then_some(sub.common().handle),
-            points: geom.points,
+            points: geom.points.into_vec(),
             points_low: geom.points_low.into_dense(),
             is_point: matches!(sub, EntityType::Point(_)),
-            point_marker: wire.point_marker.as_deref().copied(),
-            text_verts: geom.text_verts,
-            text_by_layer: if on_l0 {
-                geom.text_by_layer
-            } else {
-                Vec::new()
-            },
-            searchable_text: geom.searchable_text,
+            point_marker: wire.point_marker,
+            details,
             key_vertices: geom.key_vertices,
             snap_pts: geom.snap_pts,
             tangent_geoms: geom.tangent_geoms,
-            fill_tris: surfaces.fill_tris,
-            fill_tris_low: surfaces.fill_tris_low,
             fill_is_3d: wire.fill_is_3d,
             fill_is_2d_solid: wire.fill_is_2d_solid,
-            solid_normal: wire.solid_normal,
-            pick_tris: surfaces.pick_tris,
-            pick_tris_low: surfaces.pick_tris_low,
+            solid_normal: extras.solid_normal,
             color: wire_color,
             layer_locked,
             contrast_bg,
@@ -2166,9 +2282,9 @@ fn tessellate_sub_local(
             pattern_length: wire_pattern_length,
             pattern: wire_pattern,
             line_weight_px: lw_px,
-            pattern_stations: geom.pattern_stations,
+            pattern_stations: extras.pattern_stations,
             world_width: wire.world_width,
-            taper_widths: geom.taper_widths,
+            taper_widths: extras.taper_widths,
             plinegen: wire.plinegen,
             snap_only: wire.snap_only,
             region_boundary_click: wire.region_boundary_click,
@@ -2503,6 +2619,7 @@ pub fn expand_insert_with_defn(
             suppress_root_points,
             insert_layer_locked,
             complex_lt_anno,
+            display_options,
         );
         let key = ProtoKeyRef {
             numeric,
@@ -2575,10 +2692,10 @@ pub fn expand_insert_with_defn(
         let translation = transform_translation(&xform);
         for wire in &mut wires {
             if !is_standalone_analytical_curve(wire) && wire.render_instance.is_none() {
-                wire.render_instance = Some(crate::display::instance_model::RenderInstance {
+                wire.render_instance = Some(Box::new(crate::display::instance_model::RenderInstance {
                     source_id: crate::display::instance_model::next_source_id(),
                     translation,
-                });
+                }));
             }
         }
         let cached = Arc::new(CachedExpansion::new(translation, &wires));
@@ -2634,6 +2751,7 @@ fn proto_numeric_key(
     suppress_root_points: bool,
     insert_layer_locked: bool,
     complex_lt_anno: f32,
+    display_options: DisplayOptions,
 ) -> ProtoNumericKey {
     let matrix = &transform.matrix.m;
     let flags = (ins_layer_plottable as u8)
@@ -2665,6 +2783,7 @@ fn proto_numeric_key(
         bg_color: bg_color.map(f32::to_bits),
         anno_scale: anno_scale.to_bits(),
         complex_lt_anno: complex_lt_anno.to_bits(),
+        fades: [display_options.xref, display_options.layer_lock, display_options.refedit],
         ins_aci,
         layer_aci,
         flags,
@@ -2677,6 +2796,14 @@ fn aabb_pixel_size(local_aabb: [f32; 4], world_per_pixel: f32) -> f32 {
     let w = (local_aabb[2] - local_aabb[0]).abs();
     let h = (local_aabb[3] - local_aabb[1]).abs();
     w.max(h) / world_per_pixel
+}
+
+fn stubbable(wire: &WireModel) -> bool {
+    let analytical = wire.render_instance.is_none()
+        && wire.pick_tris.is_empty()
+        && (crate::scene::pipeline::circle_gpu::can_extract_circle_instances(wire)
+            || crate::scene::pipeline::ellipse_gpu::can_extract_ellipse_instances(wire));
+    crate::display::instance_model::stubbable(wire, analytical)
 }
 
 fn is_standalone_analytical_curve(wire: &WireModel) -> bool {
@@ -3084,6 +3211,9 @@ impl BatchEntry {
 
 impl Batches {
     fn finalize(self, name: &str, selected: bool, bg_color: [f32; 4]) -> Vec<WireModel> {
+        // Convert once: `name.to_string().into()` per wire allocated a heap
+        // String even when the name fits WireName's inline form.
+        let name: crate::display::wire_model::WireName = name.into();
         let extra = self.extra_wires;
         let mut out: Vec<WireModel> = self
             .closed
@@ -3159,20 +3289,20 @@ impl Batches {
                     display_visible: !b.snap_only && (!b.hide_unselected || selected),
                     snap_only: b.snap_only,
                     region_boundary_click: b.region_boundary_click,
+                    tangent_from_points: false,
                     reference_only: false,
                     plot_visible: b.plot_visible,
                     fill_is_3d: b.fill_is_3d,
                     fill_is_2d_solid: b.fill_is_2d_solid,
-                    solid_normal: b.solid_normal,
                     render_instance: None,
                     stub: None,
                     dash_from_start: false,
-                    element_linetype: None,
-                    element_color: None,
                     dash_closure: b.dash_closure,
-                    name: name.to_string().into(),
+                    name: name.clone(),
                     effective_layer: b.effective_layer,
-                    block_member: b.plot_member,
+                    block_member: b
+                        .plot_member
+                        .and_then(|h| std::num::NonZeroU64::new(h.value())),
                     color,
                     selected,
                     pattern_length: b.pattern_length,
@@ -3182,24 +3312,24 @@ impl Batches {
                     aabb,
                     plinegen: b.plinegen,
                     geom: std::sync::Arc::new(crate::scene::WireGeom {
-                        taper_widths: b.taper_widths,
-                        pattern_stations: b.pattern_stations,
-                        text_verts: b.text_verts,
-                        searchable_text: b.searchable_text,
-                        points: b.points,
+                        points: b.points.into(),
                         points_low: b.points_low.into(),
                         snap_pts: b.snap_pts,
                         tangent_geoms: b.tangent_geoms,
                         key_vertices: b.key_vertices,
-                        surfaces: crate::display::wire_model::WireSurfaces {
+                        extras: crate::display::wire_model::WireExtras {
+                            taper_widths: b.taper_widths,
+                            pattern_stations: b.pattern_stations,
+                            text_verts: b.text_verts,
+                            searchable_text: b.searchable_text,
                             pick_tris: b.pick_tris,
                             pick_tris_low: b.pick_tris_low,
                             fill_tris: b.fill_tris,
                             fill_tris_low: b.fill_tris_low,
+                            solid_normal: b.solid_normal,
                             ..Default::default()
                         }
                         .into_optional(),
-                        ..crate::scene::WireGeom::default()
                     }),
                 }
             })
@@ -3207,7 +3337,7 @@ impl Batches {
         // Clipped nested-insert wires are already whole WireModels; stamp the
         // host insert's name/selected so picking maps them back correctly.
         for mut w in extra {
-            w.name = name.to_string().into();
+            w.name = name.clone();
             w.selected = selected;
             out.push(w);
         }
@@ -3328,7 +3458,7 @@ fn expand_defn(
                     // SDF text wires carry glyph quads but no points; they
                     // render at every zoom (no text LOD), so exempt them from
                     // the sub-pixel cull that drops tiny stroke / fill geometry.
-                    let is_text = !lw.text_verts.is_empty();
+                    let is_text = !lw.details().text_verts.is_empty();
                     if !is_text && aabb_pixel_size(local, wpp) < MIN_PIXEL_SIZE {
                         continue;
                     }
@@ -3512,11 +3642,11 @@ fn expand_defn(
                         for wire in &mut wires {
                             if !is_standalone_analytical_curve(wire) {
                                 wire.render_instance =
-                                    Some(crate::display::instance_model::RenderInstance {
+                                    Some(Box::new(crate::display::instance_model::RenderInstance {
                                         source_id:
                                             crate::display::instance_model::next_source_id(),
                                         translation,
-                                    });
+                                    }));
                             }
                         }
                         out.extra_wires.extend(wires.iter().cloned());
@@ -3576,12 +3706,12 @@ fn expand_defn(
                                     && wire.render_instance.is_none()
                                 {
                                     wire.render_instance =
-                                        Some(crate::display::instance_model::RenderInstance {
+                                        Some(Box::new(crate::display::instance_model::RenderInstance {
                                             source_id:
                                                 crate::display::instance_model::next_source_id(
                                                 ),
                                             translation,
-                                        });
+                                        }));
                                 }
                             }
                             out.extra_wires.extend(wires.iter().cloned());
@@ -3589,7 +3719,7 @@ fn expand_defn(
                             // stub instead of a wire per primitive (#1698).
                             let (stubbed, repeated): (Vec<_>, Vec<_>) = wires
                                 .into_iter()
-                                .partition(crate::display::instance_model::stubbable);
+                                .partition(stubbable);
                             let stubbed = (!stubbed.is_empty()).then(|| {
                                 let aabb =
                                     crate::display::instance_model::prototype_aabb(&stubbed);
@@ -3914,12 +4044,16 @@ fn emit_complex_walk(
     for wire in walked {
         let mut piece = plain.clone();
         let geom = std::sync::Arc::unwrap_or_clone(wire.geom);
-        piece.points = geom.points;
+        let extras = geom.extras.map(|e| *e).unwrap_or_default();
+        piece.points = geom.points.into_vec();
         piece.points_low = geom.points_low.into_dense();
         piece.world_width = wire.world_width;
-        piece.taper_widths = geom.taper_widths;
-        piece.text_verts = geom.text_verts;
-        piece.searchable_text = geom.searchable_text;
+        piece.taper_widths = extras.taper_widths;
+        let mut details = piece.details.take().map(|details| *details)
+            .unwrap_or(LocalWireDetails::EMPTY);
+        details.text_verts = extras.text_verts;
+        details.searchable_text = extras.searchable_text;
+        piece.details = details.into_optional();
         emit_wire(&piece, &identity, ctx, out, d_range, None);
     }
 }
@@ -3951,7 +4085,7 @@ fn emit_inherited_dash_path(
 fn set_path_points(wire: &mut LocalWire, path: &[[f64; 3]], band: Option<&[f32]>) {
     (wire.world_width, wire.taper_widths) =
         crate::scene::text::complex_lt::band_widths(band.unwrap_or_default());
-    let (points, points_low) = path
+    let (points, points_low): (Vec<_>, Vec<_>) = path
         .iter()
         .map(|p| {
             if p[0].is_nan() {
@@ -3963,7 +4097,7 @@ fn set_path_points(wire: &mut LocalWire, path: &[[f64; 3]], band: Option<&[f32]>
             ([hx, hy, hz], [lx, ly, lz])
         })
         .unzip();
-    wire.points = points;
+    wire.points = points.into();
     wire.points_low = points_low;
 }
 
@@ -4046,9 +4180,12 @@ fn emit_path_reference(
     plain.key_vertices = Vec::new();
     plain.snap_pts = Vec::new();
     plain.tangent_geoms = Vec::new();
-    plain.pick_tris = Vec::new();
-    plain.pick_tris_low = Vec::new();
-    plain.searchable_text = Vec::new();
+    if let Some(mut details) = plain.details.take() {
+        details.pick_tris = Vec::new();
+        details.pick_tris_low = Vec::new();
+        details.searchable_text = Vec::new();
+        plain.details = (*details).into_optional();
+    }
     Some((path, closure, band, plain))
 }
 
@@ -4167,7 +4304,7 @@ fn directional_band(lw: &LocalWire, accum_xform: &Transform) -> Option<Direction
         )
     };
     let mut wire = lw.clone();
-    wire.points = Vec::with_capacity(count * 2);
+    wire.points = Vec::with_capacity(count * 2).into();
     wire.points_low = Vec::with_capacity(count * 2);
     wire.taper_widths = Vec::with_capacity(count * 2);
     let push = |wire: &mut LocalWire, point: [f32; 3], low: [f32; 3], width: f64| {
@@ -4295,9 +4432,9 @@ fn emit_wire(
     previous: Option<&LocalWire>,
 ) {
     if lw.points.is_empty()
-        && lw.fill_tris.is_empty()
-        && lw.text_verts.is_empty()
-        && lw.pick_tris.is_empty()
+        && lw.details().fill_tris.is_empty()
+        && lw.details().text_verts.is_empty()
+        && lw.details().pick_tris.is_empty()
         && lw.snap_pts.is_empty()
     {
         return;
@@ -4394,9 +4531,9 @@ fn emit_wire(
     // wire in extra_wires. This lets partition_wires extract it into CircleGpu / EllipseGpu for
     // pixel-perfect analytical rendering on the GPU instead of segmented lines.
     if !lw.tangent_geoms.is_empty()
-        && lw.fill_tris.is_empty()
-        && lw.pick_tris.is_empty()
-        && lw.text_verts.is_empty()
+        && lw.details().fill_tris.is_empty()
+        && lw.details().pick_tris.is_empty()
+        && lw.details().text_verts.is_empty()
     {
         let transformed_tangents: Option<Vec<TangentGeom>> = lw
             .tangent_geoms
@@ -4487,7 +4624,7 @@ fn emit_wire(
                 // analytical arc pipeline draws both (`circle_gpu`).
                 let wire = WireModel {
                     bg_adapt,
-                    point_marker: lw.point_marker.map(Box::new),
+                    point_marker: lw.point_marker.clone(),
                     world_width: final_world_width,
                     depth_override: local_depth,
                     display_visible: !lw.snap_only && (!lw.hide_unselected || ctx.selected),
@@ -4496,13 +4633,14 @@ fn emit_wire(
                     plot_visible: lw.plot_visible,
                     fill_is_3d: false,
                     fill_is_2d_solid: false,
-                    solid_normal: None,
                     render_instance: None,
                     dash_from_start: false,
                     dash_closure: lw.dash_closure,
                     name: String::new().into(),
                     effective_layer: Some(Arc::clone(&effective_layer)),
-                    block_member: lw.plot_member,
+                    block_member: lw
+                        .plot_member
+                        .and_then(|h| std::num::NonZeroU64::new(h.value())),
                     color,
                     selected: ctx.selected,
                     pattern_length: final_pat_len,
@@ -4512,15 +4650,16 @@ fn emit_wire(
                     aabb,
                     plinegen: lw.plinegen,
                     geom: std::sync::Arc::new(crate::scene::WireGeom {
-                        taper_widths: final_taper_widths,
-                        pattern_stations: Vec::new(),
-                        text_verts: Vec::new(),
-                        points,
+                        points: points.into(),
                         points_low: points_low.into(),
                         snap_pts,
                         tangent_geoms: tangents,
                         key_vertices,
-                        ..crate::scene::WireGeom::default()
+                        extras: crate::display::wire_model::WireExtras {
+                            taper_widths: final_taper_widths,
+                            ..Default::default()
+                        }
+                        .into_optional(),
                     }),
                     ..Default::default()
                 };
@@ -4587,7 +4726,8 @@ fn emit_wire(
 
     let marker_transform = lw
         .point_marker
-        .map(|marker| transformed_point_marker(marker, accum_xform));
+        .as_deref()
+        .map(|&marker| transformed_point_marker(marker, accum_xform));
     let point_marker = marker_transform.map(|(marker, _)| marker);
 
     // Band wires take a per-child composed depth: their solid area is what
@@ -4790,7 +4930,7 @@ fn emit_wire(
                 p[2] as f64 + pl[2] as f64,
             );
             let mapped = if let (Some(source_marker), Some((target_marker, axial_scale))) =
-                (lw.point_marker, marker_transform)
+                (lw.point_marker.as_deref().copied(), marker_transform)
             {
                 transformed_marker_point(source, source_marker, target_marker, axial_scale)
             } else {
@@ -4856,19 +4996,19 @@ fn emit_wire(
     // real bug — keep the tripwire for that, but permit the empty case so debug
     // builds don't panic on legitimate geometry.
     debug_assert!(
-        lw.fill_tris_low.is_empty() || lw.fill_tris.len() == lw.fill_tris_low.len(),
+        lw.details().fill_tris_low.is_empty() || lw.details().fill_tris.len() == lw.details().fill_tris_low.len(),
         "fill_tris_low must be empty or the same length as fill_tris (got {} vs {})",
-        lw.fill_tris.len(),
-        lw.fill_tris_low.len(),
+        lw.details().fill_tris.len(),
+        lw.details().fill_tris_low.len(),
     );
-    for (idx, p) in lw.fill_tris.iter().enumerate() {
+    for (idx, p) in lw.details().fill_tris.iter().enumerate() {
         // Empty/short fill_tris_low means "no low half" (all-zero), per the
         // WireModel contract — same panic-safe access the other fill consumers
         // use (face3d_gpu, xclip). A Leader with a filled arrowhead nested in a
         // block reaches here with populated fill_tris but empty fill_tris_low;
         // a raw `[idx]` would panic in release (bounds checks are not gated by
         // debug-assertions). The debug_assert above stays as a tripwire.
-        let pl = lw.fill_tris_low.get(idx).copied().unwrap_or([0.0; 3]);
+        let pl = lw.details().fill_tris_low.get(idx).copied().unwrap_or([0.0; 3]);
         let v = accum_xform.apply(Vector3::new(
             p[0] as f64 + pl[0] as f64,
             p[1] as f64 + pl[1] as f64,
@@ -4892,13 +5032,13 @@ fn emit_wire(
     // Thickness walls: same reconstruct → transform → re-split as the fills
     // above, so a block child's wall tracks the insert's placement and scale.
     debug_assert!(
-        lw.pick_tris_low.is_empty() || lw.pick_tris.len() == lw.pick_tris_low.len(),
+        lw.details().pick_tris_low.is_empty() || lw.details().pick_tris.len() == lw.details().pick_tris_low.len(),
         "pick_tris_low must be empty or the same length as pick_tris (got {} vs {})",
-        lw.pick_tris.len(),
-        lw.pick_tris_low.len(),
+        lw.details().pick_tris.len(),
+        lw.details().pick_tris_low.len(),
     );
-    for (idx, p) in lw.pick_tris.iter().enumerate() {
-        let pl = lw.pick_tris_low.get(idx).copied().unwrap_or([0.0; 3]);
+    for (idx, p) in lw.details().pick_tris.iter().enumerate() {
+        let pl = lw.details().pick_tris_low.get(idx).copied().unwrap_or([0.0; 3]);
         let v = accum_xform.apply(Vector3::new(
             p[0] as f64 + pl[0] as f64,
             p[1] as f64 + pl[1] as f64,
@@ -4917,8 +5057,8 @@ fn emit_wire(
     // Glyphs of a layer-0 member's `\C256;` runs take the colour layer 0
     // inherits here, as the member's own ByLayer colour would.
     let by_layer_color =
-        (!lw.text_by_layer.is_empty()).then(|| resolve_color(lw, ctx, false, true));
-    for (index, tv) in lw.text_verts.iter().enumerate() {
+        (!lw.details().text_by_layer.is_empty()).then(|| resolve_color(lw, ctx, false, true));
+    for (index, tv) in lw.details().text_verts.iter().enumerate() {
         let wx = tv.pos[0] as f64 + tv.pos_low[0] as f64;
         let wy = tv.pos[1] as f64 + tv.pos_low[1] as f64;
         let wz = tv.pos[2] as f64 + tv.pos_low[2] as f64;
@@ -4945,7 +5085,7 @@ fn emit_wire(
         // wire's base — keeps it, so block-nested colour-split MTEXT stays
         // multi-colour. Per-vertex analogue of PR #301's wire-level gate.
         let by_layer =
-            by_layer_color.filter(|_| lw.text_by_layer.iter().any(|run| run.contains(&index)));
+            by_layer_color.filter(|_| lw.details().text_by_layer.iter().any(|run| run.contains(&index)));
         let rgb = if let Some(color) = by_layer {
             [color[0], color[1], color[2]]
         } else if [tv.color[0], tv.color[1], tv.color[2]] == [lw.color[0], lw.color[1], lw.color[2]]
@@ -4979,7 +5119,7 @@ fn emit_wire(
     // tracking are approximated by the mean scale here; exact reproduction
     // needs `Tz`/`Tc`/skewed `Tm` (follow-up — selection-only mismatch on the
     // invisible layer, never a visual defect).
-    if !lw.searchable_text.is_empty() {
+    if !lw.details().searchable_text.is_empty() {
         let x_axis = accum_xform.apply_rotation(Vector3::new(1.0, 0.0, 0.0));
         let y_axis = accum_xform.apply_rotation(Vector3::new(0.0, 1.0, 0.0));
         let sx = (x_axis.x * x_axis.x + x_axis.y * x_axis.y + x_axis.z * x_axis.z).sqrt();
@@ -4989,7 +5129,7 @@ fn emit_wire(
         let base_len = entry.searchable_text.len();
         entry
             .searchable_text
-            .extend(lw.searchable_text.iter().cloned());
+            .extend(lw.details().searchable_text.iter().cloned());
         crate::display::wire_model::map_searchable_runs(
             &mut entry.searchable_text[base_len..],
             &|p| {
@@ -5373,6 +5513,70 @@ mod compact_nested_tests {
         assert_eq!(finite_points, 6_000);
         assert_eq!(wires.len(), 1);
         assert!(wires[0].render_instance.is_none());
+    }
+
+    /// #4559: a new XDWGFADECTL redraws a reference at the new fade. A block
+    /// inserted twice is expanded once and its prototype reused; the fade is
+    /// baked into the prototype's colours, so its key must hold the ratio.
+    #[test]
+    fn a_new_xref_fade_reaches_a_reused_reference() {
+        let mut document = Document::new();
+        let xref = add_block(&mut document, "XR");
+        for record in document.block_records.iter_mut() {
+            if record.handle == xref {
+                record.flags.is_xref = true;
+            }
+        }
+        add_owned(
+            &mut document,
+            xref,
+            EntityType::Line(Line::from_points(Vector3::ZERO, Vector3::new(1.0, 0.0, 0.0))),
+        );
+        let insert = Insert::new("XR", Vector3::ZERO);
+        let handle = document.add_entity(EntityType::Insert(insert.clone())).unwrap();
+        document
+            .add_entity(EntityType::Insert(Insert::new("XR", Vector3::new(5.0, 0.0, 0.0))))
+            .unwrap();
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let cache = BlockCache::build(&document, 1.0, None, true, black, None, &HashMap::default(), Default::default());
+        let color_at = |xref_fade: i32| {
+            let display_options = DisplayOptions { xref: xref_fade, ..Default::default() };
+            let wires = expand_insert(
+                &document,
+                &cache,
+                &insert,
+                handle,
+                [1.0; 4],
+                0,
+                0.0,
+                [0.0; 8],
+                1.0,
+                InheritStyle { color: [1.0; 4], pat_len: 0.0, pat: [0.0; 8], lw_px: 1.0 },
+                0,
+                true,
+                false,
+                1.0,
+                None,
+                None,
+                true,
+                black,
+                1.0,
+                crate::scene::BlockScalePolicy::FromInsert,
+                false,
+                1.0,
+                display_options,
+            )
+            .unwrap();
+            // A reused prototype comes back as a stub holding the shared wires.
+            match &wires[0].stub {
+                Some(stub) => stub.prototype[0].color,
+                None => wires[0].color,
+            }
+        };
+        let half = color_at(50);
+        let more = color_at(80);
+        assert!(more[0] < half[0], "fade 80 is darker on black than fade 50: {more:?} vs {half:?}");
+        assert_eq!(color_at(50), half);
     }
 
     /// A block arrow drawn as a tapered polyline segment (width 250 → 0, as

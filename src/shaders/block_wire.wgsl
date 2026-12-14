@@ -22,8 +22,18 @@ struct Uniforms {
     visual_style_color: vec4<f32>,
     viewport_background: vec4<f32>,
     view_tone: vec4<f32>,
+    // The shared Uniforms from `background_top` to `light_web_rotation`
+    // (33 vec4s), then the device pixel scale.
+    _shared_tail: array<vec4<f32>, 33>,
+    pixel_scale: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
+
+// Pixels of `viewport_size` per device pixel's worth: a hairline and the
+// anti-aliased edge are one device pixel, not one logical pixel, wide.
+fn device_px() -> f32 {
+    return 1.0 / max(u.pixel_scale.x, 1e-3);
+}
 
 // The view's background as packed by `pack_adapt_bg` in view_tone.z
 // (1 + 0xRRGGBB, 0 for none), and a colour resolved against it by its
@@ -108,6 +118,8 @@ struct VertexIn {
     @location(3) pos_b_low: vec3<f32>,
     @location(4) distances: vec2<f32>,
     @location(5) taper_bits: vec2<i32>,
+    // The line's rank in its block: it draws at `depth.x + rank * depth.y`.
+    @location(9) rank: f32,
     @location(6) translation: vec3<f32>,
     @location(7) translation_low: vec3<f32>,
     @location(8) depth: vec2<f32>,
@@ -146,13 +158,13 @@ fn resolve_hw(taper_ratio: f32, world_hw: f32, px_hw: f32) -> f32 {
 
 fn resolve_hw_base(taper_ratio: f32, world_hw: f32, px_hw: f32) -> f32 {
     if taper_ratio > 0.0 {
-        return max((taper_ratio * world_hw) / u.world_per_pixel, 0.5);
+        return max((taper_ratio * world_hw) / u.world_per_pixel, 0.5 * device_px());
     }
     if world_hw > 0.0 {
-        return max(world_hw / u.world_per_pixel, 0.5);
+        return max(world_hw / u.world_per_pixel, 0.5 * device_px());
     }
-    if world_hw < 0.0 { return max(-world_hw, 0.5); }
-    var display_hw = max(px_hw * u.lineweight_scale, 0.5);
+    if world_hw < 0.0 { return max(-world_hw, 0.5 * device_px()); }
+    var display_hw = max(px_hw * u.lineweight_scale, 0.5 * device_px());
     if u.lineweight_scale < 0.0 {
         let scale = -u.lineweight_scale;
         let base_hw = select(
@@ -160,9 +172,9 @@ fn resolve_hw_base(taper_ratio: f32, world_hw: f32, px_hw: f32) -> f32 {
             0.5,
             px_hw <= 0.5,
         );
-        display_hw = max(base_hw * scale, 0.5);
+        display_hw = max(base_hw * scale, 0.5 * device_px());
     }
-    return select(0.5, display_hw, u.lwdisplay_enable > 0.5);
+    return select(0.5 * device_px(), display_hw, u.lwdisplay_enable > 0.5);
 }
 
 fn marker_relative(
@@ -279,6 +291,7 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32, in: VertexIn) -> VertexOut 
     var out_dot: vec2<f32>;
 
     let taper_ratio = vec2<f32>(in.taper_bits) / 32767.0;
+    let order = in.depth.x + in.rank * in.depth.y;
     if is_world {
         // Wide polylines have physical world-unit width (world_half_width or taper > 0).
         // Expand the quad in 3D world space on the entity's plane (perpendicular to
@@ -322,12 +335,12 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32, in: VertexIn) -> VertexOut 
         let world_pos = pos_rel + perp_world * (eff_hw * side) + world_dir * along;
         var clip_pos = u.view_rot * vec4<f32>(world_pos, 1.0);
         raw_depth = clip_pos.zw;
-        clip_pos = apply_draw_order(clip_pos, in.depth.x);
+        clip_pos = apply_draw_order(clip_pos, order);
 
         final_clip = clip_pos;
         out_dist = mix(in.distances.x, in.distances.y, which_end) + along * (in.distances.y - in.distances.x) / max(world_len, 1e-6);
         out_cap = vec2<f32>(which_end * world_len, eff_hw * side);
-        out_cap_ends = vec3<f32>(world_len, world_hw_a + 0.5 * u.world_per_pixel, world_hw_b + 0.5 * u.world_per_pixel);
+        out_cap_ends = vec3<f32>(world_len, world_hw_a + 0.5 * device_px() * u.world_per_pixel, world_hw_b + 0.5 * device_px() * u.world_per_pixel);
         out_dot = vec2<f32>(max(cur_world_hw, 0.75 * u.world_per_pixel), eff_hw * side);
     } else {
         // Thin wires expand in screen pixels facing the camera with rounded end caps / joints.
@@ -362,7 +375,7 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32, in: VertexIn) -> VertexOut 
         let ndc_offset = offset_px / (u.viewport_size * 0.5);
         var clip_pos_out = clip_position + vec4<f32>(ndc_offset * clip_position.w, 0.0, 0.0);
         raw_depth = clip_pos_out.zw;
-        clip_pos_out = apply_draw_order(clip_pos_out, in.depth.x);
+        clip_pos_out = apply_draw_order(clip_pos_out, order);
 
         final_clip = clip_pos_out;
         out_dist = mix(in.distances.x, in.distances.y, mix(t_a, 1.0 - t_b, which_end))
@@ -512,8 +525,11 @@ fn in_dash_pattern(
 // (round joints / end caps outside the segment span) against the stroke
 // radius, in device pixels via the screen gradient of `cap.y`. 0 = outside
 // (discard), 1 = inside, a one-pixel ramp across the edge.
-fn edge_coverage(cap: vec2<f32>, cap_ends: vec3<f32>, px: f32) -> f32 {
-    var d = abs(cap.y);
+fn edge_coverage(cap: vec2<f32>, cap_ends: vec3<f32>, px: vec2<f32>) -> f32 {
+    // LINESMOOTHING off measures the stroke along the screen axis across
+    // it, as a stepped line is drawn: one pixel per column (or row) of a
+    // slanted line instead of one or two by the slanted distance (#4325).
+    var d = abs(cap.y) / select(1.0, px.y, u.view_tone.w > 0.5);
     var r = mix(cap_ends.y, cap_ends.z, clamp(cap.x / max(cap_ends.x, 1e-6), 0.0, 1.0));
     if cap.x < 0.0 {
         d = length(cap);
@@ -522,13 +538,17 @@ fn edge_coverage(cap: vec2<f32>, cap_ends: vec3<f32>, px: f32) -> f32 {
         d = length(vec2<f32>(cap.x - cap_ends.x, cap.y));
         r = cap_ends.z;
     }
-    return line_coverage(clamp(0.5 + (r - d) / px, 0.0, 1.0));
+    return line_coverage(clamp(0.5 + (r - d) / px.x, 0.0, 1.0));
 }
 
 // Size of one device pixel in `cap` units. Called first in the fragment
 // entry points (derivatives need uniform control flow, before any discard).
-fn cap_pixel(cap: vec2<f32>) -> f32 {
-    return max(length(vec2<f32>(dpdx(cap.y), dpdy(cap.y))), 1e-6);
+// With it, the share of that size the steeper screen axis carries (1 for
+// an axis-aligned stroke, 0.707 at 45 degrees).
+fn cap_pixel(cap: vec2<f32>) -> vec2<f32> {
+    let g = vec2<f32>(dpdx(cap.y), dpdy(cap.y));
+    let len = max(length(g), 1e-6);
+    return vec2<f32>(len, max(max(abs(g.x), abs(g.y)) / len, 0.5));
 }
 
 fn visible_fragment(in: VertexOut, cov: f32) -> bool {

@@ -21,6 +21,13 @@
 //! - Execute requests may carry only the fields their op declares, so a field
 //!   the editor reads but the schema does not list cannot carry a file.
 //!
+//! The check runs just before a request is sent, but the editor opens the file
+//! afterwards: a link created in that window is not seen. Closing that race
+//! needs the opener, not this adapter - a no-follow open in the editor, which
+//! is a separate change. Managed mode therefore guards against the files an
+//! agent names, not against concurrent changes to the work folder (and on
+//! Windows a hard link is not counted: stable Rust exposes no link count).
+//!
 //! The same rules as Open Infra Studio's MCP server (`confine`, `_no_links`,
 //! `work_folder`) and its plugin (`Mode::confine`, `real_path`, `no_links`).
 
@@ -201,6 +208,11 @@ pub(crate) fn rule(op: &str) -> Option<Rule> {
         | "civil_station_offset"
         | "civil_surface_stats"
         | "civil_surface_mesh"
+        | "list_objects"
+        | "get_object"
+        // `design_center` is a pure listing read that READ_OPS gained
+        // without a rule here, which the forwarded-op test catches.
+        | "design_center"
         | "records"
         | "record_schema"
         | "capabilities"
@@ -231,6 +243,8 @@ pub(crate) fn rule(op: &str) -> Option<Rule> {
         | "keytips"
         | "plugins"
         | "plugin_panels"
+        | "plugin_ops"
+        | "plugin_commands"
         | "check_clearances"
         | "measure_text" => Free,
         // Answered by the adapter itself: the built-in hatch catalog, and a
@@ -272,6 +286,7 @@ pub(crate) fn rule(op: &str) -> Option<Rule> {
         | "panel_button"
         | "panel_action"
         | "plugin_panel_action"
+        | "plugin_command"
         | "layout_create"
         | "layout_rename"
         | "layout_activate"

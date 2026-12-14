@@ -266,9 +266,17 @@ pub struct UserSettings {
     pub dyn_pointer_cartesian: bool,
     pub dyn_pointer_absolute: bool,
     pub dyn_pointer_on_type: bool,
+    /// DYNPROMPT: command prompts and typed input at the crosshairs.
+    pub dyn_prompt: bool,
     pub polar: bool,
     pub polar_increment_deg: f32,
     pub zoom_wheel_reversed: bool,
+    /// PLANLOCK: the model view stays on the drafting plane. A command that
+    /// tilts it asks first; orbit gestures pan instead.
+    pub plan_lock: bool,
+    /// MBUTTONPAN: the middle button pans (on) or a middle click opens the
+    /// snap override menu at the cursor (off).
+    pub mbutton_pan: bool,
     pub navigation_style: NavigationStyle,
     /// UCSDETECT: a command's first point on a planar solid face sets the
     /// UCS to that face until the command ends.
@@ -279,6 +287,11 @@ pub struct UserSettings {
     /// The numeric keypad's decimal key always types a decimal point; off,
     /// it types the layout's character (a comma then separates coordinates).
     pub keypad_decimal_point: bool,
+    /// Options > User Preferences > Typed numbers: how a typed length or
+    /// angle is read (unit names in a drawing with no unit, the feet and inch
+    /// marks, the dash, the decimal comma, a leading `=`, unit checks, the
+    /// angle unit of trigonometry).
+    pub typed_numbers: crate::entities::entry::EntryConventions,
     /// Interface scale in percent, on top of the display's own scale.
     pub ui_scale_percent: u16,
     pub zoom_factor: i32,
@@ -337,6 +350,20 @@ pub struct UserSettings {
     /// Hold duration that turns a time-sensitive right-click into the menu,
     /// in milliseconds (SHORTCUTMENUDURATION, 100..=1000).
     pub right_click_hold_ms: i32,
+    /// The right-click menu's submenus open beside it, as in other
+    /// programs' menus, instead of inside it under their row.
+    pub context_submenus_beside: bool,
+    /// How long after a key the command line waits before it lists the
+    /// matching commands, in milliseconds (INPUTSEARCHDELAY, 100..=10000).
+    pub input_search_delay_ms: u64,
+    /// Whether typing at the command line lists the matching commands and
+    /// drawing names (AUTOCOMPLETEMODE). Off, a typed name or alias runs as
+    /// typed; a running command's own suggestions still show.
+    pub autocomplete: bool,
+    /// Whether the command line's suggestion list shows each command's
+    /// one-line description beside its name (CMDDESCRIPTIONS). Off, the
+    /// list shows the names only.
+    pub command_descriptions: bool,
     /// Whether the Quad cursor menu exists at all (F12, the status-bar QUAD
     /// field, `SETVAR QUAD`). Off by default: with a target present the quad
     /// takes over the right-click, so existing users keep their habit until
@@ -466,6 +493,59 @@ pub struct UserSettings {
     /// MOVEBAK: the folder `.bak` files are written to (`None`: beside the
     /// drawing).
     pub backup_folder: Option<String>,
+    /// PROCESSLINEWORK: the code table file last used (`None`: the example
+    /// table that ships with the application).
+    pub linework_table: Option<String>,
+    /// PROCESSLINEWORK: what the lines are written as, last chosen
+    /// (`POLYLINES`, `FIGURES` or `FEATURELINES`; `None`: 3D polylines).
+    pub linework_output: Option<String>,
+    /// CONFORMSURFACE: the last depth below the design (drawing units)
+    /// and tolerances above and below it (millimetres).
+    pub conform_depth: f64,
+    pub conform_above_mm: f64,
+    pub conform_below_mm: f64,
+    /// CONFORMSTRING: the last depth below the design string and gap
+    /// between runs (drawing units), and tolerances in, out, above and
+    /// below (millimetres).
+    pub conform_string_depth: f64,
+    pub conform_string_gap: f64,
+    pub conform_in_mm: f64,
+    pub conform_out_mm: f64,
+    pub conform_string_above_mm: f64,
+    pub conform_string_below_mm: f64,
+    /// CONFORMDRAINAGE: the last tolerances in plan, above and below
+    /// (millimetres) and grade (%), height of the shots above the invert
+    /// and search distance (drawing units), and the pits' tolerances in
+    /// plan and level (millimetres).
+    pub conform_drainage_plan_mm: f64,
+    pub conform_drainage_above_mm: f64,
+    pub conform_drainage_below_mm: f64,
+    pub conform_drainage_grade: f64,
+    pub conform_drainage_height: f64,
+    pub conform_drainage_search: f64,
+    pub conform_pit_plan_mm: f64,
+    pub conform_pit_level_mm: f64,
+    /// MCEXPORT: the DXF "with string names", the name tag the names go
+    /// under (as the field controllers expect it) and the surfaces'
+    /// triangles in the DXF, and the 12da archives, as last chosen.
+    pub mc_string_names: bool,
+    pub mc_name_tag: String,
+    pub mc_faces: bool,
+    /// `OFF`, `SEPARATE` or `ONE`.
+    pub mc_12da: String,
+    /// CONFORMPOINT: the last pairing (`NEAREST`, `DESC`, `DESCNEAREST`),
+    /// search distance (drawing units, 0 for no limit), whether nearest is
+    /// measured in 3D, plan check (`RADIAL`, `EN`,
+    /// `CHOFF`), plan tolerance, whether the level is checked, and the level
+    /// tolerances above and below (millimetres).
+    pub conform_point_pair: String,
+    pub conform_point_search: f64,
+    pub conform_point_3d: bool,
+    pub conform_point_check: String,
+    pub conform_point_plan_mm: f64,
+    pub conform_point_level: bool,
+    pub conform_point_above_mm: f64,
+    pub conform_point_below_mm: f64,
     /// The file type ATTACH's picker was last left on (1-based).
     pub attach_filter: u32,
     /// SURFACEASSOCIATIVITY: new surfaces stay associative to their sources.
@@ -549,6 +629,26 @@ pub struct UserSettings {
     /// when a drawing opens (see `crate::io::font_repo`).
     #[serde(default = "default_check_missing_fonts")]
     pub check_missing_fonts: bool,
+    /// Look for a newer release each time the program starts (#4739); off,
+    /// Help › Check for Updates still asks on demand.
+    #[serde(default = "default_true")]
+    pub check_updates_at_startup: bool,
+    /// The application menu under the logo lists the recent drawings.
+    #[serde(default = "default_true")]
+    pub app_menu_recent: bool,
+    /// The Start page shows the Recent Documents panel.
+    #[serde(default = "default_true")]
+    pub start_recent: bool,
+    /// The Start page puts Recent Documents in the middle, as wide as the
+    /// page allows, with New/Open as a narrow column to its left.
+    #[serde(default)]
+    pub start_recent_centre: bool,
+    /// The Start page shows the Tutorials panel.
+    #[serde(default = "default_true")]
+    pub start_tutorials: bool,
+    /// The Start page shows the Discussions panel.
+    #[serde(default = "default_true")]
+    pub start_discussions: bool,
     /// Custom font source base URL (empty = the OpenCADStudio community
     /// repository). Each missing font is fetched as `{base}/{file_name}`,
     /// so an intranet folder or a private GitHub raw folder both work.
@@ -581,6 +681,10 @@ pub struct UserSettings {
     pub plugin_repos: Vec<String>,
     /// Height of the expanded command-history editor in logical pixels.
     pub command_history_height: f32,
+    /// Width of the command line in logical pixels.
+    pub command_line_width: f32,
+    /// Enter, node graph and MCP buttons folded away on the command line.
+    pub command_line_tools_hidden: bool,
     /// Running object-snap set + master toggle as an `$OSMODE`-style bitmask.
     /// App-level, not per-drawing: modern DWG (R2000+) has no file slot for
     /// OSMODE (it moved to the registry), so the set follows the user. A
@@ -663,6 +767,12 @@ pub struct UserSettings {
     /// `modules::draw::defaults::get_scale_pick_mode`). Per user, never
     /// written into a drawing.
     pub scale_pick_mode: u8,
+    /// INSUNITSDEFSOURCE: the units of inserted content whose INSUNITS is 0
+    /// (see `insert_unit_scale`). Per user, never written into a drawing.
+    pub insunits_def_source: i16,
+    /// INSUNITSDEFTARGET: the units of the current drawing when its INSUNITS
+    /// is 0, for the scale of inserted content. Per user.
+    pub insunits_def_target: i16,
     /// Show the floating Quick Properties panel when objects are selected.
     pub quick_properties: bool,
     /// QPLOCATION 1: the Quick Properties panel floats where it was last
@@ -733,6 +843,9 @@ pub struct UserSettings {
     /// Blocks palette: library folders or drawings, last used first.
     #[serde(default)]
     pub block_libraries: Vec<String>,
+    /// The Attach External Reference dialog's choices at its last Apply.
+    #[serde(default)]
+    pub xref_attach: Option<crate::ui::window::xref_attach::XrefAttachDefaults>,
     /// Blocks palette view: 0 extra large, 1 large, 2 medium, 3 small icons,
     /// 4 details, 5 list.
     #[serde(default = "default_block_view")]
@@ -942,14 +1055,18 @@ impl Default for UserSettings {
             dyn_pointer_cartesian: false,
             dyn_pointer_absolute: false,
             dyn_pointer_on_type: false,
+            dyn_prompt: true,
             polar: false,
             polar_increment_deg: 45.0,
             zoom_wheel_reversed: false,
+            plan_lock: false,
+            mbutton_pan: true,
             navigation_style: NavigationStyle::Cad,
             dynamic_ucs: true,
             // A Mac's built-in trackpad is the common case there.
             touchpad_pan: cfg!(target_os = "macos"),
             keypad_decimal_point: true,
+            typed_numbers: crate::entities::entry::EntryConventions::DEFAULT,
             ui_scale_percent: 100,
             zoom_factor: 60,
             cursor_size: 5,
@@ -988,6 +1105,11 @@ impl Default for UserSettings {
             double_click_block_attedit: true,
             right_click_mode: RightClickMode::ShortcutMenu,
             right_click_hold_ms: 250,
+            // ArchLine: beside, as AutoCAD opens them (the Snap Overrides flyout).
+            context_submenus_beside: true,
+            input_search_delay_ms: 300,
+            autocomplete: true,
+            command_descriptions: true,
             // The quad is opt-in in v1 (see the run of `quad_*` fields); when
             // it is on, every trigger except command-launch ships enabled,
             // and the layout matches the commercial default of 6 columns.
@@ -1038,6 +1160,37 @@ impl Default for UserSettings {
             plot_styles_folder: None,
             support_folder: None,
             backup_folder: None,
+            linework_table: None,
+            linework_output: None,
+            conform_depth: 0.0,
+            conform_above_mm: 15.0,
+            conform_below_mm: 15.0,
+            conform_string_depth: 0.0,
+            conform_string_gap: 15.0,
+            conform_in_mm: 20.0,
+            conform_out_mm: 20.0,
+            conform_string_above_mm: 10.0,
+            conform_string_below_mm: 10.0,
+            conform_drainage_plan_mm: 50.0,
+            conform_drainage_above_mm: 10.0,
+            conform_drainage_below_mm: 10.0,
+            conform_drainage_grade: 0.5,
+            conform_drainage_height: 0.0,
+            conform_drainage_search: 1.0,
+            conform_pit_plan_mm: 50.0,
+            conform_pit_level_mm: 10.0,
+            mc_string_names: false,
+            mc_name_tag: String::new(),
+            mc_faces: true,
+            mc_12da: "SEPARATE".into(),
+            conform_point_pair: "NEAREST".into(),
+            conform_point_search: 0.5,
+            conform_point_3d: false,
+            conform_point_check: "RADIAL".into(),
+            conform_point_plan_mm: 10.0,
+            conform_point_level: true,
+            conform_point_above_mm: 10.0,
+            conform_point_below_mm: 10.0,
             attach_filter: 7,
             surface_associativity: true,
             ucs_ortho: true,
@@ -1059,6 +1212,12 @@ impl Default for UserSettings {
             otrack: false,
             default_assoc_prompted: false,
             check_missing_fonts: true,
+            check_updates_at_startup: true,
+            app_menu_recent: true,
+            start_recent: true,
+            start_recent_centre: false,
+            start_tutorials: true,
+            start_discussions: true,
             font_source_url: String::new(),
             font_substitutions: Default::default(),
             qnew_template: String::new(),
@@ -1068,6 +1227,8 @@ impl Default for UserSettings {
             disabled_plugins: Vec::new(),
             plugin_repos: Vec::new(),
             command_history_height: crate::ui::command_line::HISTORY_HEIGHT_DEFAULT,
+            command_line_width: crate::ui::command_line::WIDTH_DEFAULT,
+            command_line_tools_hidden: false,
             // Snapper::default(): END|MID|CEN|NODE|QUAD|INT (63), master on.
             // Object snap is a drafting aid users expect to be live from the
             // first click; the suppress bit (16384) is left for the user to
@@ -1100,6 +1261,9 @@ impl Default for UserSettings {
             pick_auto: 5,
             pick_first: true,
             scale_pick_mode: 0,
+            // 0: a unitless block keeps its size by default (#706).
+            insunits_def_source: 0,
+            insunits_def_target: 0,
             quick_properties: false,
             quick_properties_float: false,
             quick_properties_pos: [40.0, 40.0],
@@ -1122,6 +1286,7 @@ impl Default for UserSettings {
             block_recent: Vec::new(),
             block_favorites: Vec::new(),
             block_libraries: Vec::new(),
+            xref_attach: None,
             block_palette_view: 1,
             block_palette_tab: 0,
             block_library_folder: String::new(),
@@ -1265,6 +1430,46 @@ mod tests {
         );
         assert!(!cfg.settings.pick_add, "the rest of the file must survive");
         assert_eq!(cfg.settings.savetime_min, 42);
+    }
+
+    #[test]
+    fn typed_numbers_default_and_survive_a_round_trip() {
+        use crate::entities::entry::{EntryConventions, InchMarks, TrigUnit, UnitlessReading};
+        let old: crate::config::AppConfig =
+            serde_json::from_str(r#"{"settings": {"pick_add": false}}"#).unwrap();
+        assert_eq!(
+            old.settings.typed_numbers,
+            EntryConventions::DEFAULT,
+            "a config from before the group reads with the defaults"
+        );
+        let one: crate::config::AppConfig = serde_json::from_str(
+            r#"{"settings": {"typed_numbers": {"inch_marks": "one_unit_is_one_inch"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            one.settings.typed_numbers,
+            EntryConventions {
+                inch_marks: InchMarks::OneUnitIsOneInch,
+                ..EntryConventions::DEFAULT
+            },
+            "a choice missing from the file takes its default"
+        );
+        let changed = EntryConventions {
+            unitless: UnitlessReading::Refuse,
+            inch_marks: InchMarks::OneUnitIsOneInch,
+            dash_joins_fraction: true,
+            decimal_comma: false,
+            arithmetic_needs_equals: true,
+            check_units: false,
+            trig_unit: TrigUnit::Radians,
+            space_types_a_space: true,
+        };
+        let mut cfg = old;
+        cfg.settings.typed_numbers = changed;
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains(r#""unitless":"refuse""#), "{text}");
+        let back: crate::config::AppConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.settings.typed_numbers, changed);
     }
 
     #[test]
@@ -1472,6 +1677,12 @@ impl UserSettings {
             }
             M::BackupOnSaveChanged(on) => self.backup_on_save = on,
             M::CheckMissingFontsChanged(on) => self.check_missing_fonts = on,
+            M::CheckUpdatesAtStartupChanged(on) => self.check_updates_at_startup = on,
+            M::AppMenuRecentChanged(on) => self.app_menu_recent = on,
+            M::StartRecentChanged(on) => self.start_recent = on,
+            M::StartRecentCentreChanged(on) => self.start_recent_centre = on,
+            M::StartTutorialsChanged(on) => self.start_tutorials = on,
+            M::StartDiscussionsChanged(on) => self.start_discussions = on,
             M::ZoomWheelReversedChanged(reversed) => self.zoom_wheel_reversed = reversed,
             M::NavigationStyleChanged(style) => self.navigation_style = style,
             M::MenuBarChanged(shown) => self.show_menu_bar = shown,
@@ -1482,6 +1693,7 @@ impl UserSettings {
             M::RightClickHoldMsChanged(ms) => {
                 self.right_click_hold_ms = clamp_right_click_hold_ms(ms)
             }
+            M::ContextSubmenusBesideChanged(beside) => self.context_submenus_beside = beside,
             M::TextEditModeChanged(single) => self.texteditmode = single,
             M::DimContinueModeChanged(inherit) => {
                 self.dimension_continue_mode = i16::from(inherit)

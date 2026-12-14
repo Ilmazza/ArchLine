@@ -8,8 +8,8 @@ use ocs_geom::geom2d::{
 };
 
 use crate::entities::common::{
-    center_grip, circle_grip, edit_angle_prop as edit_angle, edit_prop as edit, parse_f64,
-    ro_prop as ro,
+    center_grip, circle_grip, edit_angle_prop as edit_angle, edit_factor_prop as edit_factor,
+    edit_prop as edit, parse_prop, ro_prop as ro, PropKind,
 };
 use crate::entities::traits::{FallbackTess, Grippable, PropertyEditable, Transformable};
 use crate::entities::transform::EntityTransform;
@@ -356,7 +356,7 @@ fn properties(h: &Hatch) -> Vec<PropSection> {
             },
         ];
         if g.is_single_color {
-            pattern_props.push(edit(
+            pattern_props.push(crate::entities::common::edit_factor_prop(
                 t!("Tint/Shade").as_ref(),
                 "gradient_tint",
                 g.color_tint.clamp(0.0, 1.0),
@@ -472,7 +472,11 @@ fn properties(h: &Hatch) -> Vec<PropSection> {
             "pattern_angle",
             h.pattern_angle.to_degrees(),
         ));
-        pattern_props.push(edit(t!("Scale").as_ref(), "pattern_scale", h.pattern_scale));
+        pattern_props.push(edit_factor(
+            t!("Scale").as_ref(),
+            "pattern_scale",
+            h.pattern_scale,
+        ));
         pattern_props.push(edit(t!("Origin X").as_ref(), "origin_x", 0.0));
         pattern_props.push(edit(t!("Origin Y").as_ref(), "origin_y", 0.0));
         pattern_props.push(ro(
@@ -515,7 +519,11 @@ fn properties(h: &Hatch) -> Vec<PropSection> {
             // A predefined or custom pattern lists spacing, pen width and
             // double greyed after its origin (measured); an ISO pattern's
             // pen width stays editable.
-            pattern_props.push(edit(t!("Scale").as_ref(), "pattern_scale", h.pattern_scale));
+            pattern_props.push(edit_factor(
+                t!("Scale").as_ref(),
+                "pattern_scale",
+                h.pattern_scale,
+            ));
             // Origin edits are relative offsets.
             pattern_props.push(edit(t!("Origin X").as_ref(), "origin_x", 0.0));
             pattern_props.push(edit(t!("Origin Y").as_ref(), "origin_y", 0.0));
@@ -694,7 +702,15 @@ fn apply_geom_prop(h: &mut Hatch, field: &str, value: &str) {
         }
         _ => {}
     }
-    let Some(v) = parse_f64(value) else {
+    // The ISO pen width row shows a pen size such as `0.50 mm`, not a
+    // length in the drawing's unit.
+    let (value, kind) = match field {
+        "pattern_angle" => (value, PropKind::Angle),
+        "gradient_tint" | "pattern_scale" => (value, PropKind::Factor),
+        "iso_pen_width" => (value.trim().trim_end_matches("mm").trim(), PropKind::Factor),
+        _ => (value, PropKind::Length),
+    };
+    let Some(v) = parse_prop(value, kind) else {
         return;
     };
     match field {
@@ -1149,7 +1165,7 @@ impl Grippable for Hatch {
     ) -> Option<&'static str> {
         use crate::entities::object::GripMenuAction as A;
         match action {
-            A::HatchAngle => Some("Angle (deg)"),
+            A::HatchAngle => Some("Angle"),
             A::HatchScale => Some("Scale"),
             _ => None,
         }

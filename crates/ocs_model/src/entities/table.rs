@@ -18,7 +18,7 @@ use glam::DVec3;
 
 /// Largest cell grid (rows × columns) the property editor may grow a
 /// table to. Row/column counts are iteration counts for
-/// `apply_geom_prop`'s grow loops, but `parse_f64` accepts anything up
+/// `apply_geom_prop`'s grow loops, but the typed number may be anything up
 /// to `MAX_TYPED_MAGNITUDE` (1e15) — an unclamped request kept pushing
 /// rows/columns until the allocator failed.
 pub const MAX_TABLE_CELLS: usize = 1_000_000;
@@ -371,9 +371,9 @@ pub fn cell_text_style(
     content: Option<&document::entities::table::CellContent>,
 ) -> Option<document::Handle> {
     use document::entities::table::CellStylePropertyFlags as P;
-    content.and_then(|c| c.text_style_handle).or_else(|| {
+    known_text_style(document, content.and_then(|c| c.text_style_handle)).or_else(|| {
         let style = style_for_property(table, row, column, cell, P::TEXT_STYLE)?;
-        style.text_style_handle.or_else(|| {
+        known_text_style(document, style.text_style_handle).or_else(|| {
             let name = style.text_style_name.trim();
             document
                 .text_styles
@@ -391,7 +391,7 @@ pub fn row_style_text_style(
     style: Option<&document::objects::RowCellStyle>,
 ) -> Option<document::Handle> {
     let style = style?;
-    style.text_style_handle.or_else(|| {
+    known_text_style(document, style.text_style_handle).or_else(|| {
         let name = style.text_style_name.trim();
         document
             .text_styles
@@ -399,6 +399,52 @@ pub fn row_style_text_style(
             .find(|s| !name.is_empty() && s.name.eq_ignore_ascii_case(name))
             .map(|s| s.handle)
     })
+}
+
+/// The handle when it names a text style of the document. An imported table
+/// can reference a handle that is not there; such a handle must not win over
+/// the next stage of the chain.
+fn known_text_style(
+    document: &document::Document,
+    handle: Option<document::Handle>,
+) -> Option<document::Handle> {
+    handle.filter(|h| document.text_styles.iter().any(|s| s.handle == *h))
+}
+
+/// The text style a table cell's text draws with: the content's own, else the
+/// cell, row, column or table style that sets it, else the row style of the
+/// table style, else the Standard style. Every stage counts only when its
+/// handle (or name) resolves to a text style of the document, so a dangling
+/// handle falls through to the next stage instead of the stroke font "txt".
+/// `cell_override` also tries the handle on the cell's own style record,
+/// between the style lookup and the row style.
+pub fn cell_text_style_or_standard(
+    document: &document::Document,
+    table: &Table,
+    row: &document::entities::table::TableRow,
+    column: usize,
+    cell: &document::entities::table::TableCell,
+    content: Option<&document::entities::table::CellContent>,
+    row_style: Option<&document::objects::RowCellStyle>,
+    cell_override: bool,
+) -> Option<document::Handle> {
+    cell_text_style(document, table, row, column, cell, content)
+        .or_else(|| {
+            known_text_style(
+                document,
+                cell_override
+                    .then(|| cell.style.as_ref().and_then(|s| s.text_style_handle))
+                    .flatten(),
+            )
+        })
+        .or_else(|| row_style_text_style(document, row_style))
+        .or_else(|| {
+            document
+                .text_styles
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("Standard"))
+                .map(|s| s.handle)
+        })
 }
 
 /// The face each text style draws with, resolved the way text of that style
@@ -2239,9 +2285,9 @@ impl RenderConvertible for Table {
                 let margin = cell_h * 0.5_f32;
 
                 // Resolve text-style handle: content → cell-style → row-style.
-                let style_handle = cell_text_style(document, self, row, ci, cell, content)
-                    .or_else(|| cell.style.as_ref().and_then(|s| s.text_style_handle))
-                    .or_else(|| row_style_text_style(document, row_style));
+                let style_handle = cell_text_style_or_standard(
+                    document, self, row, ci, cell, content, row_style, true,
+                );
                 let font_owned = font_for_handle(style_handle).unwrap_or_else(|| "txt".to_string());
                 let resolved = resolved_style_for_handle(style_handle, font_owned);
 
@@ -2938,8 +2984,16 @@ pub fn tessellate_table(
                     .map(|style| style.margin_bottom as f32 * anno_scale)
                     .filter(|margin| *margin > 1e-6)
                     .unwrap_or_else(|| side_margin(v_margin, cell_h));
-                    let style_handle = cell_text_style(document, tab, row, ci, cell, Some(content))
-                        .or_else(|| row_style_text_style(document, row_style));
+                    let style_handle = cell_text_style_or_standard(
+                        document,
+                        tab,
+                        row,
+                        ci,
+                        cell,
+                        Some(content),
+                        row_style,
+                        false,
+                    );
                     let font_owned =
                         font_for_handle(style_handle).unwrap_or_else(|| "txt".to_string());
                     let resolved = resolved_style_for_handle(style_handle, font_owned);
@@ -3074,7 +3128,7 @@ pub fn tessellate_table(
                     } else {
                         entity_color
                     };
-                    if let Ok(mut atlas) = crate::text::sdf_atlas::text_atlas().lock() {
+                    {
                         for stroke in &layout.strokes {
                             let Some(run) = &stroke.run else {
                                 continue;
@@ -3120,8 +3174,7 @@ pub fn tessellate_table(
                                 continue;
                             }
                             let (quads, pen_adv) =
-                                crate::text::glyph_quads::layout_glyph_quads(
-                                    &mut atlas,
+                                crate::text::glyph_quads::layout_glyph_quads_shared(
                                     run.height,
                                     run.rotation,
                                     run.width_factor,
@@ -3181,7 +3234,6 @@ pub fn tessellate_table(
                 plot_visible: true,
                 fill_is_3d: false,
                 fill_is_2d_solid: false,
-                solid_normal: None,
                 render_instance: None,
                 dash_from_start: false,
                 name: name.clone().into(),
@@ -3194,10 +3246,7 @@ pub fn tessellate_table(
                 aabb: WireModel::UNBOUNDED_AABB,
                 plinegen: true,
                 geom: std::sync::Arc::new(crate::display::wire_model::WireGeom {
-                    taper_widths: Vec::new(),
-                    pattern_stations: Vec::new(),
-                    text_verts: Vec::new(),
-                    points,
+                    points: points.into(),
                     points_low: Default::default(),
                     snap_pts: vec![],
                     tangent_geoms: vec![],
@@ -3207,12 +3256,11 @@ pub fn tessellate_table(
                     // short low half as all-zero, so it draws at f32 precision
                     // (sub-metre error at UTM scale) — not a crash. Follow-up:
                     // double-single-split via points_to_ds to match emit_wire.
-                    surfaces: crate::display::wire_model::WireSurfaces {
+                    extras: crate::display::wire_model::WireExtras {
                         fill_tris,
                         ..Default::default()
                     }
                     .into_optional(),
-                    ..crate::display::wire_model::WireGeom::default()
                 }),
                 ..Default::default()
             }
@@ -3260,9 +3308,13 @@ pub fn tessellate_table(
         }
         let mut w = mk(entity_color, vec![], vec![], line_weight_px);
         w.aabb = [nx as f32, ny as f32, xx as f32, xy as f32];
-        w.text_verts = text_verts;
-        w.text_by_layer = text_by_layer;
-        w.searchable_text = searchable;
+        w.geom_mut().extras = crate::display::wire_model::WireExtras {
+            text_verts,
+            text_by_layer,
+            searchable_text: searchable,
+            ..Default::default()
+        }
+        .into_optional();
         out.push(w);
     }
     out
@@ -3449,6 +3501,7 @@ fn varies_value(value: &PropValue) -> PropValue {
     const VARIES: &str = crate::entities::common::VARIES_LABEL;
     match value {
         PropValue::EditText(_) => PropValue::EditText(VARIES.into()),
+        PropValue::EditNumber(_, kind) => PropValue::EditNumber(VARIES.into(), *kind),
         PropValue::PlainText(_) => PropValue::PlainText(VARIES.into()),
         PropValue::ReadOnly(_) => PropValue::ReadOnly(VARIES.into()),
         PropValue::Choice { options, .. } => PropValue::Choice {
@@ -4411,7 +4464,7 @@ impl PropertyEditable for Table {
     }
 
     fn apply_geom_prop(&mut self, field: &str, value: &str) {
-        use crate::entities::common::parse_f64;
+        use crate::entities::common::{parse_prop, PropKind};
         use document::entities::table::{
             BreakOptionFlags, CellStateFlags, CellStyle, CellStylePropertyFlags,
         };
@@ -4421,9 +4474,10 @@ impl PropertyEditable for Table {
             && !self.rows.is_empty()
             && !self.columns.is_empty()
         {
-            if let (Some(range), Some(number)) =
-                (prop_cell_range(), parse_f64(value).filter(|n| *n > 0.0))
-            {
+            if let (Some(range), Some(number)) = (
+                prop_cell_range(),
+                parse_prop(value, PropKind::Length).filter(|n| *n > 0.0),
+            ) {
                 let (r0, c0, r1, c1) = widen_to_merged(self, range);
                 let several = range_owner_cells(self, range).len() >= 2;
                 let sizes: Vec<&mut f64> = if field == "tbl_cell_width" {
@@ -4625,7 +4679,7 @@ impl PropertyEditable for Table {
                     if !format_editable {
                         return;
                     }
-                    if let Some(rotation) = parse_f64(value) {
+                    if let Some(rotation) = parse_prop(value, PropKind::Angle) {
                         if let Some(cell) = self.cell_mut(row, column) {
                             let style = cell.style.get_or_insert_with(CellStyle::new);
                             style.rotation = rotation.to_radians();
@@ -4846,7 +4900,12 @@ impl PropertyEditable for Table {
                 _ => {}
             }
         }
-        let Some(number) = parse_f64(value) else {
+        let kind = match field {
+            "tbl_direction" => PropKind::Angle,
+            "tbl_rows" | "tbl_cols" => PropKind::Factor,
+            _ => PropKind::Length,
+        };
+        let Some(number) = parse_prop(value, kind) else {
             if field == "tbl_break_direction" {
                 if !self.break_options.contains(BreakOptionFlags::ENABLE_BREAKS)
                     || self
@@ -6077,7 +6136,7 @@ mod tests {
             "tbl_cell_text_height",
         ] {
             assert!(
-                panel_value(&table, field).starts_with("EditText"),
+                panel_value(&table, field).starts_with("EditNumber"),
                 "{field}: {}",
                 panel_value(&table, field)
             );
@@ -8306,8 +8365,16 @@ fn cell_text_extents(
             let height =
                 cell_text_height(table, row, ci, cell, content, role.map(|s| s.text_height))
                     .unwrap_or(0.18);
-            let style_handle = cell_text_style(document, table, row, ci, cell, Some(content))
-                .or_else(|| row_style_text_style(document, role));
+            let style_handle = cell_text_style_or_standard(
+                document,
+                table,
+                row,
+                ci,
+                cell,
+                Some(content),
+                role,
+                false,
+            );
             let font = style_handle
                 .and_then(|handle| fonts.get(&handle).cloned())
                 .unwrap_or_else(|| "txt".to_string());

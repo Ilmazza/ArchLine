@@ -201,6 +201,7 @@ const ROWS: &[Row] = &[
     ),
     row("surface_dialog", r#"{"value":"ok"}"#, Code("no_dialog")),
     row("surface_detail_dialog", r#"{"value":"keep"}"#, Code("no_dialog")),
+    row("parcel_dialog", r#"{"value":"ok"}"#, Code("no_dialog")),
     row("mtext_dialog", r#"{"value":"first=1"}"#, Code("no_dialog")),
     row("mtext_dialog", "{}", Code("invalid_request")),
     row(
@@ -228,6 +229,7 @@ const ROWS: &[Row] = &[
     row("pdf_page_select", r#"{"value":"1"}"#, Code("no_dialog")),
     row("pdf_page_select", "{}", Code("invalid_request")),
     row("dialog_ok", "{}", Code("no_dialog")),
+    row("ifc_plan", r#"{"storey":0}"#, Code("no_dialog")),
     row(
         "dialog_answer",
         r#"{"tag":"T","value":"x"}"#,
@@ -453,6 +455,9 @@ const ROWS: &[Row] = &[
     }),
     row_then("toggle_snap", &[], "{}", Completed, |app| {
         app.snapper.snap_enabled != fresh().snapper.snap_enabled
+    }),
+    row_then("drafting_settings", &[], "{}", WaitingInput, |app| {
+        app.active_modal == Some(crate::app::ModalKind::DraftingSettings)
     }),
     row_then("toggle_ortho", &[], "{}", Completed, |app| {
         app.drafting_settings.ortho_mode != fresh().drafting_settings.ortho_mode

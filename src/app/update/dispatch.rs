@@ -128,6 +128,10 @@ impl OpenCADStudio {
             Message::TraverseAdjustSettings(message) => self.on_traverse_adjust_settings(message),
             Message::PointTool(message) => self.on_point_tool(message),
             Message::SurfaceDialog(message) => self.on_surface_dialog(message),
+            Message::ParcelDialog(message) => {
+                let task = self.on_parcel_dialog(message);
+                Task::batch([task, self.fit_parcel_window()])
+            }
             Message::MTextDialog(message) => self.on_mtext_dialog(message),
             Message::HyperlinkDialog(message) => self.update_hyperlink_dialog(message),
             Message::Spell(message) => self.update_spell(message),
@@ -135,6 +139,7 @@ impl OpenCADStudio {
             Message::PcManager(message) => self.update_pc_manager(message),
             Message::Count(message) => self.on_count(message),
             Message::GeometryCleanup(message) => self.on_geometry_cleanup(message),
+            Message::QuickProfile(message) => self.on_quick_profile(message),
             Message::NamedSelections(message) => self.on_named_selections(message),
             Message::BricscadVisibility(message) => self.on_bricscad_visibility(message),
             Message::FilesPalette(message) => self.on_files_palette(message),
@@ -254,6 +259,7 @@ impl OpenCADStudio {
             Message::DocTab(msg) => self.update_doc_tab(msg),
             Message::Window(msg) => self.update_window(msg),
             Message::CommandInput(s) => {
+                self.command_line.typed_at = Some(iced::time::Instant::now());
                 // Keys typed faster than a redraw (a keyboard macro) reach the
                 // field computed on the text it last drew: keep the text the
                 // other keys already added and append only the new part.
@@ -303,8 +309,32 @@ impl OpenCADStudio {
                 // token, a pasted `LINE 0,0 10,10`, or API-fed text all run their
                 // spaces as step separators. A leading `>` or `(` keeps spaces
                 // literal, as does an active free-form text prompt.
+                // The "Typed numbers" choice: at a point, distance or angle
+                // step a typed space is part of the entry (`2 m`, `9 1/2"`).
+                // A paste (more than one character at once) and a space on an
+                // empty entry still submit as above.
+                let typed_by_key = s.chars().count() <= self.command_line.input.chars().count() + 1;
+                let keep_spaces =
+                    typed_by_key && !s.trim().is_empty() && self.space_types_into_entry();
+                if keep_spaces && s.contains(' ') {
+                    self.command_line.typed_spaces = true;
+                }
                 let sweep = self.sync_active_field_if_any();
-                if !text_with_spaces && !literal && s.contains(' ') {
+                // With SPACE bound to something other than COMMANDSPACE (e.g.
+                // FINALIZE), a typed space also reaches the command line as a
+                // SpaceProbe that pops it and runs the binding: submitting here
+                // too would run it twice (`L` + space started LINE and then
+                // took a second Enter at its first point). (#4762)
+                let space_runs_binding = typed_by_key
+                    && s.ends_with(' ')
+                    && crate::app::shortcuts::SPACE_REBOUND_OFF_COMMANDSPACE
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                if !text_with_spaces
+                    && !literal
+                    && !keep_spaces
+                    && !space_runs_binding
+                    && s.contains(' ')
+                {
                     self.command_line.input = s;
                     return Task::batch(vec![sweep, self.on_command_submit()]);
                 }
@@ -325,7 +355,7 @@ impl OpenCADStudio {
                     self.tabs[i].dyn_fields[a].buffer =
                         (!live_input.is_empty()).then_some(live_input.clone());
                 }
-                self.command_line.autocomplete_cursor = None;
+                self.command_line.reset_autocomplete();
                 self.command_line.cancel_history_navigation();
                 // Live incremental search for INSERT/MINSERT: update picker on each keystroke
                 // without requiring Enter. Performance-first: uses upper/lower caches
@@ -541,6 +571,11 @@ impl OpenCADStudio {
             Message::Clipboard(msg) => self.update_clipboard(msg),
             Message::Find(message) => self.on_find_message(message),
             Message::Overkill(msg) => self.update_overkill(msg),
+            Message::ConformSurface(msg) => self.update_conform_surface(msg),
+            Message::ConformString(msg) => self.update_conform_string(msg),
+            Message::ConformDrainage(msg) => self.update_conform_drainage(msg),
+            Message::McExport(msg) => self.update_mc_export(msg),
+            Message::ConformPoint(msg) => self.update_conform_point(msg),
             Message::ContextMenu(msg) => self.update_context_menu_msg(msg),
             // Quad cursor menu interactions and display options
             // (docs/quad-menu.md); the glue lives next to the context-menu

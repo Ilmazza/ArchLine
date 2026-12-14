@@ -303,9 +303,11 @@ The web build is driven through two JavaScript functions instead of a process; s
 `OpenCADStudio --mcp --http [HOST:]PORT` serves the same MCP server over
 streamable HTTP instead of stdio, for a client in another process or container
 (such as the OpenAEC SuperCloud). Each `POST /mcp` carries one JSON-RPC message
-as `application/json` and gets one JSON answer. There are no server-sent events
-and no `Mcp-Session-Id`: one process is one MCP session, so run one server per
-client. A notification, a client's response, or a request withdrawn by
+as `application/json` and gets one JSON answer. Server-initiated notifications
+(task progress, log lines) stream over a `GET /mcp` connection with
+`Accept: text/event-stream`, as SSE frames with per-session event ids; a
+reconnect with `Last-Event-ID` replays the retained history it missed
+(bounded at 256 events per session). A notification, a client's response, or a request withdrawn by
 `notifications/cancelled` is answered `202 Accepted` with no body. Messages are
 handled one at a time in arrival order, the same loop as stdio, so a cancel
 posted while a request waits still cancels it.
@@ -319,6 +321,7 @@ OpenCADStudio --mcp --http 0.0.0.0:8765         # off loopback: token required
 | Variable | Meaning |
 |---|---|
 | `OCS_MCP_TOKEN` | Shared secret. Clients send `Authorization: Bearer <token>`. Required, at least 32 characters, to listen off loopback; when set it is required on every address. |
+| `OCS_MCP_TOKEN_FILE` | Path to a file holding the token instead (takes precedence); re-read when its mtime changes, so the secret rotates without a restart — handy with a secrets manager. A file that becomes unreadable keeps the last good token. |
 | `OCS_MCP_HOSTS` | Comma-separated host names a request's `Host` header may carry besides the defaults (`cad.example` or `cad.example:443`). |
 | `OCS_MCP_ORIGINS` | Comma-separated browser origins that may call (`https://app.example`). |
 
@@ -334,7 +337,8 @@ The rules are those of Open Infra Studio's MCP server:
   `OCS_MCP_ORIGINS`. MCP clients that are not browsers send none.
 - With a token, a missing or wrong `Authorization` gets 401 with
   `WWW-Authenticate: Bearer`. The token is compared in constant time.
-- After those checks: 405 for a method other than POST, 404 for a path other
+- After those checks: 405 for a method other than POST (GET opens the SSE
+  stream above when it carries `Accept: text/event-stream`), 404 for a path other
   than `/mcp` or `/`, 415 when `Content-Type` is not `application/json`, 411 for a
   chunked body or without one `Content-Length`, 413 above 16 MiB, and 400 with
   a JSON-RPC parse error for a body that is not JSON.
@@ -983,8 +987,14 @@ with `code:"gui_required"`; REST clients get HTTP 409.
  "mapping":"Standard","codepage":1250}
 ```
 
-This invokes the same synchronous conversion and placement pipeline as
-`-DGNIMPORT`, without positional prompt answers. Model names resolve
+This invokes the same conversion and placement pipeline as `-DGNIMPORT`,
+without positional prompt answers. The model is read and converted off the UI
+thread, and an import into a new drawing is also built there; the operation
+settles once the import is placed (a large file replies `accepted`, polled
+with `operation`). If the new drawing is edited, saved or closed before the
+import is built, the import opens in another new drawing, and the operation's
+`state.document_id` names that drawing; `cancel` while it is built drops the
+import and leaves the new drawing empty. Model names resolve
 case-insensitively and omitted model selects the first design model. Units are
 `Master`/`Sub`; mapping is `Standard` (the command's `;codepage=N` suffix is
 accepted, with an explicit numeric `codepage` taking precedence). The result

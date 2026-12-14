@@ -292,6 +292,12 @@ mod tests {
             TableOperation::LayoutSetTabOrder {
                 names: vec!["T".into(), "S".into()],
             },
+            TableOperation::LayoutSetPlotSettings {
+                name: "S".into(),
+                texts: vec![(4, "ISO_A3_(420.00_x_297.00_MM)".into())],
+                reals: vec![(40, 5.0)],
+                ints: vec![(73, 1)],
+            },
             TableOperation::CustomPropertiesSet {
                 properties: vec![("Job".into(), "42".into())],
             },
@@ -323,6 +329,11 @@ mod tests {
             TableOperation::BlockVisibilitySet {
                 insert: document::Handle::new(0x2B),
                 state: "Open".into(),
+            },
+            TableOperation::BlockParameterSet {
+                insert: document::Handle::new(0x2B),
+                property: "LENGTH".into(),
+                value: "2500".into(),
             },
             TableOperation::GroupCreate {
                 name: "Row-1".into(),

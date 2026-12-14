@@ -53,6 +53,8 @@ impl OpenCADStudio {
         let closing_id = self.tabs[idx].id;
         // ArchLine: a HATCH dialog flow owned by the closing tab can never finish.
         self.hatch_dialog_abandon_for_tab(closing_id);
+        #[cfg(windows)]
+        let closing_document = !self.tabs[idx].is_start;
         let closing_was_active = idx == self.active_tab;
 
         self.cancel_attr_editor();
@@ -149,6 +151,20 @@ impl OpenCADStudio {
         v4_support::on_tab_closed(closing_id);
         #[cfg(target_arch = "wasm32")]
         self.persist_web_session();
+        #[cfg(windows)]
+        if closing_document {
+            // The tab has been dropped. An idle editor may not allocate
+            // again soon enough for mimalloc's delayed arena purge.
+            // The `mimalloc` crate links the C library but wraps no collect.
+            // Naming the crate links it also into binaries that do not take
+            // it as their allocator (the library's tests).
+            use mimalloc as _;
+            unsafe extern "C" {
+                fn mi_collect(force: bool);
+            }
+            // SAFETY: This is mimalloc's thread-safe collection entry point.
+            unsafe { mi_collect(true) };
+        }
     }
 
     pub(in crate::app) fn on_tab_close(&mut self, idx: usize) -> Task<Message> {

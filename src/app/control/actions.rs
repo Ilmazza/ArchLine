@@ -57,7 +57,7 @@ pub(crate) fn property_json(p: &crate::scene::model::object::Property) -> Value 
         PropValue::ReadOnly(v) | PropValue::ReadOnlyWithTooltip { value: v, .. } => {
             ("readonly", json!(v), Value::Null)
         }
-        PropValue::EditText(v) => ("number", json!(v), Value::Null),
+        PropValue::EditText(v) | PropValue::EditNumber(v, _) => ("number", json!(v), Value::Null),
         PropValue::PlainText(v) => ("text", json!(v), Value::Null),
         PropValue::Hyperlink(v) => ("hyperlink", json!(v), Value::Null),
         PropValue::Choice { selected, options }
@@ -537,11 +537,18 @@ impl OpenCADStudio {
                 Some(base) => {
                     let mut base = base.clone();
                     crate::modules::insert::wblock::extract_block_into(
-                        &document, block, &mut base,
+                        &document,
+                        block,
+                        &mut base,
+                        document.header.insertion_units,
                     )?;
                     Ok(base)
                 }
-                None => crate::modules::insert::wblock::extract_block_to_doc(&document, block),
+                None => crate::modules::insert::wblock::extract_block_to_doc(
+                    &document,
+                    block,
+                    document.header.insertion_units,
+                ),
             }
         } else if let Some(listed) = req["handles"].as_array() {
             let handles: Result<Vec<document::Handle>, Value> = listed
@@ -861,12 +868,7 @@ impl OpenCADStudio {
             let mut pages = Vec::with_capacity(targets.len());
             for name in &targets {
                 let is_model = name.eq_ignore_ascii_case("Model");
-                {
-                    let scene = &mut app.tabs[i].scene;
-                    scene.session.current_layout = name.clone();
-                    scene.session.active_viewport = None;
-                    scene.load_current_layout_state();
-                }
+                app.enter_plot_layout(i, name);
                 let mut page_dialog = request.clone();
                 page_dialog.paper_space = !is_model;
                 if is_model {
@@ -1304,6 +1306,20 @@ impl OpenCADStudio {
                     ("unknown_grip", "Read grips for the entity's grip ids")
                 }
             })?;
+        // A dynamic block parameter grip starts the parameter's point
+        // command, as a press on it in the viewport does; the target point
+        // answers it.
+        if i == self.active_tab
+            && crate::app::block_actions::is_test_grip(grip_id)
+            && self.start_test_action_grip(target, grip_id)
+        {
+            let task = self.feed_command(crate::command::StepInput::Point(glam::DVec3::from_array(to)));
+            if self.tabs[i].active_cmd.is_some() {
+                let _ = self.apply_cmd_result(crate::command::CmdResult::Cancel);
+                return Err(("invalid_point", "The parameter grip refused the point"));
+            }
+            return Ok(task);
+        }
         let edit = self.grip_edit_for_hit(i, target, grip_id, moves_entity, world);
         self.tabs[i].active_grip = Some(edit);
 
@@ -1410,9 +1426,15 @@ impl OpenCADStudio {
     ) -> Option<&'a ocs_plugin_api::dialog::DialogControl> {
         for control in controls {
             match control {
+                ocs_plugin_api::dialog::DialogControl::Tabs { id, .. } if id == control_id => {
+                    return Some(control);
+                }
                 ocs_plugin_api::dialog::DialogControl::Row { controls, .. }
                 | ocs_plugin_api::dialog::DialogControl::Column { controls, .. }
-                | ocs_plugin_api::dialog::DialogControl::Fields { controls, .. } => {
+                | ocs_plugin_api::dialog::DialogControl::Fields { controls, .. }
+                | ocs_plugin_api::dialog::DialogControl::Tabs {
+                    pages: controls, ..
+                } => {
                     if let Some(found) = Self::panel_control(controls, control_id) {
                         return Some(found);
                     }
@@ -1436,6 +1458,7 @@ impl OpenCADStudio {
                         | ocs_plugin_api::dialog::DialogControl::ImageButton { id, .. }
                         | ocs_plugin_api::dialog::DialogControl::Fields { id, .. }
                         | ocs_plugin_api::dialog::DialogControl::Table { id, .. }
+                        | ocs_plugin_api::dialog::DialogControl::TypedTable { id, .. }
                         | ocs_plugin_api::dialog::DialogControl::Label { id, .. }
                         | ocs_plugin_api::dialog::DialogControl::Svg { id, .. } => id,
                         _ => continue,
@@ -1530,7 +1553,10 @@ impl OpenCADStudio {
             }
             (
                 DialogControl::Choice { options, .. }
-                | DialogControl::RadioGroup { options, .. },
+                | DialogControl::RadioGroup { options, .. }
+                | DialogControl::Tabs {
+                    labels: options, ..
+                },
                 "change",
             ) => {
                 // RAW: `{index, text?}`; text defaults to options[index],
@@ -1861,6 +1887,7 @@ impl OpenCADStudio {
         }
         Ok(match p.value {
             PropValue::EditText(_)
+            | PropValue::EditNumber(..)
             | PropValue::PlainText(_)
             | PropValue::Hyperlink(_)
             | PropValue::EditChoice { .. } => {
@@ -3231,7 +3258,10 @@ impl OpenCADStudio {
                 use ocs_plugin_api::dialog::DialogControl as C;
                 fn find<'a>(controls: &'a [C], id: &str) -> Option<&'a C> {
                     controls.iter().find_map(|control| match control {
-                        C::Fields { controls, .. } | C::Row { controls, .. } | C::Column { controls, .. }
+                        C::Fields { controls, .. }
+                        | C::Row { controls, .. }
+                        | C::Column { controls, .. }
+                        | C::Tabs { pages: controls, .. }
                             if control.id() != Some(id) =>
                         {
                             find(controls, id)
@@ -3287,9 +3317,11 @@ impl OpenCADStudio {
                                     _ => return Err(invalid()),
                                 },
                             ),
-                            C::Choice { options, .. } | C::RadioGroup { options, .. } => {
-                                D::ChoiceSelect(id, index(options.as_slice())?)
-                            }
+                            C::Choice { options, .. }
+                            | C::RadioGroup { options, .. }
+                            | C::Tabs {
+                                labels: options, ..
+                            } => D::ChoiceSelect(id, index(options.as_slice())?),
                             C::ListBox { options, .. } => D::ListSelect(id, index(options.as_slice())?),
                             C::Slider { .. } => {
                                 D::SliderChange(id, value.parse().map_err(|_| invalid())?)
@@ -3493,7 +3525,7 @@ impl OpenCADStudio {
             // "down", "delete", "layout=1|2|4", "content_spacing=<n>"; the
             // Cell Block window: "block=<name>", "align=1..9",
             // "scale=<n>", "autofit=0|1", "rotation=<deg>"; the Cell Data
-            // Format window: "kind=0..8", "unit=<n>", "precision=<text>", "use_current=0|1",
+            // Format window: "kind=0..8", "unit=<n>", "precision=<text>",
             // "symbol=<s>", "append=0|1", "negative=0|1", "separator=0..2",
             // "axis=0..2", "date=<picture>", "conversion=<n>", "prefix=<s>",
             // "suffix=<s>", "decimal=0..2", "thousands=0..3",
@@ -3550,7 +3582,6 @@ impl OpenCADStudio {
                         "kind" => T::FormatKind(value.parse().map_err(|_| bad())?),
                         "unit" => T::FormatUnit(value.parse().map_err(|_| bad())?),
                         "precision" => T::Precision(value.to_string()),
-                        "use_current" => T::UseCurrent(value == "1"),
                         "symbol" => T::Symbol(value.to_string()),
                         "append" => T::Append(value == "1"),
                         "negative" => T::Negative(value == "1"),
@@ -4001,6 +4032,218 @@ impl OpenCADStudio {
                     })
                 }
             }
+            // The Parcel menu: Create Parcels ("site=", "new_site",
+            // "style=", "parcel_layer=", "segment_layer=", "area_label=",
+            // "line_label=", "curve_label=", "auto_labels=on|off",
+            // "erase=on|off", "ok"), Create Right Of Way ("offset=",
+            // "boundary_radius=", "boundary_method=", "alignment_radius=",
+            // "alignment_method=", "ok") and the Parcel Layout Tools
+            // ("tool=<FIXEDLINE|CURVE3|...>", "menu=<curve|slide|pi|union>",
+            // "pick=<menu>:<k>", "expand", "param=<k>:<value>", "undo",
+            // "redo", "pick_site", "pick_style", Site Properties: "site_tab=<k>",
+            // "site_name=", "site_description=", "site_flatten=on|off",
+            // "site_elevation=", "site_tessellation=", "site_line_layer=",
+            // "site_arc_layer=", "site_spiral_layer=", "site_next_auto=",
+            // "site_next_manual=", "site_ok", "site_cancel"). "cancel" closes the window.
+            "parcel_dialog" => {
+                use crate::ui::window::parcel_dialogs::{LayoutMenu, ParcelDialogMsg as D};
+                let spec = string(req, "value")?;
+                let (key, value) = spec.split_once('=').unwrap_or((spec, ""));
+                let bad = || failure("invalid_value", spec);
+                let style_list = |l: &str| {
+                    use crate::ui::window::parcel_dialogs::StyleList as L;
+                    match l {
+                        "parcel" => Some(L::Parcel),
+                        "area" => Some(L::Area),
+                        "line" => Some(L::Line),
+                        "curve" => Some(L::Curve),
+                        "marker" => Some(L::Marker),
+                        _ => None,
+                    }
+                };
+                let menu = |m: &str| match m {
+                    "curve" => Some(LayoutMenu::Curve),
+                    "slide" => Some(LayoutMenu::Slide),
+                    "pi" => Some(LayoutMenu::Pi),
+                    "union" => Some(LayoutMenu::Union),
+                    _ => None,
+                };
+                let palette = matches!(key, "tool" | "menu" | "pick" | "expand" | "param" | "undo" | "redo");
+                let row = !palette && !self.focus_dialog(crate::app::ModalKind::ParcelCreate) && self.focus_dialog(crate::app::ModalKind::ParcelRow);
+                let misc = !palette && !row && self.active_modal != Some(crate::app::ModalKind::ParcelCreate) && self.focus_dialog(crate::app::ModalKind::ParcelMisc);
+                if !palette && !row && !misc && self.active_modal != Some(crate::app::ModalKind::ParcelCreate) {
+                    return Err(failure("no_dialog", "No Parcel menu window is open"));
+                }
+                if key == "cancel" {
+                    Message::CloseModal
+                } else {
+                    let on = value != "off";
+                    Message::ParcelDialog(match key {
+                        "site" => D::Site(value.into()),
+                        "new_site" => D::NewSite,
+                        "pick_site" => D::PickSite,
+                        "pick_style" => D::PickStyle,
+                        "site_tab" => D::SiteTab(value.parse().map_err(|_| bad())?),
+                        "site_name" => D::SiteName(value.into()),
+                        "site_description" => D::SiteDescription(value.into()),
+                        "site_flatten" => D::SiteDisplay(if on { crate::t!("Flatten to elevation") } else { crate::t!("Use elevation") }.into_owned()),
+                        "site_elevation" => D::SiteElevation(value.into()),
+                        "site_tessellation" => D::SiteTessellation(value.into()),
+                        "site_line_layer" => D::SiteLineLayer(value.into()),
+                        "site_arc_layer" => D::SiteArcLayer(value.into()),
+                        "site_spiral_layer" => D::SiteSpiralLayer(value.into()),
+                        "site_next_auto" => D::SiteNextAuto(value.into()),
+                        "site_next_manual" => D::SiteNextManual(value.into()),
+                        "site_ok" => D::SiteOk,
+                        "site_apply" => D::SiteApply,
+                        "style_tab" => D::StyleTab(value.parse().map_err(|_| bad())?),
+                        "style_observe" => D::StyleObserve(value == "on"),
+                        "style_fill_distance" => D::StyleFillDistance(value.into()),
+                        "style_template" => D::StyleTemplate(value.into()),
+                        "style_marker" => D::StyleMarker(value.into()),
+                        "style_view" => D::StyleView(value.parse().map_err(|_| bad())?),
+                        "detail_tab" => D::DetailTab(value.parse().map_err(|_| bad())?),
+                        "marker_page" => {
+                            // "<type|custom|circle|square|block|size_type|size|fixed|rotation|orientation|leader_stops>:<value>"
+                            // ("fixed:<0-2>:<value>")
+                            use crate::ui::window::parcel_dialogs::MarkerEdit as E;
+                            let (f, v) = value.split_once(':').ok_or_else(bad)?;
+                            let n = |v: &str| v.parse::<u8>().map_err(|_| bad());
+                            D::MarkerPage(match f {
+                                "type" => E::Type(n(v)?),
+                                "custom" => E::Custom(n(v)?),
+                                "circle" => E::Circle(v == "on"),
+                                "square" => E::Square(v == "on"),
+                                "block" => E::Block(v.into()),
+                                "size_type" => E::SizeType(usize::from(n(v)?)),
+                                "size" => E::Size(v.into()),
+                                "fixed" => {
+                                    let (k, v) = v.split_once(':').ok_or_else(bad)?;
+                                    E::Fixed(usize::from(n(k)?), v.into())
+                                }
+                                "rotation" => E::Rotation(v.into()),
+                                "orientation" => E::Orientation(n(v)?),
+                                "leader_stops" => E::LeaderStops(v == "on"),
+                                _ => return Err(bad()),
+                            })
+                        }
+                        "style_visible" => {
+                            let (k, b) = value.split_once(':').ok_or_else(bad)?;
+                            D::StyleVisible(k.parse().map_err(|_| bad())?, b == "on")
+                        }
+                        "style_hatch_scale" | "style_hatch_angle" | "style_hatch_pattern" => {
+                            // "<row>:<value>"
+                            let (k, v) = value.split_once(':').ok_or_else(bad)?;
+                            let f = match key {
+                                "style_hatch_scale" => crate::ui::window::parcel_dialogs::HatchField::Scale,
+                                "style_hatch_angle" => crate::ui::window::parcel_dialogs::HatchField::Angle,
+                                _ => crate::ui::window::parcel_dialogs::HatchField::Pattern,
+                            };
+                            D::StyleHatch(k.parse().map_err(|_| bad())?, f, v.into())
+                        }
+                        "style_row" => {
+                            // "<row>:<layer|color|linetype|scale|lineweight>:<value>"
+                            let mut p = value.splitn(3, ':');
+                            let k = p.next().and_then(|k| k.parse().ok()).ok_or_else(bad)?;
+                            let f = match p.next() {
+                                Some("layer") => crate::ui::window::parcel_dialogs::StyleField::Layer,
+                                Some("color") => crate::ui::window::parcel_dialogs::StyleField::Color,
+                                Some("linetype") => crate::ui::window::parcel_dialogs::StyleField::Linetype,
+                                Some("scale") => crate::ui::window::parcel_dialogs::StyleField::Scale,
+                                Some("lineweight") => crate::ui::window::parcel_dialogs::StyleField::Lineweight,
+                                _ => return Err(bad()),
+                            };
+                            D::StyleRowField(k, f, p.next().unwrap_or("").into())
+                        }
+                        "layer_pick_open" => D::LayerPickOpen(value.parse().map_err(|_| bad())?),
+                        "layer_picked" => D::LayerPicked(value.into()),
+                        "layer_pick_cancel" => D::LayerPickCancel,
+                        "site_cancel" => D::SiteCancel,
+                        "style" => D::Style(value.into()),
+                        "style_menu" => D::StyleMenu(style_list(value).ok_or_else(bad)?),
+                        "style_action" => {
+                            use crate::ui::window::parcel_dialogs::StyleAction as A;
+                            let (l, a) = value.split_once(':').ok_or_else(bad)?;
+                            let a = match a {
+                                "new" => A::New,
+                                "copy" => A::Copy,
+                                "edit" => A::Edit,
+                                "pick" => A::Pick,
+                                _ => return Err(bad()),
+                            };
+                            D::StyleAction(style_list(l).ok_or_else(bad)?, a)
+                        }
+                        "style_detail" => D::StyleDetail(style_list(value).ok_or_else(bad)?),
+                        "style_name" => D::StyleEditName(value.into()),
+                        "style_description" => D::StyleEditDescription(value.into()),
+                        "style_ok" => D::StyleEditOk,
+                        "style_apply" => D::StyleEditApply,
+                        "style_cancel" => D::StyleEditCancel,
+                        "template_edit" => D::StyleTemplateEdit,
+                        "template_text" => D::StyleTemplateText(value.into()),
+                        "template_field" => D::StyleTemplateField(value.parse().map_err(|_| bad())?),
+                        "template_insert" => D::StyleTemplateInsert,
+                        "template_add" => D::StyleTemplateAdd(value.parse().map_err(|_| bad())?),
+                        "summary_group" => {
+                            // "<group>:on|off" (on opens it)
+                            let (g, o) = value.split_once(':').ok_or_else(bad)?;
+                            D::StyleSummaryGroup(g.parse().map_err(|_| bad())?, o == "on")
+                        }
+                        "summary_all" => D::StyleSummaryAll(on),
+                        "summary_row" => D::StyleSummaryRow(value.parse().map_err(|_| bad())?),
+                        "template_ok" => D::StyleTemplateOk,
+                        "template_cancel" => D::StyleTemplateCancel,
+                        "detail_style" => D::DetailStyle(value.into()),
+                        "detail_close" => D::DetailClose,
+                        "detail_cancel" => D::DetailCancel,
+                        "renumber_site" => D::RenumberSite(value.into()),
+                        "renumber_pick_site" => D::RenumberPickSite,
+                        "renumber_start" => D::RenumberStart(value.into()),
+                        "renumber_mode" => D::RenumberMode(value == "rename"),
+                        "renumber_template" => D::RenumberTemplate(value == "on"),
+                        "rename_template" => D::RenameTemplate(value == "on"),
+                        "rename_name" => D::RenameName(value.into()),
+                        "rename_digits" => D::RenameDigits(value.parse().map_err(|_| bad())?),
+                        "rename_start" => D::RenameStart(value.into()),
+                        "rename_increment" => D::RenameIncrement(value.into()),
+                        "rename_counter" => D::RenameInsertCounter,
+                        "rename_field" => D::RenameField(value.parse().map_err(|_| bad())?),
+                        "renumber_increment" => D::RenumberIncrement(value.into()),
+                        "ok" if misc && self.dialogs.parcel_dialogs.renumber.is_some() => D::RenumberOk,
+                        "parcel_layer" => D::ParcelLayer(value.into()),
+                        "segment_layer" => D::SegmentLayer(value.into()),
+                        "area_label" => D::AreaLabel(value.into()),
+                        "line_label" => D::LineLabel(value.into()),
+                        "curve_label" => D::CurveLabel(value.into()),
+                        "auto_labels" => D::AutoLabels(on),
+                        "erase" => D::Erase(on),
+                        "ok" if row => D::RowOk,
+                        "ok" => D::Ok,
+                        "offset" => D::RowOffset(value.into()),
+                        "boundary_radius" => D::RowBoundaryRadius(value.into()),
+                        "boundary_method" => D::RowBoundaryMethod(value.into()),
+                        "alignment_radius" => D::RowAlignmentRadius(value.into()),
+                        "alignment_method" => D::RowAlignmentMethod(value.into()),
+                        "tool" => {
+                            let known = ["CREATE", "FIXEDLINE", "CURVE3", "CURVE2R", "TANGENTS", "SLIDECREATE", "SLIDEEDIT", "SWINGCREATE", "SWINGEDIT", "FREEFORM", "INSERTPI", "DELETEPI", "BREAKPI", "DELETESUB", "UNION", "DISSOLVE", "PICKSUB", "SUBEDITOR"];
+                            D::Tool(known.into_iter().find(|k| k.eq_ignore_ascii_case(value)).ok_or_else(bad)?)
+                        }
+                        "menu" => D::Menu(menu(value).ok_or_else(bad)?),
+                        "pick" => {
+                            let (m, k) = value.split_once(':').ok_or_else(bad)?;
+                            D::MenuPick(menu(m).ok_or_else(bad)?, k.parse().map_err(|_| bad())?)
+                        }
+                        "expand" => D::Expand,
+                        "param" => {
+                            let (k, v) = value.split_once(':').ok_or_else(bad)?;
+                            D::Parameter(k.parse().map_err(|_| bad())?, v.into())
+                        }
+                        "undo" => D::Undo,
+                        "redo" => D::Redo,
+                        _ => return Err(bad()),
+                    })
+                }
+            }
             // The large-surface question: "reduce", "keep", "dont_ask=on|off".
             "surface_detail_dialog" => {
                 use crate::ui::window::surface_detail::SurfaceDetailMsg as D;
@@ -4049,7 +4292,8 @@ impl OpenCADStudio {
             // "row=<row>:<insert_before|insert_after|delete|move_up|
             // move_down|renumber|copy|copy_selected>",
             // "draw=both|points|lines", "zoom=extents|row|none",
-            // "arcs=on|off", "pick=<row>", "unsaved=save|discard|cancel";
+            // "arcs=on|off", "pick=<row>", "unsaved=save|discard|cancel",
+            // "scroll_x=<px>" (the rows and headings scrolled sideways);
             // Traverse Editor Settings: "set=<auto_scale|decimal_dms|
             // overwrite|erase_new|erase_open|erase_load|erase_close>:on|off",
             // "settings_ok", "settings_cancel".
@@ -4082,6 +4326,7 @@ impl OpenCADStudio {
                     "open_path" => Message::Traverse(T::OpenPath(value.into())),
                     "save_path" => Message::Traverse(T::SavePath(value.into())),
                     "commit" => Message::Traverse(T::Commit),
+                    "scroll_x" => Message::Traverse(T::ScrollGrid(value.parse::<f32>().map_err(|_| bad())?)),
                     "select" => Message::Traverse(T::Select(row(value)?)),
                     // "focus=<row>:<cell>": the row selected and that cell open for editing.
                     "focus" => {
@@ -4740,7 +4985,7 @@ impl OpenCADStudio {
             // "delete_no", "modified_yes", "modified_no", "rename=<old>:<new>",
             // "font=<SHX file or TrueType family>", "big_font=<SHX file>",
             // "toggle=backward|upside_down|vertical|annotative|orientation|
-            // use_big_font", "height|width|oblique=<text>", "apply" or
+            // use_big_font|usage_open", "height|width|oblique=<text>", "apply" or
             // "close".
             "text_style_dialog" => {
                 use crate::ui::font_picker::{FontChoice, FontPickerEvent as F};
@@ -4757,6 +5002,7 @@ impl OpenCADStudio {
                     "annotative",
                     "orientation",
                     "use_big_font",
+                    "usage_open",
                 ];
                 match key {
                     "select" => Message::TextStyle(TextStyleMsg::DialogSelect(value.to_string())),
@@ -5970,6 +6216,17 @@ impl OpenCADStudio {
                 Some(crate::app::ModalKind::AttMan) => {
                     Message::AttMan(crate::ui::window::attman_dialog::AttManMsg::Ok)
                 }
+                // The IFC plan settings' Import button: generates the plan
+                // (an XATTACH attaches it). Sent through its window, as the
+                // click is, so the background read answers to the window.
+                Some(crate::app::ModalKind::IfcPlan) => Message::ToolWindow(
+                    crate::app::ModalKind::IfcPlan,
+                    Box::new(Message::ImportDialog(
+                        crate::ui::window::import_dialogs::ImportDialogMsg::IfcPlan(
+                            crate::ui::window::ifc_plan::IfcPlanMsg::Import,
+                        ),
+                    )),
+                ),
                 _ => return Err(failure("no_dialog", "No dialog with an OK button is open")),
             },
             // One row of the form an attributed insertion answers in a page:
@@ -6036,6 +6293,44 @@ impl OpenCADStudio {
                 }
                 _ => return Err(failure("no_dialog", "No dialog with that button is open")),
             },
+            // Fill the IFC plan settings: `storey` (its name, GlobalId or
+            // 0-based index), `height` and `depth` as typed lengths. Any field
+            // left out keeps its value; `dialog_ok` then imports.
+            "ifc_plan" => {
+                if !self.focus_dialog(crate::app::ModalKind::IfcPlan) {
+                    return Err(failure("no_dialog", "The IFC plan settings are not open"));
+                }
+                let Some(state) = self.dialogs.import_dialogs.ifc_plan.as_mut() else {
+                    return Err(failure("no_dialog", "The IFC plan settings are not open"));
+                };
+                if state.pending {
+                    return Err(failure("busy", "The IFC file is still being read"));
+                }
+                if let Some(wanted) = req.get("storey").filter(|v| !v.is_null()) {
+                    let storeys = state.model.as_ref().map_or(&[][..], |m| &m.storeys[..]);
+                    let index = match wanted {
+                        Value::Number(n) => n.as_u64().map(|n| n as usize),
+                        Value::String(s) => storeys
+                            .iter()
+                            .position(|st| st.global_id.as_deref() == Some(s.as_str()))
+                            .or_else(|| storeys.iter().position(|st| st.name == *s))
+                            .or_else(|| s.parse().ok()),
+                        _ => None,
+                    };
+                    let Some(choice) = index.and_then(|i| state.choices.get(i)).cloned() else {
+                        return Err(failure("unknown_storey", "storey names no storey of the file"));
+                    };
+                    state.selected = Some(choice);
+                }
+                for (key, field) in [("height", &mut state.height), ("depth", &mut state.depth)] {
+                    match req.get(key) {
+                        Some(Value::String(s)) => *field = s.clone(),
+                        Some(Value::Number(n)) => *field = n.to_string(),
+                        _ => {}
+                    }
+                }
+                return Ok(Task::none());
+            }
             "close_document" => Message::Tab(TabMsg::Close(self.tabs[self.active_tab].id)),
             "toggle_properties" => Message::Panels(PanelsMsg::ToggleProperties),
             "toggle_layers" => Message::Panels(PanelsMsg::ToggleLayers),

@@ -43,6 +43,18 @@ impl<'a> HostSession<'a> {
             }
             viewport.custom_scale = viewport.height / viewport.view_height;
         }
+        if let EntityType::Ole2Frame(frame) = entity {
+            // Scripts set the upper-left and lower-right corners; the frame
+            // header keeps the other two, and other programs place the
+            // picture from all four (#4641). A frame whose corners did not
+            // change keeps its header as read.
+            let unchanged = matches!(old, Some(EntityType::Ole2Frame(previous))
+                if previous.upper_left_corner == frame.upper_left_corner
+                    && previous.lower_right_corner == frame.lower_right_corner);
+            if !unchanged {
+                crate::entities::ole2frame::square_header_corners(frame);
+            }
+        }
         if let EntityType::SectionSymbol(symbol) = entity {
             // `points` is the canonical geometry: the point counts follow it
             // (they equal the point count in every verified export) and the
@@ -97,8 +109,14 @@ impl<'a> HostSession<'a> {
         {
             return Ok(());
         }
-        let (width, height) = image::image_dimensions(&image.file_path)
-            .map_err(|error| format!("cannot read image {:?}: {error}", image.file_path))?;
+        // A format the image crate does not read (ECW, a plugin's own) takes
+        // its size from the region decoder that draws it.
+        let (width, height) = match image::image_dimensions(&image.file_path) {
+            Ok(size) => size,
+            Err(error) => ocs_model::media::region_decoder::region_decoder(&image.file_path)
+                .map(|(_, info)| (info.width, info.height))
+                .ok_or_else(|| format!("cannot read image {:?}: {error}", image.file_path))?,
+        };
         // One definition per file, as AutoCAD keeps it: reuse an existing one.
         let existing = self
             .document()

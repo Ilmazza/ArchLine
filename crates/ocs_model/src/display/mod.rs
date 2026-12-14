@@ -5,13 +5,14 @@
 //! scene caches them and the pipeline uploads them.
 
 pub mod dim_geom;
+#[cfg(test)]
+mod hatch_imperial_tests;
 pub mod hatch_model;
 pub mod hatch_patterns;
 pub mod instance_model;
 pub mod linetype_style;
 pub mod mesh_model;
 pub mod point_residuals;
-pub mod proxy_graphics;
 pub mod render_entity;
 pub mod solid_mesh;
 pub mod tess_util;

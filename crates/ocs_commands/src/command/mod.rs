@@ -429,10 +429,10 @@ impl CadCommand for RenameCommand {
     }
 }
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["-RENAME"],
-    start: || Box::new(RenameCommand::new()),
-});
+inventory::submit!(crate::command::CommandStart::new(
+    &["-RENAME"],
+    || Box::new(RenameCommand::new())
+));
 
 /// Interactive front-end for USERI / USERR — the five integer / real user
 /// registers in the drawing header. They take two inputs (which register, then
@@ -1850,7 +1850,7 @@ impl CadCommand for TCountCommand {
 
         match self.step {
             TCountStep::Start => {
-                if let Ok(value) = t.parse::<i64>() {
+                if let Some(value) = tcount_number(t) {
                     self.start = value;
                     self.step = TCountStep::Increment;
                 }
@@ -1858,7 +1858,7 @@ impl CadCommand for TCountCommand {
             }
 
             TCountStep::Increment => {
-                if let Ok(value) = t.parse::<i64>() {
+                if let Some(value) = tcount_number(t) {
                     self.increment = value;
                     self.step = TCountStep::Placement;
                 }
@@ -3099,6 +3099,13 @@ pub trait PointStepDetails {
     fn resolved_anchor(&self) -> Option<DVec3> {
         None
     }
+    /// The provisional click of a pick whose real point is not known yet
+    /// (LINE's deferred TAN/PER start). While it is set the host keeps no
+    /// rubber-band anchor, so labels, polar tracking and snaps do not measure
+    /// from the click; typed input still starts there. (#4808)
+    fn pending_anchor(&self) -> Option<DVec3> {
+        None
+    }
     /// Last point to restore when a point modifier is cancelled; outer None
     /// leaves it unchanged, while Some(None) restores an unset last point.
     fn modifier_restore_point(&self) -> Option<Option<DVec3>> {
@@ -3264,6 +3271,11 @@ pub trait PreviewExtras {
     fn preview_hidden_handles(&self) -> &[Handle] {
         &[]
     }
+    /// Objects the host highlights while this step runs, such as the
+    /// members of the group being edited.
+    fn highlighted_entities(&self) -> Vec<Handle> {
+        Vec::new()
+    }
 }
 
 /// An axis or plane a command holds the cursor to.
@@ -3401,6 +3413,12 @@ pub trait TangentInput: CadCommand {
     fn tangent_to_lines(&self) -> bool {
         false
     }
+    /// Whether a Perpendicular pick with no base point yet is taken as a
+    /// deferred perpendicular (LINE's first point). Elsewhere it is not
+    /// offered: its point would be the one under the cursor.
+    fn deferred_perpendicular(&self) -> bool {
+        false
+    }
     /// Outcome of the latest live tangent preview: keep the raw indicator
     /// (`Unresolved`), move it to the solved contact point (`Contact`), or
     /// hide it when no tangent exists on the visible linework (`Rejected`).
@@ -3419,6 +3437,14 @@ pub trait CommitPreferences {
     /// Keep the layer already carried by entities committed by this command
     /// instead of replacing it with the current drawing layer.
     fn preserve_commit_layer(&self) -> bool {
+        false
+    }
+    /// Keep the colour, linetype, lineweight, linetype scale and creation
+    /// styles carried by committed entities (copies of existing objects such
+    /// as OFFSET results) instead of stamping the current ones. Unlike
+    /// [`Self::preserve_commit_style`] it leaves the layer to
+    /// [`Self::preserve_commit_layer`].
+    fn preserve_commit_appearance(&self) -> bool {
         false
     }
 }
@@ -4205,6 +4231,32 @@ inventory::collect!(CommandRegistration);
 pub struct CommandStart {
     pub names: &'static [&'static str],
     pub start: fn() -> Box<dyn CadCommand>,
+    /// A step that another command or a button sends, not a command that a
+    /// user types: it is not in the command-name list.
+    pub internal: bool,
+}
+
+impl CommandStart {
+    /// A command that a user types.
+    pub const fn new(names: &'static [&'static str], start: fn() -> Box<dyn CadCommand>) -> Self {
+        Self {
+            names,
+            start,
+            internal: false,
+        }
+    }
+
+    /// A step that another command or a button sends.
+    pub const fn internal(
+        names: &'static [&'static str],
+        start: fn() -> Box<dyn CadCommand>,
+    ) -> Self {
+        Self {
+            names,
+            start,
+            internal: true,
+        }
+    }
 }
 
 inventory::collect!(CommandStart);
@@ -4232,6 +4284,14 @@ pub fn all_registered_command_names() -> Vec<&'static str> {
         .into_iter()
         .flat_map(|r| r.names.iter().copied())
         .collect()
+}
+
+/// A TCOUNT start or increment: a whole number, negative allowed, arithmetic
+/// allowed (`=10*5`).
+fn tcount_number(text: &str) -> Option<i64> {
+    crate::entities::entry::parse_entry(text, crate::entities::entry::EntryKind::Count)
+        .ok()
+        .map(|n| n as i64)
 }
 
 #[cfg(test)]
@@ -4505,5 +4565,16 @@ mod tests {
         assert_eq!(PointModifier::from_token("."), None);
         assert_eq!(PointModifier::from_token("XY"), None);
         assert_eq!(PointModifier::from_token(".W"), None);
+    }
+}
+
+#[cfg(test)]
+mod typed_unit_tests {
+    /// A TCOUNT start or increment is a whole number, negative allowed.
+    #[test]
+    fn a_tcount_number_is_whole() {
+        assert_eq!(super::tcount_number("=10*5"), Some(50));
+        assert_eq!(super::tcount_number("-2"), Some(-2));
+        assert_eq!(super::tcount_number("2.5"), None);
     }
 }

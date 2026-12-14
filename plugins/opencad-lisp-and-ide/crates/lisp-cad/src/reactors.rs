@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use lisp_core::{Env, LispError, Symbol, Value};
 
 /// Reactor handles: a synthetic range of their own (see `activex::is_synthetic_vla_handle`).
-pub const REACTOR_PREFIX: u64 = 0xFA00_0000_0000_0000;
+pub const REACTOR_PREFIX: u64 = crate::handle_space::REACTOR;
 
 /// Every reactor type, as its constructor and `vlr-type` name it.
 const KINDS: [&str; 19] = [
@@ -119,7 +119,7 @@ pub fn drop_scope(scope: u64) {
 }
 
 pub fn is_reactor(handle: u64) -> bool {
-    handle & 0xFF00_0000_0000_0000 == REACTOR_PREFIX
+    crate::handle_space::is_kind(handle, REACTOR_PREFIX)
 }
 
 /// Whether some added reactor of this scope waits for `event`: the host can skip
@@ -141,6 +141,12 @@ pub fn wants(event: &str) -> bool {
 pub fn fire_editor(env: &mut Rc<RefCell<Env>>, event: &str, data: Value) -> Vec<String> {
     let event = event.to_ascii_uppercase();
     let calls = matching(&event, |r| r.kind != "OBJECT");
+    // A command callback always gets (reactor (list "NAME")), as in other CAD programs: "" when the
+    // name is unknown, never nil.
+    let data = match data {
+        Value::Nil if event.starts_with(":VLR-COMMAND") => Value::from_slice(&[Value::Str(String::new())]),
+        other => other,
+    };
     run(
         env,
         &event,
@@ -225,6 +231,14 @@ fn matching(event: &str, keep: impl Fn(&Reactor) -> bool) -> Vec<(u64, Value)> {
     })
 }
 
+struct CurrentEventGuard;
+
+impl Drop for CurrentEventGuard {
+    fn drop(&mut self) {
+        CURRENT.with(|c| *c.borrow_mut() = None);
+    }
+}
+
 fn run(
     env: &mut Rc<RefCell<Env>>,
     event: &str,
@@ -233,8 +247,10 @@ fn run(
     let mut errors = Vec::new();
     for (callback, args) in calls {
         CURRENT.with(|c| *c.borrow_mut() = Some(event.to_string()));
-        let result = call(env, &callback, &args);
-        CURRENT.with(|c| *c.borrow_mut() = None);
+        let result = {
+            let _guard = CurrentEventGuard;
+            call(env, &callback, &args)
+        };
         if let Err(e) = result {
             errors.push(format!("reactor callback for {event}: {e}"));
         }
@@ -348,8 +364,28 @@ pub fn register(env: &mut Env) {
         let sym = Symbol::new(name);
         env.set_local(sym, Value::Sym(sym));
     }
-    for kind in KINDS {
-        let name: &'static str = Box::leak(format!("VLR-{kind}-REACTOR").into_boxed_str());
+    const KIND_SUBRS: [(&str, &str); 19] = [
+        ("ACDB", "VLR-ACDB-REACTOR"),
+        ("COMMAND", "VLR-COMMAND-REACTOR"),
+        ("DEEPCLONE", "VLR-DEEPCLONE-REACTOR"),
+        ("DOCMANAGER", "VLR-DOCMANAGER-REACTOR"),
+        ("DWG", "VLR-DWG-REACTOR"),
+        ("DXF", "VLR-DXF-REACTOR"),
+        ("EDITOR", "VLR-EDITOR-REACTOR"),
+        ("INSERT", "VLR-INSERT-REACTOR"),
+        ("LINKER", "VLR-LINKER-REACTOR"),
+        ("LISP", "VLR-LISP-REACTOR"),
+        ("MISCELLANEOUS", "VLR-MISCELLANEOUS-REACTOR"),
+        ("MOUSE", "VLR-MOUSE-REACTOR"),
+        ("OBJECT", "VLR-OBJECT-REACTOR"),
+        ("SYSVAR", "VLR-SYSVAR-REACTOR"),
+        ("TOOLBAR", "VLR-TOOLBAR-REACTOR"),
+        ("UNDO", "VLR-UNDO-REACTOR"),
+        ("WBLOCK", "VLR-WBLOCK-REACTOR"),
+        ("WINDOW", "VLR-WINDOW-REACTOR"),
+        ("XREF", "VLR-XREF-REACTOR"),
+    ];
+    for &(kind, name) in &KIND_SUBRS {
         if kind == "OBJECT" {
             // (vlr-object-reactor owners data callbacks)
             env.def_subr(name, move |args, _| {

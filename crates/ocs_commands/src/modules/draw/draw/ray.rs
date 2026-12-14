@@ -102,7 +102,6 @@ impl CadCommand for RayCommand {
             plot_visible: true,
             fill_is_3d: false,
             fill_is_2d_solid: false,
-            solid_normal: None,
             render_instance: None,
             dash_from_start: false,
             name: "ray_preview".into(),
@@ -115,15 +114,12 @@ impl CadCommand for RayCommand {
             aabb: WireModel::UNBOUNDED_AABB,
             plinegen: true,
             geom: std::sync::Arc::new(crate::scene::WireGeom {
-                taper_widths: Vec::new(),
-                pattern_stations: Vec::new(),
-                text_verts: Vec::new(),
-                points: vec![[base.x, base.y, base.z], [far.x, far.y, far.z]],
+                points: vec![[base.x, base.y, base.z], [far.x, far.y, far.z]].into(),
                 points_low: Default::default(),
                 snap_pts: vec![],
                 tangent_geoms: vec![],
                 key_vertices: vec![],
-                ..crate::scene::WireGeom::default()
+                ..Default::default()
             }),
             ..Default::default()
         })
@@ -403,11 +399,7 @@ impl CadCommand for XLineCommand {
                     }
                     None
                 } else {
-                    Some(
-                        key.parse::<f64>()
-                            .ok()
-                            .filter(|v| v.is_finite() && *v > 0.0)?,
-                    )
+                    Some(crate::entities::common::parse_typed_length(&key).filter(|v| *v > 0.0)?)
                 };
                 self.mode = XLineMode::OffsetPick;
             }
@@ -437,7 +429,6 @@ impl CadCommand for XLineCommand {
             plot_visible: true,
             fill_is_3d: false,
             fill_is_2d_solid: false,
-            solid_normal: None,
             render_instance: None,
             dash_from_start: false,
             name: "xline_preview".into(),
@@ -450,18 +441,15 @@ impl CadCommand for XLineCommand {
             aabb: WireModel::UNBOUNDED_AABB,
             plinegen: true,
             geom: std::sync::Arc::new(crate::scene::WireGeom {
-                taper_widths: Vec::new(),
-                pattern_stations: Vec::new(),
-                text_verts: Vec::new(),
                 points: vec![
                     [far_neg.x, far_neg.y, far_neg.z],
                     [far_pos.x, far_pos.y, far_pos.z],
-                ],
+                ].into(),
                 points_low: Default::default(),
                 snap_pts: vec![],
                 tangent_geoms: vec![],
                 key_vertices: vec![],
-                ..crate::scene::WireGeom::default()
+                ..Default::default()
             }),
             ..Default::default()
         })
@@ -724,12 +712,11 @@ inventory::submit!(crate::command::CommandRegistration {
     names: &["CONSTRUCTIONLINE", "XLINE"]
 }); // XLineCommand
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["RAY"],
-    start: || Box::new(RayCommand::new()),
-});
+inventory::submit!(crate::command::CommandStart::new(&["RAY"], || Box::new(
+    RayCommand::new()
+)));
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["XLINE", "CONSTRUCTIONLINE"],
-    start: || Box::new(XLineCommand::new()),
-});
+inventory::submit!(crate::command::CommandStart::new(
+    &["XLINE", "CONSTRUCTIONLINE"],
+    || Box::new(XLineCommand::new())
+));

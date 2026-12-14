@@ -15,7 +15,7 @@ use crate::ui::prefs::IsoPlane;
 use crate::ui::message::Message;
 use crate::scene::model::object::GripShape;
 use crate::scene::SelectionState;
-use crate::ui::style::text::snap_point;
+use crate::ui::style::text::{crisp_point, crisp_px, snap_point};
 
 use crate::snap::SnapType;
 use std::sync::Arc;
@@ -311,15 +311,15 @@ pub fn pick_box_aperture_px(value: i32) -> f32 {
 }
 
 /// The screen angles (degrees, counter-clockwise from the right) of the UCS
-/// X and Y axes in a view that is not looking down the UCS Z axis, so the
-/// crosshair arms follow the UCS in 3D views. `None` in a plan view of the
-/// UCS, or when X or Y is seen end-on: the crosshair then keeps its plan
-/// angles.
+/// X and Y axes, so the crosshair arms follow the UCS, and whether the view
+/// looks down the UCS Z axis (a plan view, where SNAPANG still turns them).
+/// `None` when the UCS is square to the screen in plan, or when X or Y is
+/// seen end-on: the crosshair then keeps its plan angles.
 pub fn ucs_crosshair_angles(
     vp: Mat4,
     bounds: iced::Rectangle,
     axes: (Vec3, Vec3, Vec3),
-) -> Option<[f64; 2]> {
+) -> Option<([f64; 2], bool)> {
     let screen = |axis: Vec3| {
         let clip = vp * axis.extend(0.0);
         let d = (clip.x * 0.5 * bounds.width, clip.y * 0.5 * bounds.height);
@@ -328,11 +328,19 @@ pub fn ucs_crosshair_angles(
     let (x, y, z) = (screen(axes.0)?, screen(axes.1)?, screen(axes.2)?);
     let len = |d: (f32, f32)| d.0.hypot(d.1);
     let longest = len(x).max(len(y)).max(len(z));
-    if longest <= 0.0 || len(z) < 1e-3 * longest || len(x).min(len(y)) < 0.05 * longest {
+    if longest <= 0.0 || len(x).min(len(y)) < 0.05 * longest {
         return None;
     }
     let angle = |d: (f32, f32)| (d.1 as f64).atan2(d.0 as f64).to_degrees();
-    Some([angle(x), angle(y)])
+    let angles = [angle(x), angle(y)];
+    let plan = len(z) < 1e-3 * longest;
+    // A UCS turned in the plan view (UCS Object on a sloping line) turns
+    // the crosshair with it; one square to the screen keeps the plan arms.
+    let square = |a: f64, b: f64| (a - b + 180.0).rem_euclid(360.0) - 180.0;
+    if plan && square(angles[0], 0.0).abs() < 1e-3 && square(angles[1], 90.0).abs() < 1e-3 {
+        return None;
+    }
+    Some((angles, plan))
 }
 
 /// What a crosshair paints around the pointer, in canvas pixels.
@@ -344,17 +352,21 @@ pub(super) struct CrosshairMarks {
 }
 
 /// Where the crosshairs are drawn: on a hovered grip; else on a grid snap
-/// point; else, with the AutoSnap Magnet on, on the object snap point; else
-/// at the pointer. A grid snap is SNAP mode, not AutoSnap, so it moves the
-/// crosshairs with the magnet on or off.
+/// point; else, with the AutoSnap Magnet on, on an object snap point within
+/// the aperture; else at the pointer. A grid snap is SNAP mode, not AutoSnap,
+/// so it moves the crosshairs with the magnet on or off. A marker farther than
+/// the aperture (the hovered object's nearest snap) is only shown, like the
+/// rubber band that stays on the pointer for it (#2882).
 pub(super) fn crosshair_centre(
     hovered_grip: Option<Point>,
     snap: Option<(Point, SnapType)>,
     magnet: bool,
+    aperture: f32,
     pointer: Option<Point>,
 ) -> Option<Point> {
+    let near = |point: Point| pointer.is_none_or(|p| p.distance(point) <= aperture);
     let snap_point = snap
-        .filter(|&(_, snap_type)| magnet || snap_type == SnapType::Grid)
+        .filter(|&(point, snap_type)| snap_type == SnapType::Grid || (magnet && near(point)))
         .map(|(point, _)| point);
     hovered_grip.or(snap_point).or(pointer)
 }
@@ -436,9 +448,9 @@ pub struct CrosshairOptions {
     pub isometric: bool,
     pub iso_plane: IsoPlane,
     pub snap_angle_deg: f32,
-    /// The UCS X and Y axes' screen angles in a 3D view
-    /// (`ucs_crosshair_angles`); `None` in a plan view.
-    pub ucs_angles: Option<[f64; 2]>,
+    /// The UCS X and Y axes' screen angles and whether the view is a plan of
+    /// the UCS (`ucs_crosshair_angles`); `None` for the plain plan arms.
+    pub ucs_angles: Option<([f64; 2], bool)>,
     pub point_mode: bool,
     /// A client pick (`user_select` / `getpoint`) is waiting for the person:
     /// the crosshair arms disappear and a blue pickbox remains — the
@@ -462,6 +474,9 @@ pub struct CrosshairOptions {
     pub snap_size: f32,
     /// The AutoSnap Magnet: draw the crosshairs on the object snap point.
     pub magnet: bool,
+    /// The object snap aperture in pixels (APERTURE): the magnet locks onto
+    /// a snap point only this near the pointer.
+    pub aperture: f32,
 }
 
 /// Rendering style for the viewport grid.
@@ -498,6 +513,10 @@ pub struct SelectionVisualOptions {
     pub grip_hot: u8,
     pub grip_hover: u8,
     pub grip_dynamic: u8,
+    /// True colours for the grips; each wins over its ACI index above.
+    pub grip_rgb: Option<[u8; 3]>,
+    pub grip_hot_rgb: Option<[u8; 3]>,
+    pub grip_hover_rgb: Option<[u8; 3]>,
 }
 
 impl Default for SelectionVisualOptions {
@@ -513,6 +532,9 @@ impl Default for SelectionVisualOptions {
             grip_hot: 0,
             grip_hover: 0,
             grip_dynamic: 140,
+            grip_rgb: None,
+            grip_hot_rgb: None,
+            grip_hover_rgb: None,
         }
     }
 }
@@ -1463,6 +1485,7 @@ pub fn selection_overlay<'a>(
     ost_points: Vec<OstTrackPoint>,
     otrack_lines: Vec<(Point, Point)>,
     parallel_ref_marker: Option<Point>,
+    centre_cue: Option<Point>,
     cleanup_markers: Vec<CleanupMarker>,
     show_viewcube: bool,
     dividers: Vec<iced::Rectangle>,
@@ -1505,6 +1528,7 @@ pub fn selection_overlay<'a>(
         ost_points,
         otrack_lines,
         parallel_ref_marker,
+        centre_cue,
         cleanup_markers,
         show_viewcube,
         dividers,
@@ -1586,6 +1610,9 @@ struct SelectionCanvas {
     /// The acquired Parallel-snap reference point (screen), marked with a small
     /// ∥ glyph so the user sees which line is the parallel reference. (#277)
     parallel_ref_marker: Option<Point>,
+    /// The centre of the circle or arc last hovered with the Center snap on,
+    /// marked so it can be seen before the cursor reaches it (#311).
+    centre_cue: Option<Point>,
     /// The Geometry Cleanup errors in view, each marked with an X.
     cleanup_markers: Vec<CleanupMarker>,
     show_viewcube: bool,
@@ -1726,6 +1753,12 @@ fn draw_move_gizmo(frame: &mut canvas::Frame, grips: &[GripMarker]) {
     }
 }
 
+/// A grip colour set as a true colour or an ACI index; `None` for the
+/// theme's own colour.
+fn grip_display_color(rgb: Option<[u8; 3]>, aci: u8) -> Option<Color> {
+    crate::ui::prefs::display_rgb(rgb, aci).map(|[r, g, b]| Color::from_rgb8(r, g, b))
+}
+
 fn idle_grip_color(
     grip: &GripMarker,
     palette: &iced::theme::Palette,
@@ -1739,14 +1772,9 @@ fn idle_grip_color(
         // The table-cell fill grip and the alignment tag are light cyan, apart
         // from the cell range's square grips.
         Color::from_rgb8(0, 191, 255)
-    } else if visual.grip_color > 0 {
-        if let Some((r, g, b)) = document::types::aci_table::aci_to_rgb(visual.grip_color) {
-            Color::from_rgb8(r, g, b)
-        } else {
-            palette.primary.base.color
-        }
     } else {
-        palette.primary.base.color
+        grip_display_color(visual.grip_rgb, visual.grip_color)
+            .unwrap_or(palette.primary.base.color)
     }
 }
 
@@ -1877,27 +1905,13 @@ fn draw_grip_marker(
     };
 
     if grip.is_hot {
-        let hot_color = if visual.grip_hot > 0 {
-            if let Some((r, g, b)) = document::types::aci_table::aci_to_rgb(visual.grip_hot) {
-                Color::from_rgb8(r, g, b)
-            } else {
-                palette.danger.base.color
-            }
-        } else {
-            palette.danger.base.color
-        };
+        let hot_color = grip_display_color(visual.grip_hot_rgb, visual.grip_hot)
+            .unwrap_or(palette.danger.base.color);
         frame.fill(&path, hot_color);
     } else if grip.is_hovered {
         let pair = palette.primary.strong;
-        let hover_color = if visual.grip_hover > 0 {
-            if let Some((r, g, b)) = document::types::aci_table::aci_to_rgb(visual.grip_hover) {
-                Color::from_rgb8(r, g, b)
-            } else {
-                pair.color
-            }
-        } else {
-            pair.color
-        };
+        let hover_color =
+            grip_display_color(visual.grip_hover_rgb, visual.grip_hover).unwrap_or(pair.color);
         frame.fill(&path, hover_color);
         frame.stroke(
             &path,
@@ -2557,10 +2571,12 @@ impl canvas::Program<Message> for SelectionCanvas {
                 let base = resolve_selection_base_color(crossing, theme, visual, canvas_bg);
                 let canvas_light = crate::ui::style::common::canvas_is_light(canvas_bg);
                 // Desk-spanning marquee edge case: deliberate limitation to avoid mid-drag rectangle color splits when dragged past sheet onto desk.
-                let x0 = a.x.min(b.x);
-                let y0 = a.y.min(b.y);
-                let w = (a.x - b.x).abs();
-                let h = (a.y - b.y).abs();
+                // Edges on whole pixels, so the 1-pixel outline stays one
+                // pixel wide and in its own colour.
+                let x0 = crisp_px(a.x.min(b.x), 1.0);
+                let y0 = crisp_px(a.y.min(b.y), 1.0);
+                let w = crisp_px(a.x.max(b.x), 1.0) - x0;
+                let h = crisp_px(a.y.max(b.y), 1.0) - y0;
                 let rect = canvas::Path::rectangle(Point::new(x0, y0), Size::new(w, h));
                 if visual.area && visual.opacity > 0 {
                     let alpha = selection_fill_alpha(visual.opacity as f32, canvas_light);
@@ -3333,7 +3349,13 @@ impl canvas::Program<Message> for SelectionCanvas {
                 // even when a geometry update is waiting for its coalesced move.
                 let pointer = cursor.position_in(bounds)
                     .or_else(|| self.selection.borrow().input.last_move_pos);
-                if let Some(cp) = crosshair_centre(hovered_grip, self.snap, self.crosshair.magnet, pointer) {
+                if let Some(cp) = crosshair_centre(
+                    hovered_grip,
+                    self.snap,
+                    self.crosshair.magnet,
+                    self.crosshair.aperture,
+                    pointer,
+                ) {
                     let [r, g, b, a] = self.crosshair.color.map_or_else(
                         || {
                             crate::scene::view::render::adapt_to_bg(
@@ -3367,12 +3389,12 @@ impl canvas::Program<Message> for SelectionCanvas {
                     if self.crosshair.short_arms {
                         arm = arm.min(CROSSHAIR_ARM);
                     }
-                    // In a 3D view the arms run along the UCS axes; SNAPANG
-                    // turns the crosshair in plan only.
+                    // The arms run along the UCS axes; SNAPANG turns the
+                    // crosshair in plan only.
                     let (base_angles, snap_deg): ([f64; 2], f32) = if self.crosshair.isometric {
                         (self.crosshair.iso_plane.angles(), self.crosshair.snap_angle_deg)
-                    } else if let Some(angles) = self.crosshair.ucs_angles {
-                        (angles, 0.0)
+                    } else if let Some((angles, plan)) = self.crosshair.ucs_angles {
+                        (angles, if plan { self.crosshair.snap_angle_deg } else { 0.0 })
                     } else {
                         ([0.0, 90.0], self.crosshair.snap_angle_deg)
                     };
@@ -3389,12 +3411,15 @@ impl canvas::Program<Message> for SelectionCanvas {
                         pick_pending,
                         self.crosshair.hide_arms,
                     );
+                    // On whole pixels: a 1-pixel arm or box edge between two
+                    // pixel rows is drawn two pixels wide and fainter.
+                    let crisp = |p: Point| crisp_point(p, stroke.width);
                     for [outward, inward] in &marks.arms {
                         let arms = canvas::Path::new(|path| {
-                            path.move_to(outward.0);
-                            path.line_to(outward.1);
-                            path.move_to(inward.0);
-                            path.line_to(inward.1);
+                            path.move_to(crisp(outward.0));
+                            path.line_to(crisp(outward.1));
+                            path.move_to(crisp(inward.0));
+                            path.line_to(crisp(inward.1));
                         });
                         frame.stroke(&arms, stroke);
                     }
@@ -3402,9 +3427,14 @@ impl canvas::Program<Message> for SelectionCanvas {
                         frame.fill(&canvas::Path::circle(dot, 1.75), color);
                     }
                     if let Some(box_rect) = marks.pickbox {
+                        let near = crisp(Point::new(box_rect.x, box_rect.y));
+                        let far = crisp(Point::new(
+                            box_rect.x + box_rect.width,
+                            box_rect.y + box_rect.height,
+                        ));
                         let square = canvas::Path::rectangle(
-                            Point::new(box_rect.x, box_rect.y),
-                            Size::new(box_rect.width, box_rect.height),
+                            near,
+                            Size::new(far.x - near.x, far.y - near.y),
                         );
                         frame.stroke(&square, stroke);
                     }
@@ -3536,6 +3566,24 @@ impl canvas::Program<Message> for SelectionCanvas {
             }
             for marker in &self.cleanup_markers {
                 draw_cleanup_marker(frame, *marker);
+            }
+            // The hovered curve's centre: the Center snap glyph with a small
+            // cross, in the tracking colour, until the cursor moves away.
+            if let Some(c) = self.centre_cue {
+                let scale = self.crosshair.snap_size.clamp(1.0, 20.0) / 5.0;
+                let stroke = canvas::Stroke::default()
+                    .with_color(track_color)
+                    .with_width(1.5);
+                frame.stroke(&canvas::Path::circle(c, 5.5 * scale), stroke);
+                let h = 3.0 * scale;
+                frame.stroke(
+                    &canvas::Path::line(Point::new(c.x - h, c.y), Point::new(c.x + h, c.y)),
+                    stroke,
+                );
+                frame.stroke(
+                    &canvas::Path::line(Point::new(c.x, c.y - h), Point::new(c.x, c.y + h)),
+                    stroke,
+                );
             }
             // The acquired Parallel-snap reference — a small ∥ glyph on its line so
             // the user sees which line the parallel is measured from. (#277)
@@ -5210,7 +5258,6 @@ fn draw_ucs_icon(
 
     // The icon is interactive wherever it is drawn (including parked in the
     // corner), so hover/selection highlight applies there too.
-    let _ = at_origin;
     let highlight = hover || selected;
     let is_light_bg =
         0.299 * crosshair_bg[0] + 0.587 * crosshair_bg[1] + 0.114 * crosshair_bg[2] > 0.5;
@@ -5339,7 +5386,8 @@ fn draw_ucs_icon(
         }
     }
 
-    // Origin dot.
+    // Origin dot: filled at the real UCS origin, a ring when the icon is
+    // parked in the corner so it does not read as (0,0).
     let circle = canvas::Path::circle(icon_origin, 3.5);
     let dot_lum = 0.299 * crosshair_bg[0] + 0.587 * crosshair_bg[1] + 0.114 * crosshair_bg[2];
     let dot_color = if dot_lum > 0.5 {
@@ -5357,7 +5405,18 @@ fn draw_ucs_icon(
             a: 0.95,
         }
     };
-    frame.fill(&circle, dot_color);
+    if at_origin {
+        frame.fill(&circle, dot_color);
+    } else {
+        frame.stroke(
+            &circle,
+            canvas::Stroke {
+                width: 1.5,
+                style: canvas::Style::Solid(dot_color),
+                ..Default::default()
+            },
+        );
+    }
 
     // Draggable grips when selected: a square at the origin and at the X / Y
     // tips, and at the Z tip once it stands clear of the origin (a plan view
@@ -5453,6 +5512,36 @@ pub fn dynamic_input_overlay<'a>(
         boxes,
         prompt,
         tracking_hint,
+        inline_completion: None,
+        suggestions: Vec::new(),
+        highlighted: 0,
+    })
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+/// A prompt at the cursor with what is typed, and under it the first
+/// command matches, `highlighted` the one Enter takes (DYNPROMPT).
+pub fn dynamic_prompt_overlay<'a>(
+    cursor_screen: Point,
+    prompt: String,
+    inline_completion: Option<String>,
+    suggestions: Vec<String>,
+    highlighted: usize,
+) -> Element<'a, Message> {
+    canvas(DynInputCanvas {
+        cursor_screen,
+        base_screen: None,
+        ref_screen: None,
+        label_screen: None,
+        guide: DynGuide::None,
+        boxes: Vec::new(),
+        prompt,
+        tracking_hint: None,
+        inline_completion,
+        suggestions,
+        highlighted,
     })
     .width(Length::Fill)
     .height(Length::Fill)
@@ -5474,6 +5563,11 @@ struct DynInputCanvas {
     prompt: String,
     /// Active tracking-reference label.
     tracking_hint: Option<String>,
+    /// Inline completion suffix shown right after `prompt` (#4695).
+    inline_completion: Option<String>,
+    /// Command matches listed under the prompt, and the highlighted one.
+    suggestions: Vec<String>,
+    highlighted: usize,
 }
 
 impl DynInputCanvas {
@@ -5608,15 +5702,21 @@ impl DynInputCanvas {
     /// The prompt pill's width, measured with the font it is drawn in.
     fn prompt_width(&self) -> f32 {
         let font = iced::Font::default();
-        crate::ui::ribbon::text_width(&self.prompt, DYN_FONT, font) + DYN_PAD * 2.0
+        let base_w = crate::ui::ribbon::text_width(&self.prompt, DYN_FONT, font);
+        let inline_w = self
+            .inline_completion
+            .as_deref()
+            .map_or(0.0, |s| crate::ui::ribbon::text_width(s, DYN_FONT, font));
+        base_w + inline_w + DYN_PAD * 2.0
     }
 
     /// Prompt pill at `pos`.
     fn draw_prompt(&self, frame: &mut canvas::Frame, pos: Point, theme: &Theme) {
-        if self.prompt.is_empty() {
+        if self.prompt.is_empty() && self.inline_completion.is_none() {
             return;
         }
         let palette = theme.palette();
+        let font = iced::Font::default();
         let pw = self.prompt_width();
         let rect = canvas::Path::rectangle(
             pos,
@@ -5632,6 +5732,7 @@ impl DynInputCanvas {
                 .with_color(palette.primary.base.color.scale_alpha(0.9))
                 .with_width(1.0),
         );
+        let base_w = crate::ui::ribbon::text_width(&self.prompt, DYN_FONT, font);
         frame.fill_text(canvas::Text {
             content: self.prompt.clone(),
             position: snap_point(Point {
@@ -5643,6 +5744,89 @@ impl DynInputCanvas {
             shaping: DYN_SHAPING,
             ..Default::default()
         });
+        if let Some(suffix) = &self.inline_completion {
+            let suffix_w = crate::ui::ribbon::text_width(suffix, DYN_FONT, font);
+            frame.fill_rectangle(
+                Point {
+                    x: pos.x + DYN_PAD + base_w,
+                    y: pos.y + 2.0,
+                },
+                Size {
+                    width: suffix_w,
+                    height: (DYN_BOX_H - 4.0).max(1.0),
+                },
+                palette.primary.base.color.scale_alpha(0.28),
+            );
+            frame.fill_text(canvas::Text {
+                content: suffix.clone(),
+                position: snap_point(Point {
+                    x: pos.x + DYN_PAD + base_w,
+                    y: pos.y + DYN_PAD,
+                }),
+                color: palette.background.strong.text.scale_alpha(0.75),
+                size: iced::Pixels(DYN_FONT),
+                shaping: DYN_SHAPING,
+                ..Default::default()
+            });
+        }
+    }
+
+    /// The command matches, one row each, from `pos` down.
+    fn draw_suggestions(&self, frame: &mut canvas::Frame, pos: Point, theme: &Theme) {
+        if self.suggestions.is_empty() {
+            return;
+        }
+        let palette = theme.palette();
+        let font = iced::Font::default();
+        let width = self
+            .suggestions
+            .iter()
+            .map(|s| crate::ui::ribbon::text_width(s, DYN_FONT, font))
+            .fold(self.prompt_width() - DYN_PAD * 2.0, f32::max)
+            + DYN_PAD * 2.0;
+        let list = canvas::Path::rectangle(
+            pos,
+            Size {
+                width,
+                height: DYN_BOX_H * self.suggestions.len() as f32,
+            },
+        );
+        frame.fill(&list, palette.background.base.color);
+        frame.stroke(
+            &list,
+            canvas::Stroke::default()
+                .with_color(palette.background.strong.color)
+                .with_width(1.0),
+        );
+        for (row, name) in self.suggestions.iter().enumerate() {
+            let y = pos.y + DYN_BOX_H * row as f32;
+            let lit = row == self.highlighted;
+            if lit {
+                frame.fill_rectangle(
+                    Point { x: pos.x, y },
+                    Size {
+                        width,
+                        height: DYN_BOX_H,
+                    },
+                    palette.primary.weak.color,
+                );
+            }
+            frame.fill_text(canvas::Text {
+                content: name.clone(),
+                position: snap_point(Point {
+                    x: pos.x + DYN_PAD,
+                    y: y + DYN_PAD,
+                }),
+                color: if lit {
+                    palette.primary.weak.text
+                } else {
+                    palette.background.base.text
+                },
+                size: iced::Pixels(DYN_FONT),
+                shaping: DYN_SHAPING,
+                ..Default::default()
+            });
+        }
     }
 
     fn draw_tracking_hint(&self, frame: &mut canvas::Frame, pos: Point, theme: &Theme) {
@@ -6058,6 +6242,7 @@ impl canvas::Program<Message> for DynInputCanvas {
 
                     self.draw_tracking_hint(&mut frame, Point { x: px, y: hint_y }, theme);
                 }
+                self.draw_suggestions(&mut frame, Point { x: px, y: py + DYN_BOX_H }, theme);
             }
             return vec![frame.into_geometry()];
         }
@@ -7731,6 +7916,7 @@ mod autosnap_magnet_tests {
 
     const POINTER: Point = Point::new(400.0, 300.0);
     const SNAP: Point = Point::new(409.0, 294.0);
+    const APERTURE: f32 = 25.0;
 
     #[test]
     fn the_magnet_draws_the_crosshairs_on_the_snap_point() {
@@ -7741,7 +7927,7 @@ mod autosnap_magnet_tests {
             SnapType::ObjectPick,
         ] {
             assert_eq!(
-                crosshair_centre(None, Some((SNAP, snap_type)), true, Some(POINTER)),
+                crosshair_centre(None, Some((SNAP, snap_type)), true, APERTURE, Some(POINTER)),
                 Some(SNAP),
                 "{snap_type:?}"
             );
@@ -7752,7 +7938,7 @@ mod autosnap_magnet_tests {
     fn without_the_magnet_the_crosshairs_stay_at_the_pointer() {
         let snap = Some((SNAP, SnapType::Endpoint));
         assert_eq!(
-            crosshair_centre(None, snap, false, Some(POINTER)),
+            crosshair_centre(None, snap, false, APERTURE, Some(POINTER)),
             Some(POINTER)
         );
     }
@@ -7761,7 +7947,7 @@ mod autosnap_magnet_tests {
     fn a_grid_snap_moves_the_crosshairs() {
         let snap = Some((SNAP, SnapType::Grid));
         assert_eq!(
-            crosshair_centre(None, snap, true, Some(POINTER)),
+            crosshair_centre(None, snap, true, APERTURE, Some(POINTER)),
             Some(SNAP)
         );
     }
@@ -7770,7 +7956,7 @@ mod autosnap_magnet_tests {
     fn a_grid_snap_moves_the_crosshairs_with_the_magnet_off() {
         let snap = Some((SNAP, SnapType::Grid));
         assert_eq!(
-            crosshair_centre(None, snap, false, Some(POINTER)),
+            crosshair_centre(None, snap, false, APERTURE, Some(POINTER)),
             Some(SNAP)
         );
     }
@@ -7778,7 +7964,16 @@ mod autosnap_magnet_tests {
     #[test]
     fn with_no_snap_marker_the_crosshairs_are_at_the_pointer() {
         assert_eq!(
-            crosshair_centre(None, None, true, Some(POINTER)),
+            crosshair_centre(None, None, true, APERTURE, Some(POINTER)),
+            Some(POINTER)
+        );
+    }
+
+    #[test]
+    fn the_magnet_leaves_a_marker_past_the_aperture() {
+        let far = Some((Point::new(460.0, 300.0), SnapType::Endpoint));
+        assert_eq!(
+            crosshair_centre(None, far, true, APERTURE, Some(POINTER)),
             Some(POINTER)
         );
     }
@@ -7788,7 +7983,7 @@ mod autosnap_magnet_tests {
         let grip = Point::new(395.0, 305.0);
         let snap = Some((SNAP, SnapType::Endpoint));
         assert_eq!(
-            crosshair_centre(Some(grip), snap, true, Some(POINTER)),
+            crosshair_centre(Some(grip), snap, true, APERTURE, Some(POINTER)),
             Some(grip)
         );
     }

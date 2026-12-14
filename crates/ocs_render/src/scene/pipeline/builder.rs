@@ -1988,36 +1988,53 @@ impl Pipeline {
             ))),
         });
 
+        let blit_entries = [
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ];
         let blit_bgl = crate::scene::pipeline::shared_bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("blit.bgl"),
+            entries: &blit_entries,
+        });
+        // The halo composite also reads the full-size mask.
+        let glow_bgl = crate::scene::pipeline::shared_bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
+            label: Some("glow.bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                blit_entries[0],
+                blit_entries[1],
+                blit_entries[2],
+                wgpu::BindGroupLayoutEntry { binding: 3, ..blit_entries[0] },
+                wgpu::BindGroupLayoutEntry { binding: 4, ..blit_entries[0] },
             ],
+        });
+        let glow_layout = crate::scene::pipeline::shared_pipeline_layout(device, &wgpu::PipelineLayoutDescriptor {
+            label: Some("glow.pipeline_layout"),
+            bind_group_layouts: &[&glow_bgl].map(Some),
+            immediate_size: 0,
         });
 
         // UV crop uniform: [uv_offset_x, uv_offset_y, uv_scale_x, uv_scale_y]
@@ -2027,7 +2044,7 @@ impl Pipeline {
             device,
             queue,
             "blit.uniform_buffer",
-            &[0.0f32, 0.0, 1.0, 1.0],
+            &[0.0f32, 0.0, 1.0, 1.0, 0.85, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
 
@@ -2076,40 +2093,46 @@ impl Pipeline {
             cache: None,
         });
 
-        // Nearest highlighted pixel per row, read by the halo composite.
-        let halo_rows_pipeline = crate::scene::pipeline::shared_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
-            label: Some("halo_rows.pipeline"),
-            layout: Some(&blit_layout),
-            vertex: wgpu::VertexState {
-                module: &blit_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &blit_shader,
-                entry_point: Some("fs_halo_rows"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: super::HALO_ROWS_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        // The halo is found at full size, and only when the mask changes.
+        let halo_pass = |label: &'static str, entry: &'static str, target: wgpu::TextureFormat| {
+            crate::scene::pipeline::shared_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&blit_layout),
+                vertex: wgpu::VertexState {
+                    module: &blit_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &blit_shader,
+                    entry_point: Some(entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let halo_rows_pipeline =
+            halo_pass("halo_rows.pipeline", "fs_halo_rows", super::HALO_FORMAT);
+        let halo_bake_pipeline =
+            halo_pass("halo_bake.pipeline", "fs_halo_bake", super::HALO_FORMAT);
 
         // The hover / selection halo, composited from the highlight overlay.
         let glow_pipeline = crate::scene::pipeline::shared_render_pipeline(device, &wgpu::RenderPipelineDescriptor {
             label: Some("glow.pipeline"),
-            layout: Some(&blit_layout),
+            layout: Some(&glow_layout),
             vertex: wgpu::VertexState {
                 module: &blit_shader,
                 entry_point: Some("vs_main"),
@@ -2150,6 +2173,14 @@ impl Pipeline {
             label: Some("blit.sampler"),
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        // Bound with the halo; the composite reads it pixel for pixel.
+        let halo_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("halo.sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
@@ -2271,6 +2302,7 @@ impl Pipeline {
             // (0, 0) forces the first `ensure_depth_texture` to allocate at the
             // real rounded size — the constructor textures above are placeholders.
             alloc_size: Size::new(0, 0),
+            targets_released: false,
             depth_view,
             msaa_view,
             resolve_view,
@@ -2278,9 +2310,13 @@ impl Pipeline {
             wire_highlight_dirty: false,
             blit_pipeline,
             glow_pipeline,
+            halo_glow: std::sync::atomic::AtomicBool::new(true),
             halo_rows_pipeline,
+            halo_bake_pipeline,
             blit_bind_group_layout: blit_bgl,
+            glow_bind_group_layout: glow_bgl,
             blit_sampler,
+            halo_sampler,
             blit_bind_group,
             blit_uniform_buffer,
             surface_format: format,
@@ -2418,11 +2454,14 @@ impl Pipeline {
         depth_map: &rustc_hash::FxHashMap<u64, [f32; 2]>,
     ) -> Vec<CircleGpu> {
         let mut instances: Vec<CircleInstance> = Vec::new();
+        let mut unused_ellipses = Vec::new();
         for wire in wires {
             if !wire.display_visible {
                 continue;
             }
             let depth = wire_gpu::wire_draw_depth(wire, depth_map);
+            wire_gpu::push_stub_analytical_instances(wire, depth_map, &mut instances, &mut unused_ellipses);
+            unused_ellipses.clear();
             if let Some(insts) = circle_gpu::extract_circle_instances(wire, depth) {
                 instances.extend(insts);
             }
@@ -2469,11 +2508,14 @@ impl Pipeline {
         depth_map: &rustc_hash::FxHashMap<u64, [f32; 2]>,
     ) -> Vec<EllipseGpu> {
         let mut instances: Vec<EllipseInstance> = Vec::new();
+        let mut unused_circles = Vec::new();
         for wire in wires {
             if !wire.display_visible {
                 continue;
             }
             let depth = wire_gpu::wire_draw_depth(wire, depth_map);
+            wire_gpu::push_stub_analytical_instances(wire, depth_map, &mut unused_circles, &mut instances);
+            unused_circles.clear();
             if let Some(insts) = ellipse_gpu::extract_ellipse_instances(wire, depth) {
                 instances.extend(insts);
             }

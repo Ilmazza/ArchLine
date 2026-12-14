@@ -96,6 +96,9 @@ pub struct StatusBarLayoutState<'a> {
     /// A plugin command that is about to run or running (#3650). `None`
     /// hides the pill.
     pub plugin_busy: Option<PluginBusy<'a>>,
+    /// Background jobs that have been running long enough to be worth
+    /// showing. `None` hides the pill.
+    pub jobs_busy: Option<JobsBusy>,
     /// Text plugins show, one pill per slot.
     pub plugin_status: Vec<&'a str>,
 }
@@ -111,6 +114,43 @@ pub struct PluginBusy<'a> {
     /// It runs beside the window and can be asked to stop; `Some(true)`
     /// once asked.
     pub cancel: Option<bool>,
+}
+
+/// The background jobs the status bar shows as running: every running job's
+/// label (the pill only exists once one has run long enough to be seen) and
+/// the progress of a single job that reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobsBusy {
+    pub labels: Vec<String>,
+    /// Percent done, only for a lone job that reports its progress.
+    pub percent: Option<u8>,
+}
+
+impl JobsBusy {
+    /// The pill's text: the job itself while there is one, a count when
+    /// several run.
+    pub fn pill_text(&self) -> String {
+        crate::i18n::plain(match (self.labels.as_slice(), self.percent) {
+            ([label], Some(percent)) => crate::tr!(
+                "jobs-busy",
+                "one-progress",
+                label = label.clone(),
+                percent = percent.to_string()
+            ),
+            ([label], None) => crate::tr!("jobs-busy", "one", label = label.clone()),
+            (labels, _) => crate::tr!("jobs-busy", "many", count = labels.len().to_string()),
+        })
+    }
+
+    /// The pill's tooltip: what it means, then one line per running job.
+    pub fn tip_text(&self) -> String {
+        let mut tip = crate::tr!("jobs-busy", "tip");
+        for label in &self.labels {
+            tip.push_str("\n- ");
+            tip.push_str(label);
+        }
+        tip
+    }
 }
 
 /// Drafting modes and document settings represented by status bar controls.
@@ -132,6 +172,10 @@ pub struct StatusBarModes {
     pub quick_properties: bool,
     pub selection_filter_active: bool,
     pub selection_cycling: bool,
+    /// The visual style of the view the viewport controls bar would show,
+    /// and the named style it is drawn as, if any (Realistic, ...).
+    pub render_mode: document::entities::ViewportRenderMode,
+    pub render_style_name: Option<String>,
 }
 
 /// Cursor coordinate readout inputs.
@@ -220,6 +264,7 @@ impl StatusBar {
             constraint_status,
             geo_system,
             plugin_busy,
+            jobs_busy,
             plugin_status,
         } = layout;
         let StatusBarModes {
@@ -240,6 +285,8 @@ impl StatusBar {
             quick_properties,
             selection_filter_active,
             selection_cycling,
+            render_mode,
+            render_style_name,
         } = modes;
         let StatusBarReadout {
             cursor_world,
@@ -401,6 +448,11 @@ impl StatusBar {
                 )))),
                 None => {}
             }
+        }
+        // Work running off the UI thread: sits next to the plugin pill, has
+        // no Cancel of its own.
+        if let Some(jobs) = jobs_busy {
+            pills.push(tip(busy_pill(jobs.pill_text()), jobs.tip_text().into()));
         }
         for line in plugin_status {
             pills.push(status_pill(crate::ui::text_util::elide(line, BUSY_LINE_CHARS)));
@@ -718,6 +770,20 @@ impl StatusBar {
             pills.push(tip(
                 status_pill(vp_label),
                 t!("Viewport count in active layout"),
+            ));
+        }
+        if vis(StatusPill::VisualStyle) {
+            let label = render_style_name.unwrap_or_else(|| {
+                t!(crate::modules::view::visual_style::label_for(render_mode)).into_owned()
+            });
+            pills.push(status_menu::menu_bar(
+                menu_tip(
+                    popup_pill(label),
+                    format!("{}\n{} VSCURRENT", t!("Visual Style"), t!("Command:")).into(),
+                    tooltip_hidden,
+                ),
+                crate::ui::popup::visual_style_popup::menu_entries(render_mode),
+                180.0,
             ));
         }
         if vis(StatusPill::CleanScreen) {
@@ -1249,6 +1315,7 @@ fn layout_tab_context_menu(name: String) -> Element<'static, Message> {
         Item::new(t!("Delete"), Message::Layout(LayoutMsg::Delete(name.clone()))),
         Item::new(t!("Page Setup"), Message::Layout(LayoutMsg::PageSetup(name.clone()))),
         Item::new(t!("Plot"), Message::Layout(LayoutMsg::Plot(name))),
+        Item::new(t!("Publish..."), Message::Command("PUBLISH".to_string())),
     ])
 }
 
@@ -1573,5 +1640,42 @@ mod coords_width_tests {
         assert_eq!(bar.coords_pill_chars(1, "1\", 2\", 0\""), 32);
         // Another mode measures afresh.
         assert_eq!(bar.coords_pill_chars(2, "10' < 45d"), 9);
+    }
+}
+
+#[cfg(test)]
+mod jobs_busy_tests {
+    use super::*;
+
+    fn jobs(labels: &[&str], percent: Option<u8>) -> JobsBusy {
+        JobsBusy {
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            percent,
+        }
+    }
+
+    #[test]
+    fn a_lone_job_shows_its_own_label() {
+        let text = jobs(&["Importing PDF page 2"], None).pill_text();
+        assert!(text.contains("Importing PDF page 2"), "{text}");
+    }
+
+    #[test]
+    fn a_lone_job_with_progress_shows_the_percent() {
+        let text = jobs(&["Exporting"], Some(42)).pill_text();
+        assert!(text.contains("Exporting") && text.contains("42"), "{text}");
+    }
+
+    #[test]
+    fn several_jobs_show_a_count_not_the_labels() {
+        let text = jobs(&["A job", "B job", "C job"], None).pill_text();
+        assert!(text.contains('3'), "{text}");
+        assert!(!text.contains("A job"), "{text}");
+    }
+
+    #[test]
+    fn the_tip_lists_every_label() {
+        let tip = jobs(&["A job", "B job"], None).tip_text();
+        assert!(tip.contains("A job") && tip.contains("B job"), "{tip}");
     }
 }

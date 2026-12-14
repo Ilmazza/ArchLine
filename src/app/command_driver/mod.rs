@@ -766,6 +766,16 @@ impl OpenCADStudio {
             .filter(|c| matches!(c.name(), "FROM" | "TRACKING"))
             .and_then(|c| c.point_step_details().and_then(|cap| cap.resolved_anchor()))
             .or(self.point_input.last_point)
+            .or_else(|| self.pending_anchor(i))
+    }
+
+    /// The provisional click of a deferred pick the active command holds,
+    /// which typed input measures from while there is no last point (#4808).
+    pub(in crate::app) fn pending_anchor(&self, i: usize) -> Option<glam::DVec3> {
+        self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .and_then(|c| c.point_step_details().and_then(|cap| cap.pending_anchor()))
     }
 
     /// Apply a command replacement without deleting a one-to-one entity edit.
@@ -958,7 +968,12 @@ impl OpenCADStudio {
                 return self.handle_mview_cancel_to_layout(layout)
             }
             CmdResult::Edit(DocumentEdit::TransformSelected(handles, transform)) => {
-                if let Some(task) = self.handle_transform_selected(handles, transform) {
+                if let Some(task) = self.handle_transform_selected(handles, transform, false) {
+                    return task;
+                }
+            }
+            CmdResult::Edit(DocumentEdit::TransformSelectedContinue(handles, transform)) => {
+                if let Some(task) = self.handle_transform_selected(handles, transform, true) {
                     return task;
                 }
             }
@@ -986,6 +1001,9 @@ impl OpenCADStudio {
                     .and_then(|c| c.point_step_details().and_then(|cap| cap.resolved_anchor()))
                 {
                     self.point_input.last_point = Some(base);
+                    // The dynamic input boxes measure from the base too: the
+                    // point path anchored them on the copy just placed.
+                    self.sync_dyn_fields();
                 }
                 if let Some(task) = self.handle_copy_selected(handles, transform) {
                     return task;
@@ -1984,6 +2002,18 @@ impl OpenCADStudio {
             self.tabs[i].active_cmd = None;
             self.tabs[i].snap_result = None;
             self.restore_pre_cmd_tangent();
+            // The command ended: a plugin undo group the tab still holds is
+            // closed as its own end would close it (the step lands when the
+            // gesture changed something, an unchanged group is discarded) —
+            // but not when a plugin request is driving this command
+            // (`plugin_request_active`): that request's batch opened the
+            // group and ends it itself across its own commands, so one
+            // command's end inside it must not close it. The web build has
+            // no plugin host to hold a group.
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.plugins.plugin_request_active {
+                crate::app::plugin_host::HostSession::new(self, i).op_close_tab_group();
+            }
         }
     }
 
@@ -2058,6 +2088,17 @@ impl OpenCADStudio {
                 })
                 .as_ref(),
             );
+            // The cancelled command's gesture is over: a plugin undo group
+            // the tab still holds is closed as its own end would close it,
+            // so a later write is not refused for an open group — unless a
+            // plugin request is driving this command (`plugin_request_active`):
+            // that request's batch opened the group and ends it itself, so a
+            // command of its own it cancels must not close it. The web
+            // build has no plugin host to hold a group.
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.plugins.plugin_request_active {
+                crate::app::plugin_host::HostSession::new(self, i).op_close_tab_group();
+            }
         }
     }
 

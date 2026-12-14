@@ -143,12 +143,46 @@ impl Edit {
             .unwrap_or("")
     }
 
+    /// The typed number of `field`, read as its kind ([`read_number`]).
+    pub fn number(&self, field: &str) -> Option<f64> {
+        read_number(field, self.text(field))
+    }
+
     pub fn set_text(&mut self, field: &'static str, value: String) {
         match self.texts.iter_mut().find(|(key, _)| *key == field) {
             Some((_, slot)) => *slot = value,
             None => self.texts.push((field, value)),
         }
     }
+}
+
+/// How the typed number of `field` reads, for its check; `None` for a text
+/// field (a prefix, a suffix).
+pub fn field_kind(field: &str) -> Option<crate::entities::entry::EntryKind> {
+    use crate::entities::entry::{EntryKind, LENGTH};
+    match field {
+        "dimbreak" => Some(LENGTH),
+        // The jog height is a factor of the text height.
+        "dimjag" => Some(EntryKind::Scalar),
+        "dimjogang" => Some(EntryKind::Angle),
+        _ => crate::entities::dim_override::real_var_kind(field),
+    }
+}
+
+/// The typed number of `field`: sizes in the drawing's unit, factors with
+/// arithmetic only. The jog angle box is labelled in degrees, so a plain
+/// number stays degrees whatever the drawing's angle unit; a unit name
+/// converts (`100g`).
+pub fn read_number(field: &str, text: &str) -> Option<f64> {
+    use crate::entities::entry::{parse_entry, EntryKind};
+    let value = if field == "dimjogang" {
+        parse_entry(text, EntryKind::Scalar)
+            .ok()
+            .or_else(|| crate::entities::common::parse_typed_angle(text).map(f64::to_degrees))
+    } else {
+        parse_entry(text, field_kind(field)?).ok()
+    };
+    value.filter(|v| v.is_finite())
 }
 
 #[derive(Debug, Clone)]
@@ -893,6 +927,7 @@ fn editor_window<'a>(v: &View<'a>, sizing: crate::ui::modal::ModalSizing) -> Ele
             (tr!("dim-style", "compare").into(), Some(msg(DsMsg::Compare))),
         ],
         list_title: None,
+        count_label: None,
         editor,
     })
 }
@@ -906,15 +941,7 @@ fn create_card<'a>(draft: &'a CreateDraft, v: &View<'a>) -> Element<'a, Message>
         .filter(|s| !s.xref && family_member(&s.name).is_none())
         .map(|s| s.name.clone())
         .collect();
-    // A style for one kind of dimension takes its start style's name.
-    let name = text_input("", &draft.name)
-        .id(iced::widget::Id::new("ds-new-name"))
-        .on_input_maybe((draft.use_for == 0).then_some(|value| msg(DsMsg::CreateName(value))))
-        .on_submit(msg(DsMsg::CreateContinue))
-        .size(12)
-        .padding([5, 8])
-        .style(input_style)
-        .width(Fill);
+    let name = new_name_field(draft);
     let start = crate::ui::dropdown_list::pick_list(
         Some(draft.start_with.clone()),
         starts,
@@ -977,6 +1004,24 @@ fn create_card<'a>(draft: &'a CreateDraft, v: &View<'a>) -> Element<'a, Message>
     ]
     .spacing(10);
     panel(body.into(), 440.0)
+}
+
+/// The New Style name field. A style for one kind of dimension takes its
+/// start style's name, so the field cannot be edited and Tab passes it.
+fn new_name_field(draft: &CreateDraft) -> Element<'_, Message> {
+    let name = text_input("", &draft.name)
+        .id(iced::widget::Id::new("ds-new-name"))
+        .on_input_maybe((draft.use_for == 0).then_some(|value| msg(DsMsg::CreateName(value))))
+        .on_submit(msg(DsMsg::CreateContinue))
+        .size(12)
+        .padding([5, 8])
+        .style(input_style)
+        .width(Fill);
+    if draft.use_for == 0 {
+        name.into()
+    } else {
+        crate::ui::modal::skipped_by_tab(name)
+    }
 }
 
 /// The short label a family member made by Use for goes by.
@@ -1177,16 +1222,21 @@ fn field_row<'a>(
 }
 
 fn input<'a>(e: &'a Edit, field: &'static str, enabled: bool) -> Element<'a, Message> {
-    let mut i = text_input("", e.text(field))
+    let i = text_input("", e.text(field))
         .id(field_id(field))
         .size(11)
         .padding([4, 8])
-        .width(Fill)
-        .style(input_style);
-    if enabled {
-        i = i.on_input(move |value| msg(DsMsg::Text(field, value)));
+        .width(Fill);
+    if !enabled {
+        return crate::ui::modal::skipped_by_tab(i.style(input_style));
     }
-    i.into()
+    let i = i.on_input(move |value| msg(DsMsg::Text(field, value)));
+    match field_kind(field) {
+        Some(kind) => {
+            crate::ui::style::panel_look::number_checked(i, e.text(field), kind, input_style)
+        }
+        None => i.style(input_style).into(),
+    }
 }
 
 fn number<'a>(
@@ -2366,7 +2416,9 @@ impl canvas::Program<Message> for DimPreview {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let s = &self.style;
         let ink = theme.palette().background.base.text;
-        let object = Color::from_rgb8(0xC8, 0x9B, 0x3C);
+        // The sample parts take the theme's accent, so they read apart from
+        // the dimension, extension and text colours the style sets.
+        let object = theme.palette().primary.base.color.scale_alpha(0.75);
         let dim_color = aci_rgb(s.dimclrd, s.dimclrd_true_color, ink);
         let ext_color = aci_rgb(s.dimclre, s.dimclre_true_color, ink);
         let text_color = aci_rgb(s.dimclrt, s.dimclrt_true_color, ink);
@@ -2590,28 +2642,30 @@ impl canvas::Program<Message> for DimPreview {
         for (cell_index, sample) in samples.iter().enumerate() {
             let at = |x: f32, y: f32| at(cell_index, x, y);
             match sample {
-                // Linear: a block, its top edge dimensioned.
+                // Linear: a plate with a hole, its lower edge dimensioned
+                // underneath.
                 0 => {
-                    let (a, b, c, d) = (at(7.0, 6.0), at(27.0, 6.0), at(27.0, 16.0), at(7.0, 16.0));
+                    let (a, b, c, d) = (at(6.0, 9.0), at(28.0, 9.0), at(28.0, 19.0), at(6.0, 19.0));
                     for (from, to) in [(a, b), (b, c), (c, d), (d, a)] {
                         line(&mut frame, from, to);
                     }
-                    linear(&mut frame, d, c, (0.0, 1.0), 5.0, &t.horizontal);
+                    frame.stroke(&canvas::Path::circle(at(17.0, 14.0), 2.5 * k * px), thin(object));
+                    linear(&mut frame, a, b, (0.0, -1.0), 5.0, &t.horizontal);
                 }
-                // Aligned: a slanted edge, dimensioned on its upper side.
+                // Aligned: a falling edge, dimensioned on its upper side.
                 1 => {
-                    let (a, b) = (at(8.0, 6.0), at(26.0, 18.0));
+                    let (a, b) = (at(8.0, 22.0), at(26.0, 8.0));
                     line(&mut frame, a, b);
-                    let len = (18.0_f32 * 18.0 + 12.0 * 12.0).sqrt();
-                    linear(&mut frame, a, b, (-12.0 / len, 18.0 / len), 5.0, &t.aligned);
+                    let len = (18.0_f32 * 18.0 + 14.0 * 14.0).sqrt();
+                    linear(&mut frame, a, b, (14.0 / len, 18.0 / len), 5.0, &t.aligned);
                 }
-                // Radius: a circle, the leader from its centre through the
-                // edge, the text at the leader's end.
+                // Radius: a circle, the leader from its centre rising through
+                // the edge, the text at the leader's end.
                 2 => {
-                    let c = at(13.0, 12.0);
-                    let r = 7.5 * k * px;
+                    let c = at(12.0, 12.0);
+                    let r = 8.0 * k * px;
                     frame.stroke(&canvas::Path::circle(c, r), thin(object));
-                    let dir = (std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2);
+                    let dir = (30.0_f32.to_radians().cos(), -30.0_f32.to_radians().sin());
                     let edge = Point::new(c.x + dir.0 * r, c.y + dir.1 * r);
                     let reach = r + 6.0 * k * px;
                     let out = Point::new(c.x + dir.0 * reach, c.y + dir.1 * reach);
@@ -2628,13 +2682,13 @@ impl canvas::Program<Message> for DimPreview {
                 }
                 // Angular: two edges from a corner, the arc between them.
                 _ => {
-                    let v0 = at(7.0, 6.0);
-                    let (a1, a2) = (0.0_f32, 60.0_f32.to_radians());
-                    let arm = 21.0 * k * px;
+                    let v0 = at(6.0, 7.0);
+                    let (a1, a2) = (0.0_f32, 45.0_f32.to_radians());
+                    let arm = 22.0 * k * px;
                     for angle in [a1, a2] {
                         line(&mut frame, v0, Point::new(v0.x + arm * angle.cos(), v0.y - arm * angle.sin()));
                     }
-                    let ar = 14.0 * k * px;
+                    let ar = 15.0 * k * px;
                     frame.stroke(
                         &canvas::Path::new(|p| {
                             p.arc(canvas::path::Arc {
@@ -2720,7 +2774,7 @@ impl Dialog {
                     if field == "dimtp" && tolerance_method(&e.draft) == 1 {
                         e.set_text("dimtm", value.clone());
                     }
-                    if let Some(v) = value.trim().parse::<f64>().ok().filter(|v| v.is_finite()) {
+                    if let Some(v) = read_number(field, &value) {
                         ds_live_value(e, field, v);
                     }
                     e.set_text(field, value);
@@ -2826,3 +2880,7 @@ pub fn ds_toggle(e: &mut Edit, field: &str, on: bool) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dimstyle_tab_tests.rs"]
+mod dimstyle_tab_tests;

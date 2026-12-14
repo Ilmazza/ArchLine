@@ -2,6 +2,8 @@
 
 The editing tools are on the **Draw** tab, in the **Modify** panel. Each one works on a selection: select first and then run the tool, or run the tool and select when it asks.
 
+A value typed at a modify prompt takes unit names and arithmetic, as in a typed coordinate: a distance or a width takes `2m+45cm`, a count (array rows, `DIVIDE` segments) takes `=2*4`, and a factor (the `SCALE` factor, a `LENGTHEN` percentage) takes arithmetic but no unit names. A tangent direction in `PEDIT` counts from the base angle (`ANGBASE`). See [Typing numbers](Precision-Drawing#typing-numbers).
+
 ## Move, copy, rotate, scale
 
 | | Tool | Command | What it does |
@@ -13,6 +15,7 @@ The editing tools are on the **Draw** tab, in the **Modify** panel. Each one wor
 | <img src="images/icons/mirror.svg" width="24" alt=""> | Mirror | `MIRROR` (`MI`) | Mirrors objects about a line of two points, and asks whether to keep the source. Text stays readable unless `MIRRTEXT` is 1. |
 | <img src="images/icons/stretch.svg" width="24" alt=""> | Stretch | `STRETCH` (`S`) | Moves the points inside a crossing window and stretches what connects to them. Objects entirely inside the window move. |
 | <img src="images/icons/modify_align.svg" width="24" alt=""> | Align | `ALIGN` (`AL`) | Moves, turns and optionally scales objects by matching source points to destination points. |
+| | Move, copy, rotate, scale | `MOCORO` | Moves, copies, turns and scales objects from one repeating prompt, about one base point. Type the command; it has no ribbon button. |
 
 ## Trim, extend, break, join
 
@@ -83,7 +86,7 @@ Arrays are **associative**: they stay one object that you can edit later. Select
 
 Select an object without a command running and small squares appear at its key points: these are **grips**. Click a grip and move the cursor to change the object there: move an endpoint, stretch a corner, resize a circle, move the whole object by its centre grip. Several grips can be made hot together by holding **Shift** while you click them.
 
-Hover a grip to see a menu of what that grip can do, for example add or remove a vertex, turn a straight segment into an arc, or lengthen. Dynamic blocks, arrays, tables and the UCS icon have grips of their own.
+Hover a grip to see a menu of what that grip can do, for example add or remove a vertex, turn a straight segment into an arc, or lengthen. A value the menu asks for, such as a new radius, can carry a unit name and arithmetic (`2m+45cm`, `50g`); see [Typing numbers](Precision-Drawing#typing-numbers). Dynamic blocks, arrays, tables and the UCS icon have grips of their own.
 
 ## Properties and matching
 

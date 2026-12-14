@@ -402,6 +402,9 @@ impl OpenCADStudio {
                 self.menus.context_menu_editing = None;
                 sel.menu.open(click_pos);
                 drop(sel);
+                // The notifications above the command line go now, not
+                // while the menu is open (#334).
+                self.command_line.collapse_overlay_lines();
                 // Take the keyboard away from the command-line field so keys
                 // reach the menu through the global subscription; the field
                 // is re-focused when the menu closes.
@@ -410,6 +413,11 @@ impl OpenCADStudio {
 
             Message::Viewport(ViewportMsg::MiddlePress) => {
                 self.palettes.graphic_attributes.open_menu = None;
+                // MBUTTONPAN 0: the middle button opens the snap override
+                // menu at the cursor instead of panning.
+                if !self.prefs.mbutton_pan {
+                    return self.run_action("SNAPMENU");
+                }
                 let i = self.active_tab;
                 self.nav_resync_held();
                 self.nav_input.nav_held.middle = true;
@@ -765,6 +773,19 @@ impl OpenCADStudio {
                 self.apply_snap_override(crate::snap::SnapOverrideKind::None);
                 Task::none()
             }
+            SnapMsg::OverrideTracking | SnapMsg::OverrideTemporaryTracking => {
+                self.snap_ui.snap_override_popup = None;
+                let i = self.active_tab;
+                self.tabs[i].scene.selection.borrow_mut().menu.close();
+                if self.point_modifier_step(i) {
+                    if matches!(msg, SnapMsg::OverrideTracking) {
+                        self.start_tracking_modifier(i);
+                    } else {
+                        self.start_temporary_tracking_modifier(i);
+                    }
+                }
+                Task::none()
+            }
             SnapMsg::OverrideMtp => self.update(Message::Snap(SnapMsg::OverrideModifier(
                 crate::command::PointModifier::Mtp,
             ))),
@@ -832,9 +853,12 @@ impl OpenCADStudio {
             // the field to retype does not snap the crosshair back to zero.
             SnapMsg::AngleInputChanged(value) => {
                 self.snap_ui.snap_angle_input = value;
-                if let Ok(angle) = self.snap_ui.snap_angle_input.trim().parse::<f32>() {
+                // In degrees; an angle unit name converts (`50g`).
+                if let Some(angle) =
+                    crate::entities::common::parse_typed_degrees(&self.snap_ui.snap_angle_input)
+                {
                     if angle.is_finite() {
-                        self.prefs.snap_angle_deg = angle.rem_euclid(360.0);
+                        self.prefs.snap_angle_deg = (angle as f32).rem_euclid(360.0);
                         self.persist_settings_if_changed();
                     }
                 }
@@ -856,7 +880,11 @@ impl OpenCADStudio {
             }
             PolarCustomMsg::SubmitPolarCustom => {
                 // Accept any positive angle up to a full turn; ignore garbage.
-                if let Ok(v) = self.status_ui.polar_custom_input.trim().parse::<f32>() {
+                // In degrees; an angle unit name converts (`50g`).
+                if let Some(v) =
+                    crate::entities::common::parse_typed_degrees(&self.status_ui.polar_custom_input)
+                        .map(|v| v as f32)
+                {
                     if v > 0.0 && v <= 360.0 {
                         self.prefs.polar_increment_deg = v;
                         self.prefs.polar = true;
@@ -901,18 +929,21 @@ impl OpenCADStudio {
             }
             GripMsg::ColorChanged(color) => {
                 self.theme.model_space.grip_color = color;
+                self.theme.model_space.grip_rgb = None;
                 self.sync_model_space_theme(false);
                 self.persist_settings_if_changed();
                 Task::none()
             }
             GripMsg::HotChanged(color) => {
                 self.theme.model_space.grip_hot = color;
+                self.theme.model_space.grip_hot_rgb = None;
                 self.sync_model_space_theme(false);
                 self.persist_settings_if_changed();
                 Task::none()
             }
             GripMsg::HoverChanged(color) => {
                 self.theme.model_space.grip_hover = color;
+                self.theme.model_space.grip_hover_rgb = None;
                 self.sync_model_space_theme(false);
                 self.persist_settings_if_changed();
                 Task::none()
@@ -971,6 +1002,14 @@ impl OpenCADStudio {
             }
             SelectionMsg::HighlightColorChanged(color) => {
                 self.theme.model_space.selection_highlight_color = color;
+                self.theme.model_space.selection_highlight_rgb = None;
+                self.sync_model_space_theme(false);
+                self.persist_settings_if_changed();
+                Task::none()
+            }
+            SelectionMsg::HoverColorChanged(color) => {
+                self.theme.model_space.hover_highlight_color = color;
+                self.theme.model_space.hover_highlight_rgb = None;
                 self.sync_model_space_theme(false);
                 self.persist_settings_if_changed();
                 Task::none()
@@ -983,6 +1022,12 @@ impl OpenCADStudio {
             }
             SelectionMsg::HighlightWidenChanged(widen) => {
                 self.theme.model_space.selection_highlight_widen = widen.min(6);
+                self.sync_model_space_theme(false);
+                self.persist_settings_if_changed();
+                Task::none()
+            }
+            SelectionMsg::HaloWidthChanged(width) => {
+                self.theme.model_space.selection_halo_width = width.clamp(1, 14);
                 self.sync_model_space_theme(false);
                 self.persist_settings_if_changed();
                 Task::none()

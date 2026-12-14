@@ -1275,19 +1275,15 @@ impl OpenCADStudio {
                     state.precision = if matches!(state.kind, 1 | 5) { 3 } else { 0 };
                     state.append = state.kind == 5;
                 }
-                M::FormatUnit(unit) => state.unit = unit,
-                M::UseCurrent(on) => {
-                    // On: current units and precision; off: decimal units,
-                    // keeping a chosen precision.
-                    if on {
-                        state.unit = 1;
-                        state.precision = 0;
+                M::FormatUnit(unit) => {
+                    // A unit of its own starts at two decimals, an angle
+                    // other than decimal degrees at the current precision.
+                    state.unit = unit;
+                    state.precision = if unit >= 2 && !(state.kind == 0 && unit != 2) {
+                        3
                     } else {
-                        state.unit = 2;
-                        if state.precision == 0 {
-                            state.precision = 5;
-                        }
-                    }
+                        0
+                    };
                 }
                 M::Precision(value) => {
                     state.precision = if value.contains('.') {
@@ -1380,9 +1376,12 @@ impl OpenCADStudio {
                             crate::entities::table::widen_to_merged(table, cells.range());
                         (r0, c0)
                     };
-                    let spacing = crate::entities::common::parse_f64(&state.spacing)
-                        .filter(|v| *v >= 0.0)
-                        .unwrap_or(0.0);
+                    let spacing = crate::entities::common::parse_prop(
+                        &state.spacing,
+                        crate::entities::common::PropKind::Length,
+                    )
+                    .filter(|v| *v >= 0.0)
+                    .unwrap_or(0.0);
                     self.edit_picked_table(i, "TABLE CELL CONTENTS", |table| {
                         let Some(cell) = table.cell_mut(row, column) else {
                             return false;
@@ -1457,7 +1456,11 @@ impl OpenCADStudio {
         let color = crate::entities::table::parse_cell_color(&state.color)
             .unwrap_or(document::types::Color::ByBlock);
         let weight = parse_lineweight(&state.lineweight);
-        let spacing = crate::entities::common::parse_f64(&state.spacing).unwrap_or(0.0);
+        let spacing = crate::entities::common::parse_prop(
+            &state.spacing,
+            crate::entities::common::PropKind::Length,
+        )
+        .unwrap_or(0.0);
         let hide = state.sets.contains(&BorderSet::None);
         let sets = if hide {
             vec![BorderSet::All]
@@ -1562,14 +1565,14 @@ pub(crate) fn format_preview(
     let picture = state.picture();
     match state.kind {
         0 => document.format_with_picture(
-            state.sample.unwrap_or(2.103),
+            state.sample.unwrap_or(0.6),
             if picture.is_empty() { "%au5" } else { &picture },
         ),
         1 | 3 | 5 => {
             let sample = state.sample.unwrap_or(match state.kind {
-                1 => -1234.1,
-                3 => 845.34786,
-                _ => 12.34,
+                1 => -2480.5,
+                3 => 316.0625,
+                _ => 37.5,
             });
             if picture.is_empty() {
                 sample.to_string()
@@ -1585,8 +1588,8 @@ pub(crate) fn format_preview(
             };
             document::fields::format_dt((2026, 11, 2, 14, 30, 0), picture)
         }
-        6 => document.format_point_with_picture([2.58, 5.37, 0.0], &picture),
-        8 => "1234".to_string(),
+        6 => document.format_point_with_picture([4.25, 7.8, 0.0], &picture),
+        8 => "2480".to_string(),
         _ => crate::tr!("table-cells", "sample-text"),
     }
 }
@@ -1615,7 +1618,7 @@ pub(crate) fn format_badges(
             sample.zeros = 0;
             match kind {
                 // General shows the number as it is.
-                4 => document.format_with_picture(state.sample.unwrap_or(845.34786), "%lu6"),
+                4 => document.format_with_picture(state.sample.unwrap_or(316.0625), "%lu6"),
                 7 => "abc".to_string(),
                 _ => format_preview(document, &sample),
             }
@@ -1791,12 +1794,18 @@ impl OpenCADStudio {
             }
         });
         let table_v_margin = table_v_margin.unwrap_or(0.0);
-        let scale = crate::entities::common::parse_f64(&state.scale)
-            .filter(|v| *v > 0.0)
-            .unwrap_or(1.0);
-        let rotation = crate::entities::common::parse_f64(&state.rotation)
-            .unwrap_or(0.0)
-            .to_radians();
+        let scale = crate::entities::common::parse_prop(
+            &state.scale,
+            crate::entities::common::PropKind::Factor,
+        )
+        .filter(|v| *v > 0.0)
+        .unwrap_or(1.0);
+        let rotation = crate::entities::common::parse_prop(
+            &state.rotation,
+            crate::entities::common::PropKind::Angle,
+        )
+        .unwrap_or(0.0)
+        .to_radians();
         let (sin, cos) = rotation.sin_cos();
         let rotated_height = (size.x * sin).abs() + (size.y * cos).abs();
         let picked = self.picked_cell_positions(i);

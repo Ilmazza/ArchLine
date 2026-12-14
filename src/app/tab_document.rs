@@ -167,6 +167,12 @@ pub(super) struct DocumentTab {
     /// USERS1..USERS5: the drawing's string registers. Like the reference
     /// application they live with the open drawing and are not saved.
     pub(super) user_strings: [String; 5],
+    /// Ribbon tool ids a plugin greyed out for this drawing
+    /// (`HostApi::set_ribbon_enabled`); the ribbon shows the active tab's.
+    pub(super) plugin_disabled_tools: std::collections::HashSet<String>,
+    /// Status bar text plugins show for this drawing, by slot
+    /// (`HostApi::set_status_text`).
+    pub(super) plugin_status: std::collections::BTreeMap<String, String>,
     /// Direct Save is redirected to Save As after open-time repairs so the
     /// source drawing cannot be overwritten accidentally.
     pub(super) recovery_save_as_required: bool,
@@ -264,6 +270,18 @@ pub(super) struct DocumentTab {
     /// identity keys + record linkages instead.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) plugin_classes: crate::plugin::plugin_classes::PluginClassStore,
+    /// The read grants the plugin operations hold (API v47, S03d): one
+    /// budget per authenticated calling plugin, keyed by its id. Lives on
+    /// the tab, so a reconnect keeps it and a replaced document (the tab's
+    /// `document_generation`) invalidates it. Never persisted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) read_grants: crate::plugin::grants::ReadGrants,
+    /// The staged provisional preview overlays (API v52, stage S09 part 3):
+    /// one set per authenticated plugin. Display-session state — never
+    /// persisted, never in undo; a set dies with its plugin, with the tab,
+    /// with the plugin's discard, or at the settle deadline.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) plugin_overlays: crate::plugin::staging::PluginOverlayStore,
     /// DIRTY REGION accumulation (API v13): the identity set of what plugin
     /// and built-in paths changed since the previous boundary notification —
     /// `DocumentChangedRegions` carries it so boundary work is O(changed),
@@ -411,6 +429,8 @@ pub(super) struct DocumentTab {
     /// Interactive 3-D orbit mode. While active, a left-button drag follows
     /// the same camera-orbit path as Shift + middle-button drag.
     pub(super) orbit_mode: bool,
+    /// The 2D lock (PLANLOCK) of this document's view: see `plan_lock.rs`.
+    pub(super) plan_lock: super::plan_lock::TabPlanLock,
     /// Interactive ZOOM Dynamic mode. A left drag pans horizontally and zooms
     /// vertically until Escape or another command ends the mode.
     pub(super) zoom_dynamic_mode: bool,
@@ -433,6 +453,16 @@ pub(super) struct DocumentTab {
 }
 
 impl DocumentTab {
+    /// Remember `cmd` as the command Enter repeats. The commands a plugin
+    /// sends on its own behalf (LISP's `LSPFLUSH`, Python's `PY_RESUME`) are
+    /// not the user's, so the command that sent them stays the one (#4320).
+    pub(super) fn remember_command(&mut self, cmd: &str) {
+        let verb = cmd.split_whitespace().next().unwrap_or(cmd);
+        if !verb.eq_ignore_ascii_case("LSPFLUSH") && !verb.eq_ignore_ascii_case("PY_RESUME") {
+            self.last_cmd = Some(cmd.to_string());
+        }
+    }
+
     pub(super) fn rename_layer(&mut self, old_name: &str, new_name: &str) -> bool {
         let active = normalize_name(&self.active_layer) == normalize_name(old_name);
         if !self.scene.rename_layer(old_name, new_name) {
@@ -921,6 +951,8 @@ impl DocumentTab {
             disk_fingerprint: None,
             dirty: false,
             user_strings: Default::default(),
+            plugin_disabled_tools: Default::default(),
+            plugin_status: Default::default(),
             recovery_save_as_required: false,
             ifccad_alpha_acknowledged: false,
             ifccad_session: None,
@@ -956,6 +988,10 @@ impl DocumentTab {
             plugin_grips: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             plugin_classes: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            read_grants: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_overlays: Default::default(),
             plugin_dirty_entities: Default::default(),
             plugin_dirty_records: Default::default(),
             plugin_dirty_overflow: false,
@@ -1013,6 +1049,7 @@ impl DocumentTab {
             dock_inset: None,
             pan_mode: false,
             orbit_mode: false,
+            plan_lock: Default::default(),
             zoom_dynamic_mode: false,
             plugin_state: HashMap::new(),
             suspended_cmd: None,
@@ -1571,6 +1608,10 @@ pub(super) struct PendingHistorySnapshot {
     pub(super) held: bool,
     /// The node graph when a graph evaluation opened this step.
     pub(super) graph_before: Option<crate::ui::node_graph::GraphUndo>,
+    /// Entities that came in with a document put in place inside this step
+    /// (see `note_entities_added`): the recorder sees only edits made
+    /// through the document, so the step records these as added.
+    pub(super) added_by_replacement: Vec<Handle>,
 }
 
 #[cfg(test)]

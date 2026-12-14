@@ -287,15 +287,31 @@ impl PropertyEditable for Shape {
                     "shp_rot",
                     self.rotation.to_degrees(),
                 ),
-                edit(t!("Width Factor").as_ref(), "shp_xs", self.relative_x_scale),
+                crate::entities::common::edit_factor_prop(
+                    t!("Width Factor").as_ref(),
+                    "shp_xs",
+                    self.relative_x_scale,
+                ),
                 edit_angle(
                     t!("Oblique Angle").as_ref(),
                     "shp_ob",
                     self.oblique_angle.to_degrees(),
                 ),
-                edit(t!("Normal X").as_ref(), "shp_nx", self.normal.x),
-                edit(t!("Normal Y").as_ref(), "shp_ny", self.normal.y),
-                edit(t!("Normal Z").as_ref(), "shp_nz", self.normal.z),
+                crate::entities::common::edit_factor_prop(
+                    t!("Normal X").as_ref(),
+                    "shp_nx",
+                    self.normal.x,
+                ),
+                crate::entities::common::edit_factor_prop(
+                    t!("Normal Y").as_ref(),
+                    "shp_ny",
+                    self.normal.y,
+                ),
+                crate::entities::common::edit_factor_prop(
+                    t!("Normal Z").as_ref(),
+                    "shp_nz",
+                    self.normal.z,
+                ),
             ],
         }]
     }
@@ -305,7 +321,12 @@ impl PropertyEditable for Shape {
             self.style_name = value.to_string();
             return;
         }
-        let Ok(v) = value.trim().parse::<f64>() else {
+        let kind = match field {
+            "shp_rot" | "shp_ob" => crate::entities::common::PropKind::Angle,
+            "shp_xs" | "shp_nx" | "shp_ny" | "shp_nz" => crate::entities::common::PropKind::Factor,
+            _ => crate::entities::common::PropKind::Length,
+        };
+        let Some(v) = crate::entities::common::parse_prop(value, kind) else {
             return;
         };
         match field {

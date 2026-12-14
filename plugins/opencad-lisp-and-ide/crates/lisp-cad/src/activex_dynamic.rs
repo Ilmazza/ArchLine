@@ -1,5 +1,6 @@
 //! ActiveX dynamic blocks: the properties of an insert, and extension dictionaries.
 
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use lisp_core::{LispError, Value};
@@ -8,8 +9,7 @@ use crate::activex;
 use crate::activex_items::vlax_bool;
 use crate::bridge::{CadBridge, DxfValue, DynamicProperty};
 
-const PROPERTY_PREFIX: u64 = 0xFC00_0000_0000_0000;
-const PREFIX_MASK: u64 = 0xFF00_0000_0000_0000;
+const PROPERTY_PREFIX: u64 = crate::handle_space::DYN_PROPERTY;
 pub(crate) const LABEL: &str = "IAcadDynamicBlockReferenceProperty";
 
 /// One property of one insert. Its value is read from the drawing each time.
@@ -20,13 +20,22 @@ struct PropertyRef {
     name: String,
 }
 
-fn registry() -> &'static Mutex<Vec<PropertyRef>> {
-    static PROPERTIES: OnceLock<Mutex<Vec<PropertyRef>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<u64, Vec<PropertyRef>>> {
+    static PROPERTIES: OnceLock<Mutex<HashMap<u64, Vec<PropertyRef>>>> = OnceLock::new();
     PROPERTIES.get_or_init(Default::default)
 }
 
+pub(crate) fn drop_scope(scope: u64) {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&scope);
+}
+
 fn intern(item: PropertyRef) -> u64 {
-    let mut all = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let scope = activex::current_scope();
+    let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let all = map.entry(scope).or_default();
     let at = all.iter().position(|p| *p == item).unwrap_or_else(|| {
         all.push(item);
         all.len() - 1
@@ -35,15 +44,37 @@ fn intern(item: PropertyRef) -> u64 {
 }
 
 pub(crate) fn is_property(handle: u64) -> bool {
-    handle & PREFIX_MASK == PROPERTY_PREFIX
+    crate::handle_space::is_kind(handle, PROPERTY_PREFIX)
+}
+
+#[cfg(test)]
+pub(crate) fn intern_for_test(insert: u64, parameter: u64, name: &str) -> u64 {
+    intern(PropertyRef {
+        insert,
+        parameter,
+        name: name.to_string(),
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn has_id_in_current_scope_for_test(handle: u64) -> bool {
+    let scope = activex::current_scope();
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&scope)
+        .and_then(|all| all.get((handle & !crate::handle_space::PREFIX_MASK) as usize))
+        .is_some()
 }
 
 /// The property and the insert it belongs to.
 fn find(br: &dyn CadBridge, handle: u64) -> Result<(u64, DynamicProperty), LispError> {
+    let scope = activex::current_scope();
     let item = registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get((handle & !PREFIX_MASK) as usize)
+        .get(&scope)
+        .and_then(|all| all.get((handle & !crate::handle_space::PREFIX_MASK) as usize))
         .cloned();
     item.and_then(|item| {
         let p = read(br, item.insert)

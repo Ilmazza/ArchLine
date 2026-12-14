@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_NCCALCSIZE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT,
     HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SC_MAXIMIZE, SC_RESTORE, WM_NCDESTROY,
     WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
-    WM_SYSCOMMAND,
+    WM_SYSCOMMAND, MINMAXINFO, WINDOWPOS, WM_GETMINMAXINFO, WM_WINDOWPOSCHANGING,
 };
 
 use super::geometry::{self, Edge, Rect};
@@ -51,6 +51,58 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static UI_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
 
 const SUBCLASS_ID: usize = 0x0C5_717;
+const SIZE_GUARD_ID: usize = 0x0C5_718;
+
+/// The longest side, in pixels, the main window takes: what the graphics
+/// device's drawing surface takes (larger, configuring the surface panics).
+fn max_window_side() -> i32 {
+    let side = ocs_render::scene::pipeline::MAX_SURFACE_SIDE.load(std::sync::atomic::Ordering::Relaxed);
+    i32::try_from(side).unwrap_or(i32::MAX)
+}
+
+/// Keep the main window `hwnd` within [`max_window_side`] whoever sizes it;
+/// whether that worked.
+pub fn guard_size(hwnd: isize) -> bool {
+    // SAFETY: `hwnd` is the live main window on the UI thread that owns it.
+    unsafe { SetWindowSubclass(hwnd as HWND, Some(size_guard), SIZE_GUARD_ID, 0) != 0 }
+}
+
+unsafe extern "system" fn size_guard(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_WINDOWPOSCHANGING => {
+            // SAFETY: lparam points at the system's WINDOWPOS for this call.
+            let pos = unsafe { &mut *(lparam as *mut WINDOWPOS) };
+            if pos.flags & SWP_NOSIZE == 0 {
+                let side = max_window_side();
+                pos.cx = pos.cx.min(side);
+                pos.cy = pos.cy.min(side);
+            }
+        }
+        WM_GETMINMAXINFO => {
+            let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            // SAFETY: lparam points at the system's MINMAXINFO for this call.
+            let info = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+            let side = max_window_side();
+            info.ptMaxTrackSize.x = info.ptMaxTrackSize.x.min(side);
+            info.ptMaxTrackSize.y = info.ptMaxTrackSize.y.min(side);
+            return result;
+        }
+        // SAFETY: removes this procedure from the window being destroyed.
+        WM_NCDESTROY => unsafe {
+            RemoveWindowSubclass(hwnd, Some(size_guard), SIZE_GUARD_ID);
+        },
+        _ => {}
+    }
+    // SAFETY: hands the message on to the next procedure.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
 
 /// The UI scale the app draws at (its scale factor, without the DPI).
 pub fn set_ui_scale(scale: f32) {

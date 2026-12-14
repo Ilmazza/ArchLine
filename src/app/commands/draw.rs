@@ -33,9 +33,7 @@ impl OpenCADStudio {
                     return Some(Task::done(Message::Image(ImageMsg::Pick)));
                 }
                 let path = std::path::PathBuf::from(rest.trim_matches('"'));
-                Some(self.update(Message::Image(ImageMsg::PickResult(
-                    crate::io::image_file_size(path),
-                ))))
+                Some(self.read_image_for_attach(path))
             }
 
             _ => None,
@@ -166,7 +164,11 @@ impl OpenCADStudio {
         else {
             return Task::none();
         };
-        let number = |typed: &str| typed.trim().replace(',', ".").parse::<f64>().ok();
+        // Each box reads as its kind: arithmetic everywhere, unit names
+        // where the value has a unit.
+        let length = |typed: &str| {
+            crate::entities::common::parse_typed_length(typed).filter(|value| value.is_finite())
+        };
         match msg {
             M::Accept => {
                 let edit = self.tabs[i]
@@ -258,13 +260,17 @@ impl OpenCADStudio {
                 }
             }
             M::Angle(typed) => {
-                if let Some(value) = number(&typed).filter(|value| value.is_finite()) {
+                if let Some(value) = crate::entities::common::parse_typed_degrees(&typed) {
                     settings.angle_deg = value;
                 }
                 self.hatch_ui.hatch_drafts.angle = Some(typed);
             }
             M::Scale(typed) => {
-                if let Some(value) = number(&typed).filter(|value| *value > 0.0) {
+                let factor = crate::entities::entry::parse_entry(
+                    &typed,
+                    crate::entities::entry::EntryKind::Scalar,
+                );
+                if let Some(value) = factor.ok().filter(|value| *value > 0.0) {
                     settings.scale = value;
                 }
                 self.hatch_ui.hatch_drafts.scale = Some(typed);
@@ -274,7 +280,7 @@ impl OpenCADStudio {
                     Some(value),
                     crate::modules::draw::draw::hatch::HatchFill::User { spacing, .. },
                 ) = (
-                    number(&typed).filter(|value| *value > 0.0),
+                    length(&typed).filter(|value| *value > 0.0),
                     &mut settings.fill,
                 ) {
                     *spacing = value;
@@ -289,19 +295,19 @@ impl OpenCADStudio {
                 }
             }
             M::OriginX(typed) => {
-                if let Some(value) = number(&typed).filter(|value| value.is_finite()) {
+                if let Some(value) = length(&typed) {
                     settings.origin[0] = value;
                 }
                 self.hatch_ui.hatch_drafts.origin_x = Some(typed);
             }
             M::OriginY(typed) => {
-                if let Some(value) = number(&typed).filter(|value| value.is_finite()) {
+                if let Some(value) = length(&typed) {
                     settings.origin[1] = value;
                 }
                 self.hatch_ui.hatch_drafts.origin_y = Some(typed);
             }
             M::Gap(typed) => {
-                if let Some(value) = number(&typed).filter(|value| *value >= 0.0) {
+                if let Some(value) = length(&typed).filter(|value| *value >= 0.0) {
                     settings.gap_tolerance = value;
                 }
                 self.hatch_ui.hatch_drafts.gap = Some(typed);
@@ -345,8 +351,12 @@ impl OpenCADStudio {
                 match typed.trim() {
                     "" => settings.transparency = None,
                     text => {
-                        if let Some(value) = text.parse::<u8>().ok().filter(|v| *v <= 90) {
-                            settings.transparency = Some(value);
+                        let count = crate::entities::entry::parse_entry(
+                            text,
+                            crate::entities::entry::EntryKind::Count,
+                        );
+                        if let Some(value) = count.ok().filter(|v| (0.0..=90.0).contains(v)) {
+                            settings.transparency = Some(value as u8);
                         }
                     }
                 }
@@ -740,7 +750,7 @@ mod ribbon_customize_suggestion_tests {
     #[test]
     fn suggestions_rank_prefix_before_substring_and_are_capped() {
         let none = rustc_hash::FxHashMap::default();
-        let found = suggestions("lin", &[], &none);
+        let found = suggestions("lin", crate::app::commands::command_names(), &[], &none);
         assert!(!found.is_empty() && found.len() <= 6);
         assert!(found.contains(&"LINE".to_owned()));
         let first_substring = found.iter().position(|n| !n.starts_with("LIN"));
@@ -749,17 +759,26 @@ mod ribbon_customize_suggestion_tests {
             assert!(pre < sub, "prefix matches come first: {found:?}");
         }
         // Substring match: typed text found inside a name.
-        assert!(suggestions("ayer", &[], &none)
-            .iter()
-            .any(|n| n.contains("AYER")));
-        assert!(suggestions("", &[], &none).is_empty());
-        assert!(suggestions("QQQQZZ", &[], &none).is_empty());
+        assert!(
+            suggestions("ayer", crate::app::commands::command_names(), &[], &none)
+                .iter()
+                .any(|n| n.contains("AYER"))
+        );
+        assert!(suggestions("", crate::app::commands::command_names(), &[], &none).is_empty());
+        assert!(
+            suggestions("QQQQZZ", crate::app::commands::command_names(), &[], &none).is_empty()
+        );
     }
 
     #[test]
     fn suggestions_include_plugin_commands() {
         let none = rustc_hash::FxHashMap::default();
-        let found = suggestions("zzplug", &["ZzPlugCmd".to_owned()], &none);
+        let found = suggestions(
+            "zzplug",
+            crate::app::commands::command_names(),
+            &["ZzPlugCmd".to_owned()],
+            &none,
+        );
         assert_eq!(found, vec!["ZZPLUGCMD".to_owned()]);
     }
 
@@ -798,6 +817,7 @@ mod ribbon_customize_suggestion_tests {
         let _ = app.on_ribbon_customize(Msg::Draft(draft.to_owned()));
         let wanted = suggestions(
             draft,
+            app.command_line.command_names,
             &app.command_line.dynamic_commands,
             &app.command_aliases,
         );
@@ -850,15 +870,14 @@ mod ribbon_customize_suggestion_tests {
     }
 }
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["EDCONSTRAINT"],
-    start: || Box::new(crate::modules::parametric::EqualDistanceConstraintCommand::new()),
-});
+inventory::submit!(crate::command::CommandStart::new(&["EDCONSTRAINT"], || {
+    Box::new(crate::modules::parametric::EqualDistanceConstraintCommand::new())
+}));
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["IMPRINT"],
-    start: || Box::new(crate::modules::model::solidedit_cmd::SolidEditCommand::imprint()),
-});
+inventory::submit!(crate::command::CommandStart::new(
+    &["IMPRINT"],
+    || Box::new(crate::modules::model::solidedit_cmd::SolidEditCommand::imprint())
+));
 
 /// ── Draw commands ──────────────────────────────────────────────
 fn start_mline(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
@@ -885,10 +904,10 @@ fn start_mline(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["MLINE"],
-    start: start_mline,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MLINE"],
+    start_mline
+));
 
 fn start_revcloud(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -923,10 +942,15 @@ fn start_revcloud(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["REVCLOUD", "REVCLOUD_RECTANGULAR", "REVCLOUD_POLYGONAL", "REVCLOUD_FREEHAND"],
-    start: start_revcloud,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &[
+        "REVCLOUD",
+        "REVCLOUD_RECTANGULAR",
+        "REVCLOUD_POLYGONAL",
+        "REVCLOUD_FREEHAND"
+    ],
+    start_revcloud
+));
 
 fn start_circle_ttr(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::circle::CircleTTRCommand;
@@ -938,10 +962,10 @@ fn start_circle_ttr(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Op
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CIRCLE_TTR"],
-    start: start_circle_ttr,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CIRCLE_TTR"],
+    start_circle_ttr
+));
 
 fn start_circle_ttt(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::circle::CircleTTTCommand;
@@ -953,10 +977,10 @@ fn start_circle_ttt(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Op
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CIRCLE_TTT"],
-    start: start_circle_ttt,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CIRCLE_TTT"],
+    start_circle_ttt
+));
 
 fn start_rect(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::shapes::RectCommand;
@@ -970,10 +994,10 @@ fn start_rect(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["RECT", "RECTANG"],
-    start: start_rect,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["RECT", "RECTANG"],
+    start_rect
+));
 
 fn start_rect_rot(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::shapes::RectRotCommand;
@@ -987,10 +1011,10 @@ fn start_rect_rot(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["RECT_ROT"],
-    start: start_rect_rot,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["RECT_ROT"],
+    start_rect_rot
+));
 
 fn start_rect_cen(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::shapes::RectCenCommand;
@@ -1004,10 +1028,10 @@ fn start_rect_cen(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["RECT_CEN"],
-    start: start_rect_cen,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["RECT_CEN"],
+    start_rect_cen
+));
 
 fn start_poly_e(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -1022,10 +1046,14 @@ fn start_poly_e(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["POLY_E", "_POLY_E_EDGE"],
-    start: start_poly_e,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["POLY_E"],
+    start_poly_e
+));
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["_POLY_E_EDGE"],
+    start_poly_e
+));
 
 fn start_edge(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::face3d::FaceEdgeCommand;
@@ -1046,10 +1074,10 @@ fn start_edge(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["EDGE"],
-    start: start_edge,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["EDGE"],
+    start_edge
+));
 
 /// 2D filled solid. Reached via SO / SOLID2D — the bare SOLID verb is
 /// currently the shaded-display toggle (token collision tracked).
@@ -1063,10 +1091,10 @@ fn start_centerline(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Op
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CENTERLINE"],
-    start: start_centerline,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CENTERLINE"],
+    start_centerline
+));
 
 fn start_centermark(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::dimcenter::CenterMarkCommand;
@@ -1078,10 +1106,10 @@ fn start_centermark(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Op
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CENTERMARK"],
-    start: start_centermark,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CENTERMARK"],
+    start_centermark
+));
 
 fn start_sketch(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::sketch::SketchCommand;
@@ -1096,10 +1124,10 @@ fn start_sketch(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SKETCH"],
-    start: start_sketch,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SKETCH"],
+    start_sketch
+));
 
 fn start_reverse(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::modify::reverse::ReverseCommand;
@@ -1128,10 +1156,10 @@ fn start_reverse(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["REVERSE"],
-    start: start_reverse,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["REVERSE"],
+    start_reverse
+));
 
 /// GAPCHECK steps through small openings between the loose ends
 /// of the selected curves; it changes nothing.
@@ -1151,10 +1179,10 @@ fn start_gapcheck(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["GAPCHECK"],
-    start: start_gapcheck,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["GAPCHECK"],
+    start_gapcheck
+));
 
 /// ── Modify commands ────────────────────────────────────────────
 /// MOVE works from picked points, so it already relocates entities
@@ -1182,10 +1210,10 @@ fn start_move(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["MOVE", "3DMOVE"],
-    start: start_move,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MOVE", "3DMOVE"],
+    start_move
+));
 
 fn start_rotate(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let handles: Vec<_> = app.tabs[i]
@@ -1209,10 +1237,40 @@ fn start_rotate(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ROTATE"],
-    start: start_rotate,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ROTATE"],
+    start_rotate
+));
+
+/// MOCORO: move, copy, rotate and scale from one repeating prompt. Objects on
+/// locked layers are left out, as in MOVE.
+fn start_mocoro(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let handles: Vec<_> = app.tabs[i]
+        .scene
+        .selected_entities()
+        .into_iter()
+        .map(|(h, _)| h)
+        .filter(|handle| !app.tabs[i].scene.is_layer_locked(*handle))
+        .collect();
+    if handles.is_empty() {
+        use crate::modules::draw::select::SelectObjectsCommand;
+        let cmd = SelectObjectsCommand::new("MOCORO");
+        app.command_line.push_info(&cmd.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(cmd));
+    } else {
+        use crate::modules::draw::modify::mocoro::MocoroCommand;
+        let wires = app.tabs[i].scene.wire_models_for(&handles);
+        let new_cmd = MocoroCommand::new(handles, wires);
+        app.command_line.push_info(&new_cmd.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(new_cmd));
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MOCORO"],
+    start_mocoro
+));
 
 fn start_torient(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let handles: Vec<_> = app.tabs[i]
@@ -1249,10 +1307,10 @@ fn start_torient(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["TORIENT"],
-    start: start_torient,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["TORIENT"],
+    start_torient
+));
 
 fn start_point(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -1267,10 +1325,10 @@ fn start_point(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["POINT", "MULTIPOINT"],
-    start: start_point,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["POINT", "MULTIPOINT"],
+    start_point
+));
 
 fn start_hatch(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::hatch::HatchCommand;
@@ -1332,10 +1390,10 @@ fn start_hatch(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["HATCH", "-HATCH"],
-    start: start_hatch,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["HATCH", "-HATCH"],
+    start_hatch
+));
 
 fn start_hatchedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::hatchedit::HatcheditCommand;
@@ -1348,6 +1406,9 @@ fn start_hatchedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     {
         return Some(app.hatch_dialog_open_edit_selected(i));
     }
+    // Each edit shows the picked hatch's own values: what was typed into the
+    // panel for the last hatch must not stay in its boxes (#333).
+    app.hatch_ui.hatch_drafts = Default::default();
     // If a single hatch is already selected, skip the pick step.
     let sel = app.tabs[i].scene.selected_entities();
     if sel.len() == 1 {
@@ -1401,10 +1462,10 @@ fn start_hatchedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["HATCHEDIT", "-HATCHEDIT"],
-    start: start_hatchedit,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["HATCHEDIT", "-HATCHEDIT"],
+    start_hatchedit
+));
 
 fn start_gradient(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::hatch::HatchCommand;
@@ -1431,10 +1492,10 @@ fn start_gradient(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["GRADIENT", "-GRADIENT"],
-    start: start_gradient,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["GRADIENT", "-GRADIENT"],
+    start_gradient
+));
 
 fn start_boundary(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::hatch::BoundaryCommand;
@@ -1457,10 +1518,10 @@ fn start_boundary(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BOUNDARY"],
-    start: start_boundary,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BOUNDARY"],
+    start_boundary
+));
 
 fn start_ellipse_center(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::ellipse::EllipseCommand;
@@ -1470,16 +1531,17 @@ fn start_ellipse_center(app: &mut OpenCADStudio, command_text: &str, i: usize) -
         .header
         .create_ellipse_as_polyline;
     crate::modules::draw::defaults::set_pellipse(pellipse);
+    app.sync_iso_axes();
     let new_cmd = EllipseCommand::new();
     app.command_line.push_info(&new_cmd.prompt());
     app.tabs[i].active_cmd = Some(Box::new(new_cmd));
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ELLIPSE_CENTER"],
-    start: start_ellipse_center,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["ELLIPSE_CENTER"],
+    start_ellipse_center
+));
 
 fn start_ellipse(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::ellipse::EllipseAxisCommand;
@@ -1489,16 +1551,17 @@ fn start_ellipse(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
         .header
         .create_ellipse_as_polyline;
     crate::modules::draw::defaults::set_pellipse(pellipse);
+    app.sync_iso_axes();
     let new_cmd = EllipseAxisCommand::new();
     app.command_line.push_info(&new_cmd.prompt());
     app.tabs[i].active_cmd = Some(Box::new(new_cmd));
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ELLIPSE", "ELLIPSE_AXIS"],
-    start: start_ellipse,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ELLIPSE", "ELLIPSE_AXIS"],
+    start_ellipse
+));
 
 fn start_ellipse_arc(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::ellipse::EllipseArcCommand;
@@ -1508,16 +1571,49 @@ fn start_ellipse_arc(app: &mut OpenCADStudio, command_text: &str, i: usize) -> O
         .header
         .create_ellipse_as_polyline;
     crate::modules::draw::defaults::set_pellipse(pellipse);
+    app.sync_iso_axes();
     let new_cmd = EllipseArcCommand::new();
     app.command_line.push_info(&new_cmd.prompt());
     app.tabs[i].active_cmd = Some(Box::new(new_cmd));
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ELLIPSE_ARC"],
-    start: start_ellipse_arc,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ELLIPSE_ARC"],
+    start_ellipse_arc
+));
+
+fn start_ellipse_iso(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    use crate::modules::draw::draw::ellipse::EllipseIsoCommand;
+    let pellipse = app.tabs[i]
+        .scene
+        .session.document
+        .header
+        .create_ellipse_as_polyline;
+    crate::modules::draw::defaults::set_pellipse(pellipse);
+    app.sync_iso_axes();
+    let new_cmd = EllipseIsoCommand::new();
+    app.command_line.push_info(&new_cmd.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(new_cmd));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["ELLIPSE_ISO"],
+    start_ellipse_iso
+));
+
+impl OpenCADStudio {
+    /// Hand the isometric drafting axes to the drawing commands (ELLIPSE
+    /// Isocircle), after any change of the mode or the plane.
+    pub(crate) fn sync_iso_axes(&self) {
+        crate::modules::draw::defaults::set_iso_axes(
+            self.prefs
+                .isometric_drafting
+                .then(|| self.prefs.iso_plane.angles()),
+        );
+    }
+}
 
 fn start_spline(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -1533,10 +1629,10 @@ fn start_spline(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SPLINE", "SPLINECV"],
-    start: start_spline,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SPLINE", "SPLINECV"],
+    start_spline
+));
 
 fn start_mirror(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let handles: Vec<_> = app.tabs[i]
@@ -1561,10 +1657,10 @@ fn start_mirror(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["MIRROR"],
-    start: start_mirror,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MIRROR"],
+    start_mirror
+));
 
 fn start_erase(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     // A selected Block Editor parameter/action erases like Delete.
@@ -1602,10 +1698,10 @@ fn start_erase(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ERASE"],
-    start: start_erase,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ERASE"],
+    start_erase
+));
 
 /// ── Persistent constraints ────────────────────────────────────
 fn start_constraintbar(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
@@ -1630,10 +1726,14 @@ fn start_constraintbar(app: &mut OpenCADStudio, command_text: &str, i: usize) ->
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CONSTRAINTBAR", "CONSTRAINTBAR_OPTIONS"],
-    start: start_constraintbar,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CONSTRAINTBAR"],
+    start_constraintbar
+));
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["CONSTRAINTBAR_OPTIONS"],
+    start_constraintbar
+));
 
 fn start_gcshow(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -1660,10 +1760,10 @@ fn start_gcshow(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["GCSHOW", "GCHIDE", "DCSHOW", "DCHIDE"],
-    start: start_gcshow,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["GCSHOW", "GCHIDE", "DCSHOW", "DCHIDE"],
+    start_gcshow
+));
 
 fn start_gcreset(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let handles = app.tabs[i].scene.selected_handles_in_order();
@@ -1691,10 +1791,10 @@ fn start_gcreset(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["GCRESET"],
-    start: start_gcreset,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["GCRESET"],
+    start_gcreset
+));
 
 fn start_constraintbar_reset(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let handles = app.tabs[i].scene.selected_handles_in_order();
@@ -1714,10 +1814,10 @@ fn start_constraintbar_reset(app: &mut OpenCADStudio, command_text: &str, i: usi
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CONSTRAINTBAR_RESET"],
-    start: start_constraintbar_reset,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["CONSTRAINTBAR_RESET"],
+    start_constraintbar_reset
+));
 
 fn start_gcshowall(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -1735,10 +1835,10 @@ fn start_gcshowall(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["GCSHOWALL", "GCHIDEALL", "DCSHOWALL", "DCHIDEALL"],
-    start: start_gcshowall,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["GCSHOWALL", "GCHIDEALL", "DCSHOWALL", "DCHIDEALL"],
+    start_gcshowall
+));
 
 fn start_delconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -1818,10 +1918,10 @@ fn start_delconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) ->
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DELCONSTRAINT"],
-    start: start_delconstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DELCONSTRAINT"],
+    start_delconstraint
+));
 
 fn start_constraintsettings(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
     app.auto_constrain.auto_constrain_saved = Some(app.prefs.auto_constrain.clone());
@@ -1834,10 +1934,10 @@ fn start_constraintsettings(app: &mut OpenCADStudio, command_text: &str, _i: usi
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CONSTRAINTSETTINGS"],
-    start: start_constraintsettings,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CONSTRAINTSETTINGS"],
+    start_constraintsettings
+));
 
 fn start_autoconstrain(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -1930,10 +2030,10 @@ fn start_autoconstrain(app: &mut OpenCADStudio, command_text: &str, i: usize) ->
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["AUTOCONSTRAIN"],
-    start: start_autoconstrain,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["AUTOCONSTRAIN"],
+    start_autoconstrain
+));
 
 fn start_gcsmooth(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::parametric::SmoothConstraintCommand;
@@ -1982,10 +2082,10 @@ fn start_gcsmooth(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["GCSMOOTH"],
-    start: start_gcsmooth,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["GCSMOOTH"],
+    start_gcsmooth
+));
 
 /// A pre-selection is not used: the reference always asks, and it
 /// gathers associative dimensions only.
@@ -2003,10 +2103,10 @@ fn start_dcconvert(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DCCONVERT"],
-    start: start_dcconvert,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DCCONVERT"],
+    start_dcconvert
+));
 
 fn start_gchorizontal(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -2077,10 +2177,10 @@ fn start_gchorizontal(app: &mut OpenCADStudio, command_text: &str, i: usize) -> 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["GCHORIZONTAL", "VCONSTRAINT", "GCVERTICAL"],
-    start: start_gchorizontal,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["GCHORIZONTAL", "VCONSTRAINT", "GCVERTICAL"],
+    start_gchorizontal
+));
 
 fn start_fxconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::command::CmdResult;
@@ -2120,10 +2220,10 @@ fn start_fxconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["FXCONSTRAINT", "GCFIX"],
-    start: start_fxconstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["FXCONSTRAINT", "GCFIX"],
+    start_fxconstraint
+));
 
 fn start_cconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::parametric::CoincidentConstraintCommand;
@@ -2134,10 +2234,10 @@ fn start_cconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> O
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CCONSTRAINT", "GCCOINCIDENT"],
-    start: start_cconstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CCONSTRAINT", "GCCOINCIDENT"],
+    start_cconstraint
+));
 
 fn start_geomconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::parametric::GeomConstraintCommand;
@@ -2147,10 +2247,10 @@ fn start_geomconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["GEOMCONSTRAINT"],
-    start: start_geomconstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["GEOMCONSTRAINT"],
+    start_geomconstraint
+));
 
 fn start_dimconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::parametric::DimConstraintMenuCommand;
@@ -2164,10 +2264,10 @@ fn start_dimconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) ->
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DIMCONSTRAINT"],
-    start: start_dimconstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DIMCONSTRAINT"],
+    start_dimconstraint
+));
 
 fn start_dcform(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::parametric::ConstraintFormCommand;
@@ -2177,10 +2277,10 @@ fn start_dcform(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DCFORM"],
-    start: start_dcform,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DCFORM"],
+    start_dcform
+));
 
 fn start_dcradius(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -2211,10 +2311,10 @@ fn start_dcradius(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DCRADIUS", "DCDIAMETER"],
-    start: start_dcradius,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DCRADIUS", "DCDIAMETER"],
+    start_dcradius
+));
 
 fn start_dconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -2259,10 +2359,10 @@ fn start_dconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> O
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DCONSTRAINT"],
-    start: start_dconstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DCONSTRAINT"],
+    start_dconstraint
+));
 
 fn start_aconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::parametric::{DimConstraintAxis, DimConstraintCommand};
@@ -2285,10 +2385,10 @@ fn start_aconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> O
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ACONSTRAINT", "DCANGULAR"],
-    start: start_aconstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ACONSTRAINT", "DCANGULAR"],
+    start_aconstraint
+));
 
 fn start_shell(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::model::shell_cmd::ShellCommand;
@@ -2317,10 +2417,10 @@ fn start_shell(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SHELL"],
-    start: start_shell,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SHELL"],
+    start_shell
+));
 
 fn start_xedges(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::model::solidedit_cmd::ExtractEdgesCommand;
@@ -2339,10 +2439,10 @@ fn start_xedges(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["XEDGES"],
-    start: start_xedges,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["XEDGES"],
+    start_xedges
+));
 
 /// ── Solid booleans ─────────────────────────────────────────────
 fn start_union(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
@@ -2357,20 +2457,20 @@ fn start_union(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["UNION"],
-    start: start_union,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["UNION"],
+    start_union
+));
 
 fn start_unionapply(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
     use crate::modules::model::boolean_cmd::BoolOp;
     Some(app.solid_boolean(BoolOp::Union))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["UNIONAPPLY"],
-    start: start_unionapply,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["UNIONAPPLY"],
+    start_unionapply
+));
 
 fn start_intersect(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -2386,10 +2486,10 @@ fn start_intersect(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["INTERSECT"],
-    start: start_intersect,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["INTERSECT"],
+    start_intersect
+));
 
 fn start_subtract(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::model::boolean_cmd::SubtractCommand;
@@ -2432,40 +2532,40 @@ fn start_subtract(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SUBTRACT"],
-    start: start_subtract,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SUBTRACT"],
+    start_subtract
+));
 
 /// SECTIONCULL — erase what lies outside a section object.
 fn start_sectioncull(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
     Some(app.section_cull())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SECTIONCULL"],
-    start: start_sectioncull,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SECTIONCULL"],
+    start_sectioncull
+));
 
 /// INTERFERE — non-destructive intersect: solid from the overlap.
 fn start_interfere(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
     Some(app.solid_interfere())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["INTERFERE"],
-    start: start_interfere,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["INTERFERE"],
+    start_interfere
+));
 
 /// FLATSHOT — flatten the selected solid's edges to 2D lines at Z=0.
 fn start_flatshot(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
     Some(app.solid_flatshot())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["FLATSHOT"],
-    start: start_flatshot,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["FLATSHOT"],
+    start_flatshot
+));
 
 fn start_polysolid(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::model::polysolid_cmd::PolysolidCommand;
@@ -2491,20 +2591,20 @@ fn start_polysolid(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["POLYSOLID"],
-    start: start_polysolid,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["POLYSOLID"],
+    start_polysolid
+));
 
 /// SPLINEFIT — fit a smooth spline through the selected polyline's points.
 fn start_splinefit(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
     Some(app.fit_spline())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SPLINEFIT", "FITSPLINE"],
-    start: start_splinefit,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SPLINEFIT", "FITSPLINE"],
+    start_splinefit
+));
 
 fn start_sectionplane(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::model::sectionplane_cmd::SectionPlaneCommand;
@@ -2565,10 +2665,10 @@ fn start_sectionplane(app: &mut OpenCADStudio, command_text: &str, i: usize) -> 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SECTIONPLANE"],
-    start: start_sectionplane,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SECTIONPLANE"],
+    start_sectionplane
+));
 
 /// ── Annotate commands ──────────────────────────────────────────
 fn start_text(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
@@ -2592,10 +2692,10 @@ fn start_text(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["TEXT"],
-    start: start_text,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["TEXT"],
+    start_text
+));
 
 fn start_ddedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::annotate::ddedit::DdeditCommand;
@@ -2622,10 +2722,10 @@ fn start_ddedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DDEDIT"],
-    start: start_ddedit,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DDEDIT"],
+    start_ddedit
+));
 
 fn start_mtext(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::annotate::mtext::MTextCommand;
@@ -2660,10 +2760,10 @@ fn start_mtext(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["MTEXT"],
-    start: start_mtext,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MTEXT"],
+    start_mtext
+));
 
 fn start_textedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::annotate::textedit::TexteditCommand;
@@ -2680,10 +2780,10 @@ fn start_textedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["TEXTEDIT", "TEDIT"],
-    start: start_textedit,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["TEXTEDIT", "TEDIT"],
+    start_textedit
+));
 
 /// WIPEOUT's Frames option: a new mode regenerates twice (the
 /// reference prints it twice); the current mode changes nothing.
@@ -2978,7 +3078,10 @@ fn start_section_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) ->
         Some("Z") => (2, 1),
         _ => (2, 0),
     };
-    match parts.get(val_idx).and_then(|s| s.parse::<f64>().ok()) {
+    match parts
+        .get(val_idx)
+        .and_then(|s| crate::entities::common::parse_length(s))
+    {
         Some(v) => return Some(app.solid_section(axis, v)),
         None => app.command_line.push_info(
             crate::t!(
@@ -3016,10 +3119,10 @@ fn start_wipeout_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["WIPEOUT"],
-    start: start_wipeout_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["WIPEOUT"],
+    start_wipeout_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "WIPEOUT ",
@@ -3038,10 +3141,10 @@ fn start_solidedit_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SOLIDEDIT"],
-    start: start_solidedit_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SOLIDEDIT"],
+    start_solidedit_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "SOLIDEDIT ",
@@ -3051,10 +3154,11 @@ inventory::submit!(crate::app::commands::AppCommandPrefix {
 /// PYRAMID <radius> <height> [sides] keeps the direct numeric form.
 fn start_pyramid_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
+    // Tokens that are no length (a typed point) are skipped, as before.
     let nums: Vec<f64> = cmd
         .split_whitespace()
         .skip(1)
-        .filter_map(|s| s.parse::<f64>().ok())
+        .filter_map(crate::entities::common::parse_length)
         .collect();
     if nums.len() >= 2 && nums[0] > 0.0 && nums[1] > 0.0 {
         let sides = nums.get(2).map(|s| *s as usize).unwrap_or(4);
@@ -3120,7 +3224,11 @@ fn start_3drotate_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -
         Some("Y") => 1,
         _ => 2,
     };
-    let angle: Option<f64> = parts.iter().find_map(|s| s.parse::<f64>().ok());
+    // In degrees, as the rotation takes it.
+    let angle: Option<f64> = parts
+        .iter()
+        .find_map(|s| crate::entities::common::parse_angle(s))
+        .map(f64::to_degrees);
     match angle {
         Some(a) => return Some(app.solid_rotate3d(axis, a)),
         None => app.command_line.push_info(
@@ -3200,10 +3308,10 @@ fn start_attdisp(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ATTDISP"],
-    start: start_attdisp,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ATTDISP"],
+    start_attdisp
+));
 
 fn start_circle(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::circle::CircleCommand;
@@ -3213,10 +3321,10 @@ fn start_circle(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CIRCLE"],
-    start: start_circle,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CIRCLE"],
+    start_circle
+));
 
 fn start_dcdisplay(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -3237,10 +3345,10 @@ fn start_dcdisplay(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opt
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DCDISPLAY"],
-    start: start_dcdisplay,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DCDISPLAY"],
+    start_dcdisplay
+));
 
 /// The gathered dimensions become dimensional constraints: each one
 /// keeps its dimension, which turns into the constraint's dynamic
@@ -3438,10 +3546,10 @@ fn start_dcconvertapply(app: &mut OpenCADStudio, command_text: &str, i: usize) -
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DCCONVERTAPPLY"],
-    start: start_dcconvertapply,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["DCCONVERTAPPLY"],
+    start_dcconvertapply
+));
 
 fn start_qconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::command::CmdResult;
@@ -3484,10 +3592,10 @@ fn start_qconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> O
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["QCONSTRAINT", "GCPERPENDICULAR"],
-    start: start_qconstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["QCONSTRAINT", "GCPERPENDICULAR"],
+    start_qconstraint
+));
 
 fn start_tconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::command::CmdResult;
@@ -3526,10 +3634,10 @@ fn start_tconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> O
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["TCONSTRAINT", "GCTANGENT"],
-    start: start_tconstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["TCONSTRAINT", "GCTANGENT"],
+    start_tconstraint
+));
 
 fn start_econstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::command::CmdResult;
@@ -3569,10 +3677,10 @@ fn start_econstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> O
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ECONSTRAINT", "GCEQUAL"],
-    start: start_econstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ECONSTRAINT", "GCEQUAL"],
+    start_econstraint
+));
 
 fn start_gcconcentric(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::command::CmdResult;
@@ -3617,10 +3725,10 @@ fn start_gcconcentric(app: &mut OpenCADStudio, command_text: &str, i: usize) -> 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["GCCONCENTRIC"],
-    start: start_gcconcentric,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["GCCONCENTRIC"],
+    start_gcconcentric
+));
 
 fn start_syconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     app.constraint_ui.geom_constraint_last = "Symmetric";
@@ -3661,10 +3769,10 @@ fn start_syconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SYCONSTRAINT", "GCSYMMETRIC"],
-    start: start_syconstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SYCONSTRAINT", "GCSYMMETRIC"],
+    start_syconstraint
+));
 
 fn start_box(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -3675,10 +3783,10 @@ fn start_box(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Ta
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["BOX", "WEDGE", "CONE", "SPHERE", "PYRAMID", "PYR", "TORUS"],
-    start: start_box,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BOX", "WEDGE", "CONE", "SPHERE", "PYRAMID", "PYR", "TORUS"],
+    start_box
+));
 
 /// REGION — convert exact closed planar profiles into regions.
 fn start_region(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
@@ -3807,10 +3915,10 @@ fn start_region(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["REGION", "REG"],
-    start: start_region,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["REGION", "REG"],
+    start_region
+));
 
 /// SECTION [X|Y|Z] <value> — draw the cross-section outline of the solid.
 fn start_section(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
@@ -3831,10 +3939,10 @@ fn start_section(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Optio
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SECTION"],
-    start: start_section,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SECTION"],
+    start_section
+));
 
 /// 3DMIRROR [X|Y|Z] — add a mirror of the selected solid across a plane.
 fn start_3dmirror(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
@@ -3851,10 +3959,10 @@ fn start_3dmirror(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["3DMIRROR", "MIRROR3D"],
-    start: start_3dmirror,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["3DMIRROR", "MIRROR3D"],
+    start_3dmirror
+));
 
 /// 3DROTATE [X|Y|Z] <angle> — rotate the selected solid about an axis.
 /// 3DROTATE — any objects about an axis through a base point.
@@ -3880,10 +3988,10 @@ fn start_3drotate(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["3DROTATE", "ROTATE3D"],
-    start: start_3drotate,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["3DROTATE", "ROTATE3D"],
+    start_3drotate
+));
 
 fn start_slice(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::model::slice_cmd::SliceCommand;
@@ -3954,10 +4062,10 @@ fn start_slice(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SLICE", "SL"],
-    start: start_slice,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SLICE", "SL"],
+    start_slice
+));
 
 fn start_texteditmode(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::annotate::textedit::TexteditmodeCommand;
@@ -3967,10 +4075,10 @@ fn start_texteditmode(app: &mut OpenCADStudio, command_text: &str, i: usize) -> 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["TEXTEDITMODE"],
-    start: start_texteditmode,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["TEXTEDITMODE"],
+    start_texteditmode
+));
 
 fn start_measuregeom(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -3988,10 +4096,10 @@ fn start_measuregeom(app: &mut OpenCADStudio, command_text: &str, i: usize) -> O
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["MEASUREGEOM", "MEASURERADIUS", "MEASUREANGLE"],
-    start: start_measuregeom,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MEASUREGEOM", "MEASURERADIUS", "MEASUREANGLE"],
+    start_measuregeom
+));
 
 fn start_copy(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let handles: Vec<_> = app.tabs[i]
@@ -4015,10 +4123,10 @@ fn start_copy(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["COPY"],
-    start: start_copy,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["COPY"],
+    start_copy
+));
 
 fn start_cpconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -4061,10 +4169,10 @@ fn start_cpconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CPCONSTRAINT", "MPCONSTRAINT", "OCCONSTRAINT"],
-    start: start_cpconstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CPCONSTRAINT", "MPCONSTRAINT", "OCCONSTRAINT"],
+    start_cpconstraint
+));
 
 fn start_dclinear(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -4094,10 +4202,10 @@ fn start_dclinear(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["DCLINEAR", "DCHORIZONTAL", "DCVERTICAL", "DCALIGNED"],
-    start: start_dclinear,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DCLINEAR", "DCHORIZONTAL", "DCVERTICAL", "DCALIGNED"],
+    start_dclinear
+));
 
 fn start_centerreset(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -4131,10 +4239,14 @@ fn start_centerreset(app: &mut OpenCADStudio, command_text: &str, i: usize) -> O
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CENTERRESET", "_CENTERRESET_APPLY"],
-    start: start_centerreset,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CENTERRESET"],
+    start_centerreset
+));
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["_CENTERRESET_APPLY"],
+    start_centerreset
+));
 
 fn start_centerdisassociate(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -4184,10 +4296,14 @@ fn start_centerdisassociate(app: &mut OpenCADStudio, command_text: &str, i: usiz
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["CENTERDISASSOCIATE", "_CENTERDISASSOCIATE_APPLY"],
-    start: start_centerdisassociate,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CENTERDISASSOCIATE"],
+    start_centerdisassociate
+));
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["_CENTERDISASSOCIATE_APPLY"],
+    start_centerdisassociate
+));
 
 fn start_pconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -4232,10 +4348,16 @@ fn start_pconstraint(app: &mut OpenCADStudio, command_text: &str, i: usize) -> O
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["PCONSTRAINT", "LCONSTRAINT", "NRCONSTRAINT", "GCPARALLEL", "GCCOLLINEAR"],
-    start: start_pconstraint,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &[
+        "PCONSTRAINT",
+        "LCONSTRAINT",
+        "NRCONSTRAINT",
+        "GCPARALLEL",
+        "GCCOLLINEAR"
+    ],
+    start_pconstraint
+));
 
 fn start_scale(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let handles: Vec<_> = app.tabs[i]
@@ -4259,10 +4381,10 @@ fn start_scale(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["SCALE"],
-    start: start_scale,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SCALE"],
+    start_scale
+));
 
 fn start_arc_cont(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     use crate::modules::draw::draw::arc::{continue_anchor, ArcContCommand};
@@ -4294,10 +4416,10 @@ fn start_arc_cont(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Opti
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["ARC_CONT"],
-    start: start_arc_cont,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ARC_CONT"],
+    start_arc_cont
+));
 
 /// Command-line attribute editing on selected Insert entities. Bare
 /// ATTEDIT and the ATE alias launch the interactive editor instead
@@ -4675,10 +4797,10 @@ fn start_attedit_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> 
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["-ATTEDIT"],
-    start: start_attedit_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["-ATTEDIT"],
+    start_attedit_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "ATTEDIT ",
@@ -4696,7 +4818,7 @@ fn start_3dalign_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) ->
     let n: Vec<f64> = cmd
         .split_whitespace()
         .skip(1)
-        .filter_map(|s| s.parse::<f64>().ok())
+        .filter_map(crate::entities::common::parse_length)
         .collect();
     if n.len() >= 18 {
         let src = [[n[0], n[1], n[2]], [n[3], n[4], n[5]], [n[6], n[7], n[8]]];
@@ -4713,10 +4835,10 @@ fn start_3dalign_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) ->
     Some(app.finish_dispatch(command_text))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["3DALIGN", "ALIGN3D"],
-    start: start_3dalign_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["3DALIGN", "ALIGN3D"],
+    start_3dalign_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "3DALIGN ",
@@ -4732,10 +4854,10 @@ fn start_imageembed_args(_app: &mut OpenCADStudio, _command_text: &str, _i: usiz
     Some(Task::done(Message::Image(ImageMsg::EmbedPick)))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["IMAGEEMBED"],
-    start: start_imageembed_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["IMAGEEMBED"],
+    start_imageembed_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandFamily {
     order: 380,

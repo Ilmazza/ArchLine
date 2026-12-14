@@ -506,6 +506,8 @@ pub(crate) fn plot_scene_content(
             plot_entity_layers(scene, &paper_wires, &paper_hatches, &paper_wipeouts);
         let entity_plot_styles =
             plot_entity_styles(scene, &paper_wires, &paper_hatches, &paper_wipeouts);
+        let (object_data, object_of) =
+            plot_object_data(scene, &paper_wires, &paper_hatches, &paper_wipeouts);
         return PlotContent {
             wires: std::sync::Arc::new(paper_wires),
             hatches: paper_hatches,
@@ -516,6 +518,8 @@ pub(crate) fn plot_scene_content(
             entity_plot_styles,
             links: plot_links(scene),
             destination: None,
+            object_data,
+            object_of,
         };
     }
     let (mut model_pattern_wires, model_hatches, model_wipeouts, model_images) =
@@ -566,6 +570,7 @@ pub(crate) fn plot_scene_content(
     };
     let entity_layers = plot_entity_layers(scene, &wires, &hatches, &wipeouts);
     let entity_plot_styles = plot_entity_styles(scene, &wires, &hatches, &wipeouts);
+    let (object_data, object_of) = plot_object_data(scene, &wires, &hatches, &wipeouts);
     PlotContent {
         wires: std::sync::Arc::new(wires),
         hatches,
@@ -576,7 +581,60 @@ pub(crate) fn plot_scene_content(
         entity_plot_styles,
         links: plot_links(scene),
         destination: None,
+        object_data,
+        object_of,
     }
+}
+
+/// The block references among the plotted objects that carry attributes,
+/// with the data a PDF lists for them (#4730): the block's name, its layer,
+/// and every attribute, invisible ones too, by tag. Each attribute maps to
+/// its reference, so its text belongs to the same object.
+pub(crate) fn plot_object_data(
+    scene: &crate::scene::Scene,
+    wires: &[crate::output::pdf_export::PlotWire],
+    hatches: &[crate::scene::model::hatch_model::HatchModel],
+    wipeouts: &[crate::scene::model::hatch_model::HatchModel],
+) -> (
+    Vec<crate::output::plot::ObjectData>,
+    std::collections::HashMap<document::Handle, usize>,
+) {
+    let doc = &scene.session.document;
+    let handles = wires
+        .iter()
+        .filter_map(|wire| crate::scene::Scene::handle_from_wire_name(&wire.name))
+        .chain(hatches.iter().chain(wipeouts).filter_map(|hatch| hatch.entity));
+    let mut data = Vec::new();
+    let mut of = std::collections::HashMap::new();
+    for handle in handles {
+        if of.contains_key(&handle) {
+            continue;
+        }
+        let Some(document::EntityType::Insert(insert)) = doc.get_entity(handle) else {
+            continue;
+        };
+        if insert.attributes.is_empty() {
+            continue;
+        }
+        let (name, _, _) = crate::app::control::block_ops::resolve_effective_block(doc, insert);
+        let mut properties = vec![
+            ("BLOCK_NAME".to_string(), name.clone()),
+            ("LAYER".to_string(), insert.common.layer.clone()),
+        ];
+        properties.extend(
+            insert
+                .attributes
+                .iter()
+                .map(|attribute| (attribute.tag.clone(), attribute.value.clone())),
+        );
+        let index = data.len();
+        data.push(crate::output::plot::ObjectData { name, properties });
+        of.insert(handle, index);
+        for attribute in &insert.attributes {
+            of.insert(attribute.common.handle, index);
+        }
+    }
+    (data, of)
 }
 
 /// The hyperlinks the plot of the current layout carries, as the reference
@@ -801,7 +859,7 @@ pub(crate) fn plot_entity_styles(
         .iter()
         .filter_map(|wire| {
             crate::scene::Scene::handle_from_wire_name(&wire.name)
-                .map(|handle| (handle, wire.block_member, wire.effective_layer.as_deref()))
+                .map(|handle| (handle, wire.block_member_handle(), wire.effective_layer.as_deref()))
         })
         .chain(
             hatches
@@ -984,9 +1042,13 @@ impl OpenCADStudio {
         if d.area == "Layout" {
             return;
         }
+        // Each side of the ratio is a factor: arithmetic, no unit name.
+        let factor = |text: &str| {
+            crate::entities::entry::parse_entry(text, crate::entities::entry::EntryKind::Scalar)
+        };
         let (Ok(paper), Ok(drawing)) = (
-            d.custom_scale_paper.trim().parse::<f64>(),
-            d.custom_scale_drawing.trim().parse::<f64>(),
+            factor(&d.custom_scale_paper),
+            factor(&d.custom_scale_drawing),
         ) else {
             return;
         };
@@ -1011,7 +1073,7 @@ impl OpenCADStudio {
         let d = &self.plot_ui.plot_dialog;
         let millimetres = |offset: &str| {
             d.paper_units
-                .to_mm(offset.trim().parse::<f64>().unwrap_or(0.0))
+                .to_mm(d.paper_units.read(offset).unwrap_or(0.0))
         };
         (millimetres(&d.offset_x), millimetres(&d.offset_y))
     }
@@ -1024,13 +1086,16 @@ impl OpenCADStudio {
         if self.plot_ui.plot_dialog.plot_offset_from_edge {
             return (x, y);
         }
+        let (left, bottom, ..) = self.dialog_margins_mm();
+        (x + left, y + bottom)
+    }
+
+    /// The unprintable margins of the dialog's sheet as they lie on the
+    /// page, `(left, bottom, right, top)` in millimetres.
+    pub(in crate::app) fn dialog_margins_mm(&self) -> (f64, f64, f64, f64) {
         let ps = self.plot_settings_from_dialog(self.dialog_base_settings());
         let m = ps.margins;
-        let (left, bottom, ..) = crate::scene::rotated_margins(
-            (m.left, m.bottom, m.right, m.top),
-            ps.rotation.to_code(),
-        );
-        (x + left, y + bottom)
+        crate::scene::rotated_margins((m.left, m.bottom, m.right, m.top), ps.rotation.to_code())
     }
 
     /// The settings the dialog edits on top of: the named page setup it was
@@ -1663,6 +1728,26 @@ impl OpenCADStudio {
         Ok(names.into_iter().zip(pages).collect())
     }
 
+    /// Make `name` the current layout of tab `i` for plotting it. While a
+    /// sheet plots it is the current layout, so its CTAB fields (sheet
+    /// numbers in a title block) read its name.
+    pub(in crate::app) fn enter_plot_layout(&mut self, i: usize, name: &str) {
+        let scene = &mut self.tabs[i].scene;
+        scene.session.current_layout = name.to_string();
+        scene.session.active_viewport = None;
+        scene.load_current_layout_state();
+        let block = scene.current_layout_block_handle();
+        let hosts = crate::entities::field::stamp_layout_plot_fields(
+            &mut scene.session.document,
+            name,
+            block,
+        );
+        if !hosts.is_empty() {
+            scene.bump_text_hosts(&hosts);
+            self.tabs[i].dirty = true;
+        }
+    }
+
     /// The pages of `sheets` in the active drawing, each layout plotted with
     /// its own page setup or with the page setup given beside it.
     pub(in crate::app) fn plot_layout_pages(
@@ -1685,6 +1770,8 @@ impl OpenCADStudio {
         let override_style = self
             .print_all.print_all_settings_override
             .then(|| original_style.clone());
+        // Plot style tables the sheets name that could not be found.
+        let mut missing_styles: Vec<String> = Vec::new();
         let result = (|| {
             let mut pages = Vec::with_capacity(sheets.len());
             for (name, setup) in sheets {
@@ -1694,12 +1781,7 @@ impl OpenCADStudio {
                         crate::tf!("Layout '{name}' has no page setup.").into_owned()
                     })?,
                 };
-                {
-                    let scene = &mut self.tabs[i].scene;
-                    scene.session.current_layout = name.clone();
-                    scene.session.active_viewport = None;
-                    scene.load_current_layout_state();
-                }
+                self.enter_plot_layout(i, name);
                 if let Some(dialog) = &override_dialog {
                     self.plot_ui.plot_dialog = dialog.clone();
                     self.plot_style_panel.active_plot_style = override_style.clone().flatten();
@@ -1715,12 +1797,16 @@ impl OpenCADStudio {
                 if dialog.area == "Display" {
                     self.tabs[i].scene.restore_saved_camera();
                 }
-                if dialog.style_missing && dialog.apply_plot_styles {
-                    return Err(crate::tf!(
-                        "Layout '{name}' plot style table '{}' is not loaded.",
-                        dialog.style_name
-                    )
-                    .into_owned());
+                // A table that is not found plots as no table at all (object
+                // colours and lineweights, `dialog_plot_style` is then None);
+                // the user is told once, after the last sheet.
+                if dialog.style_missing
+                    && dialog.apply_plot_styles
+                    && !missing_styles
+                        .iter()
+                        .any(|seen| seen.eq_ignore_ascii_case(&dialog.style_name))
+                {
+                    missing_styles.push(dialog.style_name.clone());
                 }
                 let area_page = match dialog.area.as_str() {
                     "Display" => self.display_plot_job(),
@@ -1752,17 +1838,31 @@ impl OpenCADStudio {
         self.plot_ui.plot_setup_template = original_setup;
         *self.tabs[i].scene.view_state.camera.borrow_mut() = original_camera;
         self.tabs[i].scene.epochs.camera_generation = original_camera_generation;
+        self.warn_plot_style_missing(&missing_styles);
         result
+    }
+
+    /// Say once which plot style tables were not found. The plot goes on
+    /// without a table, so object colours and lineweights are used.
+    pub(in crate::app) fn warn_plot_style_missing(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let names = names
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.command_line.push_warning(
+            crate::tf!(
+                "Plot style table {names} is not loaded; plotting with object colors and lineweights."
+            )
+            .as_ref(),
+        );
     }
 
     pub(in crate::app) fn on_print_all_pdf_path_some(&mut self, path: std::path::PathBuf) -> Task<Message> {
         let dialog = self.plot_ui.plot_dialog.clone();
-        if self.print_all.print_all_settings_override && dialog.style_missing && dialog.apply_plot_styles {
-            self.command_line.push_error(
-                crate::tf!("Plot style table '{}' is not loaded.", dialog.style_name).as_ref(),
-            );
-            return Task::none();
-        }
         let pages = match self.print_all_pages() {
             Ok(pages) => pages,
             Err(error) => {
@@ -1784,12 +1884,6 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn on_print_all_print(&mut self) -> Task<Message> {
         let dialog = self.plot_ui.plot_dialog.clone();
-        if self.print_all.print_all_settings_override && dialog.style_missing && dialog.apply_plot_styles {
-            self.command_line.push_error(
-                crate::tf!("Plot style table '{}' is not loaded.", dialog.style_name).as_ref(),
-            );
-            return Task::none();
-        }
         let pages = match self.print_all_pages() {
             Ok(pages) => pages,
             Err(error) => {
@@ -1863,27 +1957,48 @@ impl OpenCADStudio {
 
     /// PNGOUT / JPGOUT / BMPOUT / TIFOUT: `handles` drawn as they plot,
     /// fitted into an image the size of the drawing area, on white.
+    /// SVGOUT: `handles` as the clipboard's SVG, in drawing coordinates
+    /// (one drawing unit to one millimetre, the drawing's origin kept).
     pub(in crate::app) fn raster_out(
         &mut self,
         cmd: &str,
         handles: &[document::Handle],
     ) -> Task<Message> {
-        let (ext, name, format) = match cmd {
-            "JPGOUT" => ("jpg", "JPEG", image::ImageFormat::Jpeg),
-            "BMPOUT" => ("bmp", "BMP", image::ImageFormat::Bmp),
-            "TIFOUT" => ("tif", "TIFF", image::ImageFormat::Tiff),
-            _ => ("png", "PNG", image::ImageFormat::Png),
-        };
-        let Some((page, width, height)) = self.raster_out_page(handles) else {
-            self.command_line
+        type Render = Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>;
+        let none = |app: &mut Self| {
+            app.command_line
                 .push_error(crate::t!("None of the selected entities could be exported.").as_ref());
-            return Task::none();
+            Task::none()
+        };
+        let (ext, name, render): (&str, &str, Render) = if cmd == "SVGOUT" {
+            let i = self.active_tab;
+            let Some(svg) =
+                crate::output::svg_clipboard::selection_svg(&self.tabs[i].scene, handles)
+            else {
+                return none(self);
+            };
+            ("svg", "SVG", Box::new(move || Ok(svg.into_bytes())))
+        } else {
+            let (ext, name, format) = match cmd {
+                "JPGOUT" => ("jpg", "JPEG", image::ImageFormat::Jpeg),
+                "BMPOUT" => ("bmp", "BMP", image::ImageFormat::Bmp),
+                "TIFOUT" => ("tif", "TIFF", image::ImageFormat::Tiff),
+                _ => ("png", "PNG", image::ImageFormat::Png),
+            };
+            let Some((page, width, height)) = self.raster_out_page(handles) else {
+                return none(self);
+            };
+            (
+                ext,
+                name,
+                Box::new(move || raster_page(&page, width, height, format)),
+            )
         };
         let start = move |path: std::path::PathBuf| {
             background_task(
                 crate::t!("Export"),
                 move || {
-                    let bytes = raster_page(&page, width, height, format)?;
+                    let bytes = render()?;
                     write_export(&path, &bytes)?;
                     Ok(crate::tf!("Exported: {}", path.display()).into_owned())
                 },
@@ -2054,26 +2169,24 @@ impl OpenCADStudio {
                     plot_content_extents(&content).unwrap_or((x0, y0, x1, y1));
                 let content_w = (max_x - min_x).max(1e-9);
                 let content_h = (max_y - min_y).max(1e-9);
-                let scale = if self.plot_ui.plot_dialog.fit_to_paper {
-                    const MARGIN: f64 = 1.05;
-                    ((paper_w / MARGIN) / content_w)
-                        .min((paper_h / MARGIN) / content_h)
-                        .max(1e-9)
+                use crate::entities::layout_sheet::{window_to_printable, PlotScale};
+                let scale_sel = if self.plot_ui.plot_dialog.fit_to_paper {
+                    PlotScale::Fit
                 } else {
                     // Millimetres per paper unit already, as in
                     // `area_plot_job` (#3437, #3769).
-                    plot_dialog_scale_factor(&self.plot_ui.plot_dialog).max(1e-9)
+                    PlotScale::Ratio(plot_dialog_scale_factor(&self.plot_ui.plot_dialog))
                 };
-                let target_x = if centered {
-                    (paper_w - content_w * scale) * 0.5
-                } else {
-                    origin_x
-                };
-                let target_y = if centered {
-                    (paper_h - content_h * scale) * 0.5
-                } else {
-                    origin_y
-                };
+                // Fitted and centred on the printable area, as in
+                // `area_plot_job`.
+                let (scale, centered_x, centered_y) = window_to_printable(
+                    (content_w, content_h),
+                    (paper_w, paper_h),
+                    self.dialog_margins_mm(),
+                    scale_sel,
+                );
+                let target_x = if centered { centered_x } else { origin_x };
+                let target_y = if centered { centered_y } else { origin_y };
                 (scale, target_x / scale - min_x, target_y / scale - min_y)
             } else if plot_layout {
                 // Map the complete paper-space sheet to the physical paper
@@ -2352,7 +2465,7 @@ impl OpenCADStudio {
             .and_then(|p| p.file_stem())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "drawing".into());
-        let ts = std::time::SystemTime::now()
+        let ts = crate::sys::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
@@ -3003,10 +3116,11 @@ impl OpenCADStudio {
                     // The offsets are physical distances: re-spell them in the
                     // new unit. The scale converts with the unit on its own.
                     let convert = |text: &str| {
-                        text.parse::<f64>()
+                        d.paper_units
+                            .read(text)
                             .map(|value| units.from_mm(d.paper_units.to_mm(value)))
                             .map(|value| trim_decimals(&format!("{value:.6}")))
-                            .unwrap_or_else(|_| text.to_string())
+                            .unwrap_or_else(|| text.to_string())
                     };
                     d.offset_x = convert(&d.offset_x);
                     d.offset_y = convert(&d.offset_y);
@@ -3336,16 +3450,6 @@ impl OpenCADStudio {
                 self.on_plot_dlg_commit(false)
             }
             M::Commit if self.print_all.print_all_options => {
-                if self.plot_ui.plot_dialog.style_missing && self.plot_ui.plot_dialog.apply_plot_styles {
-                    self.command_line.push_error(
-                        crate::tf!(
-                            "Plot style table '{}' is not loaded.",
-                            self.plot_ui.plot_dialog.style_name
-                        )
-                        .as_ref(),
-                    );
-                    return Task::none();
-                }
                 self.plot_ui.plot_dialog.paper_space = true;
                 self.plot_ui.plot_dialog.area = "Layout".into();
                 self.sync_dialog_plot_runtime();
@@ -3709,6 +3813,10 @@ impl OpenCADStudio {
             .set_layout_plot_settings(layout_name, &ps)
         {
             self.tabs[i].dirty = true;
+            // A page set on a never-opened layout opens it, as PAGESETUP does.
+            if self.tabs[i].scene.layout_setup.unopened_layouts.remove(layout_name) {
+                self.tabs[i].scene.initialize_layout_default_viewport(layout_name);
+            }
 
             if self.tabs[i].scene.session.current_layout == layout_name {
                 self.tabs[i].scene.bump_geometry_no_blocks();
@@ -3726,14 +3834,8 @@ impl OpenCADStudio {
         #[cfg(not(target_arch = "wasm32"))]
         let to_file = d.to_file;
         if d.style_missing && d.apply_plot_styles {
-            let error = crate::tf!("Plot style table '{}' is not loaded.", d.style_name);
-            self.command_line.push_error(error.as_ref());
-            // The dialog may be in a window of its own, away from the command
-            // line: say there why Export/Preview did nothing.
-            self.plot_ui.plot_dialog
-                .style_error
-                .get_or_insert_with(|| error.into_owned());
-            return Task::none();
+            // The plot goes on without a table (`dialog_plot_style` is None).
+            self.warn_plot_style_missing(std::slice::from_ref(&d.style_name));
         }
         if d.geopdf
             && !preview
@@ -3862,7 +3964,9 @@ impl OpenCADStudio {
     ) -> crate::output::print_to_printer::PrintOptions {
         crate::output::print_to_printer::PrintOptions {
             printer: d.printer.clone(),
-            copies: d.copies.trim().parse::<u32>().unwrap_or(1).max(1),
+            copies: crate::entities::common::parse_typed_count(&d.copies)
+                .map_or(1, |n| n.min(u64::from(u32::MAX)) as u32)
+                .max(1),
             quality: Some(d.quality.clone()),
             driver_options: d
                 .printer
@@ -3876,6 +3980,7 @@ impl OpenCADStudio {
                 })
                 .unwrap_or_default(),
             job_name: Some(self.active_stem("")),
+            sheet_mm: Some(plot_dialog_paper(d).portrait_mm()),
         }
     }
 
@@ -4261,7 +4366,7 @@ impl OpenCADStudio {
     /// Render a selected rectangle through one shared Model/Paper path. The
     /// window may lie partly or wholly outside a paper sheet.
     pub(in crate::app) fn area_plot_job(&self, window: (f64, f64, f64, f64)) -> Option<PdfPageInput> {
-        use crate::io::paper_catalog::{window_to_sheet, PlotScale};
+        use crate::entities::layout_sheet::{window_to_printable, PlotScale};
         let i = self.active_tab;
         let (x0, y0, x1, y1) = window;
         if (x1 - x0) < 1e-6 || (y1 - y0) < 1e-6 {
@@ -4284,8 +4389,13 @@ impl OpenCADStudio {
                 PlotScale::Fit
             }
         };
-        let (scale, centered_x, centered_y) =
-            window_to_sheet((win_w, win_h), (sheet_w, sheet_h), scale_sel);
+        // Fitted and centred on the printable area, as the page setup plots.
+        let (scale, centered_x, centered_y) = window_to_printable(
+            (win_w, win_h),
+            (sheet_w, sheet_h),
+            self.dialog_margins_mm(),
+            scale_sel,
+        );
         let (origin_x, origin_y) = self.dialog_plot_origin_mm();
         let target_x = if self.plot_ui.plot_dialog.center {
             centered_x
@@ -4433,7 +4543,11 @@ impl OpenCADStudio {
             return Task::none();
         }
 
-        let Ok(screening) = self.plot_style_panel.ps_screening_buf.trim().parse::<u8>() else {
+        // A whole number of percent; arithmetic works (`=100-35`).
+        let screening =
+            crate::entities::common::parse_typed_count(&self.plot_style_panel.ps_screening_buf)
+                .and_then(|n| u8::try_from(n).ok());
+        let Some(screening) = screening else {
             self.command_line
                 .push_error(crate::t!("Screening must be a whole number from 0 to 100.").as_ref());
             return Task::none();

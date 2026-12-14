@@ -140,6 +140,7 @@ pub enum PdfDialogMsg {
     Fills(bool),
     Text(bool),
     Raster(bool),
+    EmbedImages(bool),
     Layers(ImportLayers),
     AsBlock(bool),
     Join(bool),
@@ -164,6 +165,9 @@ pub enum PdfDialogMsg {
     ImportBrowse,
     ImportPage(usize),
     ImportPageText(String),
+    /// The sharp preview of a page, rendered off the UI thread: the file,
+    /// the page (0-based) and the image.
+    ImportSharp(String, usize, Option<image::Handle>),
     ImportInsertOnScreen(bool),
     ImportScale(String),
     ImportRotation(RotationChoice),
@@ -276,7 +280,95 @@ pub struct PageThumb {
     pub image: Option<image::Handle>,
 }
 
-/// Thumbnails of every page, about 220 px wide (sharp at preview size).
+/// Long side of a page card thumbnail, in pixels.
+const THUMB_LONG_SIDE_PX: f64 = 220.0;
+
+/// Long side of the large one-page preview, in pixels. The preview box is
+/// about 300 px tall; 1600 px covers it at a UI scale up to 2x and in a wide
+/// dialog, and the preview widget scales the image down to the box.
+pub const PREVIEW_LONG_SIDE_PX: f64 = 1600.0;
+
+/// The raster DPI that gives a page of `w` x `h` inches `long_side_px` pixels
+/// on its long side.
+pub fn long_side_dpi(long_side_px: f64, w: f64, h: f64) -> f32 {
+    (long_side_px / w.max(h).max(0.1)) as f32
+}
+
+/// The sharp image of one page (0-based) for the large preview. It is not
+/// kept in the shared raster memo: the dialog keeps its own copy
+/// ([`SharpPreviews`]).
+pub fn sharp_preview(path: &str, page: usize) -> Option<image::Handle> {
+    use crate::scene::model::pdf_raster::{page_size_inches, rasterize_page_at_dpi_uncached};
+    let label = (page + 1).to_string();
+    let (w, h) = page_size_inches(path, &label)?;
+    let dpi = long_side_dpi(PREVIEW_LONG_SIDE_PX, w, h);
+    let raster = rasterize_page_at_dpi_uncached(path, &label, dpi)?;
+    Some(image::Handle::from_rgba(
+        raster.width,
+        raster.height,
+        raster.pixels.to_vec(),
+    ))
+}
+
+/// The sharp preview images of one file, by page. A page is asked for once;
+/// a result for another file, or for a page that is no longer the chosen
+/// one, is dropped. A new file starts a new cache.
+#[derive(Clone, Debug)]
+pub struct SharpPreviews {
+    path: String,
+    /// `None`: asked for, not ready (or not drawable).
+    pages: std::collections::HashMap<usize, Option<image::Handle>>,
+}
+
+impl SharpPreviews {
+    pub fn new(path: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            pages: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Whether `page` must be rendered now: true once per page.
+    pub fn want(&mut self, page: usize) -> bool {
+        if self.pages.contains_key(&page) {
+            return false;
+        }
+        self.pages.insert(page, None);
+        true
+    }
+
+    /// Takes a finished render of `page` of `path` while `chosen` is the
+    /// chosen page; false when it was dropped. A dropped page can be asked
+    /// for again.
+    pub fn accept(
+        &mut self,
+        path: &str,
+        page: usize,
+        chosen: usize,
+        image: Option<image::Handle>,
+    ) -> bool {
+        if path != self.path || page != chosen {
+            if path == self.path {
+                self.pages.remove(&page);
+            }
+            return false;
+        }
+        match image {
+            Some(_) => {
+                self.pages.insert(page, image);
+            }
+            // Not drawable: kept as asked for, so it is not tried again.
+            None => {}
+        }
+        true
+    }
+
+    pub fn get(&self, page: usize) -> Option<&image::Handle> {
+        self.pages.get(&page).and_then(Option::as_ref)
+    }
+}
+
+/// Thumbnails of every page, about 220 px wide.
 // ponytail: all pages are rasterised when the dialog opens; lazy per-row
 // thumbnails if files with hundreds of pages matter.
 pub fn page_thumbs(path: &str) -> Vec<PageThumb> {
@@ -286,7 +378,7 @@ pub fn page_thumbs(path: &str) -> Vec<PageThumb> {
         .map(|n| {
             let label = n.to_string();
             let image = page_size_inches(path, &label).and_then(|(w, h)| {
-                let dpi = (220.0 / w.max(h).max(0.1)) as f32;
+                let dpi = long_side_dpi(THUMB_LONG_SIDE_PX, w, h);
                 let page = rasterize_page_at_dpi(path, &label, dpi)?;
                 Some(image::Handle::from_rgba(
                     page.width,
@@ -410,6 +502,43 @@ pub fn card<'a>(
     .into()
 }
 
+/// Cards side by side, each as tall as the tallest: the contents lay the
+/// row out and the card backgrounds fill it from below (a fill height has
+/// no size inside a scrolled page).
+pub(crate) fn card_row<'a>(
+    cards: Vec<(Option<String>, Element<'a, Message>)>,
+    spacing: f32,
+) -> Element<'a, Message> {
+    let backs = cards
+        .iter()
+        .map(|_| {
+            container(Space::new())
+                .width(Fill)
+                .height(Fill)
+                .style(card_style)
+                .into()
+        })
+        .collect::<Vec<Element<'a, Message>>>();
+    let bodies = cards
+        .into_iter()
+        .map(|(title, content)| {
+            let mut body = column![].spacing(8);
+            if let Some(title) = title {
+                body = body.push(text(title.to_uppercase()).size(10).style(accent_text));
+            }
+            container(body.push(content))
+                .padding([10, 12])
+                .width(Fill)
+                .into()
+        })
+        .collect::<Vec<Element<'a, Message>>>();
+    iced::widget::Stack::new()
+        .width(Fill)
+        .push(row(bodies).spacing(spacing))
+        .push_under(row(backs).spacing(spacing).height(Fill))
+        .into()
+}
+
 /// One choice out of a few, as joined buttons.
 fn segmented<'a, T: Copy + PartialEq + 'a>(
     options: Vec<(T, String)>,
@@ -461,22 +590,24 @@ pub fn chip_enabled<'a>(
     }
 }
 
-/// A labelled field on one row; read-only while `enabled` is false.
+/// A labelled field on one row; read-only while `enabled` is false. `kind`
+/// is what the text reads as: the field shows when it does not.
 fn field<'a>(
+    kind: crate::entities::entry::EntryKind,
     label: String,
     value: &'a str,
     enabled: bool,
     label_width: f32,
     on_input: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {
-    let mut input = text_input("", value)
-        .size(11)
-        .padding([4, 8])
-        .width(Fill)
-        .style(field_style);
-    if enabled {
+    let mut input = text_input("", value).size(11).padding([4, 8]).width(Fill);
+    // Only a field that takes typing shows that its text does not read.
+    let input: Element<'a, Message> = if enabled {
         input = input.on_input(on_input);
-    }
+        crate::ui::style::panel_look::number_checked(input, value, kind, field_style)
+    } else {
+        input.style(field_style).into()
+    };
     row![
         text(label)
             .size(11)
@@ -826,15 +957,30 @@ pub fn view_attach<'a>(
     let manual_enabled = !geopdf_auto;
     let insert_enabled = manual_enabled && !state.insert_on_screen;
     let xyz = row![
-        field("X".into(), &state.insert[0], insert_enabled, 12.0, |v| msg(
-            PdfDialogMsg::AttachInsert(0, v)
-        )),
-        field("Y".into(), &state.insert[1], insert_enabled, 12.0, |v| msg(
-            PdfDialogMsg::AttachInsert(1, v)
-        )),
-        field("Z".into(), &state.insert[2], insert_enabled, 12.0, |v| msg(
-            PdfDialogMsg::AttachInsert(2, v)
-        )),
+        field(
+            crate::entities::entry::LENGTH,
+            "X".into(),
+            &state.insert[0],
+            insert_enabled,
+            12.0,
+            |v| msg(PdfDialogMsg::AttachInsert(0, v))
+        ),
+        field(
+            crate::entities::entry::LENGTH,
+            "Y".into(),
+            &state.insert[1],
+            insert_enabled,
+            12.0,
+            |v| msg(PdfDialogMsg::AttachInsert(1, v))
+        ),
+        field(
+            crate::entities::entry::LENGTH,
+            "Z".into(),
+            &state.insert[2],
+            insert_enabled,
+            12.0,
+            |v| msg(PdfDialogMsg::AttachInsert(2, v))
+        ),
     ]
     .spacing(8);
     let heading =
@@ -868,6 +1014,7 @@ pub fn view_attach<'a>(
                 manual_enabled
             ),
             field(
+                crate::entities::entry::EntryKind::Scalar,
                 String::new(),
                 &state.scale,
                 manual_enabled && !state.scale_on_screen,
@@ -883,6 +1030,7 @@ pub fn view_attach<'a>(
                 manual_enabled
             ),
             field(
+                crate::entities::entry::EntryKind::Angle,
                 String::new(),
                 &state.rotation,
                 manual_enabled && !state.rotation_on_screen,
@@ -1055,15 +1203,30 @@ pub fn view_point_cloud_attach<'a>(
     };
     let insert_enabled = !state.insert_on_screen;
     let xyz = row![
-        field("X".into(), &state.insert[0], insert_enabled, 12.0, |v| msg(
-            PdfDialogMsg::CloudInsert(0, v)
-        )),
-        field("Y".into(), &state.insert[1], insert_enabled, 12.0, |v| msg(
-            PdfDialogMsg::CloudInsert(1, v)
-        )),
-        field("Z".into(), &state.insert[2], insert_enabled, 12.0, |v| msg(
-            PdfDialogMsg::CloudInsert(2, v)
-        )),
+        field(
+            crate::entities::entry::LENGTH,
+            "X".into(),
+            &state.insert[0],
+            insert_enabled,
+            12.0,
+            |v| msg(PdfDialogMsg::CloudInsert(0, v))
+        ),
+        field(
+            crate::entities::entry::LENGTH,
+            "Y".into(),
+            &state.insert[1],
+            insert_enabled,
+            12.0,
+            |v| msg(PdfDialogMsg::CloudInsert(1, v))
+        ),
+        field(
+            crate::entities::entry::LENGTH,
+            "Z".into(),
+            &state.insert[2],
+            insert_enabled,
+            12.0,
+            |v| msg(PdfDialogMsg::CloudInsert(2, v))
+        ),
     ]
     .spacing(8);
     let placement = card(
@@ -1081,6 +1244,7 @@ pub fn view_point_cloud_attach<'a>(
                 msg(PdfDialogMsg::CloudScaleOnScreen(!state.scale_on_screen))
             ),
             field(
+                crate::entities::entry::EntryKind::Scalar,
                 String::new(),
                 &state.scale,
                 !state.scale_on_screen,
@@ -1095,6 +1259,7 @@ pub fn view_point_cloud_attach<'a>(
                 ))
             ),
             field(
+                crate::entities::entry::EntryKind::Angle,
                 String::new(),
                 &state.rotation,
                 !state.rotation_on_screen,
@@ -1307,6 +1472,13 @@ fn settings_cards<'a>(
                 msg(PdfDialogMsg::Raster(!s.raster))
             ),
         ]
+        .extend(s.raster.then(|| {
+            chip(
+                t!("Embed images in DWG").into_owned(),
+                s.embed_images,
+                msg(PdfDialogMsg::EmbedImages(!s.embed_images)),
+            )
+        }))
         .spacing(6)
         .wrap()
         .vertical_spacing(6),
@@ -1767,12 +1939,21 @@ pub struct PdfImportFileState {
     /// "200 × 100 mm" for each page, read with the pages.
     pub page_sizes: Vec<String>,
     pub selected: usize,
+    /// Sharp images for the large preview, rendered one page at a time.
+    pub sharp: SharpPreviews,
     pub page_text: String,
     pub insert_on_screen: bool,
     pub scale: String,
     pub rotation: RotationChoice,
     pub page_size: String,
     pub settings: PdfImportSettings,
+}
+
+/// The image the large preview shows for the chosen page: the sharp one once
+/// it is rendered, otherwise none (the window shows a placeholder; the card
+/// thumbnail is too small to be shown enlarged).
+pub fn preview_image(state: &PdfImportFileState) -> Option<image::Handle> {
+    state.sharp.get(state.selected).cloned()
 }
 
 /// What the Import PDF window's read of a file found.
@@ -1849,13 +2030,19 @@ pub fn view_import_file<'a>(
 
     // One page at a time: a large preview with previous / next.
     let count = state.pages.len();
-    let preview: Element<'a, Message> = match state
-        .pages
-        .get(state.selected)
-        .and_then(|p| p.image.clone())
-    {
+    // The sharp image once it is ready. The small thumbnail is never shown
+    // enlarged: until the sharp image arrives the box keeps its size and
+    // shows a placeholder.
+    let preview: Element<'a, Message> = match preview_image(state) {
         Some(handle) => image(handle).width(Fill).height(Fill).into(),
-        None => Space::new().width(Fill).height(Fill).into(),
+        None => container(
+            text(t!("Rendering preview..."))
+                .size(12)
+                .color(iced::Color::from_rgb8(0x77, 0x77, 0x77)),
+        )
+        .center_x(Fill)
+        .center_y(Fill)
+        .into(),
     };
     let step = |icon: Element<'a, Message>, to: Option<usize>| {
         button(icon)
@@ -1932,9 +2119,14 @@ pub fn view_import_file<'a>(
                 ),
             ]
             .align_y(iced::Center),
-            field(t!("Scale").into_owned(), &state.scale, true, 60.0, |s| msg(
-                PdfDialogMsg::ImportScale(s)
-            )),
+            field(
+                crate::entities::entry::EntryKind::Scalar,
+                t!("Scale").into_owned(),
+                &state.scale,
+                true,
+                60.0,
+                |s| msg(PdfDialogMsg::ImportScale(s))
+            ),
             row![
                 text(t!("Rotation"))
                     .size(11)
@@ -2382,6 +2574,7 @@ pub fn view_point_cloud_color_map<'a>(
                 msg(PdfDialogMsg::MapExtents(!state.extents))
             ),
             field(
+                crate::entities::entry::LENGTH,
                 t!("Interval height").into_owned(),
                 interval,
                 editable,
@@ -2390,6 +2583,7 @@ pub fn view_point_cloud_color_map<'a>(
             ),
             with_swatch(
                 field(
+                    crate::entities::entry::LENGTH,
                     t!("Maximum elevation").into_owned(),
                     &slot.max,
                     editable,
@@ -2400,6 +2594,7 @@ pub fn view_point_cloud_color_map<'a>(
             ),
             with_swatch(
                 field(
+                    crate::entities::entry::LENGTH,
                     t!("Minimum elevation").into_owned(),
                     &slot.min,
                     editable,
@@ -2415,6 +2610,7 @@ pub fn view_point_cloud_color_map<'a>(
         column![
             with_swatch(
                 field(
+                    crate::entities::entry::EntryKind::Count,
                     t!("Maximum intensity").into_owned(),
                     &slot.max,
                     editable,
@@ -2425,6 +2621,7 @@ pub fn view_point_cloud_color_map<'a>(
             ),
             with_swatch(
                 field(
+                    crate::entities::entry::EntryKind::Count,
                     t!("Minimum intensity").into_owned(),
                     &slot.min,
                     editable,
@@ -2632,6 +2829,7 @@ pub fn view_pc_section<'a>(
                 PdfDialogMsg::SecPolylines,
             ),
             field(
+                crate::entities::entry::LENGTH,
                 t!("Polyline width").into_owned(),
                 &state.width,
                 state.polylines,
@@ -2652,6 +2850,7 @@ pub fn view_pc_section<'a>(
         column![
             row![
                 field(
+                    crate::entities::entry::LENGTH,
                     t!("Minimum line length").into_owned(),
                     &state.min_length,
                     true,
@@ -2664,6 +2863,7 @@ pub fn view_pc_section<'a>(
             .align_y(iced::Center),
             row![
                 field(
+                    crate::entities::entry::LENGTH,
                     t!("Connect lines tolerance").into_owned(),
                     &state.connect,
                     true,
@@ -2676,6 +2876,7 @@ pub fn view_pc_section<'a>(
             .align_y(iced::Center),
             row![
                 field(
+                    crate::entities::entry::EntryKind::Count,
                     t!("Collinear angle tolerance").into_owned(),
                     &state.angle,
                     true,
@@ -3598,5 +3799,111 @@ mod attach_auto_tests {
             message,
             Message::PdfDialog(PdfDialogMsg::AttachInsertOnScreen(false))
         )));
+    }
+    #[test]
+    fn preview_dpi_gives_the_long_side_in_pixels() {
+        // A 10 x 5 inch page at 160 dpi is 1600 px on its long side.
+        assert_eq!(long_side_dpi(PREVIEW_LONG_SIDE_PX, 10.0, 5.0), 160.0);
+        assert_eq!(long_side_dpi(PREVIEW_LONG_SIDE_PX, 5.0, 10.0), 160.0);
+        assert_eq!(long_side_dpi(THUMB_LONG_SIDE_PX, 11.0, 8.5), 20.0);
+        // A page of no size does not divide by zero.
+        assert!(long_side_dpi(PREVIEW_LONG_SIDE_PX, 0.0, 0.0).is_finite());
+    }
+
+    fn pixel() -> image::Handle {
+        image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255])
+    }
+
+    #[test]
+    fn a_page_is_rendered_once_and_a_late_result_is_dropped() {
+        let mut sharp = SharpPreviews::new("a.pdf");
+        assert!(sharp.want(0));
+        assert!(!sharp.want(0), "asked for once");
+        // Ready for the chosen page: kept.
+        assert!(sharp.accept("a.pdf", 0, 0, Some(pixel())));
+        assert!(sharp.get(0).is_some());
+        assert!(!sharp.want(0), "cached, not rendered again");
+
+        // The user moved on before page 1 finished: dropped, and page 1 can
+        // be asked for again.
+        assert!(sharp.want(1));
+        assert!(!sharp.accept("a.pdf", 1, 0, Some(pixel())));
+        assert!(sharp.get(1).is_none());
+        assert!(sharp.want(1));
+
+        // A result of another file is dropped and leaves the cache alone.
+        assert!(!sharp.accept("b.pdf", 0, 0, Some(pixel())));
+        assert!(sharp.get(0).is_some());
+        assert!(!sharp.want(1), "page 1 is being rendered");
+
+        // A page that cannot be drawn is not tried again.
+        assert!(sharp.want(2));
+        assert!(sharp.accept("a.pdf", 2, 2, None));
+        assert!(sharp.get(2).is_none());
+        assert!(!sharp.want(2));
+    }
+
+    fn import_state(selected: usize, sharp: SharpPreviews) -> PdfImportFileState {
+        PdfImportFileState {
+            path: "a.pdf".into(),
+            pages: (0..2)
+                .map(|n| PageThumb {
+                    label: (n + 1).to_string(),
+                    image: Some(pixel()),
+                })
+                .collect(),
+            page_sizes: vec!["100 x 100 mm".into(); 2],
+            selected,
+            sharp,
+            page_text: (selected + 1).to_string(),
+            insert_on_screen: false,
+            scale: "1".into(),
+            rotation: RotationChoice::ALL[0],
+            page_size: String::new(),
+            settings: crate::modules::insert::pdf_import::import_settings(),
+        }
+    }
+
+    /// Whether the drawn window shows the placeholder text.
+    fn shows_placeholder(state: &PdfImportFileState) -> bool {
+        let _lock = crate::ui::headless_ui_lock();
+        let mut ui = iced_test::simulator::Simulator::with_size(
+            iced::Settings::default(),
+            (1100.0, 700.0),
+            view_import_file(state, crate::ui::modal::ModalSizing::FILL),
+        );
+        ui.find("Rendering preview...").is_ok()
+    }
+
+    #[test]
+    fn a_page_without_a_sharp_image_shows_the_placeholder_not_the_thumbnail() {
+        let mut sharp = SharpPreviews::new("a.pdf");
+        assert!(sharp.want(0));
+        // The thumbnail of page 0 exists, but is never the large preview.
+        let state = import_state(0, sharp);
+        assert!(state.pages[0].image.is_some());
+        assert!(preview_image(&state).is_none());
+        assert!(shows_placeholder(&state));
+    }
+
+    #[test]
+    fn a_page_with_its_sharp_image_shows_it() {
+        let mut sharp = SharpPreviews::new("a.pdf");
+        assert!(sharp.want(1));
+        assert!(sharp.accept("a.pdf", 1, 1, Some(pixel())));
+        let state = import_state(1, sharp);
+        assert!(preview_image(&state).is_some());
+        assert!(!shows_placeholder(&state));
+    }
+
+    #[test]
+    fn the_placeholder_follows_the_chosen_page() {
+        // Page 0 is sharp; page 1 is chosen and has no sharp image yet.
+        let mut sharp = SharpPreviews::new("a.pdf");
+        assert!(sharp.want(0));
+        assert!(sharp.accept("a.pdf", 0, 0, Some(pixel())));
+        let state = import_state(1, sharp);
+        assert!(preview_image(&state).is_none());
+        assert!(shows_placeholder(&state));
     }
 }

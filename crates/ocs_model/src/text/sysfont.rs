@@ -25,7 +25,9 @@ struct FileFace {
 struct SysFonts {
     db: Mutex<fontdb::Database>,
     /// Sorted, de-duplicated family names for the picker and name resolution.
-    families: Mutex<Vec<String>>,
+    /// `Arc`-shared so per-miss resolution snapshots bump a refcount instead
+    /// of cloning every family String; replaced wholesale on font loads.
+    families: Mutex<std::sync::Arc<Vec<String>>>,
     /// Installed face file name (lower-case) → its exact face and family.
     /// A drawing references a TrueType style by *file* name, so this is what
     /// makes such a style resolve — see [`family_for_reference`]. Files a host
@@ -116,7 +118,7 @@ fn fonts() -> &'static SysFonts {
         let families = family_names(&db);
         SysFonts {
             db: Mutex::new(db),
-            families: Mutex::new(families),
+            families: Mutex::new(std::sync::Arc::new(families)),
             by_file: Mutex::new(by_file),
             #[cfg(not(target_arch = "wasm32"))]
             by_path: Mutex::new(HashMap::new()),
@@ -173,7 +175,7 @@ fn family_names(db: &fontdb::Database) -> Vec<String> {
         .faces()
         .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
         .collect();
-    families.sort_by_key(|n| n.to_lowercase());
+    families.sort_by_cached_key(|n| n.to_lowercase());
     families.dedup();
     families
 }
@@ -181,11 +183,19 @@ fn family_names(db: &fontdb::Database) -> Vec<String> {
 /// All known system font families, sorted case-insensitively, de-duped. On the
 /// web this is the fetched Noto set, so it grows as fetches complete.
 pub fn families() -> Vec<String> {
-    fonts()
+    (**fonts()
         .families
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .unwrap_or_else(|e| e.into_inner()))
+    .clone()
+}
+
+/// Refcounted snapshot of [`families`] for callers that only read (length
+/// checks, coverage scans): no per-family `String` clones on the hit path.
+pub(crate) fn families_snapshot() -> std::sync::Arc<Vec<String>> {
+    std::sync::Arc::clone(
+        &fonts().families.lock().unwrap_or_else(|e| e.into_inner()),
+    )
 }
 
 /// Sans families aliased to the Noto stand-in on the web.
@@ -262,7 +272,7 @@ fn merge_web_aliases(families: &mut Vec<String>) {
             .chain(SERIF_ALIASES.iter())
             .map(|name| name.to_string()),
     );
-    families.sort_by_key(|n| n.to_lowercase());
+    families.sort_by_cached_key(|n| n.to_lowercase());
     families.dedup();
 }
 
@@ -314,6 +324,134 @@ pub fn canonical_family_name(family: &str) -> Option<String> {
     resolved
 }
 
+/// Normalize a requested TrueType family or file reference (already lower-cased)
+/// for alias and metric-twin lookup: strip any directory and `.ttf`/`.otf`/`.ttc`
+/// extension, then strip trailing legacy Windows code-page suffixes (`Arial Tur`,
+/// `Times New Roman CE`, …). `.shx` names are left untouched so they never match
+/// TrueType twins.
+fn normalize_family_key(family_lower: &str) -> &str {
+    let trimmed = family_lower.trim();
+    let without_ext = if let Some(base) = trimmed.rsplit(['/', '\\']).next() {
+        base.strip_suffix(".ttf")
+            .or_else(|| base.strip_suffix(".otf"))
+            .or_else(|| base.strip_suffix(".ttc"))
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let without_ext = without_ext.trim();
+    for suffix in [" tur", " ce", " cyr", " greek", " baltic"] {
+        if let Some(stem) = without_ext.strip_suffix(suffix) {
+            return stem.trim_end();
+        }
+    }
+    without_ext
+}
+
+/// Ordered candidate families for common Windows/macOS TrueType fonts on
+/// desktop hosts (especially Linux without proprietary Microsoft core fonts).
+/// The requested family itself is tried first so hosts that have it (Windows,
+/// macOS, or Linux with `ttf-ms-fonts`) always use the exact face; otherwise
+/// the closest installed metric-compatible free twin keeps line widths and
+/// avoids silently degrading TrueType styles to single-stroke `standard.lff`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn desktop_metric_twins(key: &str) -> Option<&'static [&'static str]> {
+    match key {
+        "arial" | "arialbd" | "ariali" | "arialbi" | "helvetica" => Some(&[
+            "Arial",
+            "Liberation Sans",
+            "Arimo",
+            "Nimbus Sans",
+            "TeX Gyre Heros",
+            "DejaVu Sans",
+            "Noto Sans",
+        ]),
+        "arial unicode ms" | "arialuni" => Some(&[
+            "Arial Unicode MS",
+            "Arial",
+            "Liberation Sans",
+            "Noto Sans",
+            "DejaVu Sans",
+        ]),
+        "arial narrow" | "arialn" | "arialnb" | "arialni" | "arialnbi" => Some(&[
+            "Arial Narrow",
+            "Liberation Sans Narrow",
+            "Nimbus Sans Narrow",
+            "TeX Gyre Heros Cn",
+            "Liberation Sans",
+            "DejaVu Sans",
+            "Noto Sans",
+        ]),
+        "times new roman" | "times" | "timesbd" | "timesi" | "timesbi" => Some(&[
+            "Times New Roman",
+            "Liberation Serif",
+            "Tinos",
+            "Nimbus Roman",
+            "TeX Gyre Termes",
+            "DejaVu Serif",
+            "Noto Serif",
+            "Noto Sans",
+        ]),
+        "courier new" | "courier" | "cour" | "courbd" | "couri" | "courbi" => Some(&[
+            "Courier New",
+            "Liberation Mono",
+            "Cousine",
+            "Nimbus Mono PS",
+            "TeX Gyre Cursor",
+            "DejaVu Sans Mono",
+            "Noto Sans Mono",
+        ]),
+        "calibri" | "calibrib" | "calibrii" | "calibriz" => Some(&[
+            "Calibri",
+            "Carlito",
+            "Liberation Sans",
+            "DejaVu Sans",
+            "Noto Sans",
+        ]),
+        "cambria" | "cambriab" | "cambriai" | "cambriaz" => Some(&[
+            "Cambria",
+            "Caladea",
+            "Liberation Serif",
+            "DejaVu Serif",
+            "Noto Serif",
+            "Noto Sans",
+        ]),
+        "tahoma" | "tahomabd" => Some(&["Tahoma", "DejaVu Sans", "Liberation Sans", "Noto Sans"]),
+        "verdana" | "verdanab" | "verdanai" | "verdanaz" => {
+            Some(&["Verdana", "DejaVu Sans", "Liberation Sans", "Noto Sans"])
+        }
+        "segoe ui" | "segoeui" | "segoeuib" => {
+            Some(&["Segoe UI", "Liberation Sans", "DejaVu Sans", "Noto Sans"])
+        }
+        "georgia" | "georgiab" => Some(&[
+            "Georgia",
+            "Gelasio",
+            "Liberation Serif",
+            "DejaVu Serif",
+            "Noto Serif",
+        ]),
+        "century gothic" | "gothic" | "gothicb" => Some(&[
+            "Century Gothic",
+            "URW Gothic",
+            "TeX Gyre Adventor",
+            "Liberation Sans",
+            "DejaVu Sans",
+            "Noto Sans",
+        ]),
+        _ => None,
+    }
+}
+
+/// First desktop metric-twin candidate that `known` reports as available.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn desktop_twin_resolution(family_lower: &str, known: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let key = normalize_family_key(family_lower);
+    desktop_metric_twins(key)?
+        .iter()
+        .copied()
+        .find(|t| known(t))
+}
+
 fn canonical_family_name_uncached(family: &str) -> Option<String> {
     // Snapshot so the families lock is never held across the db lock below
     // (`register_web_font` takes them in the opposite order, scoped).
@@ -353,9 +491,21 @@ fn canonical_family_name_uncached(family: &str) -> Option<String> {
         return Some(matched.clone());
     }
 
-    // 3. Match common prefixes / variations
+    // 3. Match common prefixes / variations and normalized keys (stripping
+    //    TrueType extensions or legacy Windows code-page suffixes like
+    //    "Arial Tur").
     let family_lower = family.to_lowercase();
-    let alias = match family_lower.as_str() {
+    let normalized = normalize_family_key(&family_lower);
+    if normalized != family_lower {
+        if let Some(matched) = families
+            .iter()
+            .find(|&f| f.eq_ignore_ascii_case(normalized))
+        {
+            return Some(matched.clone());
+        }
+    }
+
+    let alias = match normalized {
         "arialn" => Some("Arial Narrow"),
         "gothic" => Some("Century Gothic"),
         "times" => Some("Times New Roman"),
@@ -375,9 +525,9 @@ fn canonical_family_name_uncached(family: &str) -> Option<String> {
     // 3b. Swiss 721 is Bitstream's Helvetica: without it, a free Helvetica
     //     clone keeps the text's widths. The condensed cut (`Swis721 Cn BT`,
     //     `swissc*.ttf`) only takes a narrow face, so lines still fit.
-    if family_lower.starts_with("swis721") || family_lower.starts_with("swiss") {
-        let condensed = family_lower.starts_with("swissc")
-            || family_lower.split_whitespace().any(|word| word == "cn");
+    if normalized.starts_with("swis721") || normalized.starts_with("swiss") {
+        let condensed = normalized.starts_with("swissc")
+            || normalized.split_whitespace().any(|word| word == "cn");
         let twins: &[&str] = if condensed {
             &[
                 "TeX Gyre Heros Cn",
@@ -401,11 +551,25 @@ fn canonical_family_name_uncached(family: &str) -> Option<String> {
         }
     }
 
+    // 3c. Desktop: common Windows/macOS TrueType families (Arial, Times New
+    //     Roman, Courier New, …) stand in via installed metric-compatible free
+    //     clones (Liberation / Croscore / Nimbus / DejaVu / Noto) when the
+    //     proprietary face is absent, instead of falling back to single-stroke
+    //     `standard.lff`.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(target) = desktop_twin_resolution(&family_lower, |name| {
+        families.iter().any(|f| f.eq_ignore_ascii_case(name))
+    }) {
+        if let Some(matched) = families.iter().find(|&f| f.eq_ignore_ascii_case(target)) {
+            return Some(matched.clone());
+        }
+    }
+
     // 4. Web: the common office/CAD families the client cannot have installed
     //    stand in via the fetched Noto set (#141). Runs before the fuzzy prefix
     //    match so "Arial" can never drift onto an arbitrary Noto name.
     #[cfg(target_arch = "wasm32")]
-    if let Some(target) = alias_resolution(&family_lower, |name| {
+    if let Some(target) = alias_resolution(normalized, |name| {
         families.iter().any(|f| f.eq_ignore_ascii_case(name))
     }) {
         if let Some(matched) = families.iter().find(|&f| f.eq_ignore_ascii_case(target)) {
@@ -714,7 +878,7 @@ pub fn register_web_font(bytes: &[u8]) {
         // db lock released before the families lock is taken — the resolution
         // path takes them in the opposite order.
     };
-    *sys.families.lock().unwrap_or_else(|e| e.into_inner()) = names;
+    *sys.families.lock().unwrap_or_else(|e| e.into_inner()) = std::sync::Arc::new(names);
     invalidate_fontdb_snapshot(sys);
     canonical_cache()
         .lock()
@@ -761,7 +925,7 @@ pub fn register_font_file(file_name: &str, bytes: &[u8]) -> Option<(String, usiz
                 family: family.clone(),
             },
         );
-    *sys.families.lock().unwrap_or_else(|e| e.into_inner()) = names;
+    *sys.families.lock().unwrap_or_else(|e| e.into_inner()) = std::sync::Arc::new(names);
     invalidate_fontdb_snapshot(sys);
     canonical_cache()
         .lock()
@@ -798,17 +962,15 @@ pub fn load_drawing_fonts(base: Option<&std::path::Path>, doc: &document::Docume
             if !is_face_file {
                 continue;
             }
-            if let Some(parent) = crate::paths::resolve_image_file(reference, base)
-                .map(std::path::PathBuf::from)
-                .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
-            {
-                dirs.push(parent);
+            // The named file only: its folder may be huge or a share (#4852).
+            if let Some(file) = crate::paths::resolve_image_file(reference, base) {
+                dirs.push(std::path::PathBuf::from(file));
             }
         }
     }
     let dirs: Vec<_> = dirs
         .into_iter()
-        .filter(|dir| dir.is_dir())
+        .filter(|dir| dir.is_dir() || dir.is_file())
         .map(|dir| std::fs::canonicalize(&dir).unwrap_or(dir))
         .collect();
     if dirs.is_empty() {
@@ -830,7 +992,7 @@ pub fn load_drawing_fonts(base: Option<&std::path::Path>, doc: &document::Docume
         let before: std::collections::HashSet<fontdb::ID> =
             db.faces().map(|face| face.id).collect();
         for dir in &dirs {
-            db.load_fonts_dir(dir);
+            crate::text::ttf_glyph::load_font_path(&mut db, dir);
         }
         let added: Vec<(String, std::path::PathBuf, FileFace)> = db
             .faces()
@@ -869,7 +1031,7 @@ pub fn load_drawing_fonts(base: Option<&std::path::Path>, doc: &document::Docume
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(path, face);
         }
-        *sys.families.lock().unwrap_or_else(|e| e.into_inner()) = names;
+        *sys.families.lock().unwrap_or_else(|e| e.into_inner()) = std::sync::Arc::new(names);
     }
     invalidate_fontdb_snapshot(sys);
     canonical_cache()
@@ -1226,5 +1388,72 @@ mod tests {
 
         // The lock is shared with every other test in this binary.
         fonts().db.clear_poison();
+    }
+
+    #[test]
+    fn desktop_metric_twins_resolve_common_windows_and_legacy_turkish_names() {
+        let _one = one_at_a_time();
+        let linux_set = [
+            "Liberation Sans",
+            "Liberation Sans Narrow",
+            "Liberation Serif",
+            "Liberation Mono",
+            "DejaVu Sans",
+            "Noto Sans",
+        ];
+        let has_linux = |name: &str| linux_set.iter().any(|f| f.eq_ignore_ascii_case(name));
+
+        // Exact installed family always wins when present.
+        assert_eq!(
+            desktop_twin_resolution("arial", |name| name == "Arial" || has_linux(name)),
+            Some("Arial")
+        );
+
+        // Without Microsoft proprietary fonts, Linux resolves to metric twins.
+        for req in [
+            "arial",
+            "arial.ttf",
+            "C:\\Windows\\Fonts\\ARIAL.TTF",
+            "Arial Tur",
+            "arialbd.ttf",
+        ] {
+            assert_eq!(
+                desktop_twin_resolution(&req.to_lowercase(), has_linux),
+                Some("Liberation Sans"),
+                "unexpected twin for {req}"
+            );
+        }
+        assert_eq!(
+            desktop_twin_resolution("arialn", has_linux),
+            Some("Liberation Sans Narrow")
+        );
+        for req in ["times new roman", "times new roman tur", "times.ttf"] {
+            assert_eq!(
+                desktop_twin_resolution(req, has_linux),
+                Some("Liberation Serif"),
+                "unexpected twin for {req}"
+            );
+        }
+        assert_eq!(
+            desktop_twin_resolution("courier new", has_linux),
+            Some("Liberation Mono")
+        );
+        // Degrades cleanly when Liberation is absent.
+        assert_eq!(
+            desktop_twin_resolution("arial", |f| f == "DejaVu Sans"),
+            Some("DejaVu Sans")
+        );
+
+        // Unknown names and .shx files never match TrueType metric twins.
+        assert_eq!(desktop_twin_resolution("no such family", has_linux), None);
+        assert_eq!(desktop_twin_resolution("txt.shx", has_linux), None);
+        assert_eq!(desktop_twin_resolution("isocp.shx", has_linux), None);
+        assert_eq!(desktop_twin_resolution("romans.shx", has_linux), None);
+
+        // ETRANSMIT must never package a metric-twin stand-in as the original
+        // proprietary font when the exact family is missing.
+        if !families().iter().any(|f| f.eq_ignore_ascii_case("Arial Tur")) {
+            assert!(transmittal_face("Arial Tur", false, false).is_none());
+        }
     }
 }

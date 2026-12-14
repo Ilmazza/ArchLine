@@ -1023,10 +1023,10 @@ fn start_field_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Op
     Some(Task::none())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["-FIELD"],
-    start: start_field_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["-FIELD"],
+    start_field_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "-FIELD ",
@@ -1059,10 +1059,10 @@ fn start_field_object_args(app: &mut OpenCADStudio, command_text: &str, i: usize
     Some(Task::none())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["_FIELD_OBJECT"],
-    start: start_field_object_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["_FIELD_OBJECT"],
+    start_field_object_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "_FIELD_OBJECT ",
@@ -1092,10 +1092,10 @@ fn start_field_cell_args(app: &mut OpenCADStudio, command_text: &str, i: usize) 
     Some(Task::none())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["_FIELD_CELL"],
-    start: start_field_cell_args,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["_FIELD_CELL"],
+    start_field_cell_args
+));
 
 inventory::submit!(crate::app::commands::AppCommandPrefix {
     prefix: "_FIELD_CELL ",
@@ -1107,10 +1107,10 @@ fn start_field(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Optio
     Some(Task::none())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["FIELD"],
-    start: start_field,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["FIELD"],
+    start_field
+));
 
 inventory::submit!(crate::app::commands::AppCommandFamily {
     order: 310,
@@ -1571,7 +1571,7 @@ mod tests {
         );
     }
 
-    /// Ctrl+F in the formula box asks for the Insert Field dialog.
+    /// Ctrl+F (Cmd+F on macOS) in the formula box asks for the Insert Field dialog.
     #[test]
     fn ctrl_f_in_the_formula_box_opens_insert_field() {
         use iced::keyboard::{self, key, Key, Modifiers};
@@ -1590,13 +1590,13 @@ mod tests {
         ui.simulate([
             iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
             iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
-            iced::Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::CTRL)),
+            iced::Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::COMMAND)),
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key: Key::Character("f".into()),
                 modified_key: Key::Character("f".into()),
                 physical_key: key::Physical::Code(key::Code::KeyF),
                 location: keyboard::Location::Standard,
-                modifiers: Modifiers::CTRL,
+                modifiers: Modifiers::COMMAND,
                 text: None,
                 repeat: false,
             }),

@@ -204,21 +204,8 @@ fn direction_field<'a>(label: String, value: &'a str, observed: bool, enabled: b
     column![small(label).style(muted_style), row![input, pick].spacing(4).align_y(iced::Center)].spacing(3).width(Fill).into()
 }
 
-/// The text of a summary or table value.
-fn fmt_len(v: f64, unit: &str, places: usize) -> String {
-    format!("{v:.places$}{unit}")
-}
-
 fn summary_cells(s: &trv::Summary, metric: bool) -> [String; 6] {
-    let (u, a) = trv::units(metric);
-    [
-        trv::precision_text(s.precision),
-        fmt_len(s.error, u, 3),
-        if s.error > 0.0 { trv::bearing_text(s.error_direction) } else { "S".into() },
-        format!("{:.4} (d)", s.misclosure),
-        trv::area_text(s.area, a),
-        fmt_len(s.perimeter, u, 3),
-    ]
+    trv::summary_texts(s, metric)
 }
 
 /// The sides table's columns.
@@ -388,7 +375,7 @@ pub fn view(state: &AdjustWindow, sizing: crate::ui::modal::ModalSizing) -> Elem
         let mut label = String::new();
         for (k, r) in a.table(&state.points).into_iter().enumerate() {
             if let Some((n, kind)) = r.side {
-                label = format!("{n} {}", t!(kind.name()));
+                label = format!("{n} {}", trv::leg_name(kind, r.part));
             }
             let (color, keep) = match r.method.as_str() {
                 "Input" => (INPUT_COLOR, true),

@@ -362,7 +362,15 @@ impl OpenCADStudio {
 
     fn on_block_option(&mut self, o: OptionMsg) {
         let p = &mut self.block_dialogs.block_palette;
-        let number = |t: &str| t.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        // A scale is a factor (arithmetic, no unit names). The rotation is a
+        // setting kept in degrees for every drawing, so a plain number stays
+        // degrees whatever the drawing's angle unit; a unit name converts.
+        let factor = |t: &str| {
+            crate::entities::common::parse_prop(t, crate::entities::common::PropKind::Factor)
+        };
+        let degrees = |t: &str| {
+            factor(t).or_else(|| crate::entities::common::parse_typed_angle(t).map(f64::to_degrees))
+        };
         match o {
             OptionMsg::InsertionPoint(v) => p.options.insertion_point = v,
             OptionMsg::Scale(v) => p.options.scale = v,
@@ -372,25 +380,25 @@ impl OpenCADStudio {
             OptionMsg::Repeat(v) => p.options.repeat = v,
             OptionMsg::Explode(v) => p.options.explode = v,
             OptionMsg::X(t) => {
-                if let Some(v) = number(&t).filter(|v| *v != 0.0) {
+                if let Some(v) = factor(&t).filter(|v| *v != 0.0) {
                     p.options.x = v;
                 }
                 p.option_text[0] = t;
             }
             OptionMsg::Y(t) => {
-                if let Some(v) = number(&t).filter(|v| *v != 0.0) {
+                if let Some(v) = factor(&t).filter(|v| *v != 0.0) {
                     p.options.y = v;
                 }
                 p.option_text[1] = t;
             }
             OptionMsg::Z(t) => {
-                if let Some(v) = number(&t).filter(|v| *v != 0.0) {
+                if let Some(v) = factor(&t).filter(|v| *v != 0.0) {
                     p.options.z = v;
                 }
                 p.option_text[2] = t;
             }
             OptionMsg::Angle(t) => {
-                if let Some(v) = number(&t) {
+                if let Some(v) = degrees(&t) {
                     p.options.angle = v;
                 }
                 p.option_text[3] = t;
@@ -415,6 +423,12 @@ impl OpenCADStudio {
             .and_then(|b| b.preview.wires().map(<[_]>::to_vec))
             .unwrap_or_else(|| self.tabs[i].scene.block_preview_wires(name));
         let mut options = self.block_dialogs.block_palette.options.clone();
+        // With the insertion point specified on screen (the palette's
+        // default) a dropped block stays at the cursor like a clicked one, so
+        // the point can be picked or typed (`0,0`, or 0 Tab 0 with dynamic
+        // input) – the way other CAD programs carry on with an insert after a
+        // drag. Without it the block goes in where it lands.
+        let drop_at = drop_at.filter(|_| !options.insertion_point);
         if drop_at.is_some() {
             // A dropped block goes in where it lands with the fixed values.
             options.insertion_point = false;
@@ -448,7 +462,12 @@ impl OpenCADStudio {
             Some(result) => self.apply_cmd_result(result),
             None => {
                 self.command_line.push_info(&prompt);
-                Task::none()
+                // Like a typed command: the dynamic-input boxes and the block
+                // at the cursor are there at once, without first moving the
+                // mouse, so a point can be typed straight after the drop.
+                self.sync_dyn_fields();
+                self.refresh_active_cmd_preview(i);
+                self.focus_cmd_input()
             }
         }
     }
@@ -1188,4 +1207,39 @@ fn drawn_thumbnail(path: &Path) -> Option<iced::widget::image::Handle> {
         SIZE as u32,
         rgba,
     ))
+}
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use crate::app::{Message, OpenCADStudio};
+    use crate::ui::window::block_palette::{BlockPaletteMsg, OptionMsg};
+
+    fn send(app: &mut OpenCADStudio, option: OptionMsg) {
+        let _ = app.update(Message::BlockPalette(BlockPaletteMsg::Option(option)));
+    }
+
+    #[test]
+    fn the_insert_options_read_scales_as_factors_and_the_angle_in_degrees() {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        // A drawing that shows grads: the option angle is still degrees.
+        let i = app.active_tab;
+        app.tabs[i]
+            .scene
+            .session
+            .document
+            .header
+            .angular_unit_format = 2;
+        send(&mut app, OptionMsg::X("=3/2".into()));
+        assert_eq!(app.block_dialogs.block_palette.options.x, 1.5);
+        send(&mut app, OptionMsg::X("2m".into()));
+        assert_eq!(
+            app.block_dialogs.block_palette.options.x, 1.5,
+            "a scale has no unit"
+        );
+        send(&mut app, OptionMsg::Angle("45".into()));
+        assert_eq!(app.block_dialogs.block_palette.options.angle, 45.0);
+        send(&mut app, OptionMsg::Angle("100g".into()));
+        assert!((app.block_dialogs.block_palette.options.angle - 90.0).abs() < 1e-9);
+    }
 }

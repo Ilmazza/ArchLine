@@ -112,6 +112,9 @@ const MTEXT_EDITOR_MIN_SIZE: Size = Size::new(900.0, 370.0);
 struct MTextPreview {
     /// Disconnected polylines as (x, y) world points + colour (NaN-split done).
     segments: Vec<(Vec<(f32, f32)>, Color, f32)>,
+    /// Filled glyph triangles of TrueType text (three points each) and their
+    /// colour; the outline strokes alone left the letters hollow.
+    fills: Vec<(Vec<(f32, f32)>, Color)>,
     /// Per-visible-character boxes (world frame) for click-to-select.
     boxes: Vec<crate::entities::text_support::GlyphBox>,
     /// Current selection as a visible-char range.
@@ -527,13 +530,27 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                             .with_color(theme.palette().primary.base.color)
                             .with_width(1.0),
                     );
+                    // Over the drawing (a white sheet, a dark model) the theme's
+                    // text colour can vanish; the ruler's own colour reads on
+                    // both.
+                    let see_through = self.drawing_shows_through();
+                    let label_color = if see_through {
+                        theme.palette().primary.base.color
+                    } else {
+                        theme.palette().background.base.text
+                    };
+                    let handle_color = if see_through {
+                        theme.palette().primary.base.color
+                    } else {
+                        Color::WHITE
+                    };
                     let labels = (length / 70.0).floor().clamp(1.0, 12.0) as usize;
                     for i in 0..=labels {
                         let fraction = i as f32 / labels as f32;
                         frame.fill_text(iced::widget::canvas::Text {
                             content: format!("{:.1}", (ruler.right - ruler.left) * fraction),
                             position: a + edge * fraction + normal * 24.0,
-                            color: theme.palette().background.base.text,
+                            color: label_color,
                             size: iced::Pixels(9.0),
                             ..Default::default()
                         });
@@ -542,7 +559,7 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                     frame.fill_rectangle(
                         handle - iced::Vector::new(4.0, 4.0),
                         iced::Size::new(8.0, 8.0),
-                        Color::WHITE,
+                        handle_color,
                     );
                     let a = cell.corners[2];
                     let b = cell.corners[3];
@@ -550,7 +567,7 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                     frame.fill_rectangle(
                         bottom - iced::Vector::new(4.0, 4.0),
                         iced::Size::new(8.0, 8.0),
-                        Color::WHITE,
+                        handle_color,
                     );
                 }
             }
@@ -620,6 +637,23 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                 );
             }
         }
+        let shows_through = self.drawing_shows_through();
+        for (tris, col) in &self.fills {
+            let col = if shows_through {
+                *col
+            } else {
+                readable_on(*col, theme.palette().background.base)
+            };
+            let path = Path::new(|p| {
+                for t in tris.chunks_exact(3) {
+                    p.move_to(map(t[0].0, t[0].1));
+                    p.line_to(map(t[1].0, t[1].1));
+                    p.line_to(map(t[2].0, t[2].1));
+                    p.close();
+                }
+            });
+            frame.fill(&path, col);
+        }
         for (seg, col, width) in &self.segments {
             if seg.len() < 2 {
                 continue;
@@ -630,7 +664,15 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                     p.line_to(map(x, y));
                 }
             });
-            let col = readable_on(*col, theme.palette().background.base);
+            // Where the drawing shows through the editor the strokes already
+            // carry colours for its background (the sheet in a layout); only
+            // an editor with a surface of its own needs them made readable on
+            // the theme.
+            let col = if shows_through {
+                *col
+            } else {
+                readable_on(*col, theme.palette().background.base)
+            };
             frame.stroke(&path, Stroke::default().with_color(col).with_width(*width));
         }
         if let Some(ruler) = self.ruler.filter(|_| !self.inplace) {
@@ -806,6 +848,16 @@ fn ed_highlight() -> Option<Color> {
         .map(|[r, g, b]| Color::from_rgb8(r, g, b))
 }
 
+impl MTextPreview {
+    /// The editor box is not filled opaquely, so the drawing is seen behind
+    /// the text (matches the fill chosen in `draw`).
+    fn drawing_shows_through(&self) -> bool {
+        self.cell.is_some()
+            && !(self.inplace && self.background)
+            && (self.translucent || !self.inplace)
+    }
+}
+
 fn readable_on(col: Color, background: iced::theme::palette::Pair) -> Color {
     let luminance = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
     if (luminance(col) - luminance(background.color)).abs() >= 0.35 {
@@ -849,6 +901,32 @@ fn mtext_preview_segments(
     out
 }
 
+/// The fill triangles of the preview (TrueType glyphs), in the preview's
+/// world frame like [`mtext_preview_segments`]. SHX text has none.
+fn mtext_preview_fills(
+    ed: &super::super::mtext_editor::MTextEditorState,
+) -> Vec<(Vec<(f32, f32)>, Color)> {
+    ed.preview_wires
+        .iter()
+        .filter(|w| w.fill_tris.len() >= 3)
+        .map(|w| {
+            let col = Color {
+                r: w.color[0],
+                g: w.color[1],
+                b: w.color[2],
+                a: 1.0,
+            };
+            let tris = w
+                .fill_tris
+                .chunks_exact(3)
+                .filter(|t| t.iter().all(|p| p[0].is_finite() && p[1].is_finite()))
+                .flat_map(|t| t.iter().map(|p| (p[0], p[1])))
+                .collect();
+            (tris, col)
+        })
+        .collect()
+}
+
 /// The existing text surface projected into a table cell at drawing scale.
 pub(super) fn table_cell_editor_overlay(
     ed: &super::super::mtext_editor::MTextEditorState,
@@ -859,6 +937,7 @@ pub(super) fn table_cell_editor_overlay(
     let angle = ed.rotation_input_value().unwrap_or(0.0) as f32;
     let prog = MTextPreview {
         segments: mtext_preview_segments(ed),
+        fills: mtext_preview_fills(ed),
         boxes: ed.glyph_boxes.clone(),
         sel: ed.sel,
         caret: ed.caret,
@@ -881,6 +960,21 @@ pub(super) fn table_cell_editor_overlay(
     crate::ui::ime_zone::ime_zone(
         iced::widget::canvas(prog).width(size.0).height(size.1),
         |v0| Message::CommandLine(CommandLineMsg::AppendChar(v0)),
+    )
+}
+
+/// The screen axes of one drawing unit along X and Y (`x`, `y`, pixels, y
+/// down) made level on the screen, at the same size and handedness: the
+/// frame the in-place editor lays a text out in when it is not WYSIWYG
+/// (MTEXTFIXED 2). In a view turned about Z (DVIEW twist, a turned UCS
+/// view) the drawing's X is not across the screen, and a level text was
+/// shown turned with it.
+pub(super) fn level_on_screen(x: Vector, y: Vector) -> (Vector, Vector) {
+    let size = x.x.hypot(x.y);
+    let mirrored = x.x * y.y - x.y * y.x > 0.0;
+    (
+        Vector::new(size, 0.0),
+        Vector::new(0.0, if mirrored { size } else { -size }),
     )
 }
 
@@ -941,6 +1035,7 @@ pub(super) fn mtext_inplace_overlay<'a>(
     let angle = editor_angle(ed);
     let prog = MTextPreview {
         segments: mtext_preview_segments(ed),
+        fills: mtext_preview_fills(ed),
         boxes: ed.glyph_boxes.clone(),
         sel: ed.sel,
         caret: ed.caret,
@@ -1139,18 +1234,21 @@ fn mtext_editor_content<'a>(
     };
     use iced::widget::canvas;
 
+    // A number box whose text reads as `kind`, with the red edge and the
+    // reason while it does not read.
     let small_input = |placeholder: &'static str,
                        val: &str,
+                       kind: crate::entities::entry::EntryKind,
                        on: fn(String) -> Message,
                        w: f32|
      -> Element<'static, Message> {
-        text_input(placeholder, val)
+        let input = text_input(placeholder, val)
             .on_input(on)
             .on_submit(Message::MText(MTextMsg::FieldSubmit))
             .width(iced::Length::Fixed(w))
             .padding(3)
-            .size(12)
-            .into()
+            .size(12);
+        crate::ui::style::panel_look::number_checked(input, val, kind, text_input::default)
     };
 
     // ── Row 1: the object's own values, each labelled ──────────────────────
@@ -1286,6 +1384,7 @@ fn mtext_editor_content<'a>(
     };
     let font_origin = Some(ed.value_origin("font"));
     let height_origin = ed.height_origin();
+    let height_text = ed.height_field();
     let width_origin = Some(ed.value_origin("width"));
     let oblique_origin = Some(ed.value_origin("oblique"));
     let row1 = row![
@@ -1310,7 +1409,8 @@ fn mtext_editor_content<'a>(
                 height_origin,
                 small_input(
                     "2.5",
-                    ed.span_field("height", &ed.height),
+                    ed.span_field("height", &height_text),
+                    crate::entities::entry::LENGTH,
                     |v0| Message::MText(MTextMsg::Height(v0)),
                     64.0
                 )
@@ -1325,6 +1425,7 @@ fn mtext_editor_content<'a>(
                 small_input(
                     "1",
                     ed.span_field("width", &ed.width),
+                    crate::entities::entry::EntryKind::Scalar,
                     |v0| Message::MText(MTextMsg::Width(v0)),
                     64.0
                 )
@@ -1340,6 +1441,7 @@ fn mtext_editor_content<'a>(
                     small_input(
                         "0",
                         ed.span_field("oblique", &ed.oblique),
+                        crate::entities::entry::EntryKind::Angle,
                         |v0| Message::MText(MTextMsg::Oblique(v0)),
                         52.0
                     ),
@@ -1354,7 +1456,13 @@ fn mtext_editor_content<'a>(
             t!("Rotation"),
             None,
             row![
-                small_input("0", &ed.rotation, |v0| Message::MText(MTextMsg::Rotation(v0)), 52.0),
+                small_input(
+                    "0",
+                    &ed.rotation,
+                    crate::entities::entry::EntryKind::Angle,
+                    |v0| Message::MText(MTextMsg::Rotation(v0)),
+                    52.0
+                ),
                 text("°").size(12)
             ]
             .spacing(3)
@@ -1518,6 +1626,7 @@ fn mtext_editor_content<'a>(
         };
         let prog = MTextPreview {
             segments,
+            fills: mtext_preview_fills(ed),
             boxes: ed.glyph_boxes.clone(),
             sel: ed.sel,
             caret: ed.caret,
@@ -1609,12 +1718,15 @@ pub(super) fn position_canvas_overlay_clamped<'a>(
         offset,
         passive: false,
         placed: None,
+        flyout_back: None,
     })
 }
 
 /// As [`position_canvas_overlay_clamped`], fitted once: the spot is kept in
 /// `placed` and later layouts reuse it, moving the panel only as far as it
-/// must to stay inside the safe area.
+/// must to stay inside the safe area. When the panel grows (a submenu
+/// opened) it keeps its top and becomes as tall as the room below it allows,
+/// its rows scrolling inside it, so nothing under the pointer moves.
 pub(super) fn position_canvas_overlay_placed<'a>(
     anchor: iced::Point,
     bottom_inset: f32,
@@ -1630,6 +1742,31 @@ pub(super) fn position_canvas_overlay_placed<'a>(
         offset,
         passive: false,
         placed: Some(placed),
+        flyout_back: None,
+    })
+}
+
+/// A submenu's flyout: its top at `anchor` (the menu's right edge, at the
+/// submenu's row), or left of the menu (`back` wide) when the right side
+/// has no room; moved up only as far as it must to stay on screen.
+// ArchLine: the menu uses its own flyouts (`Flyout`), which also open a submenu
+// nested in another; upstream's placement stays for the next merges.
+#[allow(dead_code)]
+fn position_menu_flyout<'a>(
+    anchor: iced::Point,
+    bottom_inset: f32,
+    back: f32,
+    panel: Element<'a, Message>,
+) -> Element<'a, Message> {
+    Element::new(ClampedPin {
+        content: iced::widget::opaque(panel),
+        anchor,
+        bottom_inset: bottom_inset.max(0.0),
+        gap: 0.0,
+        offset: Vector::ZERO,
+        passive: false,
+        placed: None,
+        flyout_back: Some(back),
     })
 }
 
@@ -1648,6 +1785,7 @@ pub(super) fn position_canvas_overlay_near_cursor<'a>(
         offset: Vector::ZERO,
         passive: false,
         placed: None,
+        flyout_back: None,
     })
 }
 
@@ -1673,6 +1811,7 @@ pub(super) fn grip_tip_overlay<'a>(
         offset: Vector::ZERO,
         passive: true,
         placed: None,
+        flyout_back: None,
     })
 }
 
@@ -1715,6 +1854,7 @@ pub(super) fn measurement_overlay<'a>(
         offset: Vector::ZERO,
         passive: true,
         placed: None,
+        flyout_back: None,
     })
 }
 
@@ -1729,6 +1869,9 @@ struct ClampedPin<'a> {
     passive: bool,
     /// Where the popup was first fitted: once set, it stays there.
     placed: Option<MenuPlacement>,
+    /// A submenu flyout: the width of the menu it opens from, to open on
+    /// its left when the right side has no room.
+    flyout_back: Option<f32>,
 }
 
 impl Widget<Message, Theme, iced::Renderer> for ClampedPin<'_> {
@@ -1796,17 +1939,53 @@ impl Widget<Message, Theme, iced::Renderer> for ClampedPin<'_> {
         // A cursor over the command-line inset can put even the "above"
         // candidate below the safe area. Keep this passive readout inside it.
         let y = if self.passive { y.min(max_y) } else { y };
-        // A placed popup keeps its first spot, moved only as far as needed
-        // to stay inside the safe area (#194: it jumped when the
-        // notifications above the command line faded or a submenu opened).
+        // A placed popup keeps its first spot (#194: it jumped when the
+        // notifications above the command line faded). Grown taller than
+        // the room below it (a submenu opened near the bottom), it keeps its
+        // top and is cut to that room, its rows scrolling inside it: moving
+        // it up put another row under the pointer, so the next click picked
+        // the wrong one (#334). Only with less than a few rows of room left
+        // does it move up.
+        const MIN_ROOM: f32 = 96.0;
         let (x, y) = match self.placed.as_ref() {
             Some(placed) => match placed.get() {
-                Some(at) => (at.x.min(max_x).max(MARGIN), at.y.min(max_y).max(MARGIN)),
+                Some(at) => {
+                    let x = at.x.min(max_x).max(MARGIN);
+                    let room = max.height - bottom_inset - MARGIN - at.y;
+                    if content.height <= room || room < MIN_ROOM {
+                        (x, at.y.min(max_y).max(MARGIN))
+                    } else {
+                        node = self.content.as_widget_mut().layout(
+                            tree,
+                            renderer,
+                            &layout::Limits::new(Size::ZERO, Size::new(safe.width, room)),
+                        );
+                        (x, at.y.max(MARGIN))
+                    }
+                }
                 None => {
                     placed.set(Some(iced::Point::new(x, y)));
                     (x, y)
                 }
             },
+            None => (x, y),
+        };
+        // A flyout opens right of its menu, or left of it when there is no
+        // room; it keeps its row's height and moves up only as far as it
+        // must, so the menu it opens from never moves (#334).
+        let (x, y) = match self.flyout_back {
+            Some(back) => {
+                let right = self.anchor.x;
+                let left = self.anchor.x - back - content.width;
+                let x = if right <= max_x {
+                    right
+                } else if left >= MARGIN {
+                    left
+                } else {
+                    max_x
+                };
+                (x, self.anchor.y.min(max_y).max(MARGIN))
+            }
             None => (x, y),
         };
         node = node.move_to(iced::Point::new(x, y));
@@ -1920,8 +2099,6 @@ impl Widget<Message, Theme, iced::Renderer> for ClampedPin<'_> {
 /// Horizontal inset so the pointer rests inside the default row, not on the
 /// panel's border, when the menu opens.
 const MENU_CURSOR_INSET_X: f32 = 24.0;
-/// Width of the right-click menu's editor.
-const MENU_EDITOR_W: f32 = 300.0;
 /// Width of the icon gutter every row reserves so labels line up whether or
 /// not the row carries a glyph (object snaps, command icons).
 const MENU_GUTTER_W: f32 = 18.0;
@@ -1972,6 +2149,7 @@ pub(super) fn viewport_context_menu_overlay(
     menu: &ContextMenu,
     highlighted: Option<usize>,
     placed: MenuPlacement,
+    beside: bool,
 ) -> Element<'static, Message> {
     // The kit menu's separator: a hairline centred in the separator
     // height the model counts (`MENU_SEP_H`).
@@ -2005,11 +2183,13 @@ pub(super) fn viewport_context_menu_overlay(
                 items: children,
                 open,
             } => {
-                let is_hl = highlighted == Some(sel_idx);
                 let enabled = !children.is_empty();
-                // ArchLine: a submenu opens beside the menu (a flyout), so its
-                // caret always points right.
-                let caret = if enabled {
+                // ArchLine: a submenu opens beside the menu (a flyout) unless
+                // Options puts it inside; beside, the open row stays lit.
+                let is_hl = highlighted == Some(sel_idx) || (beside && *open && enabled);
+                let caret = if enabled && *open && !beside {
+                    crate::ui::icons::themed_arrow_down(km::CARET)
+                } else if enabled {
                     crate::ui::icons::themed_arrow_right(km::CARET)
                 } else {
                     crate::ui::icons::themed_disabled_arrow_right(km::CARET)
@@ -2047,15 +2227,25 @@ pub(super) fn viewport_context_menu_overlay(
                     let mut row_y = 0.0f32;
                     for child in children {
                         let is_hl = highlighted == Some(sel_idx);
-                        flyout.items.push(context_menu_row(child, 0.0, is_hl));
+                        if beside {
+                            flyout.items.push(context_menu_row(child, 0.0, is_hl));
+                        } else {
+                            items.push(context_menu_row(child, km::INDENT, is_hl));
+                            y += MENU_ROW_H;
+                        }
                         sel_idx += 1;
                         if let Some(nested) = child.nested.as_ref().filter(|n| n.open) {
                             flyout.nested_header_y = row_y;
                             for grandchild in &nested.items {
                                 let is_hl = highlighted == Some(sel_idx);
-                                flyout
-                                    .nested_items
-                                    .push(context_menu_row(grandchild, 0.0, is_hl));
+                                if beside {
+                                    flyout
+                                        .nested_items
+                                        .push(context_menu_row(grandchild, 0.0, is_hl));
+                                } else {
+                                    items.push(context_menu_row(grandchild, 2.0 * km::INDENT, is_hl));
+                                    y += MENU_ROW_H;
+                                }
                                 sel_idx += 1;
                             }
                         }
@@ -2163,10 +2353,13 @@ fn context_menu_panel(
         .into()
 }
 
-/// The right-click menu turned into its editor, where it was: every row
-/// with a tick to show or hide it (submenu entries indented under their
-/// submenu), the user's own commands with up / down / remove, and a field
-/// to add a command by name or alias.
+/// The right-click menu turned into its editor, where it was, drawn as
+/// the menu is (#2619): every row with its icon and a check mark at the end
+/// while it is shown, faded while hidden, a click on the row showing or
+/// hiding it (submenu entries listed under their submenu, icons in one
+/// column and labels in another, as in every row); the user's own
+/// commands with up / down / remove; a field to add a command by name or
+/// alias. As wide as its widest row.
 pub(super) fn context_menu_editor_overlay(
     pos: iced::Point,
     bottom_inset: f32,
@@ -2175,57 +2368,100 @@ pub(super) fn context_menu_editor_overlay(
     draft: &str,
 ) -> Element<'static, Message> {
     use crate::app::ContextMenuEditMsg as E;
-    use crate::ui::popup::context_menu::row_key;
+    use crate::ui::popup::context_menu::{editor_width, row_key, user_rows, MENU_SEPARATOR};
     let edit = |msg: E| Message::ContextMenuEdit(msg);
     let shown = |key: &str| !custom.hidden.iter().any(|hidden| hidden == key);
-    let tick = |key: String, label: String, indent: f32| -> Element<'static, Message> {
-        let on = shown(&key);
-        row![
-            iced::widget::Space::new().width(indent),
-            iced::widget::checkbox(on)
-                .label(label)
-                .text_size(ui_text::UI)
-                .size(km::CHECK)
-                .on_toggle(move |_| Message::ContextMenuEdit(E::Toggle(key.clone()))),
-        ]
-        .into()
+    let sep = || crate::ui::kit::menu::entry(crate::ui::kit::menu::Item::Separator);
+    let label_text = |label: String, faded: bool| {
+        text(label)
+            .size(ui_text::UI)
+            .line_height(ui_text::line())
+            .wrapping(iced::widget::text::Wrapping::None)
+            .style(move |theme: &Theme| iced::widget::text::Style {
+                color: Some(if faded {
+                    chrome::muted(theme)
+                } else {
+                    chrome::text(theme)
+                }),
+            })
     };
-    let mut items: Vec<Element<'static, Message>> = vec![crate::ui::kit::value_text(
-        crate::tr!("context-menu", "editor-title"),
-        true,
-    )];
+    // A row as the menu draws it, the check mark at its end while shown.
+    let tick = |key: String, label: String, icon: Option<MenuIcon>| {
+        let on = shown(&key);
+        let mut content = row![
+            context_menu_gutter(icon, on),
+            label_text(label, !on),
+            iced::widget::Space::new().width(Fill),
+        ]
+        .spacing(km::TOOL_GAP)
+        .align_y(iced::Center);
+        if on {
+            content = content.push(crate::ui::icons::themed(
+                crate::ui::icons::CHECK,
+                MENU_CHECK_SIZE,
+            ));
+        }
+        let row: Element<'static, Message> = button(content)
+            .padding(iced::Padding {
+                top: 0.0,
+                right: km::MENU_PAD_X,
+                bottom: 0.0,
+                left: km::TOOL_GAP,
+            })
+            .width(Fill)
+            .height(Length::Fixed(MENU_ROW_H))
+            .style(|theme: &Theme, status| context_menu_row_style(theme, status, false))
+            .on_press(Message::ContextMenuEdit(E::Toggle(key)))
+            .into();
+        row
+    };
+    // Headings line up with the rows' labels.
+    let heading = |caption: String| -> Element<'static, Message> {
+        container(crate::ui::kit::value_text(caption, true))
+            .padding(iced::Padding {
+                top: 0.0,
+                right: km::MENU_PAD_X,
+                bottom: 0.0,
+                left: km::TOOL_GAP + MENU_GUTTER_W + km::TOOL_GAP,
+            })
+            .width(Fill)
+            .height(Length::Fixed(MENU_ROW_H))
+            .align_y(iced::Center)
+            .into()
+    };
+    let mut items: Vec<Element<'static, Message>> =
+        vec![heading(crate::tr!("context-menu", "editor-title"))];
     for row in rows {
         match row {
             // Repeat stays: it is the menu's default row.
             MenuRow::Item(item) if item.default => {}
             MenuRow::Item(item) => {
                 if let Some(key) = row_key(row) {
-                    items.push(tick(key, item.label.clone(), 0.0));
+                    items.push(tick(key, item.label.clone(), item.icon));
                 }
             }
             MenuRow::Submenu {
                 id,
                 label,
+                icon,
                 items: children,
                 ..
             } => {
                 if let Some(key) = row_key(row) {
-                    items.push(tick(key, label.clone(), 0.0));
+                    items.push(tick(key, label.clone(), *icon));
                 }
                 // Recent Input lists whatever ran last: only the whole of it hides.
                 let fixed = *id != crate::ui::popup::context_menu::SubmenuId::RecentInput;
                 for child in children.iter().filter(|_| fixed) {
                     let key = row_key(&MenuRow::Item(child.clone())).unwrap_or_default();
-                    items.push(tick(key, child.label.clone(), km::INDENT));
+                    items.push(tick(key, child.label.clone(), child.icon));
                 }
             }
             MenuRow::Separator => {}
         }
     }
-    items.push(crate::ui::kit::value_text(
-        crate::tr!("context-menu", "my-commands"),
-        true,
-    ));
+    items.push(sep());
+    items.push(heading(crate::tr!("context-menu", "my-commands")));
     let small = |glyph: &'static str, msg: Message| {
         button(container(text(glyph).size(ui_text::UI).line_height(ui_text::line())).center(Fill))
             .on_press(msg)
@@ -2234,64 +2470,97 @@ pub(super) fn context_menu_editor_overlay(
             .padding(0)
             .style(crate::ui::kit::flat_button_style(false))
     };
+    let icons = user_rows(custom);
     for (index, (label, command)) in custom.custom.iter().enumerate() {
-        items.push(
-            row![
-                crate::ui::kit::one_line(text(format!("{label}  ({command})")))
-                    .size(ui_text::UI)
-                    .line_height(ui_text::line())
-                    .width(Fill),
-                small("↑", edit(E::Move(index, true))),
-                small("↓", edit(E::Move(index, false))),
-                small("×", edit(E::Remove(index))),
-            ]
-            .align_y(iced::Center)
-            .into(),
-        );
-    }
-    items.push(
-        row![
-            iced::widget::text_input(&crate::tr!("context-menu", "command-placeholder"), draft)
-                .on_input(|typed| Message::ContextMenuEdit(E::Draft(typed)))
-                .on_submit(edit(E::Add))
-                .size(ui_text::UI)
-                .line_height(ui_text::line())
-                .padding(crate::ui::kit::BOX_PAD)
-                .style(crate::ui::kit::combo_style)
-                .width(Fill),
-            crate::ui::kit::text_button(
-                crate::tr!("context-menu", "add"),
-                Some(edit(E::Add)),
-                false
-            ),
+        let icon = match icons.get(index) {
+            Some(MenuRow::Item(item)) => item.icon,
+            _ => None,
+        };
+        let mut content = row![
+            context_menu_gutter(icon, true),
+            label_text(label.clone(), false),
+            iced::widget::Space::new().width(Fill),
         ]
         .spacing(km::TOOL_GAP)
-        .align_y(iced::Center)
+        .align_y(iced::Center);
+        // The command the row runs, muted as a hint, unless it is a line.
+        if command != MENU_SEPARATOR {
+            content = content.push(label_text(command.clone(), true));
+        }
+        content = content.push(row![
+            small("↑", edit(E::Move(index, true))),
+            small("↓", edit(E::Move(index, false))),
+            small("×", edit(E::Remove(index))),
+        ]);
+        items.push(
+            container(content)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: km::MENU_PAD_X,
+                    bottom: 0.0,
+                    left: km::TOOL_GAP,
+                })
+                .width(Fill)
+                .height(Length::Fixed(MENU_ROW_H))
+                .align_y(iced::Center)
+                .into(),
+        );
+    }
+    let pad = iced::Padding {
+        top: km::TOOL_GAP,
+        right: km::MENU_PAD_X,
+        bottom: km::TOOL_GAP,
+        left: km::TOOL_GAP,
+    };
+    items.push(
+        container(
+            row![
+                iced::widget::text_input(&crate::tr!("context-menu", "command-placeholder"), draft)
+                    .on_input(|typed| Message::ContextMenuEdit(E::Draft(typed)))
+                    .on_submit(edit(E::Add))
+                    .size(ui_text::UI)
+                    .line_height(ui_text::line())
+                    .padding(crate::ui::kit::BOX_PAD)
+                    .style(crate::ui::kit::combo_style)
+                    .width(Fill),
+                crate::ui::kit::text_button(
+                    crate::tr!("context-menu", "add"),
+                    Some(edit(E::Add)),
+                    false
+                ),
+            ]
+            .spacing(km::TOOL_GAP)
+            .align_y(iced::Center),
+        )
+        .padding(pad)
         .into(),
     );
+    items.push(sep());
     items.push(
-        row![
+        container(row![
             iced::widget::Space::new().width(Fill),
             crate::ui::kit::text_button(
                 crate::tr!("context-menu", "done"),
                 Some(edit(E::Done)),
-                true
+                false
             ),
-        ]
+        ])
+        .padding(pad)
         .into(),
     );
-    let body = scrollable(
-        column(items)
-            .spacing(km::TOOL_GAP)
-            .padding([km::TOOL_GAP, km::GRID_INSET_L])
-            .width(Length::Fixed(MENU_EDITOR_W)),
-    )
-    .style(crate::ui::kit::scroll_style)
-    .height(Length::Shrink);
+    let width = editor_width(rows, custom);
+    let body = scrollable(column(items).spacing(0).width(Length::Fill))
+        .height(Length::Shrink)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(km::SCROLL_THUMB_W)
+                .scroller_width(km::SCROLL_THUMB_W),
+        ))
+        .style(crate::ui::kit::scroll_style);
     let panel = container(body)
         .style(crate::ui::kit::menu::frame_style)
         .padding(crate::ui::kit::menu::inset(MENU_PAD_TOP))
-        .width(Length::Fixed(MENU_EDITOR_W));
+        .width(Length::Fixed(width));
     position_canvas_overlay_clamped(
         pos,
         bottom_inset,
@@ -2546,6 +2815,16 @@ pub(super) fn snap_override_overlay(pos: iced::Point) -> Element<'static, Messag
         crate::ui::icons::from_icon(),
         format!("{} (F)", t!("From")),
         Message::Snap(SnapMsg::OverrideFrom),
+    ));
+    cells.push(cell_icon(
+        crate::ui::icons::ST_OTRACK,
+        t!("Temporary track point (TT)").into_owned(),
+        Message::Snap(SnapMsg::OverrideTemporaryTracking),
+    ));
+    cells.push(cell_icon(
+        crate::ui::icons::tracking_icon(),
+        t!("Tracking (TK)").into_owned(),
+        Message::Snap(SnapMsg::OverrideTracking),
     ));
     let mut grid = column![].spacing(2);
     while !cells.is_empty() {
@@ -3516,6 +3795,7 @@ mod cell_editor_wheel_tests {
         };
         let editor = MTextPreview {
             segments: Vec::new(),
+            fills: Vec::new(),
             boxes: Vec::new(),
             sel: None,
             caret: 0,
@@ -3776,7 +4056,7 @@ mod context_menu_tests {
     }
 
     fn bounds_of(menu: &ContextMenu, text: &str) -> Rectangle {
-        let el = viewport_context_menu_overlay(iced::Point::new(300.0, 300.0), 0.0, menu, None, Default::default());
+        let el = viewport_context_menu_overlay(iced::Point::new(300.0, 300.0), 0.0, menu, None, Default::default(), true);
         let mut ui = iced_test::simulator(el);
         let target = ui.find(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
         iced_test::selector::Bounded::bounds(&target)
@@ -3871,6 +4151,12 @@ mod placed_tests {
     /// Top edge of a 100-wide `height`-tall popup anchored at (200, 420) in an
     /// 800x600 drawing whose command line takes `inset` at the bottom.
     fn popup_top(placed: &MenuPlacement, inset: f32, height: f32) -> f32 {
+        popup_bounds(placed, inset, height).y
+    }
+
+    /// The popup's bounds: a `height`-tall scrolling list of rows in a
+    /// 100-wide panel, as the right-click menu is built.
+    fn popup_bounds(placed: &MenuPlacement, inset: f32, height: f32) -> Rectangle {
         use iced::futures::executor::block_on;
         use iced_test::core::renderer::Headless;
         let _guard = crate::headless_ui_lock();
@@ -3884,15 +4170,18 @@ mod placed_tests {
             inset,
             Vector::new(0.0, -20.0),
             placed.clone(),
-            Space::new().width(100.0).height(height).into(),
+            iced::widget::scrollable(Space::new().width(100.0).height(height))
+                .height(Length::Shrink)
+                .into(),
         );
         let mut tree = widget::Tree::new(&popup);
+        popup.as_widget_mut().diff(&mut tree);
         let node = popup.as_widget_mut().layout(
             &mut tree,
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(800.0, 600.0)),
         );
-        node.children()[0].bounds().y
+        node.children()[0].bounds()
     }
 
     /// The right-click menu stays where it opened: when the notifications
@@ -3913,11 +4202,11 @@ mod placed_tests {
             "notifications faded"
         );
         assert_eq!(popup_top(&placed, 34.0, 250.0), first, "submenu opened");
-        assert_eq!(
-            popup_top(&placed, 34.0, 350.0),
-            600.0 - 34.0 - 4.0 - 350.0,
-            "too tall: moved up only as far as needed"
-        );
+        // Grown past the room below it: it keeps its top (the rows under
+        // the pointer stay) and is cut to the room, scrolling.
+        let grown = popup_bounds(&placed, 34.0, 400.0);
+        assert_eq!(grown.y, first, "too tall: the menu did not move");
+        assert_eq!(grown.height, 600.0 - 34.0 - 4.0 - first, "cut to the room below");
 
         let mut menu = SelectionMenu::default();
         menu.placed.set(Some(iced::Point::new(1.0, 2.0)));
@@ -3926,5 +4215,59 @@ mod placed_tests {
         menu.placed.set(Some(iced::Point::new(1.0, 2.0)));
         menu.close();
         assert_eq!(menu.placed.get(), None);
+    }
+}
+
+#[cfg(test)]
+mod submenu_beside_tests {
+    use super::*;
+    use crate::ui::popup::context_menu::{build_context_menu, MenuContext, SubmenuId};
+    use iced_test::simulator::Simulator;
+
+    /// Bounds of the "From" row (a Snap Overrides entry) and of the menu's
+    /// first row, with Snap Overrides open, its entries inside the menu or
+    /// beside it.
+    fn rows(beside: bool) -> (Rectangle, Rectangle) {
+        let _guard = crate::headless_ui_lock();
+        let ctx = MenuContext::Command {
+            options: Vec::new(),
+            has_point_step: true,
+            recent_inputs: Vec::new(),
+        };
+        let closed = build_context_menu(&ctx, None);
+        let open = build_context_menu(&ctx, Some(SubmenuId::SnapOverrides));
+        let first = match &closed.rows[0] {
+            MenuRow::Item(item) => item.label.clone(),
+            MenuRow::Submenu { label, .. } => label.clone(),
+            MenuRow::Separator => unreachable!(),
+        };
+        let placed = MenuPlacement::default();
+        placed.set(Some(iced::Point::new(200.0, 100.0)));
+        let size = Size::new(1200.0, 900.0);
+        let view = viewport_context_menu_overlay(
+            iced::Point::new(200.0, 100.0),
+            34.0,
+            &open,
+            None,
+            placed,
+            beside,
+        );
+        let mut ui = Simulator::with_size(Default::default(), size, view);
+        let from = ui.find("From").expect("the From row").bounds();
+        let first = ui.find(first).expect("the first row").bounds();
+        (from, first)
+    }
+
+    /// Beside the menu, a submenu's entries open right of it and the menu
+    /// keeps its place; inside it, they are under their row.
+    #[test]
+    fn submenus_open_beside_the_menu_or_inside_it() {
+        let (from, first) = rows(true);
+        assert!(from.x > first.x + 100.0, "beside: From at {from:?}, menu at {first:?}");
+        let (from, first) = rows(false);
+        assert!(
+            (from.x - first.x).abs() < 40.0 && from.y > first.y,
+            "inside: From at {from:?}, menu at {first:?}"
+        );
     }
 }

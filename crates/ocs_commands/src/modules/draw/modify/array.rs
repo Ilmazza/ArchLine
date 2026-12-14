@@ -82,6 +82,12 @@ pub fn array_limit_error() -> CmdResult {
     )
 }
 
+/// A typed count of items, rows, columns or levels: a whole number, so
+/// arithmetic works (`2*4`) and `2.5` is refused.
+fn typed_count(text: &str) -> Option<u32> {
+    crate::entities::common::parse_typed_count(text).and_then(|n| u32::try_from(n).ok())
+}
+
 // ── Rectangular Array ──────────────────────────────────────────────────────
 
 /// Spacing offered when the selection has no extent to measure (a point).
@@ -237,15 +243,18 @@ impl CadCommand for ArrayRectCommand {
             )
             .into_owned(),
             RectStep::RowSp { rows, cols } => crate::tf!(
-                "ARRAYRECT  Row spacing <{:.0}>  [{rows}×{cols}]:",
-                self.default_row_sp
+                "ARRAYRECT  Row spacing <{}>  [{rows}×{cols}]:",
+                crate::entities::prompt_values::length(self.default_row_sp)
             )
             .into_owned(),
-            RectStep::ColSp { rows, cols, row_sp } => crate::tf!(
-                "ARRAYRECT  Column spacing <{:.0}>  [{rows}×{cols}, row={row_sp:.0}]:",
-                self.default_col_sp
-            )
-            .into_owned(),
+            RectStep::ColSp { rows, cols, row_sp } => {
+                let row_sp = crate::entities::prompt_values::length(row_sp);
+                crate::tf!(
+                    "ARRAYRECT  Column spacing <{}>  [{rows}×{cols}, row={row_sp}]:",
+                    crate::entities::prompt_values::length(self.default_col_sp)
+                )
+                .into_owned()
+            }
         }
     }
 
@@ -287,7 +296,7 @@ impl CadCommand for ArrayRectCommand {
                 let rows = if t.is_empty() {
                     self.default_rows
                 } else {
-                    let v = t.parse::<u32>().unwrap_or(self.default_rows).max(1);
+                    let v = typed_count(t).unwrap_or(self.default_rows).max(1);
                     if !array_items_within_limit(&[v as u64]) {
                         return Some(array_limit_error());
                     }
@@ -302,7 +311,7 @@ impl CadCommand for ArrayRectCommand {
                 let cols = if t.is_empty() {
                     self.default_cols
                 } else {
-                    t.parse::<u32>().unwrap_or(self.default_cols).max(1)
+                    typed_count(t).unwrap_or(self.default_cols).max(1)
                 };
                 if !array_items_within_limit(&[rows as u64, cols as u64]) {
                     return Some(array_limit_error());
@@ -471,8 +480,8 @@ impl CadCommand for ArrayPolarCommand {
                 crate::tf!("ARRAYPOLAR  Enter item count <{}>:", self.default_count).into_owned()
             }
             PolarStep::Angle { count, .. } => crate::tf!(
-                "ARRAYPOLAR  Enter total angle in degrees <{:.0}>  [{count} items]:",
-                self.default_angle
+                "ARRAYPOLAR  Enter total angle in degrees <{}>  [{count} items]:",
+                crate::entities::prompt_values::angle(self.default_angle.to_radians())
             )
             .into_owned(),
         }
@@ -496,7 +505,7 @@ impl CadCommand for ArrayPolarCommand {
                 let count = if t.is_empty() {
                     self.default_count
                 } else {
-                    let v = t.parse::<u32>().unwrap_or(self.default_count).max(2);
+                    let v = typed_count(t).unwrap_or(self.default_count).max(2);
                     if !array_items_within_limit(&[v as u64]) {
                         return Some(array_limit_error());
                     }
@@ -546,19 +555,16 @@ impl CadCommand for ArrayPolarCommand {
     }
 
     fn on_preview_wires(&mut self, pt: DVec3) -> Vec<WireModel> {
-        let pt = pt.as_vec3();
         let (center, count, total_deg) = match &self.step {
             PolarStep::Center => (pt, self.default_count, self.default_angle),
-            PolarStep::Count { center } => {
-                (center.as_vec3(), self.default_count, self.default_angle)
-            }
-            PolarStep::Angle { center, count } => (center.as_vec3(), *count, self.default_angle),
+            PolarStep::Count { center } => (*center, self.default_count, self.default_angle),
+            PolarStep::Angle { center, count } => (*center, *count, self.default_angle),
         };
         let step_rad = total_deg.to_radians() / count as f64;
-        let axis = self.plane.z.as_vec3();
+        let axis = self.plane.z;
         let mut out: Vec<WireModel> = (1..count)
             .flat_map(|n| {
-                let angle_rad = (step_rad * n as f64) as f32;
+                let angle_rad = step_rad * n as f64;
                 self.wire_models
                     .iter()
                     .map(move |wire| wire.rotated_about_axis(center, axis, angle_rad))
@@ -568,7 +574,7 @@ impl CadCommand for ArrayPolarCommand {
         if matches!(self.step, PolarStep::Center) {
             out.push(WireModel::solid(
                 "rubber_band".into(),
-                vec![[center.x, center.y, center.z], [pt.x, pt.y, pt.z]],
+                vec![center.as_vec3().to_array(), pt.as_vec3().to_array()],
                 WireModel::CYAN,
                 false,
             ));
@@ -976,7 +982,7 @@ impl CadCommand for ArrayPathCommand {
             }
             PathStep::Spacing { path_entity } => crate::tf!(
                 "ARRAYPATH  Enter distance between items along path <{}>:",
-                crate::entities::common::format_length(self.offered_spacing(path_entity))
+                crate::entities::prompt_values::length(self.offered_spacing(path_entity))
             )
             .into_owned(),
             PathStep::MeasuredCount { maximum, .. } => crate::tf!(
@@ -1086,8 +1092,8 @@ impl CadCommand for ArrayPathCommand {
                 let count = if t.is_empty() {
                     *maximum
                 } else {
-                    match t.parse::<u32>() {
-                        Ok(v) if v >= 1 => v.min(*maximum),
+                    match typed_count(&t) {
+                        Some(v) if v >= 1 => v.min(*maximum),
                         _ => return None,
                     }
                 };
@@ -1105,7 +1111,7 @@ impl CadCommand for ArrayPathCommand {
         let count = if t.is_empty() {
             self.default_count
         } else {
-            let v = t.parse::<u32>().unwrap_or(self.default_count).max(2);
+            let v = typed_count(&t).unwrap_or(self.default_count).max(2);
             if !array_items_within_limit(&[v as u64]) {
                 return Some(array_limit_error());
             }
@@ -1188,10 +1194,10 @@ impl crate::command::HoverEntity for ArrayPathCommand {
                     pts.iter()
                         .map(|p| [p.x as f32, p.y as f32, p.z as f32])
                         .collect(),
-                    WireModel::HOVER,
+                    WireModel::hover(),
                     false,
                 )
-                .into_halo(WireModel::HOVER)];
+                .into_halo(WireModel::hover())];
             }
         }
         vec![]
@@ -1358,7 +1364,7 @@ impl CadCommand for Array3DCommand {
                 let v = if t.is_empty() {
                     2
                 } else {
-                    t.parse::<u32>().unwrap_or(2).max(1)
+                    typed_count(t).unwrap_or(2).max(1)
                 };
                 if !array_items_within_limit(&[v as u64]) {
                     return Some(array_limit_error());
@@ -1370,7 +1376,7 @@ impl CadCommand for Array3DCommand {
                 let v = if t.is_empty() {
                     2
                 } else {
-                    t.parse::<u32>().unwrap_or(2).max(1)
+                    typed_count(t).unwrap_or(2).max(1)
                 };
                 if !array_items_within_limit(&[rows as u64, v as u64]) {
                     return Some(array_limit_error());
@@ -1382,7 +1388,7 @@ impl CadCommand for Array3DCommand {
                 let v = if t.is_empty() {
                     2
                 } else {
-                    t.parse::<u32>().unwrap_or(2).max(1)
+                    typed_count(t).unwrap_or(2).max(1)
                 };
                 if !array_items_within_limit(&[rows as u64, cols as u64, v as u64]) {
                     return Some(array_limit_error());
@@ -1398,7 +1404,7 @@ impl CadCommand for Array3DCommand {
                 let v: f64 = if t.is_empty() {
                     1.0
                 } else {
-                    t.parse().unwrap_or(1.0)
+                    crate::entities::common::parse_typed_length(t).unwrap_or(1.0)
                 };
                 self.step = Array3DStep::ColSp {
                     rows,
@@ -1417,7 +1423,7 @@ impl CadCommand for Array3DCommand {
                 let v: f64 = if t.is_empty() {
                     1.0
                 } else {
-                    t.parse().unwrap_or(1.0)
+                    crate::entities::common::parse_typed_length(t).unwrap_or(1.0)
                 };
                 self.step = Array3DStep::LvlSp {
                     rows,
@@ -1438,7 +1444,7 @@ impl CadCommand for Array3DCommand {
                 let v: f64 = if t.is_empty() {
                     1.0
                 } else {
-                    t.parse().unwrap_or(1.0)
+                    crate::entities::common::parse_typed_length(t).unwrap_or(1.0)
                 };
                 let transforms = Self::build_transforms(rows, cols, levels, row_sp, col_sp, v);
                 Some(CmdResult::Edit(DocumentEdit::BatchCopy(self.handles.clone(), transforms)))
@@ -1611,3 +1617,32 @@ mod default_grid_tests {
         assert!((cmd.default_row_sp - 45.0).abs() < 1e-4, "{}", cmd.default_row_sp);
     }
 }
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+    use crate::modules::draw::draw::typed_units_tests::in_units;
+
+    /// ARRAY reads its counts as whole numbers and its spacings as lengths.
+    #[test]
+    fn array_reads_counts_and_spacings() {
+        in_units(4, || {
+            let mut command = ArrayRectCommand::new(vec![], vec![]);
+            let _ = command.on_text_input("=2*2");
+            assert!(matches!(command.step, RectStep::Cols { rows: 4 }));
+
+            let mut command = Array3DCommand::new(vec![]);
+            command.step = Array3DStep::RowSp {
+                rows: 2,
+                cols: 2,
+                levels: 2,
+            };
+            let _ = command.on_text_input("1cm");
+            assert!(matches!(command.step, Array3DStep::ColSp { row_sp, .. } if row_sp == 10.0));
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "array_prompt_units_tests.rs"]
+mod array_prompt_units_tests;

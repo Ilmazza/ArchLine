@@ -12,7 +12,6 @@ use crate::modules::insert::xattach::{
 use crate::modules::insert::xref_cmd::display_path;
 use crate::ui::window::xref_attach::{XrefAttachMsg, XrefAttachState};
 use crate::ui::window::xref_manager::XrefMsg;
-use crate::ui::messages::ImageMsg;
 use crate::ui::messages::AttachFileMsg;
 
 /// ATTACH's file types, in the reference order (the picker counts from 1).
@@ -157,13 +156,10 @@ impl OpenCADStudio {
             }
             // XREF opens the External References palette; -XREF asks on the
             // command line. Both keep their argument forms for scripts.
-            ("XREF", true) | ("XREFSHOW", true) => {
-                if !self.panels_shown.show_external_references {
-                    return self.dispatch_blocks("EXTERNALREFERENCES", i);
-                }
-                self.refresh_xref_manager();
-                Some(self.finish_dispatch(cmd))
-            }
+            // EXTERNALREFERENCES is a start registration, not part of the
+            // blocks family, so it is called directly: routing it through
+            // dispatch_blocks fell through to the legacy XREF list.
+            ("XREF", true) | ("XREFSHOW", true) => super::blocks::start_externalreferences(self, cmd, i),
             ("-XREF", true) => {
                 let command =
                     crate::modules::insert::xref_cmd::XrefCommand::new(self.saved_xref_paths(i));
@@ -523,7 +519,11 @@ impl OpenCADStudio {
             self.restore_pre_cmd_tangent();
             return;
         }
-        let pending = self.begin_undo(i, "XATTACH", 1, false);
+        let ifc_attach = crate::io::xref::ifc_slice::is_ifc(std::path::Path::new(&request.path));
+        let tracked = matches!(&entity,document::EntityType::Insert(i) if i.common.extended_data.get_record("OPENAEC_IFC_XREF").is_some_and(|r| matches!(r.values.first(),Some(document::xdata::XDataValue::String(v)) if v=="tracked-v1")));
+        let before = ifc_attach.then(||self.tabs[i].scene.session.document.clone());
+        let pending = if ifc_attach { self.push_undo_snapshot(i,"XATTACH"); None }
+            else { self.begin_undo(i, "XATTACH", 1, false) };
         let stem = path_to_block_name(&request.path);
         let stem = if crate::io::xref::ifc_slice::is_ifc(std::path::Path::new(&request.path)) {
             let doc = &mut self.tabs[i].scene.session.document;
@@ -540,6 +540,21 @@ impl OpenCADStudio {
             &stem,
             read,
         );
+        if tracked {
+            let doc=&self.tabs[i].scene.session.document;
+            let installed=doc.block_records.get(&name).ok_or_else(||"Missing IFC reference definition".to_owned())
+                .and_then(|b|crate::io::xref::ifc_slice::continuity::storage::read_snapshot(doc,b.handle))
+                .and_then(|p|p.ok_or_else(||"IFC reference projection could not be installed".to_owned()));
+            if let Err(error)=installed {
+                crate::io::xref::ifc_slice::continuity::transaction::commit_candidate(&mut self.tabs[i].scene.session.document,before.expect("IFC pre-placement state"));
+                self.discard_last_undo_entry(i);
+                self.command_line.push_error(&error);
+                self.tabs[i].active_cmd=None;
+                self.tabs[i].scene.clear_preview_wire();
+                self.restore_pre_cmd_tangent();
+                return;
+            }
+        }
         if host.is_none() && request.path_type == Pathtype::Relative {
             self.tabs[i].xref_relative_on_save.insert(name.clone());
         }
@@ -623,8 +638,9 @@ impl OpenCADStudio {
             },
             ignore_units: false,
         };
+        let blocks=self.tabs[i].scene.session.document.block_records.iter().count();
         self.place_xref_attach(i, request, document::EntityType::Insert(insert), Some(read));
-        self.post_ref_op(i);
+        if self.tabs[i].scene.session.document.block_records.iter().count()>blocks { self.post_ref_op(i); }
     }
 
     /// Opens the Attach External Reference dialog for `path`; the file's
@@ -646,6 +662,9 @@ impl OpenCADStudio {
             .map(|br| (br.name.clone(), br.xref_path.clone()))
             .collect();
         let mut state = XrefAttachState::new(existing);
+        if let Some(defaults) = &self.xref_ui.xref_attach_defaults {
+            state.apply_defaults(defaults);
+        }
         let task = self.load_xref_attach_file(&mut state, &path.to_string_lossy());
         self.xref_ui.xref_attach = Some(state);
         self.active_modal = Some(crate::app::ModalKind::XrefAttach);
@@ -835,12 +854,7 @@ impl OpenCADStudio {
                     // A point cloud is read off the UI thread, then goes on
                     // to the Attach Point Cloud dialog.
                     "rcp" | "rcs" => self.read_point_cloud_for_attach(path),
-                    e if IMAGE_EXTENSIONS.contains(&e) => {
-                        let result = image::image_dimensions(&path)
-                            .map(|(w, h)| (path.clone(), w, h))
-                            .map_err(|e| e.to_string());
-                        self.update(Message::Image(ImageMsg::PickResult(result)))
-                    }
+                    e if IMAGE_EXTENSIONS.contains(&e) => self.read_image_for_attach(path),
                     _ => self.open_xref_attach_dialog(path),
                 }
             }
@@ -997,6 +1011,7 @@ impl OpenCADStudio {
                     path_type: state.path_type.0,
                     ignore_units: state.ignore_units,
                 };
+                self.xref_ui.xref_attach_defaults = Some(state.defaults());
                 self.active_modal = None;
                 let i = self.active_tab;
                 return self.start_xref_attach(i, request, placement, "XATTACH");
@@ -1151,7 +1166,7 @@ mod xref_attach_read_tests {
                 document::entities::Line::from_coords(0., 0., 0., 2., 0., 0.),
             ))
             .unwrap();
-        let native = document::Ifcx.export_ifccad(&source).unwrap().drawing;
+        let native = document::Ifccad.export_ifccad(&source).unwrap().drawing;
         let json = document::ifccad::encode_ifccad_document(&native).unwrap();
         let dxf = document::DxfWriter::new(&source).write_to_vec().unwrap();
         for (name, bytes) in [
@@ -1199,7 +1214,7 @@ mod xref_attach_read_tests {
     fn attach_window_reads_native_cbor_source_units() {
         let mut source = document::Document::new();
         source.header.insertion_units = 6;
-        let native = document::Ifcx.export_ifccad(&source).unwrap().drawing;
+        let native = document::Ifccad.export_ifccad(&source).unwrap().drawing;
         let bytes = document::ifccad::encode_ifccad_cbor_document(&native).unwrap();
         let path = std::env::temp_dir().join(format!(
             "ocs-xattach-cbor-units-{}.cbor",

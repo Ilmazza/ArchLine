@@ -2,7 +2,7 @@
 //! embedded or fetched file), their decode under memory budgets, and the
 //! decoded-image caches the image display and the exporters share.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::pdf_source::BudgetedRasterCache;
@@ -58,17 +58,14 @@ pub fn live_decodes() -> &'static LiveDecodes {
     LIVE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Insertion order of the source cache's keys, so by-name resolution has a
-/// deterministic winner (the MOST RECENT registration) instead of HashMap's
-/// unspecified iteration order.
-pub fn source_order() -> &'static Mutex<Vec<String>> {
-    static ORDER: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    ORDER.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-pub fn source_cache() -> &'static Mutex<HashMap<String, Arc<Vec<u8>>>> {
-    static SOURCES: OnceLock<Mutex<HashMap<String, Arc<Vec<u8>>>>> = OnceLock::new();
-    SOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+/// The image source registry: map, insertion order, and running byte total
+/// in one struct under one lock (`pdf_source::SourceRegistry`), so the total
+/// can never desync from the map. Insertion order gives by-name resolution a
+/// deterministic winner (the MOST RECENT registration); registrations past
+/// the source byte budget leave from the front.
+fn image_registry() -> &'static Mutex<super::pdf_source::SourceRegistry> {
+    static REGISTRY: OnceLock<Mutex<super::pdf_source::SourceRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(super::pdf_source::SourceRegistry::new()))
 }
 
 /// Lower-cased trailing component of a path-style reference. Drawings store
@@ -82,12 +79,26 @@ pub fn file_name_key(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Trailing component of a path-style reference, borrowed (see
+/// [`file_name_key`] for the owned, lower-cased form).
+fn trailing_component(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or_default()
+}
+
+/// Is this reference an `http://`/`https://` URL? ASCII-case-insensitive
+/// prefix test without lower-casing (allocating) the whole reference.
+pub(crate) fn is_http_reference(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+        || (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+}
+
 /// Do two image references name the same file? Compares trailing components
 /// case-insensitively (the web has no path beyond the name at all, and Windows
 /// paths are case-insensitive where the drawing was authored).
 pub fn same_file_name(a: &str, b: &str) -> bool {
-    let (a, b) = (file_name_key(a), file_name_key(b));
-    !a.is_empty() && a == b
+    let a = trailing_component(a);
+    !a.is_empty() && a.eq_ignore_ascii_case(trailing_component(b))
 }
 
 /// Keep bytes selected through a file dialog or dropped onto the page, keyed
@@ -98,18 +109,14 @@ pub fn same_file_name(a: &str, b: &str) -> bool {
 /// finally supplies a missing reference) re-decodes instead of replaying a
 /// stale success or a cached failure.
 pub fn register_source(path: &str, bytes: Arc<Vec<u8>>) {
-    {
-        let mut sources = source_cache()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !sources.contains_key(path) {
-            source_order()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push(path.to_string());
-        }
-        sources.insert(path.to_string(), bytes);
-    }
+    // Bound the registry by bytes like the PDF one: without it every
+    // dropped/picked image's compressed bytes stayed resident for the
+    // process lifetime. Native resolves re-read from disk after an
+    // eviction; the newest registration always survives.
+    image_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(path, bytes, super::pdf_source::source_cache_budget_bytes());
     if let Ok(mut cache) = image_cache().lock() {
         cache.retain(|cached| !same_file_name(cached, path));
     }
@@ -117,6 +124,7 @@ pub fn register_source(path: &str, bytes: Arc<Vec<u8>>) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .retain(|cached, _| !same_file_name(cached, path));
+    super::region_decoder::forget(path);
 }
 
 /// Is a source registered under exactly this reference? The web paste path
@@ -125,17 +133,17 @@ pub fn register_source(path: &str, bytes: Arc<Vec<u8>>) {
 /// entity at the newest pixels. Exact key match — generated names embed their
 /// own extension and are all lower-case digits.
 pub fn has_source(path: &str) -> bool {
-    source_cache()
+    image_registry()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .contains_key(path)
+        .contains(path)
 }
 
 /// Every reference with bytes currently registered (picked or dropped).
 /// Used after a web open settles to catch images registered while the load —
 /// which builds the raster models — was already running.
 pub fn registered_image_names() -> Vec<String> {
-    source_cache()
+    image_registry()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .keys()
@@ -145,11 +153,10 @@ pub fn registered_image_names() -> Vec<String> {
 
 /// Bytes registered for exactly this reference.
 pub fn registered_bytes(path: &str) -> Option<Arc<Vec<u8>>> {
-    source_cache()
+    image_registry()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(path)
-        .cloned()
 }
 
 /// Bytes registered under a different path that names the same file — the
@@ -157,20 +164,11 @@ pub fn registered_bytes(path: &str) -> Option<Arc<Vec<u8>>> {
 /// original author's (a foreign absolute path no browser can open) while the
 /// user dropped or picked only the bare file.
 pub fn registered_bytes_by_name(path: &str) -> Option<Arc<Vec<u8>>> {
-    let cache = source_cache()
+    // Deterministic winner: newest registration first (see SourceRegistry::by_name).
+    image_registry()
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    // Deterministic winner: walk the insertion order newest-first so the
-    // most recent drop/pick wins, instead of HashMap iteration order.
-    let order = source_order()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    order
-        .iter()
-        .rev()
-        .filter(|key| cache.contains_key(*key))
-        .find(|key| same_file_name(key, path))
-        .and_then(|key| cache.get(key).cloned())
+        .unwrap_or_else(|error| error.into_inner())
+        .by_name(|key| same_file_name(key, path))
 }
 
 /// Original image file bytes registered for a reference, resolved the way
@@ -210,6 +208,7 @@ pub fn clear_image_cache() {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
+    super::region_decoder::forget_all();
 }
 
 /// Brightness and contrast (0–100, 50 = unchanged) as one lookup table per
@@ -398,8 +397,7 @@ pub fn live_decode(path: &str) -> Option<DecodedImage> {
 /// one-shot background fetch on the web whose bytes register under the URL
 /// (so the exact URL and any same-name path both resolve afterwards).
 pub fn decode_reference(path: &str) -> Option<DecodedImage> {
-    let lower = path.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    if is_http_reference(path) {
         // The web fetch registers its bytes under the URL itself; a
         // re-resolve (after the poll re-populates) must read them instead of
         // spawning another fetch.
@@ -409,6 +407,11 @@ pub fn decode_reference(path: &str) -> Option<DecodedImage> {
         }
         let bytes = fetch_remote(path)?;
         return decode_or_note(decode_from_memory(&bytes), path);
+    }
+    // A reference a region decoder reads is drawn whole through it: a raster
+    // over the decode budget, or in a format the `image` crate does not read.
+    if let Some(attempt) = super::region_decoder::decode_whole(path) {
+        return decode_or_note(attempt, path);
     }
     if let Some(bytes) = registered_bytes(path) {
         return decode_or_note(decode_from_memory(&bytes), path);
@@ -501,6 +504,14 @@ pub fn native_footprint(
         image::ColorType::Rgba32F => 16,
         _ => 4,
     });
+    // A probed color type with no built-in format is the hooked JPEG 2000
+    // decoder. It works in f32 planes outside `image::Limits`, so it is billed
+    // here: about 8 B/px per channel plus the output (hayro-jpeg2000 0.5
+    // measured ~27 B/px peak on a single-tile RGB file).
+    let jpeg2000_peak = match (format, color) {
+        (None, Some(color)) => Some(u64::from(color.channel_count()) * 8 + 4),
+        _ => None,
+    };
     // `DynamicImage::into_rgba8` only MOVES for Rgba8; every other layout
     // — including the 4 B/px La16 — allocates the RGBA destination while
     // the native buffer is still alive, so both coexist (image 0.25
@@ -510,6 +521,7 @@ pub fn native_footprint(
     } else {
         native_bpp + 4
     };
+    let peak_bpp = jpeg2000_peak.unwrap_or(peak_bpp);
     // GIF decodes the frame into its own buffer while the screen-sized
     // output buffer is live — two RGBA-sized allocations coexist.
     let peak_bpp = match format {
@@ -612,6 +624,16 @@ pub enum DecodeAttempt {
     Failed,
 }
 
+/// Teach the `image` crate JPEG 2000, so `image::open`, `image_dimensions`,
+/// `load_from_memory` and `ImageReader` handle `.jp2` like a built-in format.
+/// Safe to call repeatedly; only the first call registers.
+pub fn register_jpeg2000() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        hayro_jpeg2000::integration::register_decoding_hook();
+    });
+}
+
 /// Decode an image through the budget tiers. The header dimensions are
 /// probed BEFORE any pixel decode, so the tiers act on size alone; `open` is
 /// called twice — once for the probe, once for the decode — because both
@@ -621,6 +643,7 @@ pub fn decode_with_budgets<R: std::io::BufRead + std::io::Seek>(
     max_decode_bytes: u64,
     max_display_pixels: u64,
 ) -> DecodeAttempt {
+    register_jpeg2000();
     // Probe pass: header dimensions AND color type, no pixel decode. The
     // probe reader carries the full budget too so constructing a decoder on
     // a huge-but-in-budget header cannot itself fail on image's default
@@ -774,9 +797,8 @@ pub fn decode_from_file(path: &str) -> DecodeAttempt {
 /// Localized over-budget refusal for `path`: names the image, its probed
 /// dimensions, the memory its decode would need (`need` bytes), and the
 /// limit itself.
-/// TIFFs rejected here have no fallback path — the `tiff` crate is only a
-/// transitive dependency (via `image`'s tiff feature) and is deliberately
-/// not promoted to a direct one, so the refusal IS the handling.
+/// A TIFF stored in tiles or short strips does not reach it: the region
+/// decoder (`tiff_region`) reads it in parts instead of whole.
 pub fn refusal_message(path: &str, width: u32, height: u32, need: u64) -> String {
     let name = std::path::Path::new(path)
         .file_name()

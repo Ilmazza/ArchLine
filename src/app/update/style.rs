@@ -86,8 +86,10 @@ impl OpenCADStudio {
     pub(in crate::app) fn stage_mlstyle_bufs(&mut self) {
         let tab = self.active_tab;
         let description = self.mline_style_dialog.mln_description.clone();
-        let start_angle = self.mline_style_dialog.mln_start_angle.trim().parse::<f64>().ok();
-        let end_angle = self.mline_style_dialog.mln_end_angle.trim().parse::<f64>().ok();
+        // The cap angles are in degrees; an element offset is a length.
+        use crate::ui::style::mlstyle::{read_angle, read_offset};
+        let start_angle = read_angle(&self.mline_style_dialog.mln_start_angle);
+        let end_angle = read_angle(&self.mline_style_dialog.mln_end_angle);
         let fill_color = self.mline_style_dialog.mln_fill_color.trim().parse::<i16>().ok();
         let elements = self.mline_style_dialog.mln_elements.clone();
         if let Some(style) = self.mlstyle_mut(tab) {
@@ -102,7 +104,7 @@ impl OpenCADStudio {
                 style.fill_color = document::types::Color::from_index(value);
             }
             for (element, values) in style.elements.iter_mut().zip(elements) {
-                if let Ok(value) = values[0].trim().parse::<f64>() {
+                if let Some(value) = read_offset(&values[0]) {
                     element.offset = value;
                 }
                 if let Ok(value) = values[1].trim().parse::<i16>() {
@@ -134,6 +136,11 @@ impl OpenCADStudio {
     /// here or read from an older file only has its three rows) and fills
     /// the editor buffers from the edited cell style.
     pub(in crate::app) fn load_tablestyle_bufs(&mut self, tab: usize) {
+        // The cell style list's own rename or delete question ends with the
+        // editor's values.
+        self.table_style_dialog.ts_cards.quick_rename = None;
+        self.table_style_dialog.ts_cards.quick_notice = None;
+        self.table_style_dialog.ts_cards.quick_delete = false;
         let text_styles: Vec<(String, document::Handle)> = self.tabs[tab]
             .scene
             .session.document
@@ -708,10 +715,11 @@ impl OpenCADStudio {
         field: &'static str,
         value: String,
     ) -> Task<Message> {
-        let number = || value.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        // The text height and the margins are lengths; the angle is in degrees.
+        use crate::entities::common::{parse_typed_degrees, parse_typed_length};
         match field {
             "height" => {
-                if let Some(height) = number().filter(|h| *h > 0.0) {
+                if let Some(height) = parse_typed_length(&value).filter(|h| *h > 0.0) {
                     self.edit_table_cell_style(|cell| {
                         cell.cell_style.content_format.text_height = height;
                     });
@@ -720,7 +728,7 @@ impl OpenCADStudio {
             }
             "angle" => {
                 // Kept within a turn: 400 reads as 40.
-                if let Some(angle) = number() {
+                if let Some(angle) = parse_typed_degrees(&value) {
                     self.edit_table_cell_style(|cell| {
                         cell.cell_style.content_format.rotation =
                             angle.rem_euclid(360.0).to_radians();
@@ -734,8 +742,8 @@ impl OpenCADStudio {
                 } else {
                     self.table_style_dialog.ts_cell_vmargin = value;
                 }
-                let horizontal = self.table_style_dialog.ts_cell_hmargin.trim().parse::<f64>().ok();
-                let vertical = self.table_style_dialog.ts_cell_vmargin.trim().parse::<f64>().ok();
+                let horizontal = parse_typed_length(&self.table_style_dialog.ts_cell_hmargin);
+                let vertical = parse_typed_length(&self.table_style_dialog.ts_cell_vmargin);
                 if let (Some(h), Some(v)) = (horizontal, vertical) {
                     if h >= 0.0 && v >= 0.0 {
                         self.edit_table_cell_style(|cell| cell.cell_style.set_margins(h, v));
@@ -926,6 +934,40 @@ impl OpenCADStudio {
         Task::none()
     }
 
+    /// Store a colour picked for a highlight or grip: an index colour as its
+    /// ACI number (what the system variables read back), any other as a true
+    /// colour. `false` when `target` is not one of these.
+    pub(crate) fn set_highlight_color(
+        &mut self,
+        target: crate::app::UiColor,
+        color: document::types::Color,
+    ) -> bool {
+        use crate::app::UiColor;
+        let (aci, rgb) = match color {
+            document::types::Color::Index(index @ 1..=255) => (index, None),
+            other => match crate::ui::color_select::math::color_rgb(other) {
+                Some((r, g, b)) => (0, Some([r, g, b])),
+                None => return true,
+            },
+        };
+        let ms = &mut self.theme.model_space;
+        let (aci_field, rgb_field) = match target {
+            UiColor::SelectionHighlight => {
+                (&mut ms.selection_highlight_color, &mut ms.selection_highlight_rgb)
+            }
+            UiColor::HoverHighlight => (&mut ms.hover_highlight_color, &mut ms.hover_highlight_rgb),
+            UiColor::Grip => (&mut ms.grip_color, &mut ms.grip_rgb),
+            UiColor::GripHot => (&mut ms.grip_hot, &mut ms.grip_hot_rgb),
+            UiColor::GripHover => (&mut ms.grip_hover, &mut ms.grip_hover_rgb),
+            _ => return false,
+        };
+        *aci_field = aci;
+        *rgb_field = rgb;
+        self.sync_model_space_theme(false);
+        self.persist_settings_if_changed();
+        true
+    }
+
     pub(super) fn on_color_window_pick(
         &mut self,
         color: document::types::Color,
@@ -937,6 +979,9 @@ impl OpenCADStudio {
             .map(|picker| picker.target.clone())
         {
             self.colors.color_picker = None;
+            if self.set_highlight_color(target, color) {
+                return Task::none();
+            }
             let Some((r, g, b)) = crate::ui::color_select::math::color_rgb(color) else {
                 return Task::none();
             };
@@ -955,6 +1000,12 @@ impl OpenCADStudio {
                 UiColor::Crosshair => Message::Options(OptionsMsg::CrosshairColorChanged(hex)),
                 UiColor::SnapMarker => Message::Snap(SnapMsg::MarkerColorChanged(hex)),
                 UiColor::CommandText => Message::Options(OptionsMsg::CommandTextColorChanged(hex)),
+                // Handled by set_highlight_color above.
+                UiColor::SelectionHighlight
+                | UiColor::HoverHighlight
+                | UiColor::Grip
+                | UiColor::GripHot
+                | UiColor::GripHover => return Task::none(),
             });
         }
         if matches!(
@@ -988,6 +1039,13 @@ impl OpenCADStudio {
                         [r, g, b],
                     ))
                 })
+            }
+            Some(crate::app::ColorPickTarget::PluginControl { panel, id }) => {
+                Some(plugin_color_pick(
+                    panel,
+                    id,
+                    crate::ui::window::plugin_dialog::cad_color(color),
+                ))
             }
             Some(crate::app::ColorPickTarget::GraphicAttributesLine) => Some(
                 Message::GraphicAttributes(GraphicAttributesMsg::LineColor(color)),
@@ -1077,3 +1135,17 @@ impl OpenCADStudio {
     }
 }
 
+/// The message a colour picked in the full colour window sends back to a
+/// plugin window's drawing colour field (api v61).
+fn plugin_color_pick(
+    panel: Option<String>,
+    id: String,
+    color: ocs_plugin_api::dialog::CadColor,
+) -> Message {
+    use crate::ui::window::plugin_dialog::PluginDialogMsg;
+    use crate::ui::window::plugin_panel::PluginPanelMsg;
+    match panel {
+        Some(panel) => Message::PluginPanel(PluginPanelMsg::CadColorPick(panel, id, color)),
+        None => Message::PluginDialog(PluginDialogMsg::CadColorPick(id, color)),
+    }
+}

@@ -181,33 +181,33 @@ impl CadCommand for CopyCommand {
                     crate::tr!(
                         "command-copy",
                         "measure-target",
-                        distance = format!("{distance:.3}"),
-                        x = format!("{:.3}", base.x),
-                        y = format!("{:.3}", base.y),
+                        distance = crate::entities::prompt_values::length(distance),
+                        x = crate::entities::prompt_values::length(base.x),
+                        y = crate::entities::prompt_values::length(base.y),
                     )
                 } else if let Some(n) = self.divide {
                     crate::tr!(
                         "command-copy",
                         "divide-target",
                         count = (n as i64),
-                        x = format!("{:.3}", base.x),
-                        y = format!("{:.3}", base.y),
+                        x = crate::entities::prompt_values::length(base.x),
+                        y = crate::entities::prompt_values::length(base.y),
                     )
                 } else if let Some(n) = self.array_count {
                     crate::tr!(
                         "command-copy",
                         "array-target",
                         count = (n as i64),
-                        x = format!("{:.3}", base.x),
-                        y = format!("{:.3}", base.y),
+                        x = crate::entities::prompt_values::length(base.x),
+                        y = crate::entities::prompt_values::length(base.y),
                     )
                 } else {
                     crate::tr!(
                         "command-copy",
                         "target",
                         count = (self.count as i64),
-                        x = format!("{:.3}", base.x),
-                        y = format!("{:.3}", base.y),
+                        x = crate::entities::prompt_values::length(base.x),
+                        y = crate::entities::prompt_values::length(base.y),
                     )
                 }
             }
@@ -370,7 +370,7 @@ impl CadCommand for CopyCommand {
             };
         }
         if self.awaiting_count {
-            if let Ok(n) = text.trim().parse::<usize>() {
+            if let Some(n) = array_count(text) {
                 if !super::array::array_items_within_limit(&[n as u64]) {
                     return Some(super::array::array_limit_error());
                 }
@@ -383,8 +383,8 @@ impl CadCommand for CopyCommand {
         }
         if self.awaiting_distance {
             // A decimal comma reads as a point: one number is asked for.
-            if let Ok(distance) = text.trim().replace(',', ".").parse::<f64>() {
-                if distance.is_finite() && distance > 0.0 {
+            if let Some(distance) = crate::entities::common::parse_typed_length(text) {
+                if distance > 0.0 {
                     self.measure = Some(distance);
                 }
             }
@@ -392,7 +392,7 @@ impl CadCommand for CopyCommand {
             return Some(CmdResult::NeedPoint);
         }
         if self.awaiting_divide {
-            if let Ok(n) = text.trim().parse::<usize>() {
+            if let Some(n) = array_count(text) {
                 if !super::array::array_items_within_limit(&[(n as u64).saturating_add(1)]) {
                     return Some(super::array::array_limit_error());
                 }
@@ -520,6 +520,18 @@ impl crate::command::PreviewExtras for CopyCommand {
         } else {
             &[]
         }
+    }
+}
+
+/// A typed array count: a whole number, not negative. A count too large to
+/// read is past the item limit, so it reads as the largest count and the
+/// limit check refuses it with its message.
+fn array_count(text: &str) -> Option<usize> {
+    use crate::entities::entry::{parse_entry, EntryError, EntryKind};
+    match parse_entry(text, EntryKind::Count) {
+        Ok(n) if n >= 0.0 => Some(n as usize),
+        Err(EntryError::OutOfRange) => Some(usize::MAX),
+        _ => None,
     }
 }
 
@@ -749,3 +761,30 @@ mod tests {
         assert_eq!(cmd.measure, None);
     }
 }
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+    use crate::modules::draw::draw::typed_units_tests::in_units;
+
+    /// COPY's array reads its counts as whole numbers and its measure as a length.
+    #[test]
+    fn copy_array_reads_counts_and_a_length() {
+        in_units(4, || {
+            let mut command = CopyCommand::new(vec![], vec![]);
+            command.awaiting_count = true;
+            let _ = command.on_text_input("=2*3");
+            assert_eq!(command.array_count, Some(6));
+            command.awaiting_distance = true;
+            let _ = command.on_text_input("1cm");
+            assert_eq!(command.measure, Some(10.0));
+            command.awaiting_divide = true;
+            let _ = command.on_text_input("=8/2");
+            assert_eq!(command.divide, Some(4));
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "copy_prompt_units_tests.rs"]
+mod copy_prompt_units_tests;

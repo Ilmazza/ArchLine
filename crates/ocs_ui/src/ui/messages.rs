@@ -31,6 +31,13 @@ pub enum UiColor {
     Crosshair,
     SnapMarker,
     CommandText,
+    /// The selection and hover highlights and the three grip states: these
+    /// keep an ACI index when one is picked, else the true colour.
+    SelectionHighlight,
+    HoverHighlight,
+    Grip,
+    GripHot,
+    GripHover,
 }
 
 /// Where a colour chosen in the standalone palette window should be applied.
@@ -46,6 +53,9 @@ pub enum ColorPickTarget {
     PlotStyle,
     /// Selected entities' colour (left properties panel).
     Properties,
+    /// A plugin window's drawing colour field (api v61): the open dialog's
+    /// (`panel` `None`) or a dock panel's.
+    PluginControl { panel: Option<String>, id: String },
     /// The MTEXT editor's background mask colour.
     MTextMask,
     /// Selected entities' background colour (hatch / MTEXT background row).
@@ -249,6 +259,12 @@ pub enum ModalKind {
     CorridorSurfaces,
     /// Create Cropped Surface.
     CropSurface,
+    /// Create Parcels - From objects / - Layout.
+    ParcelCreate,
+    /// Create Right Of Way.
+    ParcelRow,
+    /// Site Properties of a site, Renumber/Rename Parcels and its Site window.
+    ParcelMisc,
     PointBlocks,
     BlockDuplicate,
     DuplicatePoint,
@@ -267,6 +283,8 @@ pub enum ModalKind {
     PdfImportFile,
     #[cfg(not(target_arch = "wasm32"))]
     DocxDrop,
+    #[cfg(not(target_arch = "wasm32"))]
+    SpreadsheetDrop,
     XrefAttach,
     WriteBlock,
     GeometricTolerance,
@@ -316,6 +334,16 @@ pub enum ModalKind {
     FindReplace,
     /// OVERKILL settings for the selected objects.
     Overkill,
+    /// CONFORMSURFACE: the surface conformance report's settings.
+    ConformSurface,
+    /// CONFORMSTRING: the string conformance report's settings.
+    ConformString,
+    /// CONFORMDRAINAGE: the drainage conformance report's settings.
+    ConformDrainage,
+    /// MCEXPORT: the machine-control export's settings.
+    McExport,
+    /// CONFORMPOINT: the point conformance report's settings.
+    ConformPoint,
     GeometryCleanupSettings,
     AecDropWarning,
     /// A converter would drop part of the drawing on save.
@@ -726,6 +754,23 @@ pub type EmbedImageRead = (
     String,
     Result<crate::io::ole_embed::EmbeddedImage, String>,
 );
+
+/// What a plugin `SolidOperation::EmbedPicture` worker read gives back: the
+/// target drawing, its generation, the placeholder handle, placement inputs,
+/// and the decoded picture (or why it cannot be read).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+pub struct PluginEmbedPictureRead {
+    pub tab_id: u64,
+    pub generation: u64,
+    pub handle: document::Handle,
+    pub path: String,
+    pub origin: [f64; 3],
+    pub width: f64,
+    pub placeholder_upper_left: document::types::Vector3,
+    pub placeholder_lower_right: document::types::Vector3,
+    pub result: Result<crate::io::ole_embed::EmbeddedImage, String>,
+}
 
 /// Which version of a file a read is for: its modification time and size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1213,12 +1258,15 @@ pub enum SelectionMsg {
     OpacityChanged(u8),
     HighlightOpacityChanged(u8),
     HighlightWidenChanged(u8),
+    HaloWidthChanged(u8),
     /// Change Window selection color ACI index (0 = Theme Primary, 1..=255 = ACI).
     WindowColorChanged(u8),
     /// Change Crossing selection color ACI index (0 = Theme Success, 1..=255 = ACI).
     CrossingColorChanged(u8),
     /// Change Selection Highlight color ACI index (0 = Theme Primary, 1..=255 = ACI).
     HighlightColorChanged(u8),
+    /// Change the hover (rollover) highlight color ACI index (0 = default orange).
+    HoverColorChanged(u8),
     /// Toggle the solid selection highlight (SELECTIONEFFECT).
     EffectToggled(bool),
     /// Toggle rollover preview while no command is running (SELECTIONPREVIEW bit 1).
@@ -1443,6 +1491,10 @@ pub enum SnapMsg {
     OverrideFrom,
     /// ArchLine: a typed point modifier (TT, .X/.Y/.Z, …) from Snap Overrides.
     OverrideModifier(crate::command::PointModifier),
+    /// Tracking (TK) from the snap menu: a chain of tracked points.
+    OverrideTracking,
+    /// Temporary track point (TT) from the snap menu.
+    OverrideTemporaryTracking,
     /// Snap Overrides ▸ None: the next pick ignores object snaps.
     OverrideNone,
     /// Close the one-shot snap override menu without picking.
@@ -1766,6 +1818,12 @@ pub enum UpdateMsg {
     /// User clicked the "Open release page" button — opens the GitHub
     /// release URL in the OS default browser and closes the notice.
     NoticeOpenRelease,
+    /// User clicked "Install Update": download the release file and put
+    /// it in place.
+    NoticeInstall,
+    /// The download finished: `Ok(true)` the installer runs, `Ok(false)`
+    /// the new program starts next time.
+    Installed(Result<bool, String>),
 }
 
 /// The recent drawings list on the Start page: the messages it sends the application.
@@ -1811,10 +1869,20 @@ pub enum ImageMsg {
     // ── Raster Image ──────────────────────────────────────────────────────
     /// Open file-picker dialog for IMAGE command (async).
     Pick,
+    /// Native file-picker path for IMAGE/IMAGEATTACH before worker decode.
+    #[cfg(not(target_arch = "wasm32"))]
+    PathPicked(Result<std::path::PathBuf, String>),
+    /// Worker read/decode result for IMAGE/IMAGEATTACH/ATTACH/drop.
+    AttachRead(u64, u64, Result<(std::path::PathBuf, u32, u32), String>),
     /// Result of the image file picker + pixel dimension decode.
     PickResult(Result<(std::path::PathBuf, u32, u32), String>),
     /// Open file-picker dialog for IMAGEEMBED command (async).
     EmbedPick,
+    /// Native file-picker path for IMAGEEMBED before worker read/decode.
+    #[cfg(not(target_arch = "wasm32"))]
+    EmbedPathPicked(Result<std::path::PathBuf, String>),
+    /// Worker read/decode result for IMAGEEMBED.
+    EmbedRead(u64, u64, Result<crate::io::ole_embed::EmbeddedImage, String>),
     /// Result of the embedded-image picker: bytes prepared for an OLE2FRAME.
     EmbedPickResult(Result<crate::io::ole_embed::EmbeddedImage, String>),
 }
@@ -2276,6 +2344,24 @@ pub enum FileImportMsg {
         crate::ui::window::import_dialogs::ReadTicket,
         Result<(std::path::PathBuf, std::sync::Arc<Vec<u8>>), String>,
     ),
+    #[cfg(not(target_arch = "wasm32"))]
+    SpreadsheetDropTable,
+    #[cfg(not(target_arch = "wasm32"))]
+    SpreadsheetDropEmbed,
+    #[cfg(not(target_arch = "wasm32"))]
+    SpreadsheetTableReady(
+        u64,
+        u64,
+        crate::ui::window::import_dialogs::ReadTicket,
+        Result<crate::ui::window::import_dialogs::SpreadsheetDropTable, String>,
+    ),
+    #[cfg(not(target_arch = "wasm32"))]
+    SpreadsheetEmbedReady(
+        u64,
+        u64,
+        crate::ui::window::import_dialogs::ReadTicket,
+        Result<crate::io::ole_embed::EmbeddedImage, String>,
+    ),
     /// ATTOUT text and the picked output file.
     AttOutSave(String, Option<std::path::PathBuf>),
     /// OLEEXPORT bytes (native file bytes, optional CSV export bytes) and the picked output file.
@@ -2318,6 +2404,9 @@ pub enum FileImportMsg {
 /// The end of work done off the UI thread: the messages it sends the application.
 #[derive(Debug, Clone)]
 pub enum BackgroundMsg {
+    /// A wake-up while background jobs run, so the status bar redraws and
+    /// shows (or updates) their pill with nothing else going on.
+    JobsPulse,
     /// The end of a read of a file that a node graph node reads.
     GraphFileRead(Box<FileRead>),
     /// The end of the automation `node_graph` `load` read: the drawing it
@@ -2351,16 +2440,16 @@ pub enum BackgroundMsg {
     /// rasters: the drawing it was started for, that document's generation,
     /// and the rasters.
     UnderlayRastersDrawn(u64, u64, Box<crate::scene::ReseedDone>),
-    /// The end of the worker that drew a just-opened drawing's first sheet:
-    /// the drawing, that document's generation, what it built, and the
-    /// geometry and block epochs the copy it drew from was taken at.
-    SheetPrewarmed(Box<(u64, u64, crate::scene::PreparedSheet, u64, u64)>),
     PointCloudRead(crate::scene::model::point_cloud::ReadDone),
     /// The end of the worker that read an automation `embed_image` picture:
     /// the drawing it was started for, that document's generation, and the
     /// read.
     #[cfg(not(target_arch = "wasm32"))]
     EmbedImageRead(u64, u64, Box<EmbedImageRead>),
+    /// The end of the worker that read a plugin `SolidOperation::EmbedPicture`
+    /// picture: the target drawing, placeholder handle, and decoded image.
+    #[cfg(not(target_arch = "wasm32"))]
+    PluginEmbedPictureRead(Box<PluginEmbedPictureRead>),
     BackgroundTaskFailed {
         /// Which operation the worker was running (e.g. "STL export").
         context: String,

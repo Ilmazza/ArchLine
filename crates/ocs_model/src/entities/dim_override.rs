@@ -420,6 +420,24 @@ pub fn property_real_code(field: &str) -> Option<i16> {
     })
 }
 
+/// How a typed value of a real `dim_*` row reads: the sizes as lengths in
+/// the drawing unit, the scales and the tolerance height as factors, as
+/// [`real_var_kind`] reads their variables. The rows show a plain decimal,
+/// which reads back the same with either kind.
+fn property_real_kind(field: &str) -> crate::entities::common::PropKind {
+    use crate::entities::common::PropKind;
+    match field {
+        "dim_scale_overall"
+        | "dim_scale_linear"
+        | "dim_alt_scale_factor"
+        | "dim_alt_sub_units_scale"
+        | "dim_alt_roundoff"
+        | "dim_sub_units_scale"
+        | "dim_tolerance_text_height" => PropKind::Factor,
+        _ => PropKind::Length,
+    }
+}
+
 pub fn property_int_code(field: &str) -> Option<i16> {
     Some(match field {
         "dim_line_lineweight" => DIMLWD,
@@ -598,19 +616,37 @@ pub fn named_var(name: &str) -> Option<(i16, VarKind)> {
         .map(|&(_, code, kind)| (code, kind))
 }
 
-/// Parse a typed value for a variable of `kind` into its record value. ON/OFF
-/// are read as 1/0 so switch variables can be typed either way.
-pub fn parse_var_value(kind: VarKind, text: &str) -> Option<XDataValue> {
+/// How a typed value of the real dimension variable `name` reads: a size
+/// in the drawing's unit (unit names convert), or a factor (arithmetic, no
+/// unit name). DIMJOGANG is held in radians, so a plain number stays radians.
+/// `None` for a variable that is not a real number.
+pub fn real_var_kind(name: &str) -> Option<super::entry::EntryKind> {
+    use super::entry::{EntryKind, LENGTH};
+    match name.trim().to_ascii_uppercase().as_str() {
+        "DIMASZ" | "DIMCEN" | "DIMDLE" | "DIMDLI" | "DIMEXE" | "DIMEXO" | "DIMFXL" | "DIMGAP"
+        | "DIMRND" | "DIMTM" | "DIMTP" | "DIMTSZ" | "DIMTXT" => Some(LENGTH),
+        "DIMALTF" | "DIMALTMZF" | "DIMALTRND" | "DIMJOGANG" | "DIMLFAC" | "DIMMZF" | "DIMSCALE"
+        | "DIMTFAC" | "DIMTVP" => Some(EntryKind::Scalar),
+        _ => None,
+    }
+}
+
+/// Parse a typed value for the variable `name` of `kind` into its record
+/// value. A real value reads as [`real_var_kind`] says (a size takes unit
+/// names, a factor arithmetic); a whole number takes arithmetic (`=2*4`).
+/// ON/OFF are read as 1/0 so switch variables can be typed either way.
+pub fn parse_var_value(name: &str, kind: VarKind, text: &str) -> Option<XDataValue> {
+    use super::entry::{parse_entry, EntryKind};
     let text = text.trim();
     match kind {
-        VarKind::Real => text
-            .parse()
+        VarKind::Real => parse_entry(text, real_var_kind(name).unwrap_or(EntryKind::Scalar))
             .ok()
-            .filter(|v: &f64| v.is_finite())
+            .filter(|v| v.is_finite())
             .map(XDataValue::Real),
-        VarKind::Int => text
-            .parse()
+        VarKind::Int => parse_entry(text, EntryKind::Count)
             .ok()
+            .filter(|v| (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(v))
+            .map(|v| v as i16)
             .or_else(|| yes(text))
             .or_else(|| color_keyword(text))
             .map(XDataValue::Integer16),
@@ -775,7 +811,9 @@ fn apply_property(doc: &mut Document, handle: Handle, field: &str, value: &str) 
         return true;
     }
     if field == "dim_center_size" {
-        let Ok(size) = trimmed.parse::<f64>() else {
+        let Some(size) =
+            crate::entities::common::parse_prop(trimmed, crate::entities::common::PropKind::Length)
+        else {
             return false;
         };
         if !size.is_finite() || size < 0.0 {
@@ -983,7 +1021,10 @@ fn apply_property(doc: &mut Document, handle: Handle, field: &str, value: &str) 
     if let Some(code) = property_real_code(field) {
         if trimmed.is_empty() {
             set(doc, handle, code, None);
-        } else if let Ok(number) = trimmed.parse::<f64>() {
+        } else if let Some(number) =
+            crate::entities::common::parse_prop(trimmed, property_real_kind(field))
+                .filter(|number| number.is_finite())
+        {
             let number = if field == "dim_text_offset" && inherited_real(doc, handle, DIMGAP) < 0.0
             {
                 -number.abs()

@@ -4,8 +4,6 @@ use document::entities::LwVertex;
 use document::types::{Vector2, Vector3};
 use document::{EntityType, Handle};
 use glam::DVec3;
-use ocs_geom::geom2d::nurbs::clamped_uniform_knots;
-use ocs_geom::geom2d::NurbsCurve;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::command::{CadCommand, CmdResult};
@@ -14,7 +12,7 @@ use crate::t;
 
 const TAU: f64 = std::f64::consts::TAU;
 pub use ocs_geom::space::endpoint_join::JoinType;
-pub use crate::entities::polyline::{defining_vertices, fit_entity};
+pub use crate::entities::polyline::{defining_vertices, fit_entity, spline_entity};
 pub use crate::command::requests::PeditOp;
 use crate::command::result::DocumentEdit;
 ocs_base::per_thread! {
@@ -381,7 +379,7 @@ impl CadCommand for PeditCommand {
                 t!("PEDIT  Select polyline or [Multiple]:").into_owned()
             }
             Mode::MultipleGather => t!("PEDIT  Select objects:").into_owned(),
-            Mode::MultipleJoin => format!("PEDIT  Join type: {:?}. Enter fuzz distance or [Jointype] <{}>:", self.join_type, self.join_fuzz),
+            Mode::MultipleJoin => format!("PEDIT  Join type: {:?}. Enter fuzz distance or [Jointype] <{}>:", self.join_type, crate::entities::prompt_values::length(self.join_fuzz)),
             Mode::JoinType => format!("PEDIT  Enter join type [Extend/Add/Both] <{:?}>:", self.join_type),
             Mode::MultipleConvert => t!("PEDIT  Convert lines and arcs to polylines [Yes/No] <Yes>:").into_owned(),
             Mode::ConvertPrompt(_) => t!(
@@ -405,8 +403,8 @@ impl CadCommand for PeditCommand {
             Mode::PolyRange { end, .. } => format!("PEDIT  Vertex {} [Next/Previous/Go/eXit] <Next>:", end + 1),
             Mode::PolyTangent(_) => "PEDIT  Specify direction of vertex tangent:".to_string(),
             Mode::PolyMove(index) => format!("PEDIT  Specify new location for vertex {}:", index + 1),
-            Mode::PolyWidthStart(_, width) => format!("PEDIT  Specify starting width for next segment <{width}>:"),
-            Mode::PolyWidthEnd(_, width) => format!("PEDIT  Specify ending width for next segment <{width}>:"),
+            Mode::PolyWidthStart(_, width) => format!("PEDIT  Specify starting width for next segment <{}>:", crate::entities::prompt_values::length(*width)),
+            Mode::PolyWidthEnd(_, width) => format!("PEDIT  Specify ending width for next segment <{}>:", crate::entities::prompt_values::length(*width)),
             Mode::PolyInsert(index) => format!("PEDIT  Specify location after vertex {}:", index + 1),
             Mode::Options => t!("PEDIT  Enter option:").into_owned(),
         }
@@ -570,8 +568,8 @@ impl CadCommand for PeditCommand {
                     self.mode = Mode::JoinType;
                     return Some(CmdResult::NeedPoint);
                 }
-                let fuzz = text.trim().parse::<f64>().ok()?;
-                if !fuzz.is_finite() || fuzz < 0.0 {
+                let fuzz = crate::entities::common::parse_typed_length(text)?;
+                if fuzz < 0.0 {
                     return Some(CmdResult::ReportError(
                         "PEDIT: fuzz distance must be nonnegative and finite.".to_string(),
                     ));
@@ -626,11 +624,7 @@ impl CadCommand for PeditCommand {
             }
             Mode::AwaitWidth => {
                 let handle = self.target?;
-                let w: f64 = up
-                    .replace(',', ".")
-                    .parse()
-                    .ok()
-                    .filter(|&v: &f64| v.is_finite() && v >= 0.0)?;
+                let w = crate::entities::common::parse_typed_length(&up).filter(|v| *v >= 0.0)?;
                 self.mode = Mode::Options;
                 Some(CmdResult::Edit(DocumentEdit::PeditOp {
                     handle,
@@ -650,16 +644,16 @@ impl CadCommand for PeditCommand {
                 }))
             }
             Mode::PolyWidthStart(index, _) => {
-                let width = text.trim().parse::<f64>().ok()?;
-                if !width.is_finite() || width < 0.0 {
+                let width = crate::entities::common::parse_typed_length(text)?;
+                if width < 0.0 {
                     return Some(CmdResult::NeedPoint);
                 }
                 self.mode = Mode::PolyWidthEnd(*index, width);
                 Some(CmdResult::NeedPoint)
             }
             Mode::PolyWidthEnd(index, start) => {
-                let end = text.trim().parse::<f64>().ok()?;
-                if !end.is_finite() || end < 0.0 {
+                let end = crate::entities::common::parse_typed_length(text)?;
+                if end < 0.0 {
                     return Some(CmdResult::NeedPoint);
                 }
                 let (index, start) = (*index, *start);
@@ -672,12 +666,11 @@ impl CadCommand for PeditCommand {
             Mode::JoinGather(_) => None,
             Mode::PolyMove(_) | Mode::PolyInsert(_) => None,
             Mode::PolyTangent(index) => {
-                let angle = text.trim().parse::<f64>().ok()?;
-                if !angle.is_finite() {
-                    return Some(CmdResult::NeedPoint);
-                }
-                self.vertex_tangents
-                    .insert(*index, angle.to_radians().rem_euclid(TAU));
+                // A tangent direction: from ANGBASE in the ANGDIR sense, as
+                // every typed direction reads. No decimal comma: `5,5` is a
+                // point, which `on_point` turns into the tangent's direction.
+                let angle = crate::entities::common::parse_direction(text)?;
+                self.vertex_tangents.insert(*index, angle.rem_euclid(TAU));
                 self.mode = Mode::PolyVertex(*index);
                 Some(CmdResult::NeedPoint)
             }
@@ -910,8 +903,8 @@ impl CadCommand for PeditCommand {
                     _ => {
                         // Inline shorthand `W <value>`.
                         if let Some(rest) = up.strip_prefix("W ") {
-                            let w: f64 = rest.trim().replace(',', ".").parse().ok()?;
-                            if w.is_finite() && w >= 0.0 {
+                            let w = crate::entities::common::parse_typed_length(rest)?;
+                            if w >= 0.0 {
                                 return self.multiple_result(Some(CmdResult::Edit(DocumentEdit::PeditOp {
                                     handle,
                                     op: PeditOp::SetWidth(w),
@@ -1421,10 +1414,13 @@ pub fn apply_pedit(entity: &mut EntityType, op: &PeditOp) -> bool {
             *entity = fitted;
             true
         }
-        PeditOp::Spline => match entity {
-            EntityType::LwPolyline(p) => spline_smooth(p),
-            _ => false,
-        },
+        PeditOp::Spline => {
+            let Some(splined) = spline_entity(entity) else {
+                return false;
+            };
+            *entity = splined;
+            true
+        }
         PeditOp::Decurve => {
             let Some(straight) = decurve_entity(entity) else {
                 return false;
@@ -1664,68 +1660,6 @@ fn decurve_entity(entity: &EntityType) -> Option<EntityType> {
     Some(EntityType::LwPolyline(result))
 }
 
-/// PEDIT Spline: replace the shape with a sampled uniform cubic B-spline of
-/// the vertex frame (8 samples per span; a closed frame wraps around).
-/// Replace the polyline's vertices with a sampling of the cubic B-spline its
-/// vertices control.
-///
-/// Evaluated by the kernel rather than from a hand-written basis. The four
-/// blending polynomials that were here are the uniform cubic ones spelled
-/// out, with the open case clamped by repeating end points and then the two
-/// ends pinned back afterwards to undo the drift that leaves — all of which
-/// a clamped knot vector expresses directly and exactly.
-fn spline_smooth(p: &mut document::LwPolyline) -> bool {
-    const DEGREE: usize = 3;
-    const PER_SPAN: usize = 8;
-
-    let control: Vec<[f64; 2]> = p
-        .vertices
-        .iter()
-        .map(|v| [v.location.x, v.location.y])
-        .collect();
-    if control.len() < 3 {
-        return false;
-    }
-    let curve = if p.is_closed {
-        // A periodic curve is written by wrapping the first `degree` control
-        // points onto the end, over a uniform knot vector — which is what
-        // makes the seam as smooth as everywhere else.
-        let mut wrapped = control.clone();
-        wrapped.extend(control.iter().take(DEGREE).copied());
-        let count = wrapped.len();
-        let knots: Vec<f64> = (0..count + DEGREE + 1).map(|i| i as f64).collect();
-        NurbsCurve::new(DEGREE, wrapped, knots, None)
-    } else {
-        // Clamped: the curve starts and finishes on its outer control points
-        // without them needing to be repeated.
-        let knots = clamped_uniform_knots(DEGREE, control.len());
-        NurbsCurve::new(DEGREE, control.clone(), knots, None)
-    };
-    let Some(curve) = curve else {
-        return false;
-    };
-
-    let steps = PER_SPAN * control.len();
-    let sampled: Vec<[f64; 2]> = (0..=steps)
-        .map(|step| curve.point_at(step as f64 / steps as f64))
-        .collect();
-    if sampled.len() < 2 {
-        return false;
-    }
-
-    let width = p.constant_width;
-    p.vertices = sampled
-        .into_iter()
-        .map(|q| {
-            let mut v = LwVertex::new(Vector2::new(q[0], q[1]));
-            v.start_width = width;
-            v.end_width = width;
-            v
-        })
-        .collect();
-    true
-}
-
 #[cfg(test)]
 mod editing_tests {
     use super::*;
@@ -1948,7 +1882,7 @@ mod editing_tests {
             remembered.on_text_input("J"),
             Some(CmdResult::NeedPoint)
         ));
-        assert!(remembered.prompt().contains("<0.25>"));
+        assert!(remembered.prompt().contains("<0.2500>"));
         *JOIN_FUZZ.with(|value| *value).lock().unwrap_or_else(|error| error.into_inner()) = 0.0;
     }
 
@@ -2270,3 +2204,64 @@ pub fn selection_connector_distance(entities: &[(Handle, EntityType)], fuzz: f64
         .collect::<Option<Vec<_>>>()?;
     ocs_geom::space::endpoint_join::planar_connector_distance(&points, fuzz)
 }
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+    use crate::modules::draw::draw::typed_units_tests::in_units;
+
+    fn pedit() -> PeditCommand {
+        PeditCommand::new(HashMap::default(), 0, 6, 6)
+    }
+
+    /// PEDIT reads its widths and fuzz distance as lengths and a vertex tangent
+    /// as a direction.
+    #[test]
+    fn pedit_reads_widths_fuzz_and_tangent() {
+        in_units(4, || {
+            let mut command = pedit();
+            command.target = Some(Handle::new(7));
+            command.mode = Mode::AwaitWidth;
+            match command.on_text_input("1cm") {
+                Some(CmdResult::Edit(DocumentEdit::PeditOp {
+                    op: PeditOp::SetWidth(w),
+                    ..
+                })) => assert_eq!(w, 10.0),
+                _ => panic!("expected a width"),
+            }
+
+            let mut command = pedit();
+            command.mode = Mode::PolyWidthStart(0, 0.0);
+            let _ = command.on_text_input("1cm");
+            assert!(matches!(command.mode, Mode::PolyWidthEnd(0, w) if w == 10.0));
+
+            let mut command = pedit();
+            command.mode = Mode::MultipleJoin;
+            let _ = command.on_text_input("1cm");
+            assert_eq!(command.join_fuzz, 10.0);
+        });
+        // A tangent counts from ANGBASE: 0 with ANGBASE at 90 degrees is up.
+        let saved = crate::entities::common::unit_context();
+        crate::entities::common::set_unit_context(crate::entities::common::UnitContext {
+            angbase: std::f64::consts::FRAC_PI_2,
+            ..saved
+        });
+        let mut command = pedit();
+        command.mode = Mode::PolyTangent(0);
+        assert!(
+            command.on_text_input("5,5").is_none(),
+            "a typed point is left to on_point"
+        );
+        let _ = command.on_text_input("0");
+        crate::entities::common::set_unit_context(saved);
+        let tangent = command.vertex_tangents.get(&0).copied().unwrap_or(f64::NAN);
+        assert!(
+            (tangent - std::f64::consts::FRAC_PI_2).abs() < 1e-12,
+            "{tangent}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "pedit_prompt_units_tests.rs"]
+mod pedit_prompt_units_tests;

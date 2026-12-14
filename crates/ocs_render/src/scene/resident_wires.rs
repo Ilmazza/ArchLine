@@ -14,7 +14,144 @@ pub(super) struct ModelViewWires {
     wires: Arc<Vec<WireModel>>,
 }
 
+/// Retention budget shared by inactive drawing and layout views. The current
+/// working view is protected even when its own data exceeds this amount.
+pub const IDLE_CPU_VIEW_BUDGET: usize = 256 << 20;
+
 impl Scene {
+    fn interaction_cache_bytes(&self) -> usize {
+        let primary = self.caches.interaction_index_cache.borrow();
+        let base = self.caches.interaction_base_index_cache.borrow();
+        let overlay = self.caches.interaction_overlay_index_cache.borrow();
+        let mut seen = HashSet::default();
+        let shared: usize = primary.iter().map(|(_, _, _, index)| index)
+            .chain(base.iter().map(|(_, _, index)| index))
+            .chain(overlay.iter().map(|(_, _, _, _, index)| index))
+            .filter(|index| seen.insert(Arc::as_ptr(index)))
+            .map(|index| index.estimated_bytes())
+            .sum();
+        shared + self.caches.interaction_handle_index_cache.borrow().iter()
+            .map(|(_, _, index)| index.estimated_bytes())
+            .sum::<usize>()
+    }
+
+    fn gathered_text_bytes(&self) -> usize {
+        let cache = self.memos.sdf_text_cache.borrow();
+        let last = self.tessellation.last_sdf_text.borrow();
+        let mut seen = HashSet::default();
+        cache.values().chain(last.values().map(|(_, vertices)| vertices))
+            .filter(|vertices| seen.insert(Arc::as_ptr(vertices)))
+            .map(|vertices| vertices.capacity() * std::mem::size_of::<crate::scene::pipeline::text_gpu::TextVertex>())
+            .sum()
+    }
+
+    fn wire_cache_bytes(&self) -> usize {
+        let t = &self.tessellation;
+        let resident: usize = t.resident_wire_sets.borrow().values().map(|set| {
+            set.estimated_bytes + set.layout.as_ref().map_or(0, |layout| {
+                layout.order.capacity() * std::mem::size_of::<Handle>()
+                    + (layout.ranges.capacity() + layout.vacant.capacity())
+                        * std::mem::size_of::<(Handle, (usize, usize))>()
+            })
+        }).sum();
+        resident + t.model_view_wires.borrow().as_ref().map_or(0, |view| view.bytes)
+    }
+
+    /// Conservative byte estimate for the retained sets that drive eviction.
+    pub fn retained_view_bytes(&self) -> usize {
+        let t = &self.tessellation;
+        let resident = t.resident_tess_memo.borrow();
+        let culled = t.tess_memo.borrow();
+        let parked = t.parked_resident_memo.borrow();
+        let memo_tables = [&*resident, &*culled].into_iter()
+            .chain(parked.iter().map(|memo| &memo.memo));
+        let memo_bytes = memo_tables.map(|table| {
+            table.capacity() * std::mem::size_of::<(Handle, MemoRun)>()
+                + table.values().map(|run| match run {
+                    MemoRun::Owned(wires) => Self::resident_wire_bytes(wires),
+                    _ => 0,
+                }).sum::<usize>()
+        }).sum::<usize>();
+        self.wire_cache_bytes() + self.interaction_cache_bytes() + self.gathered_text_bytes() + memo_bytes
+    }
+
+    /// Discard disposable view copies without changing geometry and layout
+    /// epochs, selection, the active operation, or the document.
+    pub fn discard_idle_view_caches(&mut self) {
+        let t = &mut *self.tessellation;
+        for (_, set) in std::mem::take(t.resident_wire_sets.get_mut()) {
+            reaper::retire_wires(set);
+        }
+        *t.resident_tess_memo.get_mut() = HashMap::default();
+        *t.resident_memo_backing.get_mut() = MemoBacking::default();
+        t.parked_resident_memo.get_mut().take();
+        *t.tess_memo.get_mut() = HashMap::default();
+        t.model_view_wires.get_mut().take();
+        t.wire_cache.get_mut().take();
+        t.last_sdf_text.get_mut().clear();
+        t.interaction_index_pending_key.set(None);
+        t.interaction_overlay_changes.get_mut().take();
+
+        let c = &mut *self.caches;
+        *c.interaction_index_cache.get_mut() = Vec::new();
+        c.interaction_base_index_cache.get_mut().take();
+        c.interaction_overlay_index_cache.get_mut().take();
+        c.interaction_handle_index_cache.get_mut().clear();
+        c.interaction_mesh_cache.get_mut().take();
+        c.insert_hatch_cache.get_mut().clear();
+        c.stub_expansion_cache.get_mut().take();
+        c.viewport_frozen_member_cache.get_mut().clear();
+        c.frozen_hatch_cache.get_mut().clear();
+        c.frozen_wipeout_cache.get_mut().clear();
+        c.frozen_image_cache.get_mut().clear();
+        c.frozen_mesh_cache.get_mut().clear();
+        c.styled_wire_cache.get_mut().clear();
+        c.styled_hatch_cache.get_mut().clear();
+        c.styled_wire_fill_cache.get_mut().clear();
+        self.memos.sdf_text_cache.get_mut().clear();
+        self.memos.instanced_fills.get_mut().clear();
+    }
+
+    pub(in crate::scene) fn record_view_memory(&self) {
+        if !crate::perf::enabled() {
+            return;
+        }
+        thread_local! {
+            static LAST: std::cell::Cell<Option<iced::time::Instant>> = const { std::cell::Cell::new(None) };
+        }
+        let now = iced::time::Instant::now();
+        if !LAST.with(|last| {
+            if last.get().is_some_and(|time| now.duration_since(time).as_secs() < 2) {
+                return false;
+            }
+            last.set(Some(now));
+            true
+        }) {
+            return;
+        }
+
+        let entities = self.session.document.entities().count();
+        let (rss, commit) = ocs_base::sysinfo::process_memory_bytes();
+        let atlas = crate::scene::text::sdf_atlas::text_atlas()
+            .try_lock().ok().map(|atlas| atlas.data().len());
+        let text = self.gathered_text_bytes();
+        let derived = self.model_derived_payload_bytes();
+        crate::perf_record!("[perf] cpu-view-memory-json {}", serde_json::json!({
+            "schema": 1,
+            "layout": self.session.current_layout,
+            "entities": entities,
+            "entity_records_min_bytes": entities * std::mem::size_of::<EntityType>(),
+            "resident_and_regional_wire_estimate_bytes": self.wire_cache_bytes(),
+            "interaction_index_estimate_bytes": self.interaction_cache_bytes(),
+            "gathered_text_estimate_bytes": text,
+            "cpu_atlas_pixels_bytes": atlas,
+            "derived_payload_estimate_bytes": derived,
+            "retained_view_estimate_bytes": self.retained_view_bytes(),
+            "process_rss_bytes": rss,
+            "process_private_commit_bytes": commit,
+        }));
+    }
+
     pub(super) fn is_bounded_model_source(&self, wires: &Arc<Vec<WireModel>>) -> bool {
         self.tessellation.model_view_wires
             .borrow()
@@ -27,9 +164,6 @@ impl Scene {
         camera: &Camera,
         aspect: f32,
     ) -> Option<Arc<Vec<WireModel>>> {
-        // Keep one camera-independent GPU buffer in normal editing sessions.
-        // A regional set cannot use the resident entity/GPU patch path and
-        // must rebuild when a zoom crosses its margin or an entity changes.
         if !Self::low_memory_viewing() {
             return None;
         }
@@ -109,11 +243,15 @@ impl Scene {
             }
             self.caches.block_defn_cache.borrow_mut().clear();
             baked_atlas = current;
+            // Assigning the new result would keep the old vector alive while
+            // building it. An atlas change already made that vector stale.
+            drop(wires);
             wires = build();
         }
         self.append_scene_markers(&mut wires, self.view_state.bg_color);
         self.apply_refedit_fade(&mut wires, self.view_state.bg_color);
         wires.iter_mut().for_each(WireModel::compact_resident_geometry);
+        WireModel::pack_resident_points(&mut wires);
         let wires = Arc::new(wires);
         let gen = WIRE_CONTENT_GEN.fetch_add(1, Ordering::Relaxed);
         self.tessellation.last_model_wire_gen.set(gen);
@@ -305,6 +443,12 @@ impl Scene {
             );
         }
         self.tessellation.building_resident_set.set(false);
+        // Trim only after all block expansions for this snapshot are finished.
+        // Evicting during tessellation splits repeated inserts into separate
+        // GPU definitions, increasing both CPU wires and upload allocations.
+        for (_, cache) in self.caches.block_defn_cache.borrow().values() {
+            cache.trim_completed_prototypes();
+        }
         let perf = crate::perf::enabled();
         let t_post = perf.then(iced::time::Instant::now);
         // Synthesized nonprint markers (geo-location daisy) live in model space
@@ -317,6 +461,7 @@ impl Scene {
         let t_fade = perf.then(iced::time::Instant::now);
         self.apply_refedit_fade(&mut wires, bg);
         wires.iter_mut().for_each(WireModel::compact_resident_geometry);
+        WireModel::pack_resident_points(&mut wires);
         let fade_ms = crate::perf::elapsed_ms(t_fade);
         let t_layout = perf.then(iced::time::Instant::now);
         let layout = Self::resident_wire_layout(&wires);
@@ -499,7 +644,18 @@ impl Scene {
     pub fn prune_resident_wire_sets(&self, sets: &mut HashMap<u64, ResidentWireSet>, shown: usize) {
         let floor = self.tessellation.geometry_journal_floor.get();
         let cap = shown.max(4) + 2;
-        let protected = shown + 1;
+        // The shared base (the model without what the annotation scale
+        // reaches) is drawn beside the shown sets on every frame. Left out of
+        // the count, a drawing over budget evicted the Model set to keep the
+        // base and the base to keep the Model set, and every redraw rebuilt
+        // both (#4605).
+        let base_in_use = self
+            .tessellation
+            .base_reached
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, _, reached)| !reached.is_empty());
+        let protected = shown + 1 + usize::from(base_in_use);
         // A single active Model set is kept regardless of its estimate.
         // Skip the drawing-wide mesh, hatch and raster accounting on edits
         // when there are no idle sets to evict.
@@ -590,7 +746,7 @@ impl Scene {
                     let mut faded: HashSet<Handle> = HashSet::default();
                     for name in &locked {
                         if let Some(target) = index.layers.get(name) {
-                            faded.extend(target.render_handles.iter().copied());
+                            faded.extend(target.renders());
                         }
                     }
                     for name in &xrefs {
@@ -598,10 +754,10 @@ impl Scene {
                             faded.extend(roots.iter().copied());
                         }
                     }
-                    let mut reached = index.annotation_wires.render_handles.clone();
+                    let mut reached: HashSet<Handle> = index.annotation_wires.renders().collect();
                     reached.extend(faded.iter().copied());
-                    let mut signature = index.annotation_wires.render_handles.len() as u64 ^ 0xBA5E_5E70_0000_0000;
-                    for handle in index.annotation_wires.render_handles.iter() {
+                    let mut signature = index.annotation_wires.render_count() as u64 ^ 0xBA5E_5E70_0000_0000;
+                    for handle in index.annotation_wires.renders() {
                         signature ^= handle.value().wrapping_mul(0x9E37_79B9_7F4A_7C15);
                     }
                     self.tessellation.base_family_sig.set(signature);
@@ -770,14 +926,13 @@ impl Scene {
 
     /// The wires a memoized run stands for; `None` when an `InSet` run's
     /// backing set is gone, so the caller tessellates afresh.
-    pub fn resolve_memo_run(&self, handle: Handle, run: &MemoRun) -> Option<MemoHit> {
+    pub fn resolve_memo_run(&self, run: &MemoRun) -> Option<MemoHit> {
         match run {
             MemoRun::Owned(wires) => Some(MemoHit::Owned(Arc::clone(wires))),
-            MemoRun::InSet => {
-                let backing = self.tessellation.resident_memo_backing.borrow();
-                let set = backing.set.upgrade()?;
-                let &(start, len) = backing.ranges.get(&handle)?;
-                (start + len <= set.len()).then_some(MemoHit::Slice(set, start, len))
+            &MemoRun::InSet { start, len } => {
+                let set = self.tessellation.resident_memo_backing.borrow().set.upgrade()?;
+                MemoRun::slots(start, len, &set)?;
+                Some(MemoHit::Slice(set, start as usize, len as usize))
             }
             MemoRun::Pending => None,
         }
@@ -816,23 +971,20 @@ impl Scene {
         let old = std::mem::take(&mut *self.tessellation.resident_memo_backing.borrow_mut());
         let old_set = old.set.upgrade();
         self.tessellation.resident_tess_memo.borrow_mut().retain(|handle, run| {
-            if ranges.contains_key(handle) {
-                *run = MemoRun::InSet;
+            if let Some(in_set) = ranges.get(handle).and_then(|&range| MemoRun::in_set(range)) {
+                *run = in_set;
             } else if let MemoRun::Pending = run {
                 return false;
-            } else if let MemoRun::InSet = run {
-                match old_set.as_ref().zip(old.ranges.get(handle)) {
-                    Some((wires, &(start, len))) if start + len <= wires.len() => {
-                        *run = MemoRun::Owned(Arc::new(wires[start..start + len].to_vec()));
-                    }
-                    _ => return false,
+            } else if let &mut MemoRun::InSet { start, len } = run {
+                match old_set.as_deref().and_then(|wires| MemoRun::slots(start, len, wires)) {
+                    Some(wires) => *run = MemoRun::Owned(Arc::new(wires.to_vec())),
+                    None => return false,
                 }
             }
             true
         });
         *self.tessellation.resident_memo_backing.borrow_mut() = MemoBacking {
             set: Arc::downgrade(set),
-            ranges: ranges.clone(),
             keep: None,
         };
     }
@@ -842,16 +994,14 @@ impl Scene {
     pub fn detach_memo_backing(&self) {
         let old = std::mem::take(&mut *self.tessellation.resident_memo_backing.borrow_mut());
         let set = old.set.upgrade();
-        self.tessellation.resident_tess_memo.borrow_mut().retain(|handle, run| {
+        self.tessellation.resident_tess_memo.borrow_mut().retain(|_, run| {
             if let MemoRun::Pending = run {
                 return false;
             }
-            if let MemoRun::InSet = run {
-                match set.as_ref().zip(old.ranges.get(handle)) {
-                    Some((wires, &(start, len))) if start + len <= wires.len() => {
-                        *run = MemoRun::Owned(Arc::new(wires[start..start + len].to_vec()));
-                    }
-                    _ => return false,
+            if let &mut MemoRun::InSet { start, len } = run {
+                match set.as_deref().and_then(|wires| MemoRun::slots(start, len, wires)) {
+                    Some(wires) => *run = MemoRun::Owned(Arc::new(wires.to_vec())),
+                    None => return false,
                 }
             }
             true
@@ -1004,10 +1154,9 @@ impl Scene {
         };
         let mut changes: Vec<(Handle, ChangeKind)> = index
             .annotation_wires
-            .render_handles
-            .iter()
+            .renders()
             .filter(|handle| in_set(handle))
-            .map(|&handle| (handle, ChangeKind::Modified))
+            .map(|handle| (handle, ChangeKind::Modified))
             .collect();
         if base {
             let handles = self.tessellation.base_fade_handles.borrow();
@@ -1086,7 +1235,7 @@ impl Scene {
         }
         // Work from one compatible stale assembly. Geometry is shared by
         // the wire headers, so a small edit can survive a concurrent reader.
-        let (cached_epoch, backed_here, shared_header_bytes) = {
+        let (cached_epoch, backed_here, shared_header_bytes, cached_wires) = {
             let sets = self.tessellation.resident_wire_sets.borrow();
             let Some(entry) = sets.get(&key) else {
                 drop(sets);
@@ -1113,7 +1262,7 @@ impl Scene {
                     .borrow()
                     .set
                     .ptr_eq(&Arc::downgrade(&entry.wires));
-            (entry.epoch, backed_here, shared_header_bytes)
+            (entry.epoch, backed_here, shared_header_bytes, entry.wires.len())
         };
         let layer_walk = self.render_space_layer_walk(block, style_viewport);
         let Some(mut deltas) = self.replay_since(cached_epoch) else {
@@ -1157,6 +1306,18 @@ impl Scene {
                     crate::perf_record!("[perf] resident-patch untouched changes={}", deltas.len());
                 }
                 return Some(Arc::clone(&entry.wires));
+            }
+        }
+        // More objects added than the set holds (a DGN import of 180k objects
+        // into a nearly empty drawing) patch slower than a full build: each
+        // is tessellated on its own and placed into the old layout, 5.4 s
+        // against 2.4 s for that import. Objects shown again (a layer turned
+        // on) keep their wires and still patch.
+        const BULK_CHANGE: usize = 4096;
+        if !deriving && deltas.len() > BULK_CHANGE {
+            let added = deltas.iter().filter(|(_, kind)| *kind == ChangeKind::Added).count();
+            if added > BULK_CHANGE && added > cached_wires {
+                return declined("bulk-change");
             }
         }
         let visibility_only = self.visibility_changes_only_since(cached_epoch);
@@ -1356,16 +1517,31 @@ impl Scene {
         // other entity is a group of its own.
         let mut groups: Vec<Vec<(Handle, &EntityType)>> = Vec::new();
         let mut group_of_block: HashMap<&str, usize> = HashMap::default();
-        let mut tess_order: Vec<(Handle, ChangeKind)> = deltas.clone();
-        tess_order.sort_by_key(|(h, _)| {
-            std::cmp::Reverse(
-                layout
-                    .ranges
-                    .get(h)
-                    .or_else(|| layout.vacant.get(h))
-                    .map_or(0, |&(_, len)| len),
-            )
-        });
+        // Decorate once with the run length and the original index, then
+        // sort_unstable: the index tiebreak reproduces the stable sort's
+        // order exactly, without re-probing the range maps per key
+        // extraction or the stable sort's auxiliary buffer.
+        let mut decorated: Vec<(std::cmp::Reverse<usize>, usize, Handle, ChangeKind)> = deltas
+            .iter()
+            .enumerate()
+            .map(|(index, (handle, kind))| {
+                (
+                    std::cmp::Reverse(
+                        layout
+                            .ranges
+                            .get(handle)
+                            .or_else(|| layout.vacant.get(handle))
+                            .map_or(0, |&(_, len)| len),
+                    ),
+                    index,
+                    *handle,
+                    *kind,
+                )
+            })
+            .collect();
+        decorated.sort_unstable_by_key(|entry| (entry.0, entry.1));
+        let tess_order: Vec<(Handle, ChangeKind)> =
+            decorated.into_iter().map(|(_, _, handle, kind)| (handle, kind)).collect();
         for (h, kind) in &tess_order {
             if matches!(kind, ChangeKind::Removed) {
                 continue;
@@ -1389,12 +1565,12 @@ impl Scene {
                     let memo = self.tessellation.resident_tess_memo.borrow();
                     match memo.get(h)? {
                         MemoRun::Owned(wires) => Some(wires.as_ref().clone()),
-                        MemoRun::InSet if backed_here => {
+                        MemoRun::InSet { .. } if backed_here => {
                             let &(start, len) = layout.ranges.get(h)?;
                             owned.get(start..start + len).map(<[WireModel]>::to_vec)
                         }
                         run => self
-                            .resolve_memo_run(*h, run)
+                            .resolve_memo_run(run)
                             .map(|hit| hit.wires().to_vec()),
                     }
                 })
@@ -1475,22 +1651,26 @@ impl Scene {
         // pass before blanking its resident slots. Treating every removal as a
         // face change made deleting an ordinary line rescan/re-upload the whole
         // fill pass on large drawings.
-        let old_face_pass_changed = deltas.iter().any(|(handle, _)| {
-            layout.ranges.get(handle).is_some_and(|&(start, len)| {
-                start + len <= layout.marker_start
-                    && owned[start..start + len]
-                        .iter()
-                        .any(|wire| !wire.fill_tris.is_empty())
-            })
-        });
-        let old_text_pass_changed = deltas.iter().any(|(handle, _)| {
-            layout.ranges.get(handle).is_some_and(|&(start, len)| {
-                start + len <= layout.marker_start
-                    && owned[start..start + len]
-                        .iter()
-                        .any(|wire| !wire.text_verts.is_empty())
-            })
-        });
+        // One pass computing both flags (each is a pure OR over the same
+        // runs): the two-scan version walked every changed run twice on
+        // plain linework, where both stay false.
+        let (mut old_face_pass_changed, mut old_text_pass_changed) = (false, false);
+        for (handle, _) in &deltas {
+            if let Some(&(start, len)) = layout.ranges.get(handle) {
+                if start + len <= layout.marker_start {
+                    for wire in &owned[start..start + len] {
+                        old_face_pass_changed |= !wire.fill_tris.is_empty();
+                        old_text_pass_changed |= wire.has_text_geometry();
+                        if old_face_pass_changed && old_text_pass_changed {
+                            break;
+                        }
+                    }
+                }
+            }
+            if old_face_pass_changed && old_text_pass_changed {
+                break;
+            }
+        }
 
         for (handle, _) in &deltas {
             if let Some(&(start, len)) = layout.ranges.get(handle) {
@@ -1660,7 +1840,7 @@ impl Scene {
                     if backed_here && !matches!(kind, ChangeKind::Removed) {
                         let mut memo = self.tessellation.resident_tess_memo.borrow_mut();
                         if let Some(run) = memo.get_mut(&handle) {
-                            if matches!(run, MemoRun::InSet) {
+                            if matches!(run, MemoRun::InSet { .. }) {
                                 *run = MemoRun::Owned(Arc::new(
                                     owned[start..start + old_len]
                                         .iter_mut()
@@ -1856,7 +2036,7 @@ impl Scene {
         let text_pass_changed = old_text_pass_changed
             || gpu_runs
                 .values()
-                .any(|run| run.iter().any(|wire| !wire.text_verts.is_empty()));
+                .any(|run| run.iter().any(WireModel::has_text_geometry));
 
         let place_done = t_patch.elapsed();
         let arc = Arc::new(reclaim.wires.take().unwrap_or_default());
@@ -1917,14 +2097,19 @@ impl Scene {
             let mut backing = self.tessellation.resident_memo_backing.borrow_mut();
             for &(handle, _) in &deltas {
                 if let Some(&range) = layout.ranges.get(&handle) {
-                    backing.ranges.insert(handle, range);
-                    if let Some(run) = memo.get_mut(&handle) {
-                        *run = MemoRun::InSet;
+                    if let std::collections::hash_map::Entry::Occupied(mut run) = memo.entry(handle) {
+                        match MemoRun::in_set(range) {
+                            Some(in_set) => {
+                                run.insert(in_set);
+                            }
+                            None => {
+                                run.remove();
+                            }
+                        }
                     }
                 } else {
-                    backing.ranges.remove(&handle);
                     // Hide moves a kept run into an Owned entry above.
-                    if matches!(memo.get(&handle), Some(MemoRun::InSet | MemoRun::Pending)) {
+                    if matches!(memo.get(&handle), Some(MemoRun::InSet { .. } | MemoRun::Pending)) {
                         memo.remove(&handle);
                     }
                 }

@@ -5,13 +5,16 @@
 //! report lines. Session state (unloaded set, stat cache) lives per-tab on
 //! `DocumentTab`; this panel only caches display rows plus text inputs.
 
-use crate::ui::message::Message;
 use crate::io::xref::collect_entries_with_prev;
 use crate::io::xref_model::{
     normalize_lexical, Pathtype, RefKind, RefStatus, RefType, ReferenceEntry,
 };
 use crate::ui::kit;
 use crate::ui::kit::menu::{self, Item};
+use crate::ui::message::Message;
+use crate::ui::messages::AttachFileMsg;
+use crate::ui::messages::ImageMsg;
+use crate::ui::messages::PdfMsg;
 use crate::ui::style::common::muted_style;
 use crate::ui::style::text as ui_text;
 use crate::ui::style::{chrome, kit_metrics as km};
@@ -22,9 +25,6 @@ use iced::{Background, Element, Fill, Length, Theme};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-use crate::ui::messages::ImageMsg;
-use crate::ui::messages::PdfMsg;
-use crate::ui::messages::AttachFileMsg;
 
 /// `true` on web builds, where the filesystem and native file pickers do not
 /// exist. Mutating affordances stay compiled but render disabled; the
@@ -119,6 +119,18 @@ pub struct DisplayRow {
 /// and selection ignores it.
 pub const HOST_ROW: usize = usize::MAX;
 
+/// The id of the reference list (or tree: one shows at a time), to scroll
+/// it to the row an arrow key reaches.
+pub fn list_id() -> iced::widget::Id {
+    iced::widget::Id::new("xref-manager-list")
+}
+
+fn on_list_scroll(viewport: iced::widget::scrollable::Viewport) -> Message {
+    Message::Xref(XrefMsg::ManagerListScrolled(
+        crate::ui::list_keys::ListView::from_viewport(viewport),
+    ))
+}
+
 /// Palette state for the Reference Manager.
 ///
 /// Session state (unloaded set, stat cache) lives per-tab on `DocumentTab`
@@ -126,6 +138,10 @@ pub const HOST_ROW: usize = usize::MAX;
 /// only caches display rows, expansion, selection, and text inputs.
 #[derive(Debug, Clone)]
 pub struct XrefManagerPanel {
+    pub ifc_details: Option<super::ifc_xref_details::IfcDetailsState>,
+    /// Derived at refresh; rendering must never scan the whole drawing.
+    ifc_choices_needed: HashSet<u64>,
+    pub ifc_review_generation: u64,
     /// Cached [`collect_entries_with_prev`] output for the active drawing.
     pub entries: Vec<ReferenceEntry>,
     /// Display name of the host drawing (first list row / tree root).
@@ -153,6 +169,9 @@ pub struct XrefManagerPanel {
     /// Reference-table column widths: Reference, Status, Size, Type, Date,
     /// Saved Path. Draggable via the header dividers (clamped).
     pub col_widths: [f32; 6],
+    /// List-mode sort: column index (as `col_widths`) and ascending. `None`
+    /// keeps the drawing's order. A header click sets or flips it.
+    pub sort: Option<(usize, bool)>,
     /// Reference-table area height. Draggable via the split divider above
     /// the Details/Preview pane (clamped).
     pub table_h: f32,
@@ -165,6 +184,9 @@ pub struct XrefManagerPanel {
     /// Esc gives them back) until the drawing or the command line is used,
     /// as the Layer manager's table does.
     pub keys_active: bool,
+    /// Where the reference list (or tree) is scrolled, as it last reported
+    /// it.
+    pub list_view: Option<crate::ui::list_keys::ListView>,
     /// Decoded preview images keyed by `(entry key, resolved path)` — rebuilt
     /// on every refresh for the anchor entry only, so the per-frame `view`
     /// stays pure and file I/O never happens during rendering.
@@ -184,6 +206,20 @@ pub struct XrefManagerPanel {
     child_paths: HashMap<String, ((u64, SystemTime), HashSet<String>)>,
 }
 
+/// Only undecided historical IFC references need a method action. Read the
+/// saved policy rather than the selected row's asynchronous inspection state.
+fn ifc_choices_needed(doc: &Document) -> HashSet<u64> {
+    use crate::io::xref::ifc_slice::{self, reload_policy};
+    ifc_slice::view_requests(doc)
+        .into_iter()
+        .filter_map(|(block, view)| {
+            (view.is_ok_and(|v| !v.is_tracked())
+                && matches!(reload_policy::choice(doc, block), Ok(None)))
+            .then_some(block.value())
+        })
+        .collect()
+}
+
 /// Default reference-table column widths: Reference, Status, Size, Type,
 /// Date, Saved Path.
 pub const DEFAULT_COL_WIDTHS: [f32; 6] = [150.0, 104.0, 76.0, 76.0, 96.0, 200.0];
@@ -195,6 +231,9 @@ pub const COL_MAX_W: f32 = 420.0;
 impl Default for XrefManagerPanel {
     fn default() -> Self {
         Self {
+            ifc_details: None,
+            ifc_choices_needed: HashSet::new(),
+            ifc_review_generation: 0,
             entries: Vec::new(),
             host_name: String::new(),
             host_path: String::new(),
@@ -207,12 +246,14 @@ impl Default for XrefManagerPanel {
             source_tab_id: None,
             source_edit_revision: 0,
             col_widths: DEFAULT_COL_WIDTHS,
+            sort: None,
             table_h: TABLE_H,
             attach_open: false,
             refresh_open: false,
             path_open: false,
             row_change_path_open: false,
             keys_active: false,
+            list_view: None,
             previews: HashMap::new(),
             preview_request: None,
             preview_pending: std::collections::HashSet::new(),
@@ -267,6 +308,10 @@ impl XrefRowId {
 }
 
 impl XrefManagerPanel {
+    pub fn reveal_ifc_details(&mut self) {
+        self.show_preview = false;
+        self.table_h = self.table_h.min(TABLE_MIN_H);
+    }
     /// Why Detach cannot run now (web, nothing selected, only nested
     /// references selected), or `None` when it can.
     pub fn detach_gate(&self) -> Option<String> {
@@ -309,6 +354,7 @@ impl XrefManagerPanel {
         host_name: &str,
         host_path: &str,
     ) -> Vec<(u64, SystemTime)> {
+        self.ifc_choices_needed = ifc_choices_needed(doc);
         self.host_name = host_name.to_string();
         self.host_path = host_path.to_string();
         let old = std::mem::take(&mut self.entries);
@@ -428,6 +474,34 @@ impl XrefManagerPanel {
 
     /// Resolve a row id to its current display index (entries reorder on
     /// every rescan). `None` = row gone meanwhile; callers no-op (#49).
+    /// Up or Down after a click in the list: selects the one reference
+    /// above or below the anchor, in the order shown, and stops at the first
+    /// and the last. The host drawing's row is passed over: a click does not
+    /// select it either. Gives the display row reached and the count of
+    /// display rows, to scroll to it.
+    pub fn arrow(&mut self, direction: crate::ui::messages::ArrowKey) -> Option<(usize, usize)> {
+        use crate::ui::messages::ArrowKey;
+        if !matches!(direction, ArrowKey::Up | ArrowKey::Down) {
+            return None;
+        }
+        let rows = self.display_rows();
+        // Display rows that hold a reference, in the order shown: all but
+        // the host row.
+        let picks: Vec<usize> = (0..rows.len())
+            .filter(|&r| rows[r].index != HOST_ROW)
+            .collect();
+        let at = self
+            .anchor
+            .and_then(|anchor| picks.iter().position(|&r| rows[r].index == anchor));
+        let to = picks[crate::ui::list_keys::step(at, picks.len(), 1, direction)?];
+        let index = rows[to].index;
+        self.selected.clear();
+        self.selected.insert(index);
+        self.anchor = Some(index);
+        self.ensure_preview_for_anchor();
+        Some((to, rows.len()))
+    }
+
     pub fn row_index(&self, id: &XrefRowId) -> Option<usize> {
         self.entries
             .iter()
@@ -642,17 +716,29 @@ impl XrefManagerPanel {
             is_nested: false,
         };
         if !self.tree {
+            let mut order: Vec<usize> = (0..self.entries.len()).collect();
+            if let Some((col, asc)) = self.sort {
+                let e = &self.entries;
+                // Stable, so equal keys keep the drawing's order.
+                order.sort_by(|&a, &b| {
+                    let (a, b) = (&e[a], &e[b]);
+                    let o = match col {
+                        1 => status_text(a.status).cmp(&status_text(b.status)),
+                        2 => a.size_bytes.cmp(&b.size_bytes),
+                        3 => type_text(a).cmp(&type_text(b)),
+                        4 => a.modified.cmp(&b.modified),
+                        5 => a.saved_path.to_lowercase().cmp(&b.saved_path.to_lowercase()),
+                        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    };
+                    if asc { o } else { o.reverse() }
+                });
+            }
             let mut rows = vec![host];
-            rows.extend(
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .map(|(index, _)| DisplayRow {
-                        index,
-                        depth: 0,
-                        is_nested: self.nested.contains(&index),
-                    }),
-            );
+            rows.extend(order.into_iter().map(|index| DisplayRow {
+                index,
+                depth: 0,
+                is_nested: self.nested.contains(&index),
+            }));
             return rows;
         }
         fn append_tree(
@@ -735,8 +821,13 @@ impl XrefManagerPanel {
         );
         // Table content width: column widths plus gutters, stretched to the
         // dock when wider so rows fill the panel; narrower docks sidescroll.
+        let choices_needed = &self.ifc_choices_needed;
+        let mut col_widths = self.col_widths;
+        if !choices_needed.is_empty() {
+            col_widths[1] = col_widths[1].max(180.);
+        }
         let table_w = (width - km::GRID_INSET_L - km::GRID_INSET_R - 2.0 * km::CELL_PAD_X)
-            .max(self.table_content_width());
+            .max((col_widths.iter().sum::<f32>() + COL_GUTTER * 5.).max(TABLE_MIN_W));
         // ── Toolbar: split-button groups per spec ───────────────────────
         // Attach ▾ (default DWG), Refresh ▾ (default Refresh), Change Path ▾.
         // The main button runs the default; the triangle opens the rest in an
@@ -910,7 +1001,10 @@ impl XrefManagerPanel {
                 kit::TipPosition::Bottom,
             ),
         };
-        let help = toolbar_btn(crate::t!("Help").into_owned(), Some(Message::Xref(XrefMsg::HelpOpen)));
+        let help = toolbar_btn(
+            crate::t!("Help").into_owned(),
+            Some(Message::Xref(XrefMsg::HelpOpen)),
+        );
         let toolbar = kit::toolbar(vec![attach, refresh, change_path, detach, help]);
 
         // ── File References pane title ──────────────────────────────────
@@ -941,12 +1035,29 @@ impl XrefManagerPanel {
             crate::t!("Saved Path").into_owned(),
         ];
         for (i, label) in headers.into_iter().enumerate() {
+            // A header click sorts the list by that column, a second one
+            // flips the order (as the Layer manager's headers).
+            let mut cell = row![kit::one_line(text(label))
+                .size(ui_text::UI)
+                .line_height(crate::ui::style::text::line())
+                .font(kit::SEMIBOLD)]
+            .spacing(km::TOOL_GAP)
+            .align_y(iced::Center);
+            if let Some((_, asc)) = self.sort.filter(|(c, _)| *c == i && !self.tree) {
+                cell = cell.push(crate::ui::icons::themed_arrow_toggle(asc, km::CARET));
+            }
             header_row = header_row.push(
-                kit::one_line(text(label))
-                    .size(ui_text::UI)
-                    .line_height(crate::ui::style::text::line())
-                    .font(kit::SEMIBOLD)
-                    .width(Length::Fixed(self.col_widths[i])),
+                button(container(cell).clip(true))
+                    .on_press(Message::Xref(XrefMsg::Sort(i)))
+                    .style(|theme: &Theme, status| button::Style {
+                        background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+                            .then(|| Background::Color(chrome::hover(theme))),
+                        text_color: chrome::text(theme),
+                        ..Default::default()
+                    })
+                    .padding(0)
+                    .height(Length::Fixed(ROW_H))
+                    .width(Length::Fixed(col_widths[i])),
             );
             if i + 1 < self.col_widths.len() {
                 let grab = mouse_area(
@@ -989,7 +1100,7 @@ impl XrefManagerPanel {
                     &self.host_name,
                     &self.host_path,
                     table_w,
-                    &self.col_widths,
+                    &col_widths,
                 ));
                 continue;
             }
@@ -1007,8 +1118,9 @@ impl XrefManagerPanel {
                 self.tree && has_children,
                 is_expanded,
                 table_w,
-                &self.col_widths,
+                &col_widths,
                 self.row_change_path_open,
+                !display.is_nested && choices_needed.contains(&entry.key),
             ));
         }
         // ── Reference table: header + rows scroll together. A horizontal
@@ -1046,9 +1158,12 @@ impl XrefManagerPanel {
                     has_children,
                     is_expanded,
                     self.row_change_path_open,
+                    !display.is_nested && choices_needed.contains(&entry.key),
                 ));
             }
             scrollable(tree_col)
+                .id(list_id())
+                .on_scroll(on_list_scroll)
                 .style(kit::scroll_style)
                 .height(Length::Fixed(self.table_h))
                 .into()
@@ -1057,6 +1172,8 @@ impl XrefManagerPanel {
                 column![
                     col_header,
                     scrollable(rows_col)
+                        .id(list_id())
+                        .on_scroll(on_list_scroll)
                         .style(kit::scroll_style)
                         .height(Length::Fixed(self.table_h)),
                 ]
@@ -1174,8 +1291,24 @@ impl XrefManagerPanel {
             };
             column![pane_tabs, kit::band(preview_body)].into()
         } else {
-            let details = details_pane(self.anchor.and_then(|i| self.entries.get(i)), doc);
-            column![pane_tabs, kit::band(details)].into()
+            let entry = self.anchor.and_then(|i| self.entries.get(i));
+            let extra = self.ifc_details.as_ref().filter(|state| {
+                entry
+                    .is_some_and(|e| e.key == state.row.key && e.saved_path == state.row.saved_path)
+                    && super::ifc_xref_details::has_content(state)
+            });
+            // Preserve the usual file-property order. IFC-specific drawing
+            // controls follow in the same scrolling Details pane; pending
+            // method actions remain visible in the footer and reference row.
+            let mut details = column![kit::band(details_pane(entry, doc))];
+            if let Some(state) = extra {
+                details = details.push(kit::band(super::ifc_xref_details::content(state)));
+            }
+            let mut pane = column![pane_tabs, container(kit::scroll_area(details)).height(Fill)];
+            if let Some(state) = extra {
+                pane = pane.push(super::ifc_xref_details::footer(state));
+            }
+            pane.height(Fill).into()
         };
 
         // Horizontal split divider between the table and the lower pane:
@@ -1526,6 +1659,7 @@ fn xref_row<'a>(
     table_w: f32,
     cw: &[f32; 6],
     change_path_open: bool,
+    choice_needed: bool,
 ) -> Element<'a, Message> {
     let mut name = entry.name.clone();
     if display.is_nested {
@@ -1560,14 +1694,25 @@ fn xref_row<'a>(
         .line_height(crate::ui::style::text::line())
         .width(Fill)
         .into();
-    name_cell = name_cell.push(name_text);
+    name_cell = name_cell
+        .push(container(crate::ui::icons::themed_secondary(kind_icon(entry.kind), km::ROW_ICON)).align_y(iced::Center))
+        .push(name_text)
+        .spacing(km::TOOL_GAP);
     let gutter = || iced::widget::Space::new().width(Length::Fixed(COL_GUTTER));
     let status_cell: Element<'_, Message> = row![
         container(status_icon(entry.status)).align_y(iced::Center),
-        kit::one_line(text(status_text(entry.status)))
-            .size(ui_text::UI)
-            .line_height(crate::ui::style::text::line())
-            .width(Fill),
+        kit::one_line(text(if choice_needed {
+            format!(
+                "{} · {}",
+                status_text(entry.status),
+                crate::tr!("ifc-xref", "choice-needed")
+            )
+        } else {
+            status_text(entry.status).into_owned()
+        }))
+        .size(ui_text::UI)
+        .line_height(crate::ui::style::text::line())
+        .width(Fill),
     ]
     .spacing(km::TOOL_GAP)
     .align_y(iced::Center)
@@ -1627,6 +1772,17 @@ fn xref_row<'a>(
     )
 }
 
+/// The reference's kind as an icon beside its name: a drawing, an image, an
+/// underlay (PDF, DGN, DWF) or a point cloud.
+fn kind_icon(kind: RefKind) -> &'static [u8] {
+    match kind {
+        RefKind::DwgXref => crate::ui::icons::DOC,
+        RefKind::Image => crate::ui::icons::IMAGE,
+        RefKind::Underlay => include_bytes!("../../../../../assets/icons/underlay_frames.svg"),
+        RefKind::PointCloud => include_bytes!("../../../../../assets/icons/pc_attach.svg"),
+    }
+}
+
 /// One tree-mode row: indent + optional expand arrow + file icon + name.
 /// Same selection highlight and right-click menu as table rows.
 fn tree_row(
@@ -1636,6 +1792,7 @@ fn tree_row(
     show_expand: bool,
     is_expanded: bool,
     change_path_open: bool,
+    choice_needed: bool,
 ) -> Element<'_, Message> {
     let mut cells = row![].align_y(iced::Center);
     cells = cells.push(tree_indent(display.depth));
@@ -1658,16 +1815,24 @@ fn tree_row(
     }
     cells = cells.push(
         container(crate::ui::icons::themed_secondary(
-            crate::ui::icons::DOC,
+            kind_icon(entry.kind),
             km::ROW_ICON,
         ))
         .align_y(iced::Center),
     );
     cells = cells.push(
-        kit::one_line(text(entry.name.clone()))
-            .size(TREE_FONT_SZ)
-            .line_height(crate::ui::style::text::line())
-            .width(Fill),
+        kit::one_line(text(if choice_needed {
+            format!(
+                "{} · {}",
+                entry.name,
+                crate::tr!("ifc-xref", "choice-needed")
+            )
+        } else {
+            entry.name.clone()
+        }))
+        .size(TREE_FONT_SZ)
+        .line_height(crate::ui::style::text::line())
+        .width(Fill),
     );
     // #49: messages carry stable identity.
     let row_id = XrefRowId::of(entry.key, &entry.saved_path);
@@ -1940,19 +2105,35 @@ fn detail_row<'a>(
     )
 }
 
-
 /// The External References palette and the attach dialog: the messages it sends the application.
 #[derive(Debug, Clone)]
 pub enum XrefMsg {
+    IfcInspect(XrefRowId),
+    IfcInspectSelection,
+    IfcMethodChoice(XrefRowId, super::ifc_xref_details::DrawingMethod),
+    IfcApplyMethod(XrefRowId),
+    IfcShowAffected(XrefRowId, bool),
+    IfcDetailsToggle,
+    IfcReviewReady {
+        tab_id: u64,
+        document_generation: u64,
+        generation: u64,
+        row: XrefRowId,
+        result: Box<Result<crate::io::xref::ifc_slice::method_review::MethodReview, String>>,
+    },
     /// Rescan the active drawing's references into the palette.
     ManagerRefresh,
     /// Toggle one palette row (stable row id) in the multi-selection set.
     ManagerSelect(XrefRowId),
+    /// The reference list (or tree) scrolled.
+    ManagerListScrolled(crate::ui::list_keys::ListView),
     /// Right-click on a palette row: single-select it when outside the
     /// selection (the context menu then acts on the selection).
     RowRightClick(XrefRowId),
     /// Flip the palette's list/tree presentation.
     ManagerToggleTree,
+    /// Sort the list by a column (index as `col_widths`); again flips it.
+    Sort(usize),
     /// Start a reference-table column divider drag (column index).
     ColGrab(usize),
     /// Pointer moved (table header space) during a column drag.
@@ -1993,10 +2174,7 @@ pub enum XrefMsg {
     ManagerOp(XrefPaletteOp),
     /// Row-scoped palette operation: selects the row by stable id, then
     /// applies the operation to it.
-    RowOp(
-        XrefRowId,
-        XrefPaletteOp,
-    ),
+    RowOp(XrefRowId, XrefPaletteOp),
     /// Prefill the command line for Find & Replace across references
     /// (`XREF Path Find <old> <new>`); the CLI parses and runs it.
     FindReplacePrompt,
@@ -2038,6 +2216,7 @@ mod tests {
             false,
             1200.,
             &[400., 180., 100., 120., 100., 300.],
+            false,
             false,
         );
         let mut ui =
@@ -2604,6 +2783,8 @@ mod tests {
 pub struct XrefUi {
     /// Working copy of the Attach External Reference dialog; None while closed.
     pub xref_attach: Option<crate::ui::window::xref_attach::XrefAttachState>,
+    /// What the Attach dialog opens with: the choices of its last Apply.
+    pub xref_attach_defaults: Option<crate::ui::window::xref_attach::XrefAttachDefaults>,
     /// Reference-table column currently being width-resized (column index),
     /// with the last pointer position. Mirrors the Layers Name-column drag.
     pub xref_col_drag: Option<usize>,
@@ -2612,6 +2793,13 @@ pub struct XrefUi {
     pub xref_split_drag: bool,
     /// Reference Manager palette state (display-only in Task 7).
     pub xref_manager: XrefManagerPanel,
+    pub ifc_method_review: Option<(
+        u64,
+        u64,
+        u64,
+        XrefRowId,
+        crate::io::xref::ifc_slice::method_review::MethodReview,
+    )>,
 }
 
 impl XrefUi {
@@ -2619,13 +2807,34 @@ impl XrefUi {
     /// (rows, menus, columns, the split, the preview). Hands back the rest.
     pub fn edit(&mut self, msg: XrefMsg) -> Option<XrefMsg> {
         match msg {
+            XrefMsg::IfcMethodChoice(id, method) => {
+                if let Some(state) = self
+                    .xref_manager
+                    .ifc_details
+                    .as_mut()
+                    .filter(|s| s.row.key == id.key && s.row.saved_path == id.saved_path)
+                {
+                    state.selected = Some(method);
+                    return Some(XrefMsg::IfcMethodChoice(id, method));
+                }
+            }
+            XrefMsg::IfcDetailsToggle => {
+                if let Some(state) = &mut self.xref_manager.ifc_details {
+                    state.details_open = !state.details_open;
+                }
+            }
             XrefMsg::RowRightClick(id) => {
                 self.xref_manager.row_change_path_open = false;
                 self.xref_manager.right_click_select(&id);
                 self.xref_manager.keys_active = true;
+                return Some(XrefMsg::IfcInspectSelection);
             }
             XrefMsg::ManagerToggleTree => {
                 self.xref_manager.toggle_tree();
+            }
+            XrefMsg::Sort(i) => {
+                let m = &mut self.xref_manager;
+                m.sort = Some((i, m.sort != Some((i, true))));
             }
             XrefMsg::ColGrab(i) => {
                 // Start a table-column divider drag; moves arrive via the
@@ -2703,3 +2912,7 @@ impl XrefUi {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "xref_manager_keys_tests.rs"]
+mod xref_manager_keys_tests;

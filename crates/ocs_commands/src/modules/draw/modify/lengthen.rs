@@ -101,28 +101,37 @@ impl CadCommand for LengthenCommand {
             }
             LenState::Value(ValueMode::Delta) => format!(
                 "LENGTHEN  Enter delta length <{}>:",
-                LENGTHEN_DEFAULTS.with(|value| *value)
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .delta
+                crate::entities::prompt_values::length(
+                    LENGTHEN_DEFAULTS
+                        .with(|value| *value)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .delta
+                )
             ),
             LenState::Value(ValueMode::Total) => format!(
                 "LENGTHEN  Enter total length <{}>:",
-                LENGTHEN_DEFAULTS.with(|value| *value)
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .total
+                crate::entities::prompt_values::length(
+                    LENGTHEN_DEFAULTS
+                        .with(|value| *value)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .total
+                )
             ),
             LenState::Value(ValueMode::Percent) => format!(
                 "LENGTHEN  Enter percentage length <{}>:",
-                LENGTHEN_DEFAULTS.with(|value| *value)
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .percent
+                crate::entities::prompt_values::decimal(
+                    LENGTHEN_DEFAULTS
+                        .with(|value| *value)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .percent
+                )
             ),
             LenState::Value(ValueMode::DeltaAngle) => format!(
                 "LENGTHEN  Enter delta angle <{}>:",
-                crate::entities::common::format_angle(
+                crate::entities::prompt_values::angle(
                     LENGTHEN_DEFAULTS.with(|value| *value)
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -132,7 +141,7 @@ impl CadCommand for LengthenCommand {
             ),
             LenState::Value(ValueMode::TotalAngle) => format!(
                 "LENGTHEN  Enter total angle <{}>:",
-                crate::entities::common::format_angle(
+                crate::entities::prompt_values::angle(
                     LENGTHEN_DEFAULTS.with(|value| *value)
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -264,11 +273,17 @@ impl CadCommand for LengthenCommand {
             };
             return Some(CmdResult::NeedPoint);
         }
-        let angle_mode = matches!(mode, ValueMode::DeltaAngle | ValueMode::TotalAngle);
-        let parsed = if angle_mode {
-            crate::entities::common::parse_typed_angle(&upper).map(f64::to_degrees)
-        } else {
-            upper.replace(',', ".").parse::<f64>().ok()
+        let parsed = match mode {
+            ValueMode::DeltaAngle | ValueMode::TotalAngle => {
+                crate::entities::common::parse_typed_angle(&upper).map(f64::to_degrees)
+            }
+            // A percentage is a factor: no unit names.
+            ValueMode::Percent => crate::entities::entry::parse_entry(
+                &upper,
+                crate::entities::entry::EntryKind::Scalar,
+            )
+            .ok(),
+            _ => crate::entities::common::parse_typed_length(&upper),
         };
         let Some(value) = parsed.filter(|v| v.is_finite()) else {
             return Some(CmdResult::NeedPoint);
@@ -761,7 +776,39 @@ mod tests {
     }
 }
 
-inventory::submit!(crate::command::CommandStart {
-    names: &["LENGTHEN"],
-    start: || Box::new(LengthenCommand::new()),
-});
+inventory::submit!(crate::command::CommandStart::new(&["LENGTHEN"], || {
+    Box::new(LengthenCommand::new())
+}));
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+    use crate::modules::draw::draw::typed_units_tests::in_units;
+
+    /// LENGTHEN reads a delta as a length and a percentage as a factor.
+    #[test]
+    fn lengthen_reads_a_length_and_a_percentage() {
+        in_units(4, || {
+            let mut command = LengthenCommand::new();
+            command.state = LenState::Value(ValueMode::Delta);
+            let _ = command.on_text_input("1cm");
+            assert!(matches!(command.state, LenState::Apply(LenMode::Delta(v)) if v == 10.0));
+
+            let mut command = LengthenCommand::new();
+            command.state = LenState::Value(ValueMode::Percent);
+            let _ = command.on_text_input("=150");
+            assert!(matches!(command.state, LenState::Apply(LenMode::Percent(v)) if v == 150.0));
+            let mut command = LengthenCommand::new();
+            command.state = LenState::Value(ValueMode::Percent);
+            let _ = command.on_text_input("2m");
+            assert!(
+                matches!(command.state, LenState::Value(_)),
+                "a length is no percentage"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "lengthen_prompt_units_tests.rs"]
+mod lengthen_prompt_units_tests;

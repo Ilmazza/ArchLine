@@ -26,28 +26,11 @@
 //! executes over the live editor's envelope queue (`app::control::http_bridge`),
 //! so both `--http` modes serve the identical surface.
 
-use crate::app::OpenCADStudio;
-use crate::io::line_read::{is_line_too_long, read_line_capped, DeadlineStream};
+use ocs_io::http::{IDLE_TIMEOUT, MAX_BODY};
 use serde_json::{json, Value};
-use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-const MAX_BODY: usize = 16 * 1024 * 1024;
-
-/// Per-line cap for the request line and each header line. `BufRead::read_line`
-/// grows its `String` by doubling, so a client streaming `X: AAAA…` with no
-/// CRLF could otherwise push a single line to gigabytes until the allocation
-/// aborts the process — which is not a catchable panic. 8 KiB matches the
-/// usual reverse-proxy header-line allowance.
-const MAX_LINE: usize = 8 * 1024;
-
-/// Cap on the whole header block: every individual line may sit under
-/// [`MAX_LINE`] while their count is infinite. 64 KiB matches common
-/// reverse-proxy header-buffer budgets.
-const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// Serial for request ids stamped onto `POST /api/v1/{op}` passthroughs that
 /// arrive without one — the protocol-1 envelope requires a unique id, and
@@ -58,20 +41,18 @@ static PASSTHROUGH_SERIAL: AtomicU64 = AtomicU64::new(0);
 /// thread until its deadline, not the whole listener.
 const MAX_CONNECTIONS: usize = 16;
 
-/// Wall-clock budget to receive the request line and full header block.
-const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+/// What the REST server needs from the drawing session it serves: the
+/// automation dispatcher and the plugin pump the window's timer would run.
+/// The application implements it; the GUI-hosted bridge serves the same
+/// plans over the live editor's envelope queue.
+pub trait RestHost {
+    fn automation_op(&mut self, request: &str) -> Value;
+    fn pump_plugin_requests(&mut self);
+}
 
-/// How long one connection may take to transmit its request body or wait for
-/// idle socket teardown.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Loopback REST channel hosted by the GUI process: `OpenCADStudio.exe
-/// "<file>" --http <port>` boots the editor with a bridge that forwards
-/// requests into the live app (see `app::control::http_bridge`), so a client
-/// can read what the person at the screen selected. `--http` without files
-/// keeps the headless server above.
-pub fn set_gui_http_port(port: u16) {
-    crate::app::control::http_bridge::set_gui_http_port(port);
+/// Headless REST channel: serves `host` on loopback until the process ends.
+pub fn serve<H: RestHost>(host: H, port: u16) {
+    listen(host, port, Arc::new(AtomicU16::new(0)));
 }
 
 /// Failure codes worth one state refresh + retry (the request never started).
@@ -82,14 +63,6 @@ pub(crate) const RETRYABLE: &[&str] = &[
     "stale_state",
     "session_changed",
 ];
-
-pub fn serve(port: u16, read_only: bool) {
-    listen(
-        OpenCADStudio::new_headless(read_only),
-        port,
-        Arc::new(AtomicU16::new(0)),
-    );
-}
 
 /// The secret every TCP automation client presents: `OCS_API_TOKEN` when the
 /// launcher set one (so a script knows it in advance), otherwise 32 random
@@ -181,7 +154,7 @@ struct Job {
     reply: std::sync::mpsc::Sender<(u16, Value)>,
 }
 
-fn listen(mut app: OpenCADStudio, port: u16, bound_port: Arc<AtomicU16>) {
+fn listen<H: RestHost>(mut app: H, port: u16, bound_port: Arc<AtomicU16>) {
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => listener,
         Err(error) => {
@@ -274,111 +247,66 @@ fn refuse_error(
     Ok(None)
 }
 
-/// Answer a peer whose request line or header block blew a size cap — RFC
-/// 9110's `431` — then hand the caller `Ok(None)` so it closes without
-/// dispatching. Writing the refusal from here keeps the headless `--http`
-/// server and the GUI-hosted bridge (`app::control::http_bridge`), which both
-/// call `read_request`, answering identically.
-fn refuse_oversized(stream: &mut TcpStream) -> std::io::Result<Option<HttpRequest>> {
-    refuse_error(
-        stream,
-        431,
-        "header_too_large",
-        "Request line or headers exceed the size limit.",
-    )
-}
-
 /// Parse one HTTP/1.1 request. `Ok(None)` = the peer hung up cleanly, or the
 /// request failed validation / auth (the corresponding HTTP error response has
 /// already been written).
 pub(crate) fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<HttpRequest>> {
-    let mut reader = BufReader::new(DeadlineStream::new(
-        stream.try_clone()?,
-        Instant::now() + HEADER_TIMEOUT,
-    ));
-    let mut line = String::new();
-    match read_line_capped(&mut reader, &mut line, MAX_LINE) {
-        Ok(0) => return Ok(None),
-        Ok(_) => {}
-        Err(error) if is_line_too_long(&error) => return refuse_oversized(stream),
-        Err(error) => return Err(error),
-    }
-    let mut parts = line.split_whitespace();
-    let Some(method_raw) = parts.next() else {
-        return refuse_error(stream, 400, "malformed_request", "Missing HTTP method");
-    };
-    let Some(target_raw) = parts.next() else {
-        return refuse_error(stream, 400, "malformed_request", "Missing HTTP target");
-    };
-    let method = method_raw.to_ascii_uppercase();
-    let (path, raw_query) = match target_raw.split_once('?') {
-        Some((path, query)) => (path.to_string(), Some(query.to_string())),
-        None => (target_raw.to_string(), None),
-    };
-
-    let mut content_length: Option<usize> = None;
-    let mut header_bytes = 0usize;
-    let mut bearer = None;
-    loop {
-        let mut header = String::new();
-        match read_line_capped(&mut reader, &mut header, MAX_LINE) {
-            Ok(0) => return Ok(None),
-            Ok(_) => {}
-            Err(error) if is_line_too_long(&error) => return refuse_oversized(stream),
-            Err(error) => return Err(error),
-        }
-        header_bytes += header.len();
-        if header_bytes > MAX_HEADER_BYTES {
-            return refuse_oversized(stream);
-        }
-        let header = header.trim();
-        if header.is_empty() {
-            break;
-        }
-        let Some((name, value)) = header.split_once(':') else {
-            return refuse_error(stream, 400, "malformed_header", "Malformed HTTP header line");
-        };
-        let name = name.trim();
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            return refuse_error(
-                stream,
-                501,
-                "unsupported_transfer_encoding",
-                "Transfer-Encoding is not supported; send a bounded Content-Length instead",
-            );
-        } else if name.eq_ignore_ascii_case("content-length") {
-            let Ok(parsed) = value.parse::<usize>() else {
-                return refuse_error(
-                    stream,
-                    400,
-                    "invalid_content_length",
-                    "Invalid Content-Length header",
-                );
-            };
-            if let Some(prev) = content_length {
-                if prev != parsed {
-                    return refuse_error(
-                        stream,
-                        400,
-                        "conflicting_content_length",
-                        "Conflicting Content-Length headers",
-                    );
+    use ocs_io::http::HeadError;
+    let (head, mut reader) = match ocs_io::http::read_head(stream) {
+        Ok(Some(head)) => head,
+        Ok(None) => return Ok(None),
+        Err(HeadError::Io(error)) => return Err(error),
+        Err(error) => {
+            let (status, code, message) = match error {
+                HeadError::MalformedRequestLine => {
+                    (400, "malformed_request", "Missing HTTP method or target")
                 }
-            }
-            content_length = Some(parsed);
-        } else if name.eq_ignore_ascii_case("authorization")
-            && value.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+                HeadError::MalformedHeader => {
+                    (400, "malformed_header", "Malformed HTTP header line")
+                }
+                HeadError::InvalidContentLength => {
+                    (400, "invalid_content_length", "Invalid Content-Length header")
+                }
+                HeadError::ConflictingContentLength => (
+                    400,
+                    "conflicting_content_length",
+                    "Conflicting Content-Length headers",
+                ),
+                HeadError::TooLarge => (
+                    431,
+                    "header_too_large",
+                    "Request line or headers exceed the size limit.",
+                ),
+                HeadError::Io(_) => unreachable!(),
+            };
+            return refuse_error(stream, status, code, message);
+        }
+    };
+    if !head.values("transfer-encoding").is_empty() {
+        return refuse_error(
+            stream,
+            501,
+            "unsupported_transfer_encoding",
+            "Transfer-Encoding is not supported; send a bounded Content-Length instead",
+        );
+    }
+    let mut bearer = None;
+    for value in head.values("authorization") {
+        if value
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
         {
             bearer = Some(value[7..].trim().to_owned());
         }
     }
-
+    let (path, raw_query) = match head.target.split_once('?') {
+        Some((path, query)) => (path.to_string(), Some(query.to_string())),
+        None => (head.target, None),
+    };
     if !token_matches(bearer.as_deref()) {
         let _ = write_response(stream, 401, &unauthorized());
         return Ok(None);
     }
-
     let query = match raw_query {
         Some(raw) => match parse_query_strict(&raw) {
             Ok(query) => query,
@@ -386,8 +314,7 @@ pub(crate) fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Htt
         },
         None => Vec::new(),
     };
-
-    let len = content_length.unwrap_or(0);
+    let len = head.content_length.unwrap_or(0);
     if len > MAX_BODY {
         return refuse_error(
             stream,
@@ -396,16 +323,9 @@ pub(crate) fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Htt
             &format!("Request body exceeds {MAX_BODY} byte limit"),
         );
     }
-
-    reader
-        .get_mut()
-        .set_deadline(Instant::now() + IDLE_TIMEOUT);
-    let mut body = vec![0u8; len];
-    if len > 0 {
-        reader.read_exact(&mut body)?;
-    }
+    let body = ocs_io::http::read_body(&mut reader, len)?;
     Ok(Some(HttpRequest {
-        method,
+        method: head.method,
         path,
         query,
         body,
@@ -463,32 +383,7 @@ pub(crate) fn write_response(
     } else {
         serde_json::to_vec(body).unwrap_or_default()
     };
-    let reason = match status {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        503 => "Service Unavailable",
-        _ => "OK",
-    };
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    if !body.is_empty() {
-        stream.write_all(&body)?;
-    }
-    stream.flush()
+    ocs_io::http::write_response(stream, status, &[], &body)
 }
 
 /// One resolved REST call, shared by the two `--http` transports: this
@@ -946,8 +841,8 @@ fn plan_inner(method: &str, rest: &[&str], request: &HttpRequest) -> Result<Plan
 
 /// The headless executor: run a resolved plan against this server's private
 /// app. The GUI-hosted bridge runs the same plans over its envelope queue.
-fn route(
-    app: &mut OpenCADStudio,
+fn route<H: RestHost>(
+    app: &mut H,
     request: &HttpRequest,
     document_id: &mut Option<u64>,
     counter: &mut u64,
@@ -1046,15 +941,15 @@ fn harvest(document_id: &mut Option<u64>, response: &Value) {
 /// Wrap an operation in the protocol-1 envelope with a server-generated
 /// request_id, address the active document, and — when the dispatcher
 /// refuses because our cached state is behind — refresh once and retry.
-fn run_mutation(
-    app: &mut OpenCADStudio,
+fn run_mutation<H: RestHost>(
+    app: &mut H,
     op: &str,
     mut fields: Value,
     document_id: &mut Option<u64>,
     counter: &mut u64,
     created: u16,
 ) -> (u16, Value) {
-    let mut attempt = |app: &mut OpenCADStudio, id: u64, document_id: &mut Option<u64>| -> Value {
+    let mut attempt = |app: &mut H, id: u64, document_id: &mut Option<u64>| -> Value {
         *counter += 1;
         let cached = *document_id;
         let mut envelope = json!({
@@ -1103,7 +998,7 @@ fn compact(response: Value) -> Value {
     response
 }
 
-fn fetch_state(app: &mut OpenCADStudio) -> Option<u64> {
+fn fetch_state<H: RestHost>(app: &mut H) -> Option<u64> {
     let state = app.automation_op(r#"{"protocol":1,"op":"state"}"#);
     state["document_id"].as_u64()
 }
@@ -1128,7 +1023,8 @@ pub(crate) fn map_status(response: Value, created: bool) -> u16 {
 mod tests {
     use super::*;
     use crate::app::OpenCADStudio;
-    use std::io::BufRead;
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::Duration;
 
     fn request(method: &str, path: &str, body: &str) -> HttpRequest {
         HttpRequest {

@@ -318,6 +318,7 @@ impl OpenCADStudio {
             handle_watermark: document.next_handle().max(document.header.handle_seed),
             xref_path,
             lock,
+            hidden_insert: (chain.len() == 1).then(|| chain[0].insert),
             names: RefEditNames::default(),
         };
         let copies: Vec<EntityType> = extracted
@@ -343,6 +344,7 @@ impl OpenCADStudio {
             temp_handles.push(self.tabs[i].scene.add_entity(entity));
         }
         session.temp_handles = temp_handles.clone();
+        self.tabs[i].scene.set_refedit_hidden(session.hidden_insert);
         self.tabs[i].refedit_session = Some(Box::new(session));
         self.tabs[i].refedit_closed.clear();
         // Fade everything outside the working set by XFADECTL. (#136)
@@ -579,6 +581,7 @@ impl OpenCADStudio {
         self.tabs[i].refedit_closed.push(session);
         self.tabs[i].scene.session.visibility.refedit_lock = false;
         self.tabs[i].scene.set_refedit_keep(None);
+        self.tabs[i].scene.set_refedit_hidden(None);
         self.tabs[i].scene.session.deselect_all();
         self.tabs[i].dirty = true;
     }
@@ -711,6 +714,7 @@ impl OpenCADStudio {
                         .filter(|h| session.in_working_set(*h))
                         .collect();
                     self.tabs[i].scene.session.visibility.refedit_lock = session.lock;
+                    self.tabs[i].scene.set_refedit_hidden(session.hidden_insert);
                     self.tabs[i].refedit_session = Some(Box::new(session));
                     self.tabs[i].scene.set_refedit_keep(Some(keep));
                 }
@@ -724,6 +728,7 @@ impl OpenCADStudio {
                     }
                     self.tabs[i].scene.session.visibility.refedit_lock = false;
                     self.tabs[i].scene.set_refedit_keep(None);
+                    self.tabs[i].scene.set_refedit_hidden(None);
                 }
             }
             _ => {}
@@ -987,30 +992,30 @@ fn start_refclose(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Opt
     Some(Task::none())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["REFCLOSE"],
-    start: start_refclose,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["REFCLOSE"],
+    start_refclose
+));
 
 fn start_refclose_save(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
     app.close_refedit(i, true);
     Some(Task::none())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["REFCLOSE_SAVE"],
-    start: start_refclose_save,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["REFCLOSE_SAVE"],
+    start_refclose_save
+));
 
 fn start_refclose_discard(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
     app.close_refedit(i, false);
     Some(Task::none())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["REFCLOSE_DISCARD"],
-    start: start_refclose_discard,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["REFCLOSE_DISCARD"],
+    start_refclose_discard
+));
 
 fn start_refset(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
@@ -1037,17 +1042,21 @@ fn start_refset(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option
     Some(Task::none())
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["REFSET", "REFSET_ADD", "REFSET_REMOVE"],
-    start: start_refset,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["REFSET"],
+    start_refset
+));
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["REFSET_ADD", "REFSET_REMOVE"],
+    start_refset
+));
 
 fn start_refedit_2(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
     let cmd = command_text;
     Some(app.start_refedit(i, cmd == "-REFEDIT"))
 }
 
-inventory::submit!(crate::app::commands::AppCommandStart {
-    names: &["REFEDIT", "-REFEDIT"],
-    start: start_refedit_2,
-});
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["REFEDIT", "-REFEDIT"],
+    start_refedit_2
+));

@@ -45,6 +45,7 @@ pub(crate) fn drafting_settings_from_app(app: &OpenCADStudio) -> DraftingSetting
             cartesian: app.prefs.dyn_pointer_cartesian,
             absolute: app.prefs.dyn_pointer_absolute,
             on_type: app.prefs.dyn_pointer_on_type,
+            prompt: app.prefs.dyn_prompt,
         },
         quick_props_on: app.prefs.quick_properties,
         quick_props_float: app.prefs.quick_properties_float,
@@ -145,18 +146,17 @@ impl OpenCADStudio {
         self.snapper.snap_spacing_y = sy;
         self.prefs.isometric_drafting = state.isometric;
         self.prefs.iso_plane = state.iso_plane;
+        self.sync_iso_axes();
         self.prefs.snap_angle_deg = state.snap_angle_deg;
         self.prefs.polar = state.polar_on;
         self.drafting_settings.ortho_mode = state.ortho_on;
         self.prefs.polar_increment_deg = state.polar_increment_deg;
-        let aperture = state
-            .osnap_aperture_input
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| {
-                (crate::snap::MIN_OSNAP_RADIUS_PX..=crate::snap::MAX_OSNAP_RADIUS_PX).contains(v)
-            });
+        let aperture =
+            crate::ui::window::drafting_settings::parse_osnap_aperture(&state.osnap_aperture_input)
+                .filter(|v| {
+                    (crate::snap::MIN_OSNAP_RADIUS_PX..=crate::snap::MAX_OSNAP_RADIUS_PX)
+                        .contains(v)
+                });
         let Some(aperture) = aperture else {
             self.command_line
                 .push_error("OSNAP capture radius must be between 4 and 40 pixels.");
@@ -174,6 +174,7 @@ impl OpenCADStudio {
         self.prefs.dyn_pointer_cartesian = prefs.cartesian;
         self.prefs.dyn_pointer_absolute = prefs.absolute;
         self.prefs.dyn_pointer_on_type = prefs.on_type;
+        self.prefs.dyn_prompt = prefs.prompt;
         // Both inputs off is DYNMODE 0: Dynamic Input is off.
         self.set_dyn_input(state.dyn_input_on && mode != 0);
         // A quick-properties list belongs to that panel; switching the panel
@@ -235,6 +236,7 @@ mod tests {
                 cartesian: false,
                 absolute: false,
                 on_type: false,
+                prompt: true,
             },
             quick_props_on: false,
             quick_props_float: false,
@@ -286,6 +288,7 @@ mod tests {
                 cartesian: false,
                 absolute: false,
                 on_type: false,
+                prompt: true,
             },
             quick_props_on: false,
             quick_props_float: false,
